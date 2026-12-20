@@ -77,17 +77,20 @@ public class SystemBrandingService {
                 String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
                 PersistedBranding saved = objectMapper.readValue(json, PersistedBranding.class);
                 if (saved != null) {
-                    this.current = toView(
-                            cleanText(saved.getProjectName(), MAX_PROJECT_NAME_LEN),
-                            cleanText(saved.getSubtitle(), MAX_SUBTITLE_LEN),
-                            cleanText(saved.getLogoMark(), MAX_LOGO_MARK_LEN),
-                            normalizeTone(saved.getBadgeTone()),
-                            true);
-                    log.info("Loaded system branding from {}: projectName='{}', logoMark='{}', tone='{}'",
+                    String projectName = cleanText(saved.getProjectName(), MAX_PROJECT_NAME_LEN);
+                    String subtitle = cleanText(saved.getSubtitle(), MAX_SUBTITLE_LEN);
+                    String logoMark = cleanText(saved.getLogoMark(), MAX_LOGO_MARK_LEN);
+                    String badgeTone = normalizeTone(saved.getBadgeTone());
+                    boolean isCustomized = isCustomizedBranding(projectName, subtitle, logoMark, badgeTone);
+                    this.current = toView(projectName, subtitle, logoMark, badgeTone, isCustomized);
+                    log.info("Loaded system branding from {}: projectName='{}', logoMark='{}', tone='{}', customized={}",
                             file.toAbsolutePath(),
                             this.current.getDisplayProjectName(),
                             this.current.getDisplayLogoMark(),
-                            this.current.getBadgeTone());
+                            this.current.getBadgeTone(),
+                            Boolean.valueOf(isCustomized));
+                } else {
+                    this.current = buildFromStartupDefaults();
                 }
             } catch (Exception ex) {
                 log.warn("Failed to load system-branding.json (falling back to defaults): {}", ex.getMessage());
@@ -129,6 +132,18 @@ public class SystemBrandingService {
         }
 
         synchronized (lock) {
+            boolean isCustomized = isCustomizedBranding(projectName, subtitle, logoMark, normalizedTone);
+            if (!isCustomized) {
+                Path file = getConfigFile();
+                try {
+                    Files.deleteIfExists(file);
+                } catch (Exception ex) {
+                    log.warn("Failed to delete {}: {}", file, ex.getMessage());
+                }
+                this.current = buildFromStartupDefaults();
+                return copyOf(this.current);
+            }
+
             PersistedBranding persisted = new PersistedBranding();
             persisted.setProjectName(projectName);
             persisted.setSubtitle(subtitle);
@@ -136,11 +151,7 @@ public class SystemBrandingService {
             persisted.setBadgeTone(normalizedTone);
             persistToFile(persisted);
 
-            boolean isCustomized = !projectName.isEmpty()
-                    || !subtitle.isEmpty()
-                    || !logoMark.isEmpty()
-                    || !DEFAULT_BADGE_TONE.equals(normalizedTone);
-            this.current = toView(projectName, subtitle, logoMark, normalizedTone, isCustomized);
+            this.current = toView(projectName, subtitle, logoMark, normalizedTone, true);
             return copyOf(this.current);
         }
     }
@@ -159,11 +170,17 @@ public class SystemBrandingService {
     }
 
     private SystemBrandingConfig buildFromStartupDefaults() {
-        boolean customized = !startupProjectName.isEmpty()
-                || !startupSubtitle.isEmpty()
-                || !startupLogoMark.isEmpty()
-                || !DEFAULT_BADGE_TONE.equals(startupBadgeTone);
+        boolean customized = isCustomizedBranding(
+                startupProjectName, startupSubtitle, startupLogoMark, startupBadgeTone);
         return toView(startupProjectName, startupSubtitle, startupLogoMark, startupBadgeTone, customized);
+    }
+
+    private static boolean isCustomizedBranding(String projectName, String subtitle, String logoMark,
+                                                String badgeTone) {
+        return !projectName.isEmpty()
+                || !subtitle.isEmpty()
+                || !logoMark.isEmpty()
+                || !DEFAULT_BADGE_TONE.equals(badgeTone);
     }
 
     private SystemBrandingConfig toView(String projectName, String subtitle, String logoMark,

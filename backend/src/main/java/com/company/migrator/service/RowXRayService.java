@@ -90,6 +90,8 @@ public class RowXRayService {
     private static final DateTimeFormatter DEFAULT_DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]*$");
+    private static final Pattern FORBIDDEN_SQL = Pattern.compile(
+            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
     private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
     private static final Pattern SEQ_NEXT_PATTERN = Pattern.compile("\\bseqNext\\s*\\(");
     private static final Pattern SNOWFLAKE_PATTERN = Pattern.compile("\\bsnowflake\\s*\\(");
@@ -300,7 +302,7 @@ public class RowXRayService {
             sourceSchema = resolveSchema(sourceSpec.getBaseTable().getSchema(), project.getSourceSchema());
             sourceTable = sourceSpec.getBaseTable().getTable();
             if (sourceSpec.getBaseTable().getAlias() != null && !sourceSpec.getBaseTable().getAlias().trim().isEmpty()) {
-                sourceAlias = sourceSpec.getBaseTable().getAlias().trim();
+                sourceAlias = sanitizeAlias(sourceSpec.getBaseTable().getAlias());
             }
             if (sourceTable != null && !sourceTable.trim().isEmpty()) {
                 baseSourceMeta = inspectTableQuietly(sourceDs.getId(), sourceSchema, sourceTable);
@@ -334,7 +336,7 @@ public class RowXRayService {
                 ? result.getSourcePkValue()
                 : ("SOURCE_PK".equals(lookupBy) ? pkValue : null);
         if (dirtyLookupPk != null && !dirtyLookupPk.trim().isEmpty()) {
-            List<DirtyHistoryItem> dirtyHistory = loadDirtyHistory(projectId, dirtyLookupPk.trim());
+            List<DirtyHistoryItem> dirtyHistory = loadDirtyHistory(projectId, targetSpec.getTable(), dirtyLookupPk.trim());
             result.setDirtyRecords(dirtyHistory);
             if (result.getSummary() != null) {
                 result.getSummary().setDirtyHistoryCount(dirtyHistory.size());
@@ -414,7 +416,7 @@ public class RowXRayService {
             res.setPkResolutionMode("DIRECT_SOURCE_PK");
             sourceOutcome = fetchSourceRowByPk(
                     project, sourceDs, srcDialect, dsl, sourceMode, sourceSchema, sourceTable,
-                    sourceAlias, baseSourceMeta, sourcePkCol, resolvedSourcePk);
+                    sourceAlias, baseSourceMeta, sourcePkCol, resolvedSourcePk, res.getWarnings());
             if (sourceOutcome.row != null) {
                 res.setSourceFound(true);
                 res.setSourceWhereFiltered(sourceOutcome.filteredByWhereClause);
@@ -442,7 +444,7 @@ public class RowXRayService {
             resolvedTargetPk = pkValue;
             res.setTargetPkValue(resolvedTargetPk);
             actualTargetRows = fetchTargetRowsByColumn(
-                    targetDs, tgtDialect, targetSchema, targetSpec.getTable(), targetMeta, targetPkCol, resolvedTargetPk);
+                    targetDs, tgtDialect, targetSchema, targetSpec.getTable(), targetMeta, targetPkCol, resolvedTargetPk, res.getWarnings());
             Map<String, Object> primaryTargetRow = actualTargetRows.isEmpty() ? null : actualTargetRows.get(0);
             if (primaryTargetRow != null) {
                 res.setTargetFound(true);
@@ -462,7 +464,7 @@ public class RowXRayService {
             if (resolvedSourcePk != null && !resolvedSourcePk.trim().isEmpty()) {
                 sourceOutcome = fetchSourceRowByPk(
                         project, sourceDs, srcDialect, dsl, sourceMode, sourceSchema, sourceTable,
-                        sourceAlias, baseSourceMeta, sourcePkCol, resolvedSourcePk);
+                        sourceAlias, baseSourceMeta, sourcePkCol, resolvedSourcePk, res.getWarnings());
                 if (sourceOutcome.row != null) {
                     res.setSourceFound(true);
                     res.setSourceWhereFiltered(sourceOutcome.filteredByWhereClause);
@@ -605,7 +607,7 @@ public class RowXRayService {
                         targetSpec, targetPkCol, idTrace, idMapCtxVarName, tracedFields, sourcePkCol, resolvedSourcePk);
                 if (plan != null && plan.lookupValue != null) {
                     actualTargetRows = fetchTargetRowsByColumn(
-                            targetDs, tgtDialect, targetSchema, targetSpec.getTable(), targetMeta, plan.lookupCol, plan.lookupValue);
+                            targetDs, tgtDialect, targetSchema, targetSpec.getTable(), targetMeta, plan.lookupCol, plan.lookupValue, res.getWarnings());
                     if (!actualTargetRows.isEmpty()) {
                         Map<String, Object> primaryTargetRow = actualTargetRows.get(0);
                         res.setTargetFound(true);
@@ -652,6 +654,7 @@ public class RowXRayService {
         Map<String, Object> actualRow = res.isTargetFound() ? res.getTargetRow() : null;
         int matchCount = 0;
         int mismatchCount = 0;
+        int evalErrorCount = 0;
         int dynamicCount = 0;
         int missingCount = 0;
         int truncatedCount = 0;
@@ -666,13 +669,20 @@ public class RowXRayService {
             if (item.isTruncated()) {
                 truncatedCount++;
             }
+            if (item.getEvalError() != null) {
+                evalErrorCount++;
+            }
 
             if (!res.isSourceFound()) {
                 item.setStatus("SOURCE_MISSING");
                 item.setDiffNote("老库未找到对应主键记录");
                 missingCount++;
             } else if (!res.isTargetFound()) {
-                if (fti.dynamicValue) {
+                if (item.getEvalError() != null) {
+                    item.setStatus("MISMATCH");
+                    item.setDiffNote("变换校验异常: " + item.getEvalError());
+                    mismatchCount++;
+                } else if (fti.dynamicValue) {
                     item.setStatus("DYNAMIC_SEQ");
                     dynamicCount++;
                 } else {
@@ -713,6 +723,7 @@ public class RowXRayService {
         summary.setTotalFields(finalFields.size());
         summary.setMatchCount(matchCount);
         summary.setMismatchCount(mismatchCount);
+        summary.setEvalErrorCount(evalErrorCount);
         summary.setDynamicCount(dynamicCount);
         summary.setMissingCount(missingCount);
         summary.setTruncatedCount(truncatedCount);
@@ -979,13 +990,15 @@ public class RowXRayService {
             String sourceAlias,
             TableMeta baseSourceMeta,
             String sourcePkCol,
-            String pkValue) {
+            String pkValue,
+            List<String> warnings) {
 
         SourceQueryOutcome outcome = new SourceQueryOutcome();
         if (sourcePkCol == null || sourcePkCol.trim().isEmpty()) {
             return outcome;
         }
         String safePkCol = sanitizeIdent(sourcePkCol);
+        String safeSourceAlias = sanitizeAlias(sourceAlias);
         SqlQuoter quoter = srcDialect.sqlQuoter();
         ColumnMeta pkMeta = findColumnMeta(baseSourceMeta, safePkCol);
         String physicalPkCol = (pkMeta != null && pkMeta.getName() != null) ? pkMeta.getName() : safePkCol;
@@ -996,11 +1009,18 @@ public class RowXRayService {
         try (Connection conn = dsManager.getConnection(sourceDs)) {
             if ("SINGLE".equals(sourceMode) || "JOIN".equals(sourceMode)) {
                 MappingJobDsl.SourceSpec origSrc = dsl.getSource();
+                if (origSrc != null && origSrc.getJoins() != null) {
+                    for (MappingJobDsl.JoinSpec js : origSrc.getJoins()) {
+                        if (js != null && js.getAlias() != null && !js.getAlias().trim().isEmpty()) {
+                            sanitizeAlias(js.getAlias());
+                        }
+                    }
+                }
                 MappingJobDsl.SourceSpec noWhereCopy = shallowCopySourceWithoutWhere(origSrc);
                 SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
                         noWhereCopy, project.getSourceSchema(), conn, cachedInspector, quoter);
 
-                String pkPredicate = sourceAlias + "." + quoter.quoteIdentifier(physicalPkCol) + " = ?";
+                String pkPredicate = safeSourceAlias + "." + quoter.quoteIdentifier(physicalPkCol) + " = ?";
                 String sqlAll = compiled.getSql() + " WHERE " + pkPredicate;
                 QueryRowResult rowRes = executePointQuery(conn, sqlAll, boundPk, pkMeta, compiled, srcDialect.typeMapper());
                 outcome.row = rowRes.row;
@@ -1008,7 +1028,9 @@ public class RowXRayService {
                 outcome.rowMap = rowRes.rowMap;
 
                 // Check if source.whereClause filters this row out
-                if (outcome.row != null && origSrc.getWhereClause() != null && !origSrc.getWhereClause().trim().isEmpty()) {
+                if (outcome.row != null && origSrc != null && origSrc.getWhereClause() != null
+                        && !origSrc.getWhereClause().trim().isEmpty()) {
+                    validateReadOnlyFragment(origSrc.getWhereClause(), "source.whereClause");
                     String sqlWithWhere = compiled.getSql()
                             + " WHERE (" + origSrc.getWhereClause().trim() + ") AND " + pkPredicate;
                     try {
@@ -1017,24 +1039,34 @@ public class RowXRayService {
                         if (filteredCheck.row == null) {
                             outcome.filteredByWhereClause = true;
                         }
-                    } catch (Exception ignored) {
-                        // Best-effort check only
+                    } catch (Exception whereEx) {
+                        log.debug("Row X-Ray whereClause check failed: {}", whereEx.getMessage());
+                        if (warnings != null) {
+                            warnings.add("源表 WHERE 条件校验查询异常: " + summarizeSqlException(whereEx));
+                        }
                     }
                 }
             } else {
                 // UNION / CUSTOM_SQL: wrap compiled SQL as subquery with parameterized PK filter
                 SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
                         dsl.getSource(), project.getSourceSchema(), conn, cachedInspector, quoter);
-                String sql = "SELECT * FROM (" + compiled.getSql() + ") _xray_src WHERE "
-                        + quoter.quoteIdentifier(physicalPkCol) + " = ?";
+                String resolvedPkAlias = compiled.resolvePhysicalAlias(physicalPkCol);
+                String sql = "SELECT * FROM (" + compiled.getSql() + ") v_xray_src WHERE "
+                        + quoter.quoteIdentifier(resolvedPkAlias) + " = ?";
                 QueryRowResult rowRes = executePointQuery(conn, sql, boundPk, pkMeta, compiled, srcDialect.typeMapper());
                 outcome.row = rowRes.row;
                 outcome.schema = rowRes.schema;
                 outcome.rowMap = rowRes.rowMap;
             }
+        } catch (BizException be) {
+            throw be;
         } catch (Exception ex) {
             log.warn("Row X-Ray source point-lookup failed [table={}, pkCol={}, pkVal={}]: {}",
                     sourceTable, sourcePkCol, pkValue, ex.getMessage());
+            if (warnings != null) {
+                warnings.add("源库点查失败 [" + (sourceTable != null ? sourceTable : sourceMode)
+                        + "." + sourcePkCol + "=" + pkValue + "]: " + summarizeSqlException(ex));
+            }
         }
         return outcome;
     }
@@ -1088,7 +1120,8 @@ public class RowXRayService {
             String targetTable,
             TableMeta targetMeta,
             String lookupCol,
-            String lookupValue) {
+            String lookupValue,
+            List<String> warnings) {
         if (lookupCol == null || lookupCol.trim().isEmpty() || lookupValue == null) {
             return Collections.emptyList();
         }
@@ -1125,9 +1158,15 @@ public class RowXRayService {
                     rows.add(m);
                 }
             }
+        } catch (BizException be) {
+            throw be;
         } catch (Exception ex) {
             log.warn("Row X-Ray target point-lookup failed [table={}, col={}, val={}]: {}",
                     targetTable, lookupCol, lookupValue, ex.getMessage());
+            if (warnings != null) {
+                warnings.add("目标库点查失败 [" + targetTable + "." + lookupCol + "=" + lookupValue + "]: "
+                        + summarizeSqlException(ex));
+            }
         }
         return rows;
     }
@@ -1269,7 +1308,7 @@ public class RowXRayService {
         return null;
     }
 
-    private List<DirtyHistoryItem> loadDirtyHistory(Long projectId, String sourcePk) {
+    private List<DirtyHistoryItem> loadDirtyHistory(Long projectId, String targetTable, String sourcePk) {
         Page<MigExecBatch> bp = new Page<MigExecBatch>(1, MAX_PROJECT_BATCH_IDS_FOR_DIRTY, false);
         List<MigExecBatch> batches = batchMapper.selectPage(bp,
                 new LambdaQueryWrapper<MigExecBatch>()
@@ -1287,12 +1326,15 @@ public class RowXRayService {
         }
 
         Page<MigDirtyRecord> dp = new Page<MigDirtyRecord>(1, MAX_DIRTY_HISTORY, false);
-        List<MigDirtyRecord> dirtyList = dirtyRecordMapper.selectPage(dp,
-                new LambdaQueryWrapper<MigDirtyRecord>()
-                        .in(MigDirtyRecord::getBatchId, batchIds)
-                        .eq(MigDirtyRecord::getSourcePk, sourcePk)
-                        .orderByDesc(MigDirtyRecord::getCreatedAt)
-                        .orderByDesc(MigDirtyRecord::getId)).getRecords();
+        LambdaQueryWrapper<MigDirtyRecord> dirtyQuery = new LambdaQueryWrapper<MigDirtyRecord>()
+                .in(MigDirtyRecord::getBatchId, batchIds)
+                .eq(MigDirtyRecord::getSourcePk, sourcePk);
+        if (targetTable != null && !targetTable.trim().isEmpty()) {
+            dirtyQuery.eq(MigDirtyRecord::getTargetTable, targetTable.trim());
+        }
+        dirtyQuery.orderByDesc(MigDirtyRecord::getCreatedAt)
+                .orderByDesc(MigDirtyRecord::getId);
+        List<MigDirtyRecord> dirtyList = dirtyRecordMapper.selectPage(dp, dirtyQuery).getRecords();
 
         List<DirtyHistoryItem> out = new ArrayList<DirtyHistoryItem>();
         if (dirtyList != null) {
@@ -1508,6 +1550,104 @@ public class RowXRayService {
             throw new BizException(ErrorCode.INVALID_PARAM, "非法主键列名标识符: " + col);
         }
         return c;
+    }
+
+    private static String sanitizeAlias(String alias) {
+        String a = alias != null ? alias.trim() : "";
+        if (a.isEmpty() || a.length() > 64 || !SAFE_IDENT.matcher(a).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法表别名标识符: " + alias);
+        }
+        return a;
+    }
+
+    private static void validateReadOnlyFragment(String fragment, String fieldName) {
+        if (fragment == null || fragment.trim().isEmpty()) {
+            return;
+        }
+        String stripped = stripSqlLiteralsAndComments(fragment, fieldName);
+        if (stripped.contains(";") || FORBIDDEN_SQL.matcher(stripped).find()) {
+            throw new BizException(ErrorCode.DSL_INVALID,
+                    fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords");
+        }
+    }
+
+    private static String stripSqlLiteralsAndComments(String sql, String fieldName) {
+        int len = sql.length();
+        StringBuilder out = new StringBuilder(len);
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i++;
+                boolean closed = false;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        closed = true;
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL string literal");
+                }
+                out.append(" '' ");
+                continue;
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') {
+                    i++;
+                }
+                out.append(' ');
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                boolean closed = false;
+                while (i + 1 < len) {
+                    if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                        closed = true;
+                        i += 2;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL block comment");
+                }
+                out.append(' ');
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String summarizeSqlException(Throwable ex) {
+        if (ex == null) {
+            return "未知数据库查询异常";
+        }
+        Throwable target = ex;
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof SQLException) {
+                target = cur;
+                break;
+            }
+            cur = cur.getCause();
+        }
+        String msg = target.getMessage();
+        if (msg == null || msg.trim().isEmpty()) {
+            return target.getClass().getSimpleName();
+        }
+        String clean = msg.replace('\r', ' ').replace('\n', ' ').trim();
+        return clean.length() > 180 ? clean.substring(0, 180) + "..." : clean;
     }
 
     private static ColumnMeta findColumnMeta(TableMeta tm, String colName) {
@@ -2299,6 +2439,7 @@ public class RowXRayService {
         private int totalFields;
         private int matchCount;
         private int mismatchCount;
+        private int evalErrorCount;
         private int dynamicCount;
         private int missingCount;
         private int truncatedCount;

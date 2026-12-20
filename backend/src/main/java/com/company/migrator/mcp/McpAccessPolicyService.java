@@ -1,7 +1,10 @@
 package com.company.migrator.mcp;
 
+import com.company.migrator.common.AesGcmCryptoUtil;
 import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.config.WorkDirManager;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -20,44 +23,72 @@ import org.springframework.stereotype.Service;
 
 /**
  * MCP 运行时开关与可选访问口令策略服务。
- * 持久化到 {@code <workDir>/mcp-config.json}，修改即刻热生效，零管控库表结构变更。
- * 口令为空表示内网免密模式；配置口令后校验 Authorization: Bearer / X-MIG-AI-Token / ?token=。
+ * 持久化到 {@code <workDir>/mcp-config.json}，口令采用 AES-GCM 加密落盘，修改即刻热生效，零管控库表结构变更。
+ * 口令为空表示内网免密模式；配置口令后仅从请求头校验 Authorization: Bearer / X-MCP-Token / X-MIG-AI-Token。
  */
 @Service
 public class McpAccessPolicyService {
     private static final Logger log = LoggerFactory.getLogger(McpAccessPolicyService.class);
     private static final String CONFIG_FILE = "mcp-config.json";
+    private static final String ENC_PREFIX = "ENC:";
 
     private final WorkDirManager workDirManager;
     private final ObjectMapper objectMapper;
+    private final AesGcmCryptoUtil cryptoUtil;
     private final Object lock = new Object();
 
     private volatile boolean enabled = true;
     private volatile String token = "";
 
-    public McpAccessPolicyService(WorkDirManager workDirManager, ObjectMapper objectMapper) {
+    public McpAccessPolicyService(WorkDirManager workDirManager,
+                                  ObjectMapper objectMapper,
+                                  AesGcmCryptoUtil cryptoUtil) {
         this.workDirManager = workDirManager;
         this.objectMapper = objectMapper;
+        this.cryptoUtil = cryptoUtil;
     }
 
     @PostConstruct
     public void loadConfig() {
-        Path file = getConfigFile();
-        if (!Files.exists(file)) {
-            return;
-        }
-        try {
-            String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-            McpPolicyConfig saved = objectMapper.readValue(json, McpPolicyConfig.class);
-            if (saved != null) {
-                this.enabled = saved.getEnabled() == null || saved.getEnabled().booleanValue();
-                this.token = saved.getToken() == null ? "" : saved.getToken().trim();
-                log.info("Loaded MCP access policy from {}: enabled={}, tokenRequired={}",
-                        file.toAbsolutePath(), this.enabled, !this.token.isEmpty());
+        synchronized (lock) {
+            Path file = getConfigFile();
+            if (!Files.exists(file)) {
+                return;
             }
-        } catch (Exception e) {
-            log.warn("Failed to load MCP access policy from {}, using defaults: {}",
-                    file.toAbsolutePath(), e.getMessage());
+            try {
+                String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+                McpPolicyConfig saved = objectMapper.readValue(json, McpPolicyConfig.class);
+                if (saved != null) {
+                    boolean nextEnabled = saved.getEnabled() == null || saved.getEnabled().booleanValue();
+                    String enc = saved.getTokenEnc() == null ? "" : saved.getTokenEnc().trim();
+                    String legacy = saved.getToken() == null ? "" : saved.getToken().trim();
+                    String resolvedToken = "";
+                    boolean migratedFromLegacy = false;
+
+                    if (!enc.isEmpty()) {
+                        resolvedToken = cryptoUtil.decrypt(enc).trim();
+                    } else if (!legacy.isEmpty()) {
+                        if (legacy.startsWith(ENC_PREFIX)) {
+                            resolvedToken = cryptoUtil.decrypt(legacy.substring(ENC_PREFIX.length()).trim()).trim();
+                        } else {
+                            resolvedToken = legacy;
+                        }
+                        migratedFromLegacy = true;
+                    }
+
+                    this.enabled = nextEnabled;
+                    this.token = resolvedToken;
+                    if (migratedFromLegacy) {
+                        persistLocked();
+                        log.info("Migrated legacy MCP access policy token to AES-GCM encrypted storage");
+                    }
+                    log.info("Loaded MCP access policy from {}: enabled={}, tokenRequired={}",
+                            file.toAbsolutePath(), this.enabled, !this.token.isEmpty());
+                }
+            } catch (Exception e) {
+                log.warn("Failed to load MCP access policy from {}, using defaults: {}",
+                        file.toAbsolutePath(), e.getMessage());
+            }
         }
     }
 
@@ -119,7 +150,7 @@ public class McpAccessPolicyService {
             throw new McpAccessException(
                     HttpStatus.UNAUTHORIZED,
                     "MCP_TOKEN_REQUIRED",
-                    "当前环境已启用 MCP 访问口令，请通过 Authorization: Bearer <token>、X-MIG-AI-Token 或 ?token= 提供口令"
+                    "当前环境已启用 MCP 访问口令，请通过请求头 Authorization: Bearer <token>、X-MCP-Token 或 X-MIG-AI-Token 提供口令"
             );
         }
         if (!constantTimeEquals(expected, provided)) {
@@ -142,31 +173,20 @@ public class McpAccessPolicyService {
                 return trimmed.substring(7).trim();
             }
         }
-        String headerToken = request.getHeader("X-MIG-AI-Token");
-        if (headerToken != null && !headerToken.trim().isEmpty()) {
-            return headerToken.trim();
+        String mcpToken = request.getHeader("X-MCP-Token");
+        if (mcpToken != null && !mcpToken.trim().isEmpty()) {
+            return mcpToken.trim();
         }
-        String paramToken = request.getParameter("token");
-        if (paramToken != null && !paramToken.trim().isEmpty()) {
-            return paramToken.trim();
+        String legacyHeaderToken = request.getHeader("X-MIG-AI-Token");
+        if (legacyHeaderToken != null && !legacyHeaderToken.trim().isEmpty()) {
+            return legacyHeaderToken.trim();
         }
         return "";
     }
 
     public String resolveClientIp(HttpServletRequest request) {
         if (request != null) {
-            String xff = request.getHeader("X-Forwarded-For");
-            if (xff != null && !xff.trim().isEmpty()) {
-                int comma = xff.indexOf(',');
-                return (comma > 0 ? xff.substring(0, comma) : xff).trim();
-            }
-            String xri = request.getHeader("X-Real-IP");
-            if (xri != null && !xri.trim().isEmpty()) {
-                return xri.trim();
-            }
-            if (request.getRemoteAddr() != null) {
-                return request.getRemoteAddr();
-            }
+            return ClientIpUtil.resolve(request);
         }
         String fallback = ClientIpUtil.getCurrentClientIp();
         return fallback != null ? fallback : "127.0.0.1";
@@ -178,7 +198,8 @@ public class McpAccessPolicyService {
             Files.createDirectories(file.getParent());
             McpPolicyConfig cfg = new McpPolicyConfig();
             cfg.setEnabled(Boolean.valueOf(this.enabled));
-            cfg.setToken(this.token);
+            cfg.setToken(null);
+            cfg.setTokenEnc(this.token.isEmpty() ? "" : cryptoUtil.encrypt(this.token));
             String json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(cfg);
             Path tmp = file.resolveSibling(CONFIG_FILE + ".tmp");
             Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
@@ -210,8 +231,12 @@ public class McpAccessPolicyService {
     }
 
     @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class McpPolicyConfig {
         private Boolean enabled = Boolean.TRUE;
-        private String token = "";
+        /** 兼容历史明文配置读取；落盘时置空，仅写入加密后的 tokenEnc */
+        private String token;
+        private String tokenEnc = "";
     }
 }

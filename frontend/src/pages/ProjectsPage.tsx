@@ -12,6 +12,7 @@ import {
   Form,
   Input,
   Modal,
+  Popconfirm,
   Row,
   Segmented,
   Select,
@@ -118,7 +119,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [deletedProjects, setDeletedProjects] = useState<DeletedProjectVo[]>([]);
   const [recycleLoading, setRecycleLoading] = useState(false);
   const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null);
+  const [purgingProjectId, setPurgingProjectId] = useState<string | null>(null);
+  const [clearingRecycleBin, setClearingRecycleBin] = useState(false);
   const [recycleKeyword, setRecycleKeyword] = useState('');
+  const keywordDebounceInitRef = useRef(true);
   const [srcSchemas, setSrcSchemas] = useState<string[]>([]);
   const [tgtSchemas, setTgtSchemas] = useState<string[]>([]);
   const [srcSchemaLoading, setSrcSchemaLoading] = useState(false);
@@ -131,11 +135,17 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const watchedTargetDsId = Form.useWatch('targetDsId', form);
   const watchedTargetSchema = Form.useWatch('targetSchema', form);
 
-  const loadProjectsPage = async (nextPage = page, nextSize = pageSize, nextKw = keyword) => {
+  const loadProjectsPage = async (
+    nextPage = page,
+    nextSize = pageSize,
+    nextKw = keyword,
+    nextStatusGroup = statusFilter
+  ) => {
     setLoading(true);
     try {
       const res = await api.pageProjects({
         keyword: nextKw.trim() || undefined,
+        statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
         page: nextPage,
         pageSize: nextSize,
       });
@@ -148,9 +158,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
-  const loadMeta = async () => {
+  const loadMeta = async (forceRefresh = false) => {
     try {
-      const [dss, info] = await Promise.all([api.listDatasources(), api.getSystemInfo()]);
+      const [dss, info] = await Promise.all([
+        api.listDatasources(forceRefresh),
+        api.getSystemInfo(true, forceRefresh),
+      ]);
       setDatasources(dss);
       setSysInfo(info);
     } catch (e: unknown) {
@@ -162,14 +175,17 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   const refreshSystemInfoOnly = async () => {
     try {
-      setSysInfo(await api.getSystemInfo());
+      setSysInfo(await api.getSystemInfo(true, true));
     } catch {
       // non-blocking KPI refresh
     }
   };
 
   const refreshProjectsAndStats = async () => {
-    await Promise.all([loadProjectsPage(page, pageSize, keyword), refreshSystemInfoOnly()]);
+    await Promise.all([
+      loadProjectsPage(page, pageSize, keyword, statusFilter),
+      refreshSystemInfoOnly(),
+    ]);
   };
 
   const loadDeletedProjects = async (silent = false) => {
@@ -187,14 +203,18 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   };
 
   const loadAll = async () => {
-    await Promise.all([loadProjectsPage(page, pageSize, keyword), loadMeta()]);
+    await Promise.all([loadProjectsPage(page, pageSize, keyword, statusFilter), loadMeta(true)]);
   };
 
   useEffect(() => {
-    loadMeta();
+    loadMeta(false);
   }, []);
 
   useEffect(() => {
+    if (keywordDebounceInitRef.current) {
+      keywordDebounceInitRef.current = false;
+      return;
+    }
     const t = setTimeout(() => {
       setPage(1);
       setKeyword(keywordInput);
@@ -203,8 +223,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   }, [keywordInput]);
 
   useEffect(() => {
-    loadProjectsPage(page, pageSize, keyword);
-  }, [page, pageSize, keyword]);
+    loadProjectsPage(page, pageSize, keyword, statusFilter);
+  }, [page, pageSize, keyword, statusFilter]);
 
   const dsMap = useMemo(() => new Map(datasources.map((d) => [d.id, d])), [datasources]);
 
@@ -571,6 +591,32 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
+  const handlePurgeProject = async (r: DeletedProjectVo) => {
+    setPurgingProjectId(r.id);
+    try {
+      await api.purgeRecycledProject(r.id);
+      message.success(`已永久删除迁移批次「${r.name}」`);
+      await Promise.all([loadDeletedProjects(false), refreshSystemInfoOnly()]);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '永久删除迁移批次失败');
+    } finally {
+      setPurgingProjectId(null);
+    }
+  };
+
+  const handleClearRecycleBin = async () => {
+    setClearingRecycleBin(true);
+    try {
+      await api.clearRecycleBin();
+      message.success('已清空回收站');
+      await Promise.all([loadDeletedProjects(false), refreshSystemInfoOnly()]);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '清空回收站失败');
+    } finally {
+      setClearingRecycleBin(false);
+    }
+  };
+
   const confirmDeleteProject = (r: MigProject) => {
     Modal.confirm({
       title: `确认将迁移批次「${r.name}」移入回收站？`,
@@ -620,16 +666,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       },
     ],
   });
-
-  const filteredProjects = useMemo(() => {
-    if (statusFilter === 'ALL') return projects;
-    return projects.filter((p) => {
-      const st = (p.status || '').toUpperCase();
-      if (statusFilter === 'DONE') return st === 'COMPLETED' || st === 'DONE' || st === 'SUCCESS';
-      if (statusFilter === 'FAILED') return st === 'FAILED' || st === 'ERROR';
-      return st === 'RUNNING' || st === 'ACTIVE' || st === 'READY' || st === 'DRAFT';
-    });
-  }, [projects, statusFilter]);
 
   const handleViewModeChange = (next: 'table' | 'cards') => {
     setViewMode(next);
@@ -700,7 +736,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         />
       </div>
 
-      {projectTotal === 0 && !keyword.trim() && !loading ? (
+      {projectTotal === 0 && !keyword.trim() && statusFilter === 'ALL' && !loading ? (
         <div className="geist-empty-hero">
           <div
             style={{
@@ -767,7 +803,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               <Segmented
                 size="small"
                 value={statusFilter}
-                onChange={(v) => setStatusFilter(v as 'ALL' | 'ACTIVE' | 'DONE' | 'FAILED')}
+                onChange={(v) => {
+                  setPage(1);
+                  setStatusFilter(v as 'ALL' | 'ACTIVE' | 'DONE' | 'FAILED');
+                }}
                 options={[
                   { value: 'ALL', label: '全部' },
                   { value: 'ACTIVE', label: '进行中' },
@@ -822,13 +861,13 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         >
           {viewMode === 'cards' ? (
             <Spin spinning={loading}>
-              {filteredProjects.length === 0 ? (
+              {projects.length === 0 ? (
                 <div style={{ padding: '44px 20px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 'var(--fs-sm)' }}>
                   当前筛选条件下暂无匹配批次
                 </div>
               ) : (
                 <div className="project-card-grid">
-                  {filteredProjects.map((r) => {
+                  {projects.map((r) => {
                     const s = dsMap.get(r.sourceDsId);
                     const t = dsMap.get(r.targetDsId);
                     const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
@@ -986,7 +1025,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             rowKey="id"
             loading={loading}
             scroll={{ x: 1120 }}
-            dataSource={filteredProjects}
+            dataSource={projects}
             pagination={{
               current: page,
               pageSize,
@@ -1119,7 +1158,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
                   const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
                   const pillStyle: React.CSSProperties = {
-                    maxWidth: 'min(420px, 100%)',
+                    maxWidth: '100%',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
@@ -1662,6 +1701,25 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             >
               刷新
             </Button>
+            <Popconfirm
+              title="确认清空回收站？"
+              description={`将永久物理删除回收站内全部 ${deletedProjects.length} 个已软删批次及其历史配置与执行记录，操作不可恢复！`}
+              okText="确认清空"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              disabled={deletedProjects.length === 0 || recycleLoading}
+              onConfirm={() => void handleClearRecycleBin()}
+            >
+              <Button
+                size="small"
+                danger
+                icon={<Trash2 size={13} strokeWidth={1.8} />}
+                loading={clearingRecycleBin}
+                disabled={deletedProjects.length === 0 || recycleLoading}
+              >
+                清空回收站
+              </Button>
+            </Popconfirm>
           </Space>
         }
       >
@@ -1729,18 +1787,39 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               {
                 title: '操作',
                 key: 'action',
-                width: 112,
+                width: 196,
                 align: 'right' as const,
                 render: (_: unknown, r: DeletedProjectVo) => (
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<RotateCcw size={12} strokeWidth={1.9} />}
-                    loading={restoringProjectId === r.id}
-                    onClick={() => void handleRestoreProject(r)}
-                  >
-                    一键恢复
-                  </Button>
+                  <Space size={6}>
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<RotateCcw size={12} strokeWidth={1.9} />}
+                      loading={restoringProjectId === r.id}
+                      disabled={purgingProjectId === r.id || clearingRecycleBin}
+                      onClick={() => void handleRestoreProject(r)}
+                    >
+                      一键恢复
+                    </Button>
+                    <Popconfirm
+                      title={`确认永久删除批次「${r.name}」？`}
+                      description="将彻底物理删除该批次及其名下的任务、版本快照与执行记录，操作不可恢复。"
+                      okText="永久删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void handlePurgeProject(r)}
+                    >
+                      <Button
+                        size="small"
+                        danger
+                        icon={<Trash2 size={12} strokeWidth={1.8} />}
+                        loading={purgingProjectId === r.id}
+                        disabled={restoringProjectId === r.id || clearingRecycleBin}
+                      >
+                        永久删除
+                      </Button>
+                    </Popconfirm>
+                  </Space>
                 ),
               },
             ]}

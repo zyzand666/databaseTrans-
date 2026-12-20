@@ -307,7 +307,7 @@ export function ImplicitFkDrawer({
     {
       title: '子表外键 -> 父表主键',
       key: 'relation',
-      width: 310,
+      width: 250,
       render: (_: unknown, rel: ImplicitFkRelation) => (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -338,7 +338,7 @@ export function ImplicitFkDrawer({
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
-                  maxWidth: 220,
+                  maxWidth: 180,
                 }}
                 title={rel.matchReason}
               >
@@ -352,12 +352,34 @@ export function ImplicitFkDrawer({
     {
       title: '关联任务与 DAG 状态',
       key: 'dag',
-      width: 230,
+      width: 200,
       render: (_: unknown, rel: ImplicitFkRelation) => {
         const hasBothJobs = Boolean(rel.childJobCode && rel.parentJobCode);
+        const isSameJob = Boolean(
+          rel.childJobCode && rel.parentJobCode && rel.childJobCode === rel.parentJobCode
+        );
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {hasBothJobs ? (
+            {isSameJob ? (
+              <div
+                className="mono"
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-secondary)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <Tooltip title={rel.childJobName || rel.childJobCode}>
+                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {rel.childJobCode}
+                  </span>
+                </Tooltip>
+                <span style={{ color: 'var(--text-subtle)' }}>（合表同任务）</span>
+              </div>
+            ) : hasBothJobs ? (
               <div
                 className="mono"
                 style={{
@@ -387,6 +409,10 @@ export function ImplicitFkDrawer({
             <div>
               {rel.selfReference ? (
                 <StatusPill tone="neutral">同表层级，无需 DAG 边</StatusPill>
+              ) : isSameJob ? (
+                <StatusPill tone="green" dot>
+                  同任务合表关联（无需 DAG 边）
+                </StatusPill>
               ) : rel.alreadyInDag ? (
                 <StatusPill tone="green" dot>
                   已在 DAG 中
@@ -410,7 +436,7 @@ export function ImplicitFkDrawer({
     {
       title: '置信度 / 采样包含率',
       key: 'confidence',
-      width: 170,
+      width: 145,
       sorter: (a, b) => a.confidence - b.confidence,
       render: (_: unknown, rel: ImplicitFkRelation) => {
         const pct = Math.round(rel.confidence * 100);
@@ -444,7 +470,7 @@ export function ImplicitFkDrawer({
                 style={{
                   height: 4,
                   width: '100%',
-                  background: '#e4e4e7',
+                  background: 'var(--border-default)',
                   borderRadius: 999,
                   overflow: 'hidden',
                 }}
@@ -469,7 +495,7 @@ export function ImplicitFkDrawer({
     {
       title: '孤儿数据风险',
       key: 'orphan',
-      width: 155,
+      width: 135,
       sorter: (a, b) => a.orphanRatio - b.orphanRatio,
       render: (_: unknown, rel: ImplicitFkRelation) => {
         if (rel.orphanSampleCount <= 0) {
@@ -501,7 +527,7 @@ export function ImplicitFkDrawer({
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
-                    maxWidth: 145,
+                    maxWidth: 120,
                   }}
                 >
                   例: {preview}
@@ -517,11 +543,13 @@ export function ImplicitFkDrawer({
       key: 'expr',
       width: 215,
       render: (_: unknown, rel: ImplicitFkRelation) => (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
           <code
             className="code-inline"
             style={{
-              maxWidth: 165,
+              flex: 1,
+              minWidth: 0,
+              maxWidth: 170,
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
@@ -540,6 +568,7 @@ export function ImplicitFkDrawer({
             <Button
               size="small"
               type="text"
+              style={{ flexShrink: 0 }}
               icon={<Copy size={13} strokeWidth={1.8} />}
               onClick={() => copyText(rel.recommendedIdLookupExpr, '已复制 idLookup 表达式')}
             />
@@ -550,7 +579,7 @@ export function ImplicitFkDrawer({
     {
       title: '操作',
       key: 'action',
-      width: 115,
+      width: 105,
       fixed: 'right',
       render: (_: unknown, rel: ImplicitFkRelation) => {
         const isExpanded = expandedKeys.includes(rel.relationKey);
@@ -714,12 +743,48 @@ export function ImplicitFkDrawer({
         </div>
 
         {state.showSql && data.sampleSql && (
-          <div style={{ position: 'relative' }}>
+          <div
+            style={{
+              borderRadius: 'var(--radius-sm)',
+              overflow: 'hidden',
+              border: '1px solid var(--terminal-border)',
+              background: 'var(--terminal-bg)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '6px 10px',
+                borderBottom: '1px solid var(--terminal-border)',
+                color: 'var(--terminal-fg)',
+                fontSize: 'var(--fs-xs)',
+              }}
+            >
+              <span className="mono" style={{ opacity: 0.78 }}>
+                孤儿反连接检测 SQL
+              </span>
+              <Button
+                size="small"
+                type="text"
+                style={{
+                  color: 'var(--terminal-fg)',
+                  height: 24,
+                  padding: '0 8px',
+                }}
+                icon={<Copy size={12} />}
+                onClick={() => copyText(data.sampleSql, '已复制孤儿检测 SQL')}
+              >
+                复制 SQL
+              </Button>
+            </div>
             <div
               className="terminal-box mono"
               style={{
                 padding: '10px 12px',
-                borderRadius: 'var(--radius-sm)',
+                border: 'none',
+                borderRadius: 0,
                 fontSize: 'var(--fs-xs)',
                 lineHeight: 1.55,
                 whiteSpace: 'pre-wrap',
@@ -728,20 +793,6 @@ export function ImplicitFkDrawer({
             >
               {data.sampleSql}
             </div>
-            <Button
-              size="small"
-              type="text"
-              style={{
-                position: 'absolute',
-                top: 6,
-                right: 6,
-                color: '#d4d4d8',
-              }}
-              icon={<Copy size={12} />}
-              onClick={() => copyText(data.sampleSql, '已复制孤儿检测 SQL')}
-            >
-              复制 SQL
-            </Button>
           </div>
         )}
 
@@ -984,7 +1035,7 @@ export function ImplicitFkDrawer({
         loading={loading}
         dataSource={filteredRelations}
         columns={columns}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 1050 }}
         locale={{
           emptyText: (
             <Empty

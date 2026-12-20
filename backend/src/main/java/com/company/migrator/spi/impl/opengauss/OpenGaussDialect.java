@@ -17,6 +17,7 @@ import com.company.migrator.spi.impl.generic.GenericSqlQuoter;
 import com.company.migrator.spi.impl.generic.GenericTypeMapper;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.ConvertOptions;
 import com.company.migrator.spi.model.DialectDescriptor;
 import com.company.migrator.spi.model.SequenceMeta;
 import com.company.migrator.spi.model.TableMeta;
@@ -44,6 +45,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -65,7 +67,7 @@ public class OpenGaussDialect implements DbDialect {
     )));
 
     private final SqlQuoter quoter = new GenericSqlQuoter("\"", "SELECT 1");
-    private final TypeMapper typeMapper = new GenericTypeMapper();
+    private final TypeMapper typeMapper = new OpenGaussTypeMapper();
     private final MetadataInspector inspector = new OpenGaussMetadataInspector(typeMapper, quoter);
     private final SplitStrategy splitStrategy = new GenericSplitStrategy(quoter);
     private final BulkWriter bulkWriter = new OpenGaussCopyBulkWriter(quoter);
@@ -93,6 +95,85 @@ public class OpenGaussDialect implements DbDialect {
     @Override public SplitStrategy splitStrategy() { return splitStrategy; }
     @Override public BulkWriter bulkWriter() { return bulkWriter; }
     @Override public LifecycleHook lifecycleHook() { return lifecycleHook; }
+
+    /**
+     * openGauss A-mode (Oracle compatibility mode) TypeMapper:
+     * treats DATE columns as Timestamp-compatible so HH:mm:ss is never truncated on read or write.
+     */
+    private static class OpenGaussTypeMapper extends GenericTypeMapper {
+        private static boolean isDateColumn(ColumnMeta col) {
+            if (col == null) {
+                return false;
+            }
+            if (col.getJdbcType() == Types.DATE || col.getCanonicalType() == CanonicalType.DATE) {
+                return true;
+            }
+            String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
+            return "DATE".equals(nt);
+        }
+
+        private static boolean isDateOrTimestampColumn(ColumnMeta col) {
+            if (col == null) {
+                return false;
+            }
+            if (isDateColumn(col)) {
+                return true;
+            }
+            String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
+            return nt.startsWith("TIMESTAMP");
+        }
+
+        @Override
+        public CanonicalType toCanonical(ColumnMeta col) {
+            if (col != null && isDateOrTimestampColumn(col)) {
+                return CanonicalType.TIMESTAMP;
+            }
+            return super.toCanonical(col);
+        }
+
+        @Override
+        public Object readValue(ResultSet rs, int colIndex, ColumnMeta meta) throws SQLException {
+            if (meta != null && isDateOrTimestampColumn(meta)) {
+                try {
+                    return rs.getTimestamp(colIndex);
+                } catch (SQLException ignored) {
+                    return super.readValue(rs, colIndex, meta);
+                }
+            }
+            Object raw = super.readValue(rs, colIndex, meta);
+            if (raw instanceof Date) {
+                try {
+                    Timestamp ts = rs.getTimestamp(colIndex);
+                    if (ts != null) {
+                        return ts;
+                    }
+                } catch (SQLException ignored) {
+                }
+            }
+            return raw;
+        }
+
+        @Override
+        public Object convertForTarget(Object value, ColumnMeta targetCol, ConvertOptions options) {
+            if (value == null || targetCol == null) {
+                return super.convertForTarget(value, targetCol, options);
+            }
+            if (isDateColumn(targetCol)) {
+                ColumnMeta tsCol = new ColumnMeta();
+                tsCol.setName(targetCol.getName());
+                tsCol.setNativeType(targetCol.getNativeType());
+                tsCol.setJdbcType(Types.TIMESTAMP);
+                tsCol.setCanonicalType(CanonicalType.TIMESTAMP);
+                tsCol.setLength(targetCol.getLength());
+                tsCol.setCharLength(targetCol.getCharLength());
+                tsCol.setPrecision(targetCol.getPrecision());
+                tsCol.setScale(targetCol.getScale());
+                tsCol.setNullable(targetCol.isNullable());
+                return super.convertForTarget(value, tsCol, options);
+            }
+            return super.convertForTarget(value, targetCol, options);
+        }
+    }
 
     private static class OpenGaussMetadataInspector extends GenericMetadataInspector {
         OpenGaussMetadataInspector(TypeMapper typeMapper, SqlQuoter quoter) {
@@ -122,9 +203,32 @@ public class OpenGaussDialect implements DbDialect {
                     + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     + "WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v') "
                     + "ORDER BY c.relname";
+            try {
+                List<TableSummary> list = queryPgClassTables(conn, sql, targetSchema);
+                if (list.isEmpty() && targetSchema != null) {
+                    String lowerSchema = targetSchema.toLowerCase(Locale.ROOT);
+                    if (!lowerSchema.equals(targetSchema)) {
+                        list = queryPgClassTables(conn, sql, lowerSchema);
+                    }
+                }
+                return list;
+            } catch (SQLException e) {
+                log.debug("Fallback to generic listTables for openGauss: {}", e.getMessage());
+                List<TableSummary> fallbackList = super.listTables(conn, targetSchema);
+                if (fallbackList.isEmpty() && targetSchema != null) {
+                    String lowerSchema = targetSchema.toLowerCase(Locale.ROOT);
+                    if (!lowerSchema.equals(targetSchema)) {
+                        fallbackList = super.listTables(conn, lowerSchema);
+                    }
+                }
+                return fallbackList;
+            }
+        }
+
+        private List<TableSummary> queryPgClassTables(Connection conn, String sql, String schemaName) throws SQLException {
             List<TableSummary> list = new ArrayList<TableSummary>();
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, targetSchema);
+                ps.setString(1, schemaName);
                 ps.setFetchSize(2000);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -133,17 +237,24 @@ public class OpenGaussDialect implements DbDialect {
                                 trimComment(rs.getString(4)), rows));
                     }
                 }
-                return list;
-            } catch (SQLException e) {
-                log.debug("Fallback to generic listTables for openGauss: {}", e.getMessage());
-                return super.listTables(conn, targetSchema);
             }
+            return list;
         }
 
         @Override
         public TableMeta inspectTable(Connection conn, String schema, String table) throws SQLException {
             String targetSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : conn.getSchema();
             TableMeta meta = super.inspectTable(conn, targetSchema, table);
+            if (meta.getColumns().isEmpty() && targetSchema != null) {
+                String lowerSchema = targetSchema.toLowerCase(Locale.ROOT);
+                if (!lowerSchema.equals(targetSchema)) {
+                    TableMeta lowerMeta = super.inspectTable(conn, lowerSchema, table);
+                    if (!lowerMeta.getColumns().isEmpty()) {
+                        meta = lowerMeta;
+                        targetSchema = lowerSchema;
+                    }
+                }
+            }
 
             String tabSql = "SELECT obj_description(c.oid, 'pg_class') "
                     + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "

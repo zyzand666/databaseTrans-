@@ -121,11 +121,17 @@ export default function DictsPage() {
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [form] = Form.useForm();
 
-  const loadDicts = async (nextPage = page, nextSize = pageSize, nextKw = keyword) => {
+  const loadDicts = async (
+    nextPage = page,
+    nextSize = pageSize,
+    nextKw = keyword,
+    nextScope = scopeFilter
+  ) => {
     setLoading(true);
     try {
       const res = await api.pageDicts({
         keyword: nextKw.trim() || undefined,
+        scope: nextScope !== 'ALL' ? nextScope : undefined,
         page: nextPage,
         pageSize: nextSize,
       });
@@ -147,13 +153,8 @@ export default function DictsPage() {
   }, [keywordInput]);
 
   useEffect(() => {
-    loadDicts(page, pageSize, keyword);
-  }, [page, pageSize, keyword]);
-
-  const filteredDicts = useMemo(() => {
-    if (scopeFilter === 'ALL') return dicts;
-    return dicts.filter((d) => (scopeFilter === 'GLOBAL' ? !d.projectId : Boolean(d.projectId)));
-  }, [dicts, scopeFilter]);
+    loadDicts(page, pageSize, keyword, scopeFilter);
+  }, [page, pageSize, keyword, scopeFilter]);
 
   const indexedItems = useMemo(
     () => items.map((it, idx) => ({ ...it, _idx: idx })),
@@ -333,7 +334,7 @@ export default function DictsPage() {
         message.success('代码字典已创建');
       }
       setModalOpen(false);
-      loadDicts(page, pageSize, keyword);
+      loadDicts(page, pageSize, keyword, scopeFilter);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '保存代码字典失败');
     } finally {
@@ -349,7 +350,7 @@ export default function DictsPage() {
       if (dicts.length <= 1 && page > 1) {
         setPage(page - 1);
       } else {
-        loadDicts(page, pageSize, keyword);
+        loadDicts(page, pageSize, keyword, scopeFilter);
       }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '删除代码字典失败');
@@ -524,7 +525,7 @@ export default function DictsPage() {
       );
       setImportModalOpen(false);
       resetImportModal();
-      loadDicts(1, pageSize, keyword);
+      loadDicts(1, pageSize, keyword, scopeFilter);
       setPage(1);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '导入代码字典失败');
@@ -562,7 +563,7 @@ export default function DictsPage() {
             </Button>
             <Button
               icon={<RefreshCw size={14} strokeWidth={1.8} />}
-              onClick={() => loadDicts(page, pageSize, keyword)}
+              onClick={() => loadDicts(page, pageSize, keyword, scopeFilter)}
             >
               刷新
             </Button>
@@ -583,9 +584,7 @@ export default function DictsPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span>全部代码字典</span>
             <StatusPill tone="neutral" mono>
-              {scopeFilter !== 'ALL'
-                ? `${filteredDicts.length} / ${dicts.length} · 共 ${total.toLocaleString()}`
-                : total.toLocaleString()}
+              {total.toLocaleString()}
             </StatusPill>
           </div>
         }
@@ -594,7 +593,10 @@ export default function DictsPage() {
             <Segmented
               size="small"
               value={scopeFilter}
-              onChange={(v) => setScopeFilter(v as 'ALL' | 'GLOBAL' | 'PROJECT')}
+              onChange={(v) => {
+                setPage(1);
+                setScopeFilter(v as 'ALL' | 'GLOBAL' | 'PROJECT');
+              }}
               options={[
                 { value: 'ALL', label: '全部' },
                 { value: 'GLOBAL', label: '全局共享' },
@@ -621,7 +623,7 @@ export default function DictsPage() {
           rowKey="id"
           loading={loading}
           scroll={{ x: 960 }}
-          dataSource={filteredDicts}
+          dataSource={dicts}
           pagination={{
             current: page,
             pageSize,

@@ -21,6 +21,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -111,6 +112,13 @@ public class McpServerController {
         err.put("errorCode", ex.getErrorCode());
         err.put("message", ex.getMessage());
         objectMapper.writeValue(response.getWriter(), err);
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public void handleMalformedJson(HttpMessageNotReadableException ex, HttpServletResponse response) throws IOException {
+        response.setStatus(HttpStatus.BAD_REQUEST.value());
+        response.setContentType("application/json;charset=UTF-8");
+        objectMapper.writeValue(response.getWriter(), jsonRpcError(null, -32700, "Parse error"));
     }
 
     // ==================== Streamable HTTP (主接入端点) ====================

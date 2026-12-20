@@ -2,11 +2,18 @@ package com.company.migrator.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.company.migrator.common.BizException;
 import com.company.migrator.common.ClientIpUtil;
+import com.company.migrator.common.ErrorCode;
 import com.company.migrator.entity.MigAuditLog;
 import com.company.migrator.mapper.MigAuditLogMapper;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -25,6 +32,9 @@ import org.springframework.util.StringUtils;
 @Service
 public class AuditLogService {
     private static final int ASYNC_QUEUE_CAPACITY = 2048;
+    private static final DateTimeFormatter FMT_SPACE_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter FMT_ISO_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
+    private static final DateTimeFormatter FMT_DATE_ONLY = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
     private final MigAuditLogMapper auditLogMapper;
     private final ExecutorService asyncWriter;
@@ -115,31 +125,51 @@ public class AuditLogService {
 
     public AuditPageResult pageLogs(String clientIp, String module, String action,
                                     String keyword, int page, int pageSize) {
-        return pageLogs(clientIp, module, action, null, keyword, page, pageSize);
+        return pageLogs(clientIp, module, action, null, keyword, null, null, page, pageSize);
     }
 
     public AuditPageResult pageLogs(String clientIp, String module, String action,
                                     String status, String keyword, int page, int pageSize) {
-        int safePage = Math.max(1, page);
+        return pageLogs(clientIp, module, action, status, keyword, null, null, page, pageSize);
+    }
+
+    public AuditPageResult pageLogs(String clientIp, String module, String action,
+                                    String status, String keyword,
+                                    String startTime, String endTime,
+                                    int page, int pageSize) {
+        int safePage = Math.min(100000, Math.max(1, page));
         int safeSize = Math.min(200, Math.max(1, pageSize));
         LambdaQueryWrapper<MigAuditLog> qw = new LambdaQueryWrapper<MigAuditLog>();
         if (StringUtils.hasText(clientIp)) {
-            qw.likeRight(MigAuditLog::getClientIp, clientIp.trim());
+            String ipPrefix = escapeLikePattern(clientIp.trim()) + "%";
+            qw.apply("client_ip LIKE {0} ESCAPE '!'", ipPrefix);
         }
         if (StringUtils.hasText(module)) {
-            qw.eq(MigAuditLog::getModule, module.trim());
+            qw.eq(MigAuditLog::getModule, module.trim().toUpperCase(Locale.ROOT));
         }
         if (StringUtils.hasText(action)) {
-            qw.eq(MigAuditLog::getAction, action.trim());
+            String actionPattern = "%" + escapeLikePattern(action.trim().toUpperCase(Locale.ROOT)) + "%";
+            qw.apply("UPPER(action) LIKE {0} ESCAPE '!'", actionPattern);
         }
         if (StringUtils.hasText(status)) {
-            qw.eq(MigAuditLog::getStatus, status.trim().toUpperCase());
+            qw.eq(MigAuditLog::getStatus, status.trim().toUpperCase(Locale.ROOT));
+        }
+        LocalDateTime startDt = parseQueryDateTime(startTime, false);
+        LocalDateTime endDt = parseQueryDateTime(endTime, true);
+        if (startDt != null) {
+            qw.ge(MigAuditLog::getCreatedAt, startDt);
+        }
+        if (endDt != null) {
+            qw.le(MigAuditLog::getCreatedAt, endDt);
         }
         if (StringUtils.hasText(keyword)) {
-            String kw = keyword.trim();
-            qw.and(w -> w.like(MigAuditLog::getResourceName, kw)
-                    .or().like(MigAuditLog::getDetailText, kw)
-                    .or().like(MigAuditLog::getClientIp, kw));
+            String kwTrim = keyword.trim();
+            String kwPattern = "%" + escapeLikePattern(kwTrim) + "%";
+            String kwUpperPattern = "%" + escapeLikePattern(kwTrim.toUpperCase(Locale.ROOT)) + "%";
+            qw.and(w -> w.apply("UPPER(resource_name) LIKE {0} ESCAPE '!'", kwUpperPattern)
+                    .or().apply("detail_text LIKE {0} ESCAPE '!'", kwPattern)
+                    .or().apply("UPPER(client_ip) LIKE {0} ESCAPE '!'", kwUpperPattern)
+                    .or().apply("error_msg LIKE {0} ESCAPE '!'", kwPattern));
         }
         qw.orderByDesc(MigAuditLog::getCreatedAt).orderByDesc(MigAuditLog::getId);
 
@@ -150,6 +180,50 @@ public class AuditLogService {
         res.setPage(safePage);
         res.setPageSize(safeSize);
         return res;
+    }
+
+    private static String escapeLikePattern(String raw) {
+        return raw.replace("!", "!!")
+                .replace("%", "!%")
+                .replace("_", "!_");
+    }
+
+    private static LocalDateTime parseQueryDateTime(String raw, boolean isEnd) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.length() > 19 && s.charAt(10) == 'T') {
+            try {
+                return LocalDateTime.parse(s, DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            } catch (DateTimeParseException ignored) {
+            }
+            try {
+                return OffsetDateTime.parse(s).toLocalDateTime();
+            } catch (DateTimeParseException ignored) {
+            }
+        }
+        if (s.length() > 19 && s.charAt(10) == ' ') {
+            try {
+                return LocalDateTime.parse(s.replace(' ', 'T'), DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            } catch (DateTimeParseException ignored) {
+            }
+        }
+        try {
+            return LocalDateTime.parse(s, FMT_SPACE_SEC);
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            return LocalDateTime.parse(s, FMT_ISO_SEC);
+        } catch (DateTimeParseException ignored) {
+        }
+        try {
+            LocalDate date = LocalDate.parse(s, FMT_DATE_ONLY);
+            return isEnd ? date.atTime(23, 59, 59) : date.atStartOfDay();
+        } catch (DateTimeParseException ignored) {
+        }
+        throw new BizException(ErrorCode.INVALID_PARAM,
+                "时间参数格式不正确（支持 yyyy-MM-dd HH:mm:ss、yyyy-MM-dd'T'HH:mm:ss 或 yyyy-MM-dd）");
     }
 
     private String truncate(String s, int maxLen) {

@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import javax.annotation.PreDestroy;
 import javax.sql.DataSource;
 import lombok.AllArgsConstructor;
@@ -30,6 +31,26 @@ import org.springframework.stereotype.Component;
 @Component
 public class DynamicDataSourceManager {
     private static final Logger log = LoggerFactory.getLogger(DynamicDataSourceManager.class);
+    private static final Pattern DANGEROUS_JDBC_PARAM_PATTERN = Pattern.compile(
+            "(?i)(?:"
+                    + "(?:^|[;?&,\\s\\\\])init\\s*="
+                    + "|\\brunscript\\b"
+                    + "|\\btrace_level_file\\b"
+                    + "|\\bcreate\\s+alias\\b"
+                    + "|\\ballowloadlocalinfile\\b"
+                    + "|\\ballowurlinlocalinfile\\b"
+                    + "|\\ballowloadlocalinfileinpath\\b"
+                    + "|\\bautodeserialize\\b"
+                    + "|\\bqueryinterceptors\\b"
+                    + "|\\bstatementinterceptors\\b"
+                    + "|\\bdetectcustomcollations\\b"
+                    + "|\\bsocketfactory\\b"
+                    + "|\\bsocketfactoryarg\\b"
+                    + "|\\bloggerfile\\b"
+                    + "|\\bauthenticationpluginclassname\\b"
+                    + ")");
+    private static final Pattern PG_LOGGER_LEVEL_PATTERN = Pattern.compile("(?i)\\bloggerlevel\\s*=");
+    private static final Pattern PG_LOGGER_FILE_PATTERN = Pattern.compile("(?i)\\bloggerfile\\s*=");
 
     private final DynamicDriverLoader driverLoader;
     private final AesGcmCryptoUtil cryptoUtil;
@@ -55,6 +76,7 @@ public class DynamicDataSourceManager {
         if (ds == null || ds.getId() == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "Invalid datasource");
         }
+        validateJdbcUrl(ds.getJdbcUrl());
         String signature = buildSignature(ds);
         ManagedPool existing = pools.get(ds.getId());
         if (existing != null && existing.signature.equals(signature) && !existing.hikari.isClosed()) {
@@ -117,20 +139,95 @@ public class DynamicDataSourceManager {
         return testConnection(dbType, jdbcUrl, driverClass, driverJar, username, plainPassword, null);
     }
 
+    /**
+     * 严格校验 JDBC URL 协议前缀并拦截可导致 RCE / 任意文件读写的危险连接参数（支持 URL 百分号解码防绕过）。
+     */
+    static void validateJdbcUrl(String jdbcUrl) {
+        if (jdbcUrl == null || jdbcUrl.trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "JDBC URL 不能为空");
+        }
+        String trimmed = jdbcUrl.trim();
+        if (trimmed.indexOf('\r') >= 0 || trimmed.indexOf('\n') >= 0 || trimmed.indexOf('\0') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "JDBC URL 包含非法控制字符");
+        }
+        if (!trimmed.regionMatches(true, 0, "jdbc:", 0, 5)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "JDBC URL 必须以 jdbc: 开头");
+        }
+        String decoded = decodePercentQuietly(trimmed);
+        if (hasDangerousJdbcParam(trimmed) || hasDangerousJdbcParam(decoded)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "JDBC URL 包含被禁止的危险注入参数，已拦截");
+        }
+    }
+
+    private static boolean hasDangerousJdbcParam(String url) {
+        if (url == null) {
+            return false;
+        }
+        if (DANGEROUS_JDBC_PARAM_PATTERN.matcher(url).find()) {
+            return true;
+        }
+        return PG_LOGGER_LEVEL_PATTERN.matcher(url).find() && PG_LOGGER_FILE_PATTERN.matcher(url).find();
+    }
+
+    private static String decodePercentQuietly(String s) {
+        if (s == null || s.indexOf('%') < 0) {
+            return s;
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < len) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.append((char) ((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.append(c);
+        }
+        return out.toString();
+    }
+
+    private long resolveSshTimeoutMs() {
+        long configured = properties != null && properties.getSshConnectionTimeoutMs() >= 5000L
+                ? properties.getSshConnectionTimeoutMs() : 45000L;
+        return Math.max(25000L, configured);
+    }
+
+    private int resolveSshMinIdle(int poolSize) {
+        // SSH 远端链路默认 minimumIdle=1，避免冷启同步预热 4 条远程 JDBC 连接导致首次元数据刷新耗时过长
+        int configured = properties != null && properties.getSshMinimumIdle() > 0
+                ? properties.getSshMinimumIdle() : 1;
+        int effective = configured == 4 ? 1 : configured;
+        return Math.max(1, Math.min(poolSize, effective));
+    }
+
     public TestConnectionResult testConnection(String dbType, String jdbcUrl, String driverClass,
                                                String driverJar, String username, String plainPassword,
                                                String extParamsJson) {
+        validateJdbcUrl(jdbcUrl);
         long start = System.currentTimeMillis();
         Connection conn = null;
         SshTunnelManager.EphemeralTunnel tunnel = null;
         try {
             String effectiveUrl = jdbcUrl;
             SshTunnelConfig sshCfg = SshTunnelConfig.parse(extParamsJson, objectMapper);
-            if (sshCfg != null) {
-                tunnel = sshTunnelManager.openEphemeral(sshCfg);
+            boolean sshEnabled = (sshCfg != null);
+            Integer reusedLocalPort = null;
+            int sshTimeoutMs = (int) Math.min(resolveSshTimeoutMs(), 60000L);
+            if (sshEnabled) {
                 int remotePort = sshCfg.getSshRemotePort() != null && sshCfg.getSshRemotePort() > 0
                         ? sshCfg.getSshRemotePort() : 5432;
-                effectiveUrl = SshTunnelConfig.rewriteJdbcUrl(jdbcUrl, sshCfg.getSshRemoteHost(), remotePort, tunnel.getLocalPort());
+                reusedLocalPort = sshTunnelManager.findReusableActiveLocalPort(sshCfg);
+                if (reusedLocalPort != null) {
+                    effectiveUrl = SshTunnelConfig.rewriteJdbcUrl(jdbcUrl, sshCfg.getSshRemoteHost(), remotePort, reusedLocalPort);
+                } else {
+                    tunnel = sshTunnelManager.openEphemeral(sshCfg, sshTimeoutMs);
+                    effectiveUrl = SshTunnelConfig.rewriteJdbcUrl(jdbcUrl, sshCfg.getSshRemoteHost(), remotePort, tunnel.getLocalPort());
+                }
             }
             Driver driver = driverLoader.resolveDriver(driverJar, resolveDefaultDriverClass(dbType, effectiveUrl, driverClass));
             Properties props = new Properties();
@@ -140,21 +237,38 @@ public class DynamicDataSourceManager {
             if (plainPassword != null) {
                 props.setProperty("password", plainPassword);
             }
-            applyConnectTimeoutProps(dbType, effectiveUrl, props, true);
-            if (driver != null) {
-                conn = driver.connect(effectiveUrl, props);
-                if (conn == null) {
-                    throw new SQLException("Driver returned null connection for URL: " + effectiveUrl);
+            // SSH 启用时不再使用 10s quickTest 短超时，而是继承 sshConnectionTimeoutMs（至少 25s）
+            applyConnectTimeoutProps(dbType, effectiveUrl, props, !sshEnabled, sshEnabled);
+            try {
+                conn = openDirectJdbcConnection(driver, effectiveUrl, props);
+            } catch (Exception firstEx) {
+                // 若复用持久化 SSH 隧道发生本地端口断连，自动降级新建一次临时 SSH 隧道重试
+                if (sshEnabled && reusedLocalPort != null && isTunnelSocketFailure(firstEx)) {
+                    log.debug("Reused SSH tunnel port {} failed ({}), falling back to fresh ephemeral tunnel",
+                            reusedLocalPort, firstEx.getMessage());
+                    reusedLocalPort = null;
+                    tunnel = sshTunnelManager.openEphemeral(sshCfg, sshTimeoutMs);
+                    int remotePort = sshCfg.getSshRemotePort() != null && sshCfg.getSshRemotePort() > 0
+                            ? sshCfg.getSshRemotePort() : 5432;
+                    effectiveUrl = SshTunnelConfig.rewriteJdbcUrl(jdbcUrl, sshCfg.getSshRemoteHost(), remotePort, tunnel.getLocalPort());
+                    conn = openDirectJdbcConnection(driver, effectiveUrl, props);
+                } else {
+                    throw firstEx;
                 }
-            } else {
-                conn = java.sql.DriverManager.getConnection(effectiveUrl, props);
             }
             DatabaseMetaData md = conn.getMetaData();
             String product = md.getDatabaseProductName();
             String version = md.getDatabaseProductVersion();
             long elapsed = System.currentTimeMillis() - start;
-            String okMsg = tunnel != null ? "连接成功（已通过 SSH 隧道转发）" : "连接成功";
+            String okMsg = !sshEnabled ? "连接成功"
+                    : (reusedLocalPort != null ? "连接成功（已复用活跃 SSH 隧道）" : "连接成功（已通过 SSH 隧道转发）");
             return new TestConnectionResult(true, okMsg, product, version, elapsed);
+        } catch (BizException be) {
+            if (be.getCode() == ErrorCode.INVALID_PARAM) {
+                throw be;
+            }
+            long elapsed = System.currentTimeMillis() - start;
+            return new TestConnectionResult(false, be.getMessage(), null, null, elapsed);
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - start;
             return new TestConnectionResult(false, e.getMessage(), null, null, elapsed);
@@ -171,12 +285,44 @@ public class DynamicDataSourceManager {
         }
     }
 
+    private Connection openDirectJdbcConnection(Driver driver, String effectiveUrl, Properties props) throws SQLException {
+        if (driver != null) {
+            Connection conn = driver.connect(effectiveUrl, props);
+            if (conn == null) {
+                throw new SQLException("Driver returned null connection for URL: " + effectiveUrl);
+            }
+            return conn;
+        }
+        return java.sql.DriverManager.getConnection(effectiveUrl, props);
+    }
+
+    private static boolean isTunnelSocketFailure(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof java.net.ConnectException || cur instanceof java.io.EOFException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase();
+                if (lower.contains("connection refused") || lower.contains("broken pipe")
+                        || lower.contains("connection reset") || lower.contains("eof")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     private HikariDataSource createHikariPool(MigDatasource ds, SshTunnelConfig sshCfg) {
+        validateJdbcUrl(ds.getJdbcUrl());
         String plainPwd = cryptoUtil.decrypt(ds.getPasswordEnc());
         String effectiveUrl = ds.getJdbcUrl();
+        long sshTimeout = resolveSshTimeoutMs();
         if (sshCfg != null) {
             try {
-                int localPort = sshTunnelManager.ensureTunnel(ds.getId(), sshCfg);
+                int localPort = sshTunnelManager.ensureTunnel(ds.getId(), sshCfg, (int) Math.min(sshTimeout, 60000L));
                 int remotePort = sshCfg.getSshRemotePort() != null && sshCfg.getSshRemotePort() > 0
                         ? sshCfg.getSshRemotePort() : (ds.getPort() != null ? ds.getPort() : 5432);
                 effectiveUrl = SshTunnelConfig.rewriteJdbcUrl(effectiveUrl, sshCfg.getSshRemoteHost(), remotePort, localPort);
@@ -191,10 +337,7 @@ public class DynamicDataSourceManager {
                 ? Math.max(10, properties.getMaxPoolSize()) : 40;
         cfg.setMaximumPoolSize(poolSize);
         if (sshCfg != null) {
-            int sshMinIdle = properties != null && properties.getSshMinimumIdle() > 0
-                    ? Math.min(poolSize, properties.getSshMinimumIdle()) : 4;
-            long sshTimeout = properties != null && properties.getSshConnectionTimeoutMs() >= 5000L
-                    ? properties.getSshConnectionTimeoutMs() : 45000L;
+            int sshMinIdle = resolveSshMinIdle(poolSize);
             cfg.setMinimumIdle(sshMinIdle);
             cfg.setConnectionTimeout(sshTimeout);
             cfg.setValidationTimeout(5000L);
@@ -213,7 +356,7 @@ public class DynamicDataSourceManager {
         }
 
         Properties connProps = new Properties();
-        applyConnectTimeoutProps(ds.getDbType(), effectiveUrl, connProps, false);
+        applyConnectTimeoutProps(ds.getDbType(), effectiveUrl, connProps, false, sshCfg != null);
 
         Driver driver = driverLoader.resolveDriver(ds.getDriverJar(), driverClass);
         if (driver != null) {
@@ -236,37 +379,47 @@ public class DynamicDataSourceManager {
         return new HikariDataSource(cfg);
     }
 
-    private void applyConnectTimeoutProps(String dbType, String jdbcUrl, Properties props, boolean isQuickTest) {
+    private void applyConnectTimeoutProps(String dbType, String jdbcUrl, Properties props,
+                                          boolean isQuickTest, boolean sshEnabled) {
         String dt = dbType != null ? dbType.trim().toUpperCase() : "";
         String urlLower = jdbcUrl != null ? jdbcUrl.trim().toLowerCase() : "";
+        long sshTimeoutMs = resolveSshTimeoutMs();
+        int sshTimeoutSec = (int) Math.max(25L, (sshTimeoutMs + 999L) / 1000L);
+        String sshMsStr = String.valueOf(sshTimeoutMs);
+        String sshSecStr = String.valueOf(sshTimeoutSec);
         if ("ORACLE".equals(dt) || urlLower.startsWith("jdbc:oracle:")) {
-            setPropIfAbsentInUrl(props, urlLower, "oracle.net.CONNECT_TIMEOUT", "5000");
+            setPropIfAbsentInUrl(props, urlLower, "oracle.net.CONNECT_TIMEOUT", sshEnabled ? sshMsStr : "5000");
             setPropIfAbsentInUrl(props, urlLower, "oracle.jdbc.fanEnabled", "false");
-            int readMs = isQuickTest ? 30000 : (properties != null && properties.getOracleReadTimeoutMs() > 0
-                    ? properties.getOracleReadTimeoutMs() : 300000);
+            int readMs = isQuickTest
+                    ? (int) Math.max(30000L, sshEnabled ? sshTimeoutMs : 30000L)
+                    : (properties != null && properties.getOracleReadTimeoutMs() > 0
+                            ? properties.getOracleReadTimeoutMs() : 300000);
             setPropIfAbsentInUrl(props, urlLower, "oracle.jdbc.ReadTimeout", String.valueOf(readMs));
             if (!isQuickTest) {
                 // Prevent Oracle JDBC from silently falling back to fetchSize=1 on tables with LONG/RAW columns
                 setPropIfAbsentInUrl(props, urlLower, "oracle.jdbc.useFetchSizeWithLongColumn", "true");
                 setPropIfAbsentInUrl(props, urlLower, "oracle.net.disableOob", "true");
             }
-        } else if ("DM8".equals(dt) || urlLower.startsWith("jdbc:dm:")) {
-            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", "5000");
+        } else if ("DM8".equals(dt) || "DM".equals(dt) || "DAMENG".equals(dt) || urlLower.startsWith("jdbc:dm:")) {
+            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", sshEnabled ? sshMsStr : "5000");
             if (!isQuickTest) {
                 // DM8 high-speed batch binding optimization (pure client JDBC protocol tuning)
                 setPropIfAbsentInUrl(props, urlLower, "batchType", "1");
                 setPropIfAbsentInUrl(props, urlLower, "rwSeparate", "false");
                 setPropIfAbsentInUrl(props, urlLower, "compress", "0");
             }
-        } else if ("OPENGAUSS".equals(dt) || urlLower.startsWith("jdbc:opengauss:")) {
-            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", isQuickTest ? "10" : "25");
+        } else if ("OPENGAUSS".equals(dt) || "GAUSSDB".equals(dt) || urlLower.startsWith("jdbc:opengauss:")) {
+            setPropIfAbsentInUrl(props, urlLower, "connectTimeout",
+                    sshEnabled ? sshSecStr : (isQuickTest ? "10" : "25"));
             // openGauss JDBC driver enables native wire-protocol batchMode=on by default,
             // which is mutually exclusive with PostgreSQL's reWriteBatchedInserts=true.
-        } else if ("POSTGRESQL".equals(dt) || urlLower.startsWith("jdbc:postgresql:")) {
-            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", isQuickTest ? "10" : "25");
+        } else if ("POSTGRESQL".equals(dt) || "PG".equals(dt) || "POSTGRES".equals(dt)
+                || urlLower.startsWith("jdbc:postgresql:")) {
+            setPropIfAbsentInUrl(props, urlLower, "connectTimeout",
+                    sshEnabled ? sshSecStr : (isQuickTest ? "10" : "25"));
             setPropIfAbsentInUrl(props, urlLower, "reWriteBatchedInserts", "true");
-        } else if ("MYSQL".equals(dt) || urlLower.startsWith("jdbc:mysql:")) {
-            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", "5000");
+        } else if ("MYSQL".equals(dt) || "MARIADB".equals(dt) || urlLower.startsWith("jdbc:mysql:")) {
+            setPropIfAbsentInUrl(props, urlLower, "connectTimeout", sshEnabled ? sshMsStr : "5000");
             if (!isQuickTest) {
                 setPropIfAbsentInUrl(props, urlLower, "rewriteBatchedStatements", "true");
                 setPropIfAbsentInUrl(props, urlLower, "cachePrepStmts", "true");
@@ -333,8 +486,8 @@ public class DynamicDataSourceManager {
     private String buildSignature(MigDatasource ds) {
         int poolSize = properties != null ? properties.getMaxPoolSize() : 40;
         long connTimeout = properties != null ? properties.getConnectionTimeoutMs() : 15000L;
-        long sshTimeout = properties != null ? properties.getSshConnectionTimeoutMs() : 45000L;
-        int sshMinIdle = properties != null ? properties.getSshMinimumIdle() : 4;
+        long sshTimeout = resolveSshTimeoutMs();
+        int sshMinIdle = resolveSshMinIdle(Math.max(10, poolSize));
         int oraReadTimeout = properties != null ? properties.getOracleReadTimeoutMs() : 300000;
         return String.valueOf(ds.getJdbcUrl()) + "|" + ds.getUsername() + "|"
                 + ds.getPasswordEnc() + "|" + ds.getDriverClass() + "|" + ds.getDriverJar()

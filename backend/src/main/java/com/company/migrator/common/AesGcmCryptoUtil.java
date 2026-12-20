@@ -1,12 +1,19 @@
 package com.company.migrator.common;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Set;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -87,7 +94,7 @@ public class AesGcmCryptoUtil {
                     keyBytes = new byte[keyLen];
                     secureRandom.nextBytes(keyBytes);
                     String encoded = Base64.getEncoder().encodeToString(keyBytes);
-                    Files.write(keyFile, encoded.getBytes(StandardCharsets.UTF_8));
+                    writeKeyFileSecurely(keyFile, encoded.getBytes(StandardCharsets.UTF_8));
                     if (keyLen == 16) {
                         log.warn("Current JVM has limited JCE policy (AES max 128-bit). Generated 128-bit AES key at {}. "
                                 + "Upgrade to JDK 8u161+ or enable JCE Unlimited Strength Policy for AES-256.",
@@ -104,7 +111,7 @@ public class AesGcmCryptoUtil {
                 byte[] downgraded = Arrays.copyOf(keyBytes, 16);
                 if (fromFile && keyFile != null) {
                     String encoded = Base64.getEncoder().encodeToString(downgraded);
-                    Files.write(keyFile, encoded.getBytes(StandardCharsets.UTF_8));
+                    writeKeyFileSecurely(keyFile, encoded.getBytes(StandardCharsets.UTF_8));
                     log.warn("Detected 256-bit key in {} on a JCE-limited JVM (max AES-128). "
                             + "Automatically normalized key file to 128-bit for compatibility.",
                             keyFile.toAbsolutePath());
@@ -122,6 +129,41 @@ public class AesGcmCryptoUtil {
             return new KeyBundle(primary, fallback128);
         } catch (Exception e) {
             throw new IllegalStateException("Failed to initialize AES secret key: " + e.getMessage(), e);
+        }
+    }
+
+    private void writeKeyFileSecurely(Path keyFile, byte[] data) throws IOException {
+        if (!Files.exists(keyFile)) {
+            try {
+                Set<PosixFilePermission> perms = PosixFilePermissions.fromString("rw-------");
+                Files.createFile(keyFile, PosixFilePermissions.asFileAttribute(perms));
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem (e.g. Windows): smoothly skip initial POSIX attributes
+            } catch (FileAlreadyExistsException ignored) {
+                // Concurrent creation; will overwrite and enforce permissions below
+            } catch (Exception e) {
+                log.debug("Could not pre-create secret key file with POSIX 600 attributes: {}", e.getMessage());
+            }
+        }
+        Files.write(keyFile, data,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        restrictKeyFilePermissions(keyFile);
+    }
+
+    private void restrictKeyFilePermissions(Path keyFile) {
+        if (keyFile == null) {
+            return;
+        }
+        try {
+            if (Files.getFileStore(keyFile).supportsFileAttributeView(PosixFileAttributeView.class)) {
+                Set<PosixFilePermission> perms = PosixFilePermissions.fromString("rw-------");
+                Files.setPosixFilePermissions(keyFile, perms);
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem (e.g. Windows): smoothly skip
+        } catch (Exception e) {
+            log.warn("Unable to set POSIX 600 permissions on secret key file {}: {}",
+                    keyFile.toAbsolutePath(), e.getMessage());
         }
     }
 

@@ -72,7 +72,8 @@ public class PreflightChaosServiceTest {
         MigDatasource tgtDs = datasourceService.getEntityRaw(init.getTargetDsId());
 
         // 2. Inject real-world chaos edge cases into source H2 tables:
-        //    - BYTE_LENGTH_OVERFLOW: 15 Chinese chars (15 chars <= 32, but 45 UTF-8 bytes > 32) on OLD_CUSTOMER_EXT.CITY -> sys_user_profile.city VARCHAR(32)
+        //    - Multi-byte Chinese value (15 chars <= 32, 45 UTF-8 bytes > 32) on CHAR-semantic H2 target sys_user_profile.city VARCHAR(32)
+        //      must NOT falsely trigger HIGH BYTE_LENGTH_OVERFLOW (P2-14 fix)
         //    - NUL_BYTE_DETECTED: \u0000 embedded in OLD_CUSTOMER_EXT.CITY (no STRIP_NUL configured on city)
         //    - CHAR_LENGTH_OVERFLOW: OLD_CUSTOMER.LOGIN_NAME already has 50-char rows > target sys_user_account.username VARCHAR(24)
         //    - NOT_NULL_VIOLATION: NULL in OLD_ORDER.ORDER_NO -> target biz_order.order_no VARCHAR(64) NOT NULL
@@ -132,11 +133,11 @@ public class PreflightChaosServiceTest {
         Assertions.assertTrue(fastReport.getScannedTables() >= 3, "Should scan all 3 source tables");
         Assertions.assertTrue(fastReport.getScannedColumns() >= 8, "Should scan mapped columns");
         Assertions.assertTrue(fastReport.getExecutedSqlBatches() >= 3, "Should execute merged batches");
-        Assertions.assertTrue(fastReport.getHighRiskCount() >= 4, "Should catch multiple HIGH risks");
+        Assertions.assertTrue(fastReport.getHighRiskCount() >= 3, "Should catch multiple HIGH risks");
 
         Set<String> fastRiskTypes = extractRiskTypes(fastReport);
-        Assertions.assertTrue(fastRiskTypes.contains(PreflightChaosService.RISK_BYTE_LENGTH_OVERFLOW),
-                "FAST_SAMPLE must detect BYTE_LENGTH_OVERFLOW, got: " + fastRiskTypes);
+        Assertions.assertFalse(fastRiskTypes.contains(PreflightChaosService.RISK_BYTE_LENGTH_OVERFLOW),
+                "CHAR-semantic H2 target must not falsely report BYTE_LENGTH_OVERFLOW, got: " + fastRiskTypes);
         Assertions.assertTrue(fastRiskTypes.contains(PreflightChaosService.RISK_CHAR_LENGTH_OVERFLOW),
                 "FAST_SAMPLE must detect CHAR_LENGTH_OVERFLOW, got: " + fastRiskTypes);
         Assertions.assertTrue(fastRiskTypes.contains(PreflightChaosService.RISK_NUL_BYTE_DETECTED),
@@ -155,7 +156,7 @@ public class PreflightChaosServiceTest {
 
         Assertions.assertEquals(PreflightChaosService.MODE_FULL_SCAN, fullReport.getScanMode());
         Set<String> fullRiskTypes = extractRiskTypes(fullReport);
-        Assertions.assertTrue(fullRiskTypes.contains(PreflightChaosService.RISK_BYTE_LENGTH_OVERFLOW));
+        Assertions.assertFalse(fullRiskTypes.contains(PreflightChaosService.RISK_BYTE_LENGTH_OVERFLOW));
         Assertions.assertTrue(fullRiskTypes.contains(PreflightChaosService.RISK_CHAR_LENGTH_OVERFLOW));
         Assertions.assertTrue(fullRiskTypes.contains(PreflightChaosService.RISK_NUL_BYTE_DETECTED));
         Assertions.assertTrue(fullRiskTypes.contains(PreflightChaosService.RISK_NOT_NULL_VIOLATION));
@@ -273,6 +274,27 @@ public class PreflightChaosServiceTest {
                 "ORACLE", oraQuoter, "MIG_NEW", item, notNullCol);
         Assertions.assertTrue(oraStmt.getAlterSql().contains("MODIFY (") && oraStmt.getAlterSql().contains("VARCHAR2(64 CHAR)"),
                 "Oracle SQL: " + oraStmt.getAlterSql());
+
+        // DM8 >4000 (<=8188) stays VARCHAR2, while >8188 & Oracle >4000 emit safe 4-step CLOB migration script
+        PreflightChaosService.WidenDdlItemReq dmMidItem = new PreflightChaosService.WidenDdlItemReq();
+        dmMidItem.setTargetTable("NEW_HOLIDAY");
+        dmMidItem.setTargetColumn("LONG_COL");
+        dmMidItem.setRecommendedLength(4500);
+        dmMidItem.setCanonicalType("STRING");
+        PreflightChaosService.WidenDdlStatement dmMidStmt = PreflightChaosService.buildWidenAlterSql(
+                "DM8", dmQuoter, "MIG_NEW", dmMidItem, notNullCol);
+        Assertions.assertTrue(dmMidStmt.getAlterSql().contains("VARCHAR2(") && !dmMidStmt.getAlterSql().contains("MODIFY (\"LONG_COL\" CLOB)"),
+                "DM8 <=8188 should stay VARCHAR2: " + dmMidStmt.getAlterSql());
+
+        PreflightChaosService.WidenDdlItemReq oraClobItem = new PreflightChaosService.WidenDdlItemReq();
+        oraClobItem.setTargetTable("NEW_HOLIDAY");
+        oraClobItem.setTargetColumn("LONG_COL");
+        oraClobItem.setRecommendedLength(4500);
+        oraClobItem.setCanonicalType("STRING");
+        PreflightChaosService.WidenDdlStatement oraClobStmt = PreflightChaosService.buildWidenAlterSql(
+                "ORACLE", oraQuoter, "MIG_NEW", oraClobItem, notNullCol);
+        Assertions.assertTrue(oraClobStmt.getAlterSql().contains("RENAME COLUMN") && !oraClobStmt.getAlterSql().contains("MODIFY (\"LONG_COL\" CLOB)"),
+                "Oracle >4000 must emit safe 4-step CLOB script: " + oraClobStmt.getAlterSql());
 
         // OPENGAUSS / POSTGRESQL
         SqlQuoter ogQuoter = dialectRegistry.get("OPENGAUSS").sqlQuoter();

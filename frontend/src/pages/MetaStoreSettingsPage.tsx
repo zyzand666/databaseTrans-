@@ -92,7 +92,7 @@ const DB_TYPE_TEMPLATES: Record<
   },
 };
 
-const SUPPORTED_DDL_DB_TYPES = new Set(Object.keys(DB_TYPE_TEMPLATES));
+const SUPPORTED_DDL_DB_TYPES = new Set([...Object.keys(DB_TYPE_TEMPLATES), 'H2']);
 
 function classifyTableDomain(tableName: string): Exclude<TableDomainGroup, '全部'> {
   const upper = (tableName || '').toUpperCase();
@@ -1725,6 +1725,7 @@ export default function MetaStoreSettingsPage() {
                       { value: 'POSTGRESQL', label: 'PostgreSQL' },
                       { value: 'MYSQL', label: 'MySQL' },
                       { value: 'ORACLE', label: 'Oracle' },
+                      { value: 'H2', label: 'H2' },
                     ]}
                   />
                 </div>

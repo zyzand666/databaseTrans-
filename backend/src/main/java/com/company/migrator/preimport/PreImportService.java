@@ -20,12 +20,18 @@ import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.Session;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.LocalDateTime;
@@ -36,9 +42,10 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 import lombok.Data;
 import org.slf4j.Logger;
@@ -52,7 +59,9 @@ import org.springframework.stereotype.Service;
 @Service
 public class PreImportService {
     private static final Logger log = LoggerFactory.getLogger(PreImportService.class);
-    private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z0-9_$.#-]{1,128}$");
+    private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,127}$");
+    private static final Pattern SAFE_HOST = Pattern.compile("^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,253}[A-Za-z0-9])?|\\[[A-Fa-f0-9:]{2,45}\\])$");
+    private static final Pattern SAFE_SERVICE = Pattern.compile("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$");
     // Allow % for Oracle Data Pump parallel wildcard dumpfiles such as exp_%U.dmp
     private static final Pattern SAFE_PATH = Pattern.compile("^[A-Za-z0-9_./:%\\\\-]{1,256}$");
     private static final int MAX_MEMORY_LOG_LINES = 5000;
@@ -119,9 +128,24 @@ public class PreImportService {
         MigDatasource ds = datasourceService.getEntityRaw(dsId);
 
         String importType = req.getImportType() != null ? req.getImportType().trim().toUpperCase() : "BYPASS";
+        if (!("BYPASS".equals(importType) || "ORACLE_IMPDP_LOCAL".equals(importType) || "ORACLE_IMPDP_SSH".equals(importType))) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "不支持的前置导入模式: " + importType);
+        }
         String targetSchema = (req.getTargetSchema() != null && !req.getTargetSchema().trim().isEmpty())
                 ? req.getTargetSchema().trim() : project.getSourceSchema();
         validateIdentifier("targetSchema", targetSchema);
+
+        List<String> nonCredArgs = null;
+        String parfileUserId = null;
+        String plainDbPwd = null;
+        if (!"BYPASS".equals(importType)) {
+            plainDbPwd = cryptoUtil.decrypt(ds.getPasswordEnc());
+            parfileUserId = buildParfileUserId(ds, plainDbPwd);
+            nonCredArgs = buildImpdpNonCredArgs(req, targetSchema);
+            if ("ORACLE_IMPDP_SSH".equals(importType)) {
+                validateSshParams(req);
+            }
+        }
 
         MigPreimportJob job = new MigPreimportJob();
         job.setProjectId(projectId);
@@ -157,16 +181,17 @@ public class PreImportService {
             return job;
         }
 
-        List<String> cmdArgs = buildImpdpArgs(ds, req, targetSchema, false);
-        List<String> maskedArgs = buildImpdpArgs(ds, req, targetSchema, true);
-        job.setRenderedCmd(joinArgs(maskedArgs));
+        job.setRenderedCmd(buildMaskedRenderedCmd(ds, nonCredArgs));
         job.setStatus("RUNNING");
         job.setStartTime(LocalDateTime.now());
         mapper.updateById(job);
 
         RunningHandle handle = new RunningHandle();
         runningHandles.put(job.getId(), handle);
-        executor.submit(() -> executeImport(job, ds, req, cmdArgs, logFile, handle));
+        final List<String> finalNonCredArgs = nonCredArgs;
+        final String finalParfileUserId = parfileUserId;
+        final String finalPlainDbPwd = plainDbPwd;
+        executor.submit(() -> executeImport(job, ds, req, finalParfileUserId, finalNonCredArgs, finalPlainDbPwd, logFile, handle));
         return job;
     }
 
@@ -243,15 +268,18 @@ public class PreImportService {
     }
 
     private void executeImport(MigPreimportJob job, MigDatasource ds, PreImportStartReq req,
-                               List<String> cmdArgs, Path logFile, RunningHandle handle) {
+                               String parfileUserId, List<String> nonCredArgs, String plainDbPwd,
+                               Path logFile, RunningHandle handle) {
+        String dbUsername = ds.getUsername() != null ? ds.getUsername().trim() : "";
+        String sshPwd = req.getSshPassword();
         try {
             appendLog(job.getId(), logFile, "[INFO] 启动前置导入任务: " + job.getImportType());
             appendLog(job.getId(), logFile, "[CMD] " + job.getRenderedCmd());
             int exitCode;
             if ("ORACLE_IMPDP_SSH".equals(job.getImportType())) {
-                exitCode = runRemoteSsh(job.getId(), req, cmdArgs, logFile, handle);
+                exitCode = runRemoteSsh(job.getId(), req, parfileUserId, nonCredArgs, dbUsername, plainDbPwd, logFile, handle);
             } else {
-                exitCode = runLocalProcess(job.getId(), cmdArgs, logFile, handle);
+                exitCode = runLocalProcess(job.getId(), parfileUserId, nonCredArgs, dbUsername, plainDbPwd, sshPwd, logFile, handle);
             }
             if (handle.cancelled) {
                 job.setStatus("CANCELLED");
@@ -265,10 +293,11 @@ public class PreImportService {
                 appendLog(job.getId(), logFile, "[ERROR] 导入失败，退出码=" + exitCode);
             }
         } catch (Exception e) {
-            log.error("PreImport failed jobId={}", job.getId(), e);
+            String safeMsg = maskSecrets(e.getMessage(), dbUsername, plainDbPwd, sshPwd);
+            log.error("PreImport failed jobId={}: {}", job.getId(), safeMsg);
             job.setStatus(handle.cancelled ? "CANCELLED" : "FAILED");
-            job.setErrorMsg(e.getMessage());
-            appendLog(job.getId(), logFile, "[ERROR] 执行异常: " + e.getMessage());
+            job.setErrorMsg(safeMsg);
+            appendLog(job.getId(), logFile, "[ERROR] 执行异常: " + safeMsg);
         } finally {
             closeLogWriter(job.getId());
             job.setEndTime(LocalDateTime.now());
@@ -277,68 +306,272 @@ public class PreImportService {
         }
     }
 
-    private int runLocalProcess(Long jobId, List<String> cmdArgs, Path logFile, RunningHandle handle) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmdArgs);
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        handle.process = p;
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                appendLog(jobId, logFile, line);
+    private int runLocalProcess(Long jobId, String parfileUserId, List<String> nonCredArgs,
+                                String dbUsername, String plainDbPwd, String sshPwd,
+                                Path logFile, RunningHandle handle) throws Exception {
+        Path parDir = workDirManager.getWorkDir().resolve("logs");
+        Files.createDirectories(parDir);
+        Path localParfile = parDir.resolve("impdp_" + jobId + "_"
+                + UUID.randomUUID().toString().replace("-", "") + ".par");
+        try {
+            writeLocalParfileSecurely(localParfile, "userid=" + parfileUserId + System.lineSeparator());
+            List<String> execArgs = new ArrayList<String>();
+            execArgs.add("impdp");
+            execArgs.add("PARFILE=" + localParfile.toAbsolutePath().toString());
+            execArgs.addAll(nonCredArgs);
+
+            ProcessBuilder pb = new ProcessBuilder(execArgs);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            handle.process = p;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    appendLog(jobId, logFile, maskSecrets(line, dbUsername, plainDbPwd, sshPwd));
+                }
+            }
+            return p.waitFor();
+        } finally {
+            try {
+                Files.deleteIfExists(localParfile);
+            } catch (Exception ignored) {
             }
         }
-        return p.waitFor();
     }
 
-    private int runRemoteSsh(Long jobId, PreImportStartReq req, List<String> cmdArgs,
+    private void writeLocalParfileSecurely(Path parFile, String content) throws IOException {
+        try {
+            Set<PosixFilePermission> perms = PosixFilePermissions.fromString("rw-------");
+            Files.createFile(parFile, PosixFilePermissions.asFileAttribute(perms));
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem (e.g. Windows)
+        } catch (FileAlreadyExistsException ignored) {
+            // Will overwrite below
+        }
+        Files.write(parFile, content.getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        try {
+            if (Files.getFileStore(parFile).supportsFileAttributeView(PosixFileAttributeView.class)) {
+                Files.setPosixFilePermissions(parFile, PosixFilePermissions.fromString("rw-------"));
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem (e.g. Windows)
+        } catch (Exception e) {
+            log.warn("Unable to set POSIX 600 permissions on local parfile {}: {}",
+                    parFile.toAbsolutePath(), e.getMessage());
+        }
+    }
+
+    private int runRemoteSsh(Long jobId, PreImportStartReq req, String parfileUserId,
+                             List<String> nonCredArgs, String dbUsername, String plainDbPwd,
                              Path logFile, RunningHandle handle) throws Exception {
+        validateSshParams(req);
+        String sshHost = req.getSshHost().trim();
+        String sshUser = req.getSshUser().trim();
+        int port = req.getSshPort() != null && req.getSshPort() > 0 ? req.getSshPort() : 22;
+
+        String remoteParfile = "/tmp/dbmig_impdp_" + jobId + "_"
+                + UUID.randomUUID().toString().replace("-", "") + ".par";
+        Session session = null;
+        ChannelExec execChannel = null;
+        boolean parfileCreated = false;
+        try {
+            JSch jsch = new JSch();
+            session = jsch.getSession(sshUser, sshHost, port);
+            if (req.getSshPassword() != null) {
+                session.setPassword(req.getSshPassword());
+            }
+            Properties cfg = new Properties();
+            cfg.put("StrictHostKeyChecking", "no");
+            session.setConfig(cfg);
+            session.connect(15000);
+            handle.sshSession = session;
+
+            // 1. Write remote temporary parfile (mode 600) via stdin so credentials never appear in remote ps/cmdline
+            parfileCreated = true;
+            writeRemoteParfile(session, remoteParfile, "userid=" + parfileUserId + "\n");
+
+            // 2. Execute impdp with every argument strictly POSIX single-quoted and trap cleanup on exit/signal
+            List<String> execArgs = new ArrayList<String>();
+            execArgs.add("impdp");
+            execArgs.add("PARFILE=" + remoteParfile);
+            execArgs.addAll(nonCredArgs);
+
+            String quotedPar = posixShellQuote(remoteParfile);
+            String remoteCmd = "trap 'rm -f " + remoteParfile + "' EXIT INT TERM HUP; "
+                    + "rc=0; " + joinPosixShellArgs(execArgs) + " 2>&1 || rc=$?; "
+                    + "rm -f " + quotedPar + "; exit $rc";
+
+            execChannel = (ChannelExec) session.openChannel("exec");
+            execChannel.setCommand(remoteCmd);
+            InputStream in = execChannel.getInputStream();
+            execChannel.connect(15000);
+            handle.sshChannel = execChannel;
+
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    appendLog(jobId, logFile, maskSecrets(line, dbUsername, plainDbPwd, req.getSshPassword()));
+                }
+            }
+            while (!execChannel.isClosed()) {
+                Thread.sleep(200L);
+            }
+            return execChannel.getExitStatus();
+        } finally {
+            if (execChannel != null) {
+                try {
+                    execChannel.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+            if (parfileCreated && session != null && session.isConnected()) {
+                deleteRemoteParfileBestEffort(session, remoteParfile);
+            }
+            if (session != null) {
+                try {
+                    session.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void writeRemoteParfile(Session session, String remoteParfile, String content) throws Exception {
+        ChannelExec ch = null;
+        try {
+            ch = (ChannelExec) session.openChannel("exec");
+            String quotedPar = posixShellQuote(remoteParfile);
+            ch.setCommand("umask 077 && rm -f " + quotedPar + " && cat > " + quotedPar + " && chmod 600 " + quotedPar);
+            OutputStream out = ch.getOutputStream();
+            InputStream in = ch.getInputStream();
+            InputStream err = ch.getErrStream();
+            ch.connect(15000);
+
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            out.close();
+
+            StringBuilder errMsg = new StringBuilder();
+            byte[] buf = new byte[512];
+            while (true) {
+                while (in.available() > 0) {
+                    if (in.read(buf) < 0) {
+                        break;
+                    }
+                }
+                while (err.available() > 0) {
+                    int n = err.read(buf);
+                    if (n < 0) {
+                        break;
+                    }
+                    errMsg.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                }
+                if (ch.isClosed()) {
+                    if (in.available() > 0 || err.available() > 0) {
+                        continue;
+                    }
+                    break;
+                }
+                Thread.sleep(50L);
+            }
+            int status = ch.getExitStatus();
+            if (status != 0) {
+                throw new BizException(ErrorCode.DATASOURCE_CONN_ERR,
+                        "远程创建临时 parfile 失败 (exitCode=" + status + ")"
+                                + (errMsg.length() > 0 ? ": " + errMsg.toString().trim() : ""));
+            }
+        } finally {
+            if (ch != null) {
+                try {
+                    ch.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void deleteRemoteParfileBestEffort(Session session, String remoteParfile) {
+        ChannelExec ch = null;
+        try {
+            ch = (ChannelExec) session.openChannel("exec");
+            ch.setCommand("rm -f " + posixShellQuote(remoteParfile));
+            InputStream in = ch.getInputStream();
+            ch.connect(5000);
+            long deadline = System.currentTimeMillis() + 5000L;
+            byte[] buf = new byte[256];
+            while (!ch.isClosed() && System.currentTimeMillis() < deadline) {
+                while (in.available() > 0) {
+                    if (in.read(buf) < 0) {
+                        break;
+                    }
+                }
+                Thread.sleep(50L);
+            }
+        } catch (Exception e) {
+            log.warn("Best-effort cleanup of remote parfile {} failed: {}", remoteParfile, e.getMessage());
+        } finally {
+            if (ch != null) {
+                try {
+                    ch.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void validateSshParams(PreImportStartReq req) {
         if (req.getSshHost() == null || req.getSshHost().trim().isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "SSH 模式必须填写 sshHost");
         }
-        JSch jsch = new JSch();
+        validateHost("sshHost", req.getSshHost().trim());
+        if (req.getSshUser() == null || req.getSshUser().trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "SSH 模式必须填写 sshUser");
+        }
+        validateCredentialPart("sshUser", req.getSshUser().trim(), false);
         int port = req.getSshPort() != null && req.getSshPort() > 0 ? req.getSshPort() : 22;
-        Session session = jsch.getSession(req.getSshUser(), req.getSshHost().trim(), port);
-        session.setPassword(req.getSshPassword());
-        Properties cfg = new Properties();
-        cfg.put("StrictHostKeyChecking", "no");
-        session.setConfig(cfg);
-        session.connect(15000);
-        handle.sshSession = session;
-
-        ChannelExec channel = (ChannelExec) session.openChannel("exec");
-        channel.setCommand(joinArgs(cmdArgs) + " 2>&1");
-        InputStream in = channel.getInputStream();
-        channel.connect(15000);
-        handle.sshChannel = channel;
-
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                appendLog(jobId, logFile, line);
-            }
+        if (port < 1 || port > 65535) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法 SSH 端口: " + port);
         }
-        while (!channel.isClosed()) {
-            Thread.sleep(200L);
-        }
-        int code = channel.getExitStatus();
-        channel.disconnect();
-        session.disconnect();
-        return code;
     }
 
-    private List<String> buildImpdpArgs(MigDatasource ds, PreImportStartReq req, String targetSchema, boolean maskPwd) {
-        String plainPwd = cryptoUtil.decrypt(ds.getPasswordEnc());
-        String host = ds.getHost() != null ? ds.getHost() : "127.0.0.1";
-        int port = ds.getPort() != null ? ds.getPort() : 1521;
-        String service = ds.getDatabaseName() != null ? ds.getDatabaseName() : "ORCL";
-        validateIdentifier("host", host);
-        validateIdentifier("service", service);
+    private String buildParfileUserId(MigDatasource ds, String plainPwd) {
+        String username = ds.getUsername() != null ? ds.getUsername().trim() : "";
+        validateCredentialPart("username", username, false);
+        validateCredentialPart("password", plainPwd, true);
+        if (username.indexOf('"') >= 0 || username.indexOf('/') >= 0 || username.indexOf('@') >= 0
+                || username.indexOf(' ') >= 0 || username.indexOf('\t') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数据源用户名包含非法字符");
+        }
+        if (plainPwd != null && plainPwd.indexOf('"') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数据源密码包含非法双引号字符");
+        }
 
-        String cred = ds.getUsername() + "/" + (maskPwd ? "******" : plainPwd) + "@//" + host + ":" + port + "/" + service;
+        String host = ds.getHost() != null && !ds.getHost().trim().isEmpty() ? ds.getHost().trim() : "127.0.0.1";
+        int port = ds.getPort() != null ? ds.getPort() : 1521;
+        if (port < 1 || port > 65535) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法数据库端口: " + port);
+        }
+        String service = ds.getDatabaseName() != null && !ds.getDatabaseName().trim().isEmpty()
+                ? ds.getDatabaseName().trim() : "ORCL";
+        validateHost("host", host);
+        validateServiceName("service", service);
+
+        String pwdPart = plainPwd != null ? plainPwd : "";
+        boolean needsQuote = false;
+        for (int i = 0; i < pwdPart.length(); i++) {
+            char c = pwdPart.charAt(i);
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                needsQuote = true;
+                break;
+            }
+        }
+        String formattedPwd = needsQuote ? ("\"" + pwdPart + "\"") : pwdPart;
+        return username + "/" + formattedPwd + "@//" + host + ":" + port + "/" + service;
+    }
+
+    private List<String> buildImpdpNonCredArgs(PreImportStartReq req, String targetSchema) {
         List<String> args = new ArrayList<String>();
-        args.add("impdp");
-        args.add(cred);
         if (req.getDirectoryObj() != null && !req.getDirectoryObj().trim().isEmpty()) {
             validateIdentifier("directoryObj", req.getDirectoryObj().trim());
             args.add("DIRECTORY=" + req.getDirectoryObj().trim());
@@ -352,12 +585,13 @@ public class PreImportService {
             args.add("REMAP_SCHEMA=" + req.getSourceDmpSchema().trim() + ":" + targetSchema);
         }
         if (req.getRemapTablespace() != null && !req.getRemapTablespace().trim().isEmpty()) {
-            String[] parts = req.getRemapTablespace().trim().split(":");
-            if (parts.length == 2) {
-                validateIdentifier("srcTs", parts[0].trim());
-                validateIdentifier("tgtTs", parts[1].trim());
-                args.add("REMAP_TABLESPACE=" + parts[0].trim() + ":" + parts[1].trim());
+            String[] parts = req.getRemapTablespace().trim().split(":", -1);
+            if (parts.length != 2) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "非法表空间映射格式 [remapTablespace]，应为 SRC_TS:TGT_TS");
             }
+            validateIdentifier("srcTs", parts[0].trim());
+            validateIdentifier("tgtTs", parts[1].trim());
+            args.add("REMAP_TABLESPACE=" + parts[0].trim() + ":" + parts[1].trim());
         }
         String existsAction = req.getTableExistsAction() != null ? req.getTableExistsAction().trim().toUpperCase() : "REPLACE";
         if (!("SKIP".equals(existsAction) || "APPEND".equals(existsAction) || "TRUNCATE".equals(existsAction) || "REPLACE".equals(existsAction))) {
@@ -368,6 +602,19 @@ public class PreImportService {
         args.add("PARALLEL=" + parallel);
         args.add("TRANSFORM=SEGMENT_ATTRIBUTES:n");
         return args;
+    }
+
+    private String buildMaskedRenderedCmd(MigDatasource ds, List<String> nonCredArgs) {
+        String host = ds.getHost() != null && !ds.getHost().trim().isEmpty() ? ds.getHost().trim() : "127.0.0.1";
+        int port = ds.getPort() != null ? ds.getPort() : 1521;
+        String service = ds.getDatabaseName() != null && !ds.getDatabaseName().trim().isEmpty()
+                ? ds.getDatabaseName().trim() : "ORCL";
+        String user = ds.getUsername() != null ? ds.getUsername().trim() : "";
+        List<String> args = new ArrayList<String>();
+        args.add("impdp");
+        args.add("PARFILE=<temp_600_parfile>");
+        args.addAll(nonCredArgs);
+        return joinArgs(args) + " [userid=" + user + "/******@//" + host + ":" + port + "/" + service + "]";
     }
 
     private void appendLog(Long jobId, Path logFile, String line) {
@@ -412,16 +659,95 @@ public class PreImportService {
         }
     }
 
-    private void validateIdentifier(String field, String val) {
+    void validateIdentifier(String field, String val) {
         if (val == null || !SAFE_IDENT.matcher(val).matches()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "非法参数格式 [" + field + "]: " + val);
         }
     }
 
-    private void validatePath(String field, String val) {
-        if (val == null || !SAFE_PATH.matcher(val).matches()) {
+    void validateHost(String field, String val) {
+        if (val == null || val.isEmpty() || val.contains("..") || !SAFE_HOST.matcher(val).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法主机地址 [" + field + "]: " + val);
+        }
+    }
+
+    void validateServiceName(String field, String val) {
+        if (val == null || val.isEmpty() || val.contains("..") || !SAFE_SERVICE.matcher(val).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法服务名 [" + field + "]: " + val);
+        }
+    }
+
+    void validateCredentialPart(String field, String val, boolean allowEmpty) {
+        if (val == null) {
+            if (!allowEmpty) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "数据源凭据缺失 [" + field + "]");
+            }
+            return;
+        }
+        if (!allowEmpty && val.trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数据源凭据不能为空 [" + field + "]");
+        }
+        for (int i = 0; i < val.length(); i++) {
+            char c = val.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0' || c < 0x20 || c == 0x7f) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "数据源凭据 [" + field + "] 包含非法换行符或控制字符");
+            }
+        }
+    }
+
+    void validatePath(String field, String val) {
+        if (val == null || val.isEmpty() || val.length() > 256) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法文件路径 [" + field + "]: 不能为空且长度不能超过 256");
+        }
+        if (val.contains("..") || val.startsWith("-")) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法文件路径 [" + field + "]: 禁止包含路径穿越或非法前缀");
+        }
+        for (int i = 0; i < val.length(); i++) {
+            char c = val.charAt(i);
+            if (c == '`' || c == '$' || c == ';' || c == '|' || c == '&'
+                    || c == '\r' || c == '\n' || c < 0x20 || c == 0x7f) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "非法文件路径 [" + field + "]: 包含禁止的特殊或控制字符");
+            }
+        }
+        if (!SAFE_PATH.matcher(val).matches()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "非法文件路径 [" + field + "]: " + val);
         }
+    }
+
+    static String posixShellQuote(String arg) {
+        if (arg == null) {
+            return "''";
+        }
+        return "'" + arg.replace("'", "'\\''") + "'";
+    }
+
+    static String joinPosixShellArgs(List<String> args) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(posixShellQuote(args.get(i)));
+        }
+        return sb.toString();
+    }
+
+    static String maskSecrets(String text, String dbUsername, String plainDbPwd, String sshPwd) {
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        String out = text;
+        if (plainDbPwd != null && !plainDbPwd.isEmpty()) {
+            if (dbUsername != null && !dbUsername.isEmpty()) {
+                out = out.replace(dbUsername + "/" + plainDbPwd + "@", dbUsername + "/******@");
+                out = out.replace(dbUsername + "/\"" + plainDbPwd + "\"@", dbUsername + "/******@");
+            }
+            if (plainDbPwd.length() >= 4) {
+                out = out.replace(plainDbPwd, "******");
+            }
+        }
+        if (sshPwd != null && sshPwd.length() >= 4) {
+            out = out.replace(sshPwd, "******");
+        }
+        return out;
     }
 
     private String joinArgs(List<String> args) {

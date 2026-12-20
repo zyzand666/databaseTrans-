@@ -61,8 +61,11 @@ import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
@@ -106,6 +109,8 @@ public class BatchOrchestrator {
     private final ExecutorService writerExecutor;
 
     private final Map<Long, RunningBatchHandle> activeBatches = new ConcurrentHashMap<Long, RunningBatchHandle>();
+    /** JVM-wide concurrency gate across all running batches so multi-batch runs never exhaust HikariCP pools. */
+    private final DynamicPermitGate jvmGlobalShardGate = new DynamicPermitGate();
     private final Object idMapPoolLock = new Object();
     private final Map<Long, SharedIdMapHolder> projectIdMapPool = new HashMap<Long, SharedIdMapHolder>();
 
@@ -412,16 +417,40 @@ public class BatchOrchestrator {
     }
 
     public void pauseBatch(Long batchId) {
+        MigExecBatch batch = batchId != null ? batchMapper.selectById(batchId) : null;
+        if (batch == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "批次不存在: " + batchId);
+        }
+        String status = batch.getStatus();
+        if (!"RUNNING".equals(status) && !"PENDING".equals(status)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "当前批次状态不允许该操作: " + status);
+        }
         RunningBatchHandle h = activeBatches.get(batchId);
         if (h != null) {
             h.paused.set(true);
+        } else {
+            batch.setStatus("PAUSED");
+            batch.setEndTime(LocalDateTime.now());
+            batchMapper.updateById(batch);
         }
     }
 
     public void cancelBatch(Long batchId) {
+        MigExecBatch batch = batchId != null ? batchMapper.selectById(batchId) : null;
+        if (batch == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "批次不存在: " + batchId);
+        }
+        String status = batch.getStatus();
+        if (!"RUNNING".equals(status) && !"PENDING".equals(status)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "当前批次状态不允许该操作: " + status);
+        }
         RunningBatchHandle h = activeBatches.get(batchId);
         if (h != null) {
             h.cancelled.set(true);
+        } else {
+            batch.setStatus("CANCELLED");
+            batch.setEndTime(LocalDateTime.now());
+            batchMapper.updateById(batch);
         }
     }
 
@@ -488,6 +517,13 @@ public class BatchOrchestrator {
     }
 
     private void executeBatchInternal(MigExecBatch batch, MigProject project, List<MigExecJobRun> jobRuns, boolean isResume) {
+        if (!isResume) {
+            MigExecBatch latest = batchMapper.selectById(batch.getId());
+            if (latest != null && ("CANCELLED".equals(latest.getStatus()) || "PAUSED".equals(latest.getStatus()))) {
+                log.info("Batch {} already {} before execution started; skipping", batch.getBatchNo(), latest.getStatus());
+                return;
+            }
+        }
         int totalJobCount = batch.getTotalJobs() != null ? batch.getTotalJobs() : jobRuns.size();
         RunningBatchHandle handle = new RunningBatchHandle(batch.getId(), batch.getBatchNo(), totalJobCount);
         activeBatches.put(batch.getId(), handle);
@@ -560,16 +596,16 @@ public class BatchOrchestrator {
 
             int maxConcurrentJobs = Math.max(1, properties.getMaxConcurrentJobs());
             boolean sshTunnelActive = dsManager.isSshTunnelEnabled(sourceDs) || dsManager.isSshTunnelEnabled(targetDs);
-            int globalShards = Math.max(1, properties.getMaxConcurrentShards());
+            int globalShards = resolveJvmMaxConcurrentShards();
             if (sshTunnelActive) {
                 int sshCap = Math.max(1, properties.getSshMaxConcurrentShards());
                 if (sshCap < globalShards) {
-                    log.info("SSH tunnel detected on batch {}: capping global concurrent shards {} -> {}",
+                    log.info("SSH tunnel detected on batch {}: capping batch concurrent shards {} -> {}",
                             batch.getBatchNo(), globalShards, sshCap);
                     globalShards = sshCap;
                 }
             }
-            final Semaphore globalShardPermits = new Semaphore(globalShards);
+            final Semaphore batchShardPermits = new Semaphore(globalShards, true);
             ExecutorCompletionService<JobOutcome> ecs = new ExecutorCompletionService<JobOutcome>(taskExecutor);
             int inFlight = 0;
 
@@ -612,7 +648,7 @@ public class BatchOrchestrator {
                     inFlight++;
                     ecs.submit(() -> {
                         boolean ok = executeSingleJobRun(batch, project, sourceDs, targetDs, srcDialect, tgtDialect,
-                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, handle, globalShardPermits, isResume);
+                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, handle, batchShardPermits, isResume);
                         return new JobOutcome(code, ok);
                     });
                 }
@@ -642,9 +678,16 @@ public class BatchOrchestrator {
                 }
 
                 batch.setFinishedJobs(finishedJobs);
-                batch.setTotalRead(handle.totalRead.get());
-                batch.setTotalWrite(handle.totalWrite.get());
-                batch.setTotalDirty(handle.totalDirty.get());
+                ShardAggregate progressAgg = aggregateShardCountsForBatchSafe(batch.getId());
+                if (progressAgg != null) {
+                    batch.setTotalRead(Math.max(progressAgg.readRows, handle.totalRead.get()));
+                    batch.setTotalWrite(Math.max(progressAgg.writeRows, handle.totalWrite.get()));
+                    batch.setTotalDirty(Math.max(progressAgg.dirtyRows, handle.totalDirty.get()));
+                } else {
+                    batch.setTotalRead(handle.totalRead.get());
+                    batch.setTotalWrite(handle.totalWrite.get());
+                    batch.setTotalDirty(handle.totalDirty.get());
+                }
                 batchMapper.updateById(batch);
             }
 
@@ -667,9 +710,21 @@ public class BatchOrchestrator {
                 releaseProjectIdMapStore(project.getId());
             }
             batch.setEndTime(LocalDateTime.now());
-            batch.setTotalRead(handle.totalRead.get());
-            batch.setTotalWrite(handle.totalWrite.get());
-            batch.setTotalDirty(handle.totalDirty.get());
+            batch.setFinishedJobs(finishedJobs);
+            // Authoritative terminal writeback from mig_exec_shard (includes SUCCESS/FUSED/FAILED/CANCELLED/PAUSED shards)
+            ShardAggregate finalBatchAgg = aggregateShardCountsForBatchSafe(batch.getId());
+            if (finalBatchAgg != null) {
+                batch.setTotalRead(finalBatchAgg.readRows);
+                batch.setTotalWrite(finalBatchAgg.writeRows);
+                batch.setTotalDirty(finalBatchAgg.dirtyRows);
+                handle.totalRead.set(finalBatchAgg.readRows);
+                handle.totalWrite.set(finalBatchAgg.writeRows);
+                handle.totalDirty.set(finalBatchAgg.dirtyRows);
+            } else {
+                batch.setTotalRead(handle.totalRead.get());
+                batch.setTotalWrite(handle.totalWrite.get());
+                batch.setTotalDirty(handle.totalDirty.get());
+            }
             batchMapper.updateById(batch);
             activeBatches.remove(batch.getId());
             // Retain per-project idmap.db across batches so subsequent SELECTED child jobs can resolve idLookup()
@@ -711,7 +766,7 @@ public class BatchOrchestrator {
             DbDialect srcDialect, DbDialect tgtDialect, MigExecJobRun jr, MappingJobDsl dsl,
             Map<String, Map<String, String>> dicts, IdMapStore idMapStore,
             TargetLookupCache targetLookupCache,
-            RunningBatchHandle handle, Semaphore globalShardPermits, boolean isResume) {
+            RunningBatchHandle handle, Semaphore batchShardPermits, boolean isResume) {
 
         long jobStartMs = System.currentTimeMillis();
         jr.setStatus("RUNNING");
@@ -888,14 +943,14 @@ public class BatchOrchestrator {
                     ? dsl.getRuntimePolicy().getFetchSize() : properties.getDefaultFetchSize();
             int defaultParallel = Math.max(1, properties.getDefaultParallelShards());
             boolean sshTunnelActive = dsManager.isSshTunnelEnabled(sourceDs) || dsManager.isSshTunnelEnabled(targetDs);
-            int maxAllowedShards = Math.max(1, properties.getMaxConcurrentShards());
+            int maxAllowedShards = resolveJvmMaxConcurrentShards();
             if (sshTunnelActive) {
                 maxAllowedShards = Math.min(maxAllowedShards, Math.max(1, properties.getSshMaxConcurrentShards()));
             }
             int parallelShards = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getParallelShards() > 0)
                     ? Math.min(dsl.getRuntimePolicy().getParallelShards(), maxAllowedShards)
                     : Math.min(defaultParallel, maxAllowedShards);
-            final Semaphore shardPermits = new Semaphore(parallelShards);
+            final Semaphore shardPermits = new Semaphore(parallelShards, true);
 
             final AtomicInteger finishedShards = new AtomicInteger(0);
             final AtomicLong jobRead = new AtomicLong(0);
@@ -924,127 +979,202 @@ public class BatchOrchestrator {
             final AtomicInteger jobDirtyCounter = new AtomicInteger((int) jobDirty.get());
             final AtomicLong jobReadCounter = new AtomicLong(jobRead.get());
 
+            // Acquire per-job, per-batch and JVM-global shard permits BEFORE submitting to etlShardExecutor
+            // to eliminate head-of-line thread starvation and prevent HikariCP pool exhaustion across concurrent batches.
+            boolean allShardsOk = true;
             List<Future<Boolean>> futures = new ArrayList<Future<Boolean>>();
             for (final MigExecShard sh : pendingShards) {
-                futures.add(shardExecutor.submit(() -> {
-                    boolean acquired = false;
-                    boolean globalAcquired = false;
-                    try {
-                        shardPermits.acquire();
-                        acquired = true;
-                        if (globalShardPermits != null) {
-                            globalShardPermits.acquire();
-                            globalAcquired = true;
+                if (handle.cancelled.get() || handle.paused.get()
+                        || isJobFusedFast(jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio)) {
+                    allShardsOk = false;
+                    break;
+                }
+                boolean shardAcquired = false;
+                boolean batchAcquired = false;
+                boolean jvmAcquired = false;
+                try {
+                    shardAcquired = acquireSemaphoreResponsive(
+                            shardPermits, handle, jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio);
+                    if (!shardAcquired) {
+                        allShardsOk = false;
+                        break;
+                    }
+                    if (batchShardPermits != null) {
+                        batchAcquired = acquireSemaphoreResponsive(
+                                batchShardPermits, handle, jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio);
+                        if (!batchAcquired) {
+                            allShardsOk = false;
+                            break;
                         }
-                        if (handle.cancelled.get() || handle.paused.get()) {
-                            return false;
-                        }
-                        sh.setStatus("RUNNING");
-                        sh.setStartTime(LocalDateTime.now());
-                        sh.setRetryCount((sh.getRetryCount() != null ? sh.getRetryCount() : 0) + (isResume ? 1 : 0));
-                        shardMapper.updateById(sh);
+                    }
+                    jvmAcquired = acquireJvmGateResponsive(
+                            handle, jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio);
+                    if (!jvmAcquired) {
+                        allShardsOk = false;
+                        break;
+                    }
+                    if (handle.cancelled.get() || handle.paused.get()
+                            || isJobFusedFast(jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio)) {
+                        allShardsOk = false;
+                        break;
+                    }
 
-                        try (Connection sConn = borrowConnectionWithRetry(sourceDs, handle);
-                             Connection tConn = borrowConnectionWithRetry(targetDs, handle)) {
-                            ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
-                            TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                                    seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache);
-                            DirtyRecordSink dirtySink = new DirtyRecordSink(
-                                    batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
-                                    dirtyMapper, workDirManager, objectMapper, targetColsByTable,
-                                    jobDirtyCounter, jobReadCounter);
-                            dirtySink.setSqlSessionFactory(this.sqlSessionFactory);
-                            ShardPipelineWorker worker = new ShardPipelineWorker();
-                            ShardPipelineWorker.PipelineOptions pipeOpts = new ShardPipelineWorker.PipelineOptions();
-                            pipeOpts.setCommitBatchCount(properties.getDefaultCommitBatchCount());
-                            pipeOpts.setEnableAsyncWriter(properties.isEnableAsyncWriter());
-                            pipeOpts.setWriterExecutor(writerExecutor);
-                            pipeOpts.setOpengaussAsyncCommit(properties.isOpengaussAsyncCommit());
-                            pipeOpts.setEnableStagingUpsert(properties.isEnableStagingUpsert());
-                            pipeOpts.setEnableClientNotNullPrecheck(properties.isEnableClientNotNullPrecheck());
-                            ShardPipelineWorker.ShardMetrics m = worker.runShard(
-                                    sConn, tConn, srcDialect, tgtDialect, compiledSource, spec, dsl,
-                                    project.getTargetSchema(), targetColMetas, transformEngine, tCtx, dirtySink,
-                                    readerExecutor, handle.cancelled, handle.paused, fetchSize,
-                                    properties.getDefaultQueueCapacity(),
-                                    handle.totalRead, handle.totalWrite, handle.totalDirty, pipeOpts);
-
-                            if (m.pausedBeforeCommit) {
-                                sh.setStatus("PENDING");
-                                sh.setReadRows(0L);
-                                sh.setWriteRows(0L);
-                                sh.setDirtyRows(0L);
-                                sh.setEndTime(null);
-                                shardMapper.updateById(sh);
+                    final boolean releaseBatchPermit = batchAcquired;
+                    Future<Boolean> submitted = shardExecutor.submit(() -> {
+                        ShardPipelineWorker.ShardMetrics shardMetrics = new ShardPipelineWorker.ShardMetrics();
+                        DirtyRecordSink dirtySink = null;
+                        try {
+                            if (handle.cancelled.get() || handle.paused.get()) {
                                 return false;
                             }
+                            sh.setStatus("RUNNING");
+                            sh.setStartTime(LocalDateTime.now());
+                            sh.setEndTime(null);
+                            sh.setErrorMsg(null);
+                            sh.setReadRows(0L);
+                            sh.setWriteRows(0L);
+                            sh.setDirtyRows(0L);
+                            sh.setRetryCount((sh.getRetryCount() != null ? sh.getRetryCount() : 0) + (isResume ? 1 : 0));
+                            shardMapper.updateById(sh);
 
-                            long rRows = m.readRows.get();
-                            long wRows = m.writeRows.get();
-                            long dRows = m.dirtyRows.get();
+                            try (Connection sConn = borrowConnectionWithRetry(sourceDs, handle);
+                                 Connection tConn = borrowConnectionWithRetry(targetDs, handle)) {
+                                ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
+                                TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
+                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache);
+                                dirtySink = new DirtyRecordSink(
+                                        batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
+                                        dirtyMapper, workDirManager, objectMapper, targetColsByTable,
+                                        jobDirtyCounter, jobReadCounter);
+                                dirtySink.setSqlSessionFactory(this.sqlSessionFactory);
+                                ShardPipelineWorker worker = new ShardPipelineWorker();
+                                ShardPipelineWorker.PipelineOptions pipeOpts = new ShardPipelineWorker.PipelineOptions();
+                                pipeOpts.setCommitBatchCount(Math.min(2, Math.max(1, properties.getDefaultCommitBatchCount())));
+                                pipeOpts.setEnableAsyncWriter(properties.isEnableAsyncWriter());
+                                pipeOpts.setWriterExecutor(writerExecutor);
+                                pipeOpts.setOpengaussAsyncCommit(properties.isOpengaussAsyncCommit());
+                                pipeOpts.setEnableStagingUpsert(properties.isEnableStagingUpsert());
+                                pipeOpts.setEnableClientNotNullPrecheck(properties.isEnableClientNotNullPrecheck());
+                                pipeOpts.setMetrics(shardMetrics);
+                                ShardPipelineWorker.ShardMetrics m = worker.runShard(
+                                        sConn, tConn, srcDialect, tgtDialect, compiledSource, spec, dsl,
+                                        project.getTargetSchema(), targetColMetas, transformEngine, tCtx, dirtySink,
+                                        readerExecutor, handle.cancelled, handle.paused, fetchSize,
+                                        properties.getDefaultQueueCapacity(),
+                                        handle.totalRead, handle.totalWrite, handle.totalDirty, pipeOpts);
+
+                                if (m.pausedBeforeCommit) {
+                                    sh.setStatus("PENDING");
+                                    sh.setReadRows(0L);
+                                    sh.setWriteRows(0L);
+                                    sh.setDirtyRows(0L);
+                                    sh.setEndTime(null);
+                                    shardMapper.updateById(sh);
+                                    return false;
+                                }
+
+                                long rRows = m.readRows.get();
+                                long wRows = m.writeRows.get();
+                                long dRows = m.dirtyRows.get();
+                                sh.setReadRows(rRows);
+                                sh.setWriteRows(wRows);
+                                sh.setDirtyRows(dRows);
+                                sh.setEndTime(LocalDateTime.now());
+                                jobRead.addAndGet(rRows);
+                                jobWrite.addAndGet(wRows);
+                                jobDirty.addAndGet(dRows);
+
+                                if (handle.cancelled.get()) {
+                                    sh.setStatus("CANCELLED");
+                                    shardMapper.updateById(sh);
+                                    return false;
+                                }
+                                if (dirtySink.isFused()) {
+                                    sh.setStatus("FUSED");
+                                    String reason = dirtySink.getFuseReason();
+                                    sh.setErrorMsg(reason != null ? reason : ("脏数据超过熔断阈值(" + maxDirty + ")"));
+                                    shardMapper.updateById(sh);
+                                    return false;
+                                }
+                                sh.setStatus("SUCCESS");
+                                shardMapper.updateById(sh);
+                                finishedShards.incrementAndGet();
+                                return true;
+                            }
+                        } catch (Exception ex) {
+                            log.error("Shard failed shardId={}", sh.getId(), ex);
+                            long rRows = shardMetrics.readRows.get();
+                            long wRows = shardMetrics.writeRows.get();
+                            long dRows = shardMetrics.dirtyRows.get();
                             sh.setReadRows(rRows);
                             sh.setWriteRows(wRows);
                             sh.setDirtyRows(dRows);
-                            sh.setEndTime(LocalDateTime.now());
                             jobRead.addAndGet(rRows);
                             jobWrite.addAndGet(wRows);
                             jobDirty.addAndGet(dRows);
-
-                            if (handle.cancelled.get()) {
-                                sh.setStatus("CANCELLED");
-                                shardMapper.updateById(sh);
-                                return false;
-                            }
-                            if (dirtySink.isFused()) {
-                                sh.setStatus("FAILED");
+                            if (dirtySink != null && dirtySink.isFused()) {
+                                sh.setStatus("FUSED");
                                 String reason = dirtySink.getFuseReason();
-                                sh.setErrorMsg(reason != null ? reason : ("脏数据超过熔断阈值(" + maxDirty + ")"));
-                                shardMapper.updateById(sh);
-                                return false;
+                                sh.setErrorMsg(reason != null ? reason : ex.getMessage());
+                            } else {
+                                sh.setStatus("FAILED");
+                                sh.setErrorMsg(ex.getMessage());
                             }
-                            sh.setStatus("SUCCESS");
+                            sh.setEndTime(LocalDateTime.now());
                             shardMapper.updateById(sh);
-                            finishedShards.incrementAndGet();
-                            return true;
-                        }
-                    } catch (Exception ex) {
-                        log.error("Shard failed shardId={}", sh.getId(), ex);
-                        sh.setStatus("FAILED");
-                        sh.setErrorMsg(ex.getMessage());
-                        sh.setEndTime(LocalDateTime.now());
-                        shardMapper.updateById(sh);
-                        return false;
-                    } finally {
-                        if (globalAcquired) {
-                            globalShardPermits.release();
-                        }
-                        if (acquired) {
+                            return false;
+                        } finally {
+                            jvmGlobalShardGate.release();
+                            if (releaseBatchPermit) {
+                                batchShardPermits.release();
+                            }
                             shardPermits.release();
                         }
+                    });
+                    // Ownership of permits transferred to submitted worker task
+                    shardAcquired = false;
+                    batchAcquired = false;
+                    jvmAcquired = false;
+                    futures.add(submitted);
+                } finally {
+                    if (jvmAcquired) {
+                        jvmGlobalShardGate.release();
                     }
-                }));
+                    if (batchAcquired && batchShardPermits != null) {
+                        batchShardPermits.release();
+                    }
+                    if (shardAcquired) {
+                        shardPermits.release();
+                    }
+                }
             }
 
-            boolean allShardsOk = true;
             for (Future<Boolean> f : futures) {
                 if (!Boolean.TRUE.equals(f.get())) {
                     allShardsOk = false;
                 }
             }
 
-            boolean countFused = jobDirtyCounter.get() > maxDirty;
+            // Aggregate authoritative counts across ALL shards of this jobRun (including SUCCESS/FUSED/FAILED/CANCELLED)
+            ShardAggregate jobAgg = aggregateShardCountsForJobRunSafe(jr.getId());
+            long finalJobRead = jobAgg != null ? jobAgg.readRows : jobRead.get();
+            long finalJobWrite = jobAgg != null ? jobAgg.writeRows : jobWrite.get();
+            long finalJobDirty = jobAgg != null ? jobAgg.dirtyRows : jobDirty.get();
+            int finalFinishedShards = jobAgg != null ? jobAgg.finishedShards : finishedShards.get();
+
+            boolean countFused = Math.max((long) jobDirtyCounter.get(), finalJobDirty) > maxDirty;
             boolean ratioFused = !handle.cancelled.get()
-                    && !(handle.paused.get() && finishedShards.get() < shards.size())
-                    && jobRead.get() > 0L
+                    && !(handle.paused.get() && finalFinishedShards < shards.size())
+                    && finalJobRead > 0L
                     && maxDirtyRatio > 0.0 && maxDirtyRatio < 1.0
-                    && ((double) jobDirty.get() / (double) jobRead.get()) > maxDirtyRatio;
-            boolean isFused = countFused || ratioFused;
+                    && ((double) finalJobDirty / (double) finalJobRead) > maxDirtyRatio;
+            boolean isFused = countFused || ratioFused || (jobAgg != null && jobAgg.anyFused);
             if (isFused) {
                 allShardsOk = false;
             }
 
             // 4. Sync auto-increment sequences on target tables after all shards complete
-            if (allShardsOk && !handle.cancelled.get() && finishedShards.get() == shards.size()) {
+            if (allShardsOk && !handle.cancelled.get() && finalFinishedShards == shards.size()) {
                 try (Connection tgtConn = dsManager.getConnection(targetDs)) {
                     boolean anySynced = false;
                     for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
@@ -1075,23 +1205,26 @@ public class BatchOrchestrator {
             }
 
             long elapsedMs = Math.max(1L, System.currentTimeMillis() - jobStartMs);
-            jr.setFinishedShards(finishedShards.get());
-            jr.setReadRows(jobRead.get());
-            jr.setWriteRows(jobWrite.get());
-            jr.setDirtyRows(jobDirty.get());
-            jr.setAvgTps((double) jobWrite.get() * 1000.0 / elapsedMs);
+            jr.setFinishedShards(finalFinishedShards);
+            jr.setReadRows(finalJobRead);
+            jr.setWriteRows(finalJobWrite);
+            jr.setDirtyRows(finalJobDirty);
+            jr.setAvgTps((double) finalJobWrite * 1000.0 / elapsedMs);
             jr.setEndTime(LocalDateTime.now());
             if (handle.cancelled.get()) {
                 jr.setStatus("CANCELLED");
-            } else if (handle.paused.get() && finishedShards.get() < shards.size()) {
+            } else if (handle.paused.get() && finalFinishedShards < shards.size()) {
                 jr.setStatus("PAUSED");
             } else if (isFused) {
                 jr.setStatus("FUSED");
                 if (countFused) {
-                    jr.setErrorMsg("任务因脏数据行数(" + jobDirtyCounter.get() + ")超过熔断阈值(" + maxDirty + ")已停止");
-                } else {
+                    jr.setErrorMsg("任务因脏数据行数(" + Math.max((long) jobDirtyCounter.get(), finalJobDirty)
+                            + ")超过熔断阈值(" + maxDirty + ")已停止");
+                } else if (finalJobRead > 0L) {
                     jr.setErrorMsg(String.format("任务因脏数据比例(%.1f%%, %d/%d)超过熔断阈值(%.1f%%)已停止",
-                            (double) jobDirty.get() * 100.0 / jobRead.get(), jobDirty.get(), jobRead.get(), maxDirtyRatio * 100.0));
+                            (double) finalJobDirty * 100.0 / finalJobRead, finalJobDirty, finalJobRead, maxDirtyRatio * 100.0));
+                } else {
+                    jr.setErrorMsg("任务因脏数据超过熔断阈值已停止");
                 }
             } else {
                 jr.setStatus(allShardsOk ? "SUCCESS" : "FAILED");
@@ -1100,11 +1233,165 @@ public class BatchOrchestrator {
             return allShardsOk;
         } catch (Exception e) {
             log.error("Job run failed jobRunId={}", jr.getId(), e);
-            jr.setStatus("FAILED");
+            ShardAggregate errAgg = aggregateShardCountsForJobRunSafe(jr.getId());
+            if (errAgg != null) {
+                long elapsedMs = Math.max(1L, System.currentTimeMillis() - jobStartMs);
+                jr.setFinishedShards(errAgg.finishedShards);
+                jr.setReadRows(errAgg.readRows);
+                jr.setWriteRows(errAgg.writeRows);
+                jr.setDirtyRows(errAgg.dirtyRows);
+                jr.setAvgTps((double) errAgg.writeRows * 1000.0 / elapsedMs);
+            }
+            jr.setStatus(handle.cancelled.get() ? "CANCELLED"
+                    : (errAgg != null && errAgg.anyFused ? "FUSED" : "FAILED"));
             jr.setErrorMsg(e.getMessage());
             jr.setEndTime(LocalDateTime.now());
             jobRunMapper.updateById(jr);
             return false;
+        }
+    }
+
+    private int resolveJvmMaxConcurrentShards() {
+        int cfgMax = Math.max(1, properties.getMaxConcurrentShards());
+        int poolSafeCap = Math.max(1, properties.getMaxPoolSize() - 4);
+        return Math.min(cfgMax, poolSafeCap);
+    }
+
+    private static boolean isJobFusedFast(AtomicInteger jobDirtyCounter, AtomicLong jobReadCounter,
+                                          int maxDirty, double maxDirtyRatio) {
+        int dirty = jobDirtyCounter.get();
+        if (dirty > maxDirty) {
+            return true;
+        }
+        long read = jobReadCounter.get();
+        return maxDirtyRatio > 0.0 && maxDirtyRatio < 1.0
+                && read >= DirtyRecordSink.MIN_RATIO_SAMPLE_ROWS
+                && ((double) dirty / (double) read) > maxDirtyRatio;
+    }
+
+    private static boolean acquireSemaphoreResponsive(Semaphore sem, RunningBatchHandle handle,
+                                                      AtomicInteger jobDirtyCounter, AtomicLong jobReadCounter,
+                                                      int maxDirty, double maxDirtyRatio) throws InterruptedException {
+        while (!handle.cancelled.get() && !handle.paused.get()
+                && !isJobFusedFast(jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio)) {
+            if (sem.tryAcquire(200L, TimeUnit.MILLISECONDS)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean acquireJvmGateResponsive(RunningBatchHandle handle,
+                                             AtomicInteger jobDirtyCounter, AtomicLong jobReadCounter,
+                                             int maxDirty, double maxDirtyRatio) throws InterruptedException {
+        while (!handle.cancelled.get() && !handle.paused.get()
+                && !isJobFusedFast(jobDirtyCounter, jobReadCounter, maxDirty, maxDirtyRatio)) {
+            if (jvmGlobalShardGate.tryAcquire(resolveJvmMaxConcurrentShards(), 200L)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class ShardAggregate {
+        long readRows;
+        long writeRows;
+        long dirtyRows;
+        int finishedShards;
+        boolean anyFused;
+    }
+
+    private ShardAggregate aggregateShardCountsForJobRunSafe(Long jobRunId) {
+        if (jobRunId == null) {
+            return null;
+        }
+        try {
+            List<MigExecShard> allShards = shardMapper.selectList(
+                    new LambdaQueryWrapper<MigExecShard>().eq(MigExecShard::getJobRunId, jobRunId));
+            return summarizeShards(allShards);
+        } catch (Exception ex) {
+            log.warn("Failed to aggregate shard counts for jobRunId={}: {}", jobRunId, ex.getMessage());
+            return null;
+        }
+    }
+
+    private ShardAggregate aggregateShardCountsForBatchSafe(Long batchId) {
+        if (batchId == null) {
+            return null;
+        }
+        try {
+            List<MigExecShard> allShards = shardMapper.selectList(
+                    new LambdaQueryWrapper<MigExecShard>().eq(MigExecShard::getBatchId, batchId));
+            return summarizeShards(allShards);
+        } catch (Exception ex) {
+            log.warn("Failed to aggregate shard counts for batchId={}: {}", batchId, ex.getMessage());
+            return null;
+        }
+    }
+
+    private static ShardAggregate summarizeShards(List<MigExecShard> shards) {
+        ShardAggregate agg = new ShardAggregate();
+        if (shards == null) {
+            return agg;
+        }
+        for (MigExecShard sh : shards) {
+            if (sh == null) {
+                continue;
+            }
+            if (sh.getReadRows() != null) {
+                agg.readRows += sh.getReadRows().longValue();
+            }
+            if (sh.getWriteRows() != null) {
+                agg.writeRows += sh.getWriteRows().longValue();
+            }
+            if (sh.getDirtyRows() != null) {
+                agg.dirtyRows += sh.getDirtyRows().longValue();
+            }
+            if ("SUCCESS".equals(sh.getStatus())) {
+                agg.finishedShards++;
+            } else if ("FUSED".equals(sh.getStatus())) {
+                agg.anyFused = true;
+            }
+        }
+        return agg;
+    }
+
+    /**
+     * Fair JVM-wide concurrency gate supporting dynamic limit adjustments from EngineTuningService.
+     */
+    private static final class DynamicPermitGate {
+        private final ReentrantLock lock = new ReentrantLock(true);
+        private final Condition permitAvailable = lock.newCondition();
+        private int activeCount = 0;
+
+        boolean tryAcquire(int maxPermits, long timeoutMs) throws InterruptedException {
+            int limit = Math.max(1, maxPermits);
+            long remainingNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+            lock.lockInterruptibly();
+            try {
+                while (activeCount >= limit) {
+                    if (remainingNanos <= 0L) {
+                        return false;
+                    }
+                    remainingNanos = permitAvailable.awaitNanos(remainingNanos);
+                }
+                activeCount++;
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void release() {
+            lock.lock();
+            try {
+                if (activeCount > 0) {
+                    activeCount--;
+                }
+                permitAvailable.signalAll();
+            } finally {
+                lock.unlock();
+            }
         }
     }
 

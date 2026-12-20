@@ -107,6 +107,10 @@ function isRunningStatus(status?: string): boolean {
   return s === 'RUNNING' || s === 'PENDING';
 }
 
+function isWarningItem(item: BatchProgressItem): boolean {
+  return isWarningStatus(item.status) || (item.pendingDirtyRows ?? 0) > 0;
+}
+
 // Shared 1-second clock so all running batch rows share ONE single setInterval
 const overviewClockListeners = new Set<() => void>();
 let overviewClockTimer: number | null = null;
@@ -231,12 +235,28 @@ export default function OverviewMonitorPage() {
   const summary = data?.summary;
   const allItems = data?.items ?? [];
 
+  const statusCounts = useMemo(() => {
+    let running = 0;
+    let success = 0;
+    let warning = 0;
+    let notStarted = 0;
+    for (const item of allItems) {
+      if (isRunningStatus(item.status)) running += 1;
+      if (item.status === 'SUCCESS') success += 1;
+      if (isWarningItem(item)) warning += 1;
+      if (item.status === 'NOT_STARTED' || item.status === 'CANCELLED') notStarted += 1;
+    }
+    return { running, success, warning, notStarted };
+  }, [allItems]);
+
+  const warningBatchCount = Math.max(statusCounts.warning, summary?.warningBatches ?? 0);
+
   const filteredItems = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     return allItems.filter((item) => {
       if (statusFilter === 'RUNNING' && !isRunningStatus(item.status)) return false;
       if (statusFilter === 'SUCCESS' && item.status !== 'SUCCESS') return false;
-      if (statusFilter === 'WARNING' && !isWarningStatus(item.status) && item.pendingDirtyRows <= 0) return false;
+      if (statusFilter === 'WARNING' && !isWarningItem(item)) return false;
       if (statusFilter === 'NOT_STARTED' && item.status !== 'NOT_STARTED' && item.status !== 'CANCELLED') return false;
       if (!kw) return true;
       return (
@@ -266,7 +286,7 @@ export default function OverviewMonitorPage() {
   };
 
   const overallStrokeColor =
-    (summary?.warningBatches ?? 0) > 0
+    warningBatchCount > 0
       ? GEIST_PROGRESS_TOKENS.amber
       : summary?.hasRunning
         ? GEIST_PROGRESS_TOKENS.blue
@@ -274,11 +294,18 @@ export default function OverviewMonitorPage() {
           ? GEIST_PROGRESS_TOKENS.green
           : GEIST_PROGRESS_TOKENS.primary;
 
+  const kpiSubEllipsisStyle: React.CSSProperties = {
+    display: 'block',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  };
+
   const columns = [
     {
       title: '迁移批次',
       key: 'batch',
-      width: 280,
+      width: 240,
       render: (_: unknown, r: BatchProgressItem) => (
         <div style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -309,7 +336,7 @@ export default function OverviewMonitorPage() {
     {
       title: '最新状态',
       dataIndex: 'status',
-      width: 112,
+      width: 102,
       render: (status: string, r: BatchProgressItem) => (
         <Space direction="vertical" size={2}>
           {renderBatchStatus(status)}
@@ -324,7 +351,7 @@ export default function OverviewMonitorPage() {
     {
       title: '任务完成进度',
       key: 'progress',
-      width: 210,
+      width: 176,
       render: (_: unknown, r: BatchProgressItem) => {
         const running = isRunningStatus(r.status);
         const warn = isWarningStatus(r.status);
@@ -365,7 +392,7 @@ export default function OverviewMonitorPage() {
     {
       title: '最新一轮数据量 / 异常',
       key: 'rows',
-      width: 210,
+      width: 188,
       render: (_: unknown, r: BatchProgressItem) => {
         const running = isRunningStatus(r.status);
         return (
@@ -407,7 +434,7 @@ export default function OverviewMonitorPage() {
     {
       title: '最近执行记录',
       key: 'latestRun',
-      width: 195,
+      width: 172,
       render: (_: unknown, r: BatchProgressItem) =>
         r.latestRunNo ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -429,7 +456,8 @@ export default function OverviewMonitorPage() {
     {
       title: '下钻查看',
       key: 'actions',
-      width: 195,
+      width: 186,
+      fixed: 'right' as const,
       align: 'right' as const,
       render: (_: unknown, r: BatchProgressItem) => (
         <Space size={4}>
@@ -540,18 +568,18 @@ export default function OverviewMonitorPage() {
               label="迁移批次推进"
               value={`${summary?.completedBatches ?? 0} / ${summary?.totalBatches ?? 0}`}
               sub={
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span>执行中 {summary?.runningBatches ?? 0}</span>
-                  <span>·</span>
-                  <span>异常 {summary?.warningBatches ?? 0}</span>
-                  <span>·</span>
-                  <span>未开始 {summary?.notStartedBatches ?? 0}</span>
-                </span>
+                <Tooltip
+                  title={`执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
+                >
+                  <span style={kpiSubEllipsisStyle}>
+                    执行中 {statusCounts.running} · 异常 {statusCounts.warning} · 未开始 {statusCounts.notStarted}
+                  </span>
+                </Tooltip>
               }
               valueTone={
-                (summary?.runningBatches ?? 0) > 0
+                statusCounts.running > 0
                   ? 'blue'
-                  : (summary?.warningBatches ?? 0) > 0
+                  : warningBatchCount > 0
                     ? 'amber'
                     : (summary?.completedBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches
                       ? 'green'
@@ -562,7 +590,15 @@ export default function OverviewMonitorPage() {
             <KpiCard
               label="映射任务总进度"
               value={`${summary?.completedJobs ?? 0} / ${summary?.totalEnabledJobs ?? 0}`}
-              sub={`总体任务完成率 ${summary?.overallProgressPct ?? 0}%（共配置 ${summary?.totalJobs ?? 0} 个任务）`}
+              sub={
+                <Tooltip
+                  title={`总体任务完成率 ${summary?.overallProgressPct ?? 0}%（已启用 ${summary?.totalEnabledJobs ?? 0} / 共配置 ${summary?.totalJobs ?? 0} 个任务）`}
+                >
+                  <span style={kpiSubEllipsisStyle}>
+                    完成率 {summary?.overallProgressPct ?? 0}% · 共 {summary?.totalJobs ?? 0} 个任务
+                  </span>
+                </Tooltip>
+              }
               valueTone={
                 (summary?.overallProgressPct ?? 0) >= 100 && (summary?.totalEnabledJobs ?? 0) > 0
                   ? 'green'
@@ -576,9 +612,23 @@ export default function OverviewMonitorPage() {
               label="最新一轮写入行数"
               value={formatRows(summary?.totalWriteRows)}
               sub={
-                summary?.hasRunning && (summary?.totalCurrentTps ?? 0) > 0
-                  ? `实时总速率 ${Math.round(summary.totalCurrentTps).toLocaleString()} rows/s · 读 ${formatRows(summary.totalReadRows)}`
-                  : `累计读出 ${formatRows(summary?.totalReadRows)} 行 · 历史共执行 ${summary?.totalRunCount ?? 0} 轮`
+                summary?.hasRunning && (summary?.totalCurrentTps ?? 0) > 0 ? (
+                  <Tooltip
+                    title={`实时总速率 ${Math.round(summary.totalCurrentTps).toLocaleString()} rows/s · 读 ${formatRows(summary.totalReadRows)} 行`}
+                  >
+                    <span style={kpiSubEllipsisStyle}>
+                      {Math.round(summary.totalCurrentTps).toLocaleString()}/s · 读 {formatRows(summary.totalReadRows)}
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Tooltip
+                    title={`累计读出 ${formatRows(summary?.totalReadRows)} 行 · 活跃批次历史共执行 ${summary?.totalRunCount ?? 0} 轮`}
+                  >
+                    <span style={kpiSubEllipsisStyle}>
+                      读 {formatRows(summary?.totalReadRows)} 行 · 共 {summary?.totalRunCount ?? 0} 轮
+                    </span>
+                  </Tooltip>
+                )
               }
               valueTone={summary?.hasRunning ? 'blue' : 'default'}
               icon={<Zap size={14} strokeWidth={1.8} />}
@@ -587,11 +637,21 @@ export default function OverviewMonitorPage() {
               label="待修复异常记录"
               value={formatRows(summary?.totalPendingDirtyRows)}
               sub={
-                (summary?.warningBatches ?? 0) > 0 || (summary?.totalPendingDirtyRows ?? 0) > 0
-                  ? `涉及 ${summary?.warningBatches ?? 0} 个异常/暂停批次 · 最新一轮累计异常 ${formatRows(summary?.totalDirtyRows)} 条`
-                  : '各批次最新一轮均无待修复脏数据'
+                warningBatchCount > 0 || (summary?.totalPendingDirtyRows ?? 0) > 0 ? (
+                  <Tooltip
+                    title={`涉及 ${warningBatchCount} 个异常/待修复批次 · 最新一轮累计异常 ${formatRows(summary?.totalDirtyRows)} 条`}
+                  >
+                    <span style={kpiSubEllipsisStyle}>
+                      {warningBatchCount} 个异常批 · 累计异常 {formatRows(summary?.totalDirtyRows)}
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Tooltip title="各批次最新一轮均无待修复脏数据">
+                    <span style={kpiSubEllipsisStyle}>各批次最新一轮无待修复异常</span>
+                  </Tooltip>
+                )
               }
-              valueTone={(summary?.totalPendingDirtyRows ?? 0) > 0 || (summary?.warningBatches ?? 0) > 0 ? 'red' : 'green'}
+              valueTone={(summary?.totalPendingDirtyRows ?? 0) > 0 || warningBatchCount > 0 ? 'red' : 'green'}
               icon={<AlertTriangle size={14} strokeWidth={1.8} />}
             />
           </div>
@@ -618,11 +678,11 @@ export default function OverviewMonitorPage() {
                 </span>
                 {summary?.hasRunning ? (
                   <StatusPill tone="blue" dot pulse>
-                    {summary.runningBatches} 个批次正在迁移
+                    {statusCounts.running} 个批次正在迁移
                   </StatusPill>
-                ) : (summary?.warningBatches ?? 0) > 0 ? (
+                ) : warningBatchCount > 0 ? (
                   <StatusPill tone="amber" dot>
-                    {summary?.warningBatches} 个批次需关注
+                    {warningBatchCount} 个批次需关注
                   </StatusPill>
                 ) : (summary?.totalBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches ? (
                   <StatusPill tone="green" dot>
@@ -670,10 +730,10 @@ export default function OverviewMonitorPage() {
                   onChange={(v) => setStatusFilter(v as typeof statusFilter)}
                   options={[
                     { label: `全部 (${allItems.length})`, value: 'ALL' },
-                    { label: `执行中 (${summary?.runningBatches ?? 0})`, value: 'RUNNING' },
-                    { label: `已完成 (${summary?.completedBatches ?? 0})`, value: 'SUCCESS' },
-                    { label: `有异常 (${summary?.warningBatches ?? 0})`, value: 'WARNING' },
-                    { label: `未开始 (${summary?.notStartedBatches ?? 0})`, value: 'NOT_STARTED' },
+                    { label: `执行中 (${statusCounts.running})`, value: 'RUNNING' },
+                    { label: `已完成 (${statusCounts.success})`, value: 'SUCCESS' },
+                    { label: `有异常 (${statusCounts.warning})`, value: 'WARNING' },
+                    { label: `未开始 (${statusCounts.notStarted})`, value: 'NOT_STARTED' },
                   ]}
                 />
                 <Input
@@ -717,7 +777,7 @@ export default function OverviewMonitorPage() {
                 columns={columns}
                 dataSource={filteredItems}
                 pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 个迁移批次` }}
-                scroll={{ x: 1100 }}
+                scroll={{ x: 1064 }}
               />
             ) : (
               <Row gutter={[14, 14]}>
@@ -753,9 +813,18 @@ export default function OverviewMonitorPage() {
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 600, fontSize: 'var(--fs-md)', color: 'var(--text-primary)' }}>
+                            <a
+                              onClick={() => (item.latestRunId ? goMonitor(item) : goConfig(item))}
+                              style={{
+                                fontWeight: 600,
+                                fontSize: 'var(--fs-md)',
+                                color: 'var(--text-primary)',
+                                cursor: 'pointer',
+                                display: 'inline-block',
+                              }}
+                            >
                               {item.projectName}
-                            </div>
+                            </a>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
                               <span className="code-inline">{item.projectCode}</span>
                               <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
@@ -850,21 +919,38 @@ export default function OverviewMonitorPage() {
                             {item.latestRunNo ? `最近执行：${item.latestRunNo}` : '尚未发起执行'}
                           </span>
                           <Space size={6}>
-                            <Button size="small" icon={<Settings2 size={12} />} onClick={() => goConfig(item)}>
-                              配置
-                            </Button>
-                            {item.pendingDirtyRows > 0 && (
-                              <Button size="small" danger icon={<Wrench size={12} />} onClick={() => goVerify(item)}>
-                                异常修复
-                              </Button>
-                            )}
-                            {item.latestRunId && (
+                            {item.latestRunId ? (
+                              <>
+                                <Button
+                                  size="small"
+                                  type={running ? 'primary' : 'default'}
+                                  onClick={() => goMonitor(item)}
+                                >
+                                  实时监控
+                                </Button>
+                                {item.pendingDirtyRows > 0 && (
+                                  <Button size="small" danger icon={<Wrench size={12} />} onClick={() => goVerify(item)}>
+                                    修异常
+                                  </Button>
+                                )}
+                                <Tooltip title="进入该批次表映射配置">
+                                  <Button
+                                    size="small"
+                                    icon={<Settings2 size={13} strokeWidth={1.75} />}
+                                    onClick={() => goConfig(item)}
+                                  >
+                                    配置
+                                  </Button>
+                                </Tooltip>
+                              </>
+                            ) : (
                               <Button
                                 size="small"
-                                type={running ? 'primary' : 'default'}
-                                onClick={() => goMonitor(item)}
+                                type="primary"
+                                icon={<Settings2 size={13} strokeWidth={1.75} />}
+                                onClick={() => goConfig(item)}
                               >
-                                实时监控
+                                去配置
                               </Button>
                             )}
                           </Space>

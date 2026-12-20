@@ -114,6 +114,67 @@ function getVerifyLevelGroup(verifyType: string): 'L1' | 'L2' | 'L3' {
   return 'L2';
 }
 
+function mergeBucketVerifyResult(
+  prev: BucketVerifyBatchResult | null,
+  incoming: BucketVerifyBatchResult,
+  isSubset: boolean
+): BucketVerifyBatchResult {
+  if (!isSubset || !prev || String(prev.batchId) !== String(incoming.batchId)) {
+    return incoming;
+  }
+  const incomingByKey = new Map<string, TableBucketVerifyResult>();
+  const incomingTablesLower = new Set<string>();
+  for (const t of incoming.tables || []) {
+    const key = `${t.jobCode}::${(t.targetTable || '').toLowerCase()}`;
+    incomingByKey.set(key, t);
+    if (t.targetTable) {
+      incomingTablesLower.add(t.targetTable.toLowerCase());
+    }
+  }
+  const mergedTables: TableBucketVerifyResult[] = [];
+  const consumedKeys = new Set<string>();
+  for (const oldT of prev.tables || []) {
+    const key = `${oldT.jobCode}::${(oldT.targetTable || '').toLowerCase()}`;
+    const exactHit = incomingByKey.get(key);
+    if (exactHit) {
+      mergedTables.push(exactHit);
+      consumedKeys.add(key);
+    } else if (oldT.targetTable && incomingTablesLower.has(oldT.targetTable.toLowerCase())) {
+      continue;
+    } else {
+      mergedTables.push(oldT);
+    }
+  }
+  for (const t of incoming.tables || []) {
+    const key = `${t.jobCode}::${(t.targetTable || '').toLowerCase()}`;
+    if (!consumedKeys.has(key)) {
+      mergedTables.push(t);
+      consumedKeys.add(key);
+    }
+  }
+  const verified = mergedTables.filter((t) => t.status !== 'SKIPPED');
+  const skipped = mergedTables.filter((t) => t.status === 'SKIPPED');
+  const passed = verified.filter((t) => t.status === 'PASS');
+  const mismatch = verified.filter((t) => t.status === 'MISMATCH' || t.status === 'ERROR');
+  const totalBucketCount = verified.reduce((acc, t) => acc + (t.buckets?.length || 0), 0);
+  const mismatchBucketCount = verified.reduce((acc, t) => acc + (t.mismatchBucketCount || 0), 0);
+  const totalSourceRows = verified.reduce((acc, t) => acc + (t.sourceTotalRows || 0), 0);
+  const totalTargetRows = verified.reduce((acc, t) => acc + (t.targetTotalRows || 0), 0);
+  return {
+    ...incoming,
+    tables: mergedTables,
+    verifiedTableCount: verified.length,
+    passedTableCount: passed.length,
+    mismatchTableCount: mismatch.length,
+    skippedTableCount: skipped.length,
+    totalBucketCount,
+    mismatchBucketCount,
+    totalSourceRows,
+    totalTargetRows,
+    allPassed: verified.length > 0 && mismatch.length === 0 && mismatchBucketCount === 0,
+  };
+}
+
 function formatPrettyJson(raw?: string): string {
   if (!raw) return '{}';
   try {
@@ -897,7 +958,15 @@ export default function DirtyAndVerifyTab({
       let nextBucket: BucketVerifyBatchResult | null = null;
       if (bucketRes.status === 'fulfilled') {
         nextBucket = bucketRes.value;
-        setBucketVerifyResult(nextBucket);
+        setBucketVerifyResult((prev) => mergeBucketVerifyResult(prev, bucketRes.value, hasSubset));
+      } else {
+        const bucketErrMsg =
+          bucketRes.reason instanceof Error
+            ? bucketRes.reason.message
+            : typeof bucketRes.reason === 'string'
+              ? bucketRes.reason
+              : '分桶指纹核对执行失败';
+        message.warning(`分桶指纹核对失败（常规核验结果已保留）：${bucketErrMsg}`);
       }
 
       if (reps) {
@@ -1278,7 +1347,9 @@ export default function DirtyAndVerifyTab({
               sub={
                 verifyReports.length > 0
                   ? allPassed && !(bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0)
-                    ? '行数、汇总、抽样与分桶指纹均一致'
+                    ? bucketVerifyResult
+                      ? '行数、汇总、抽样与分桶指纹均一致'
+                      : '行数、汇总与抽样均一致（未执行分桶指纹）'
                     : `${failedVerifyCount} 项常规差异${
                         bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0
                           ? ` · ${bucketVerifyResult.mismatchBucketCount} 个差异桶`
@@ -1337,17 +1408,23 @@ export default function DirtyAndVerifyTab({
             extra={
               (verifyReports.length > 0 || bucketVerifyResult) && (
                 <Space size={6} wrap>
-                  {bucketVerifyResult && bucketVerifyResult.verifiedTableCount > 0 && (
-                    <StatusPill
-                      tone={bucketVerifyResult.mismatchBucketCount > 0 ? 'red' : 'green'}
-                      dot
-                      mono
-                    >
-                      {bucketVerifyResult.mismatchBucketCount > 0
-                        ? `分桶 ${bucketVerifyResult.mismatchBucketCount} 桶差异`
-                        : `分桶 ${bucketVerifyResult.verifiedTableCount} 表一致`}
-                    </StatusPill>
-                  )}
+                  {bucketVerifyResult && bucketVerifyResult.verifiedTableCount > 0 && (() => {
+                    const errorTableCount = bucketVerifyResult.tables.filter((t) => t.status === 'ERROR').length;
+                    const hasIssue = bucketVerifyResult.mismatchBucketCount > 0 || errorTableCount > 0;
+                    return (
+                      <StatusPill
+                        tone={hasIssue ? 'red' : 'green'}
+                        dot
+                        mono
+                      >
+                        {errorTableCount > 0
+                          ? `分桶 ${errorTableCount} 表执行失败`
+                          : bucketVerifyResult.mismatchBucketCount > 0
+                            ? `分桶 ${bucketVerifyResult.mismatchBucketCount} 桶差异`
+                            : `分桶 ${bucketVerifyResult.passedTableCount} 表一致`}
+                      </StatusPill>
+                    );
+                  })()}
                   {verifyReports.length > 0 && (
                     <StatusPill tone={allPassed ? 'green' : 'red'} dot>
                       {allPassed
@@ -1473,15 +1550,17 @@ export default function DirtyAndVerifyTab({
                       {bucketVerifyResult.tables.map((tbl: TableBucketVerifyResult) => {
                         const tblKey = `${tbl.jobCode}::${tbl.targetTable}`;
                         const isSkipped = tbl.status === 'SKIPPED';
+                        const isError = tbl.status === 'ERROR';
                         const isMismatch = tbl.status === 'MISMATCH';
+                        const isAlert = isMismatch || isError;
                         return (
                           <div
                             key={tblKey}
                             style={{
-                              border: `1px solid ${isMismatch ? 'var(--status-red-border)' : 'var(--border-default)'}`,
+                              border: `1px solid ${isAlert ? 'var(--status-red-border)' : 'var(--border-default)'}`,
                               borderRadius: 8,
                               padding: '10px 12px',
-                              background: isMismatch ? 'rgba(254, 242, 242, 0.35)' : 'var(--bg-surface)',
+                              background: isAlert ? 'rgba(254, 242, 242, 0.35)' : 'var(--bg-surface)',
                             }}
                           >
                             <div
@@ -1504,17 +1583,19 @@ export default function DirtyAndVerifyTab({
                                   </span>
                                 )}
                                 <StatusPill
-                                  tone={isSkipped ? 'neutral' : isMismatch ? 'red' : 'green'}
+                                  tone={isSkipped ? 'neutral' : isAlert ? 'red' : 'green'}
                                   dot
                                   mono
                                 >
                                   {isSkipped
                                     ? '已跳过'
-                                    : isMismatch
-                                      ? `${tbl.mismatchBucketCount}/${tbl.buckets.length} 桶有差异`
-                                      : `${tbl.buckets.length} 桶全部一致`}
+                                    : isError
+                                      ? '核验失败'
+                                      : isMismatch
+                                        ? `${tbl.mismatchBucketCount}/${tbl.buckets.length} 桶有差异`
+                                        : `${tbl.buckets.length} 桶全部一致`}
                                 </StatusPill>
-                                {!isSkipped && (
+                                {!isSkipped && !isError && (
                                   <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                                     源 {tbl.sourceTotalRows.toLocaleString()} / 目 {tbl.targetTotalRows.toLocaleString()} · {tbl.elapsedMs}ms
                                   </span>
@@ -1523,6 +1604,10 @@ export default function DirtyAndVerifyTab({
                               {isSkipped ? (
                                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                                   {tbl.skipReason || '暂不支持分桶'}
+                                </span>
+                              ) : isError ? (
+                                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)' }}>
+                                  {tbl.errorMessage || '分桶指纹执行失败'}
                                 </span>
                               ) : (
                                 <Button
@@ -1545,10 +1630,10 @@ export default function DirtyAndVerifyTab({
                                   const isEmpty = b.status === 'EMPTY';
                                   const isMatch = b.status === 'MATCH';
                                   const cellTone = isEmpty
-                                    ? 'is-pending'
+                                    ? 'shard-PENDING'
                                     : isMatch
-                                      ? 'is-success'
-                                      : 'is-failed';
+                                      ? 'shard-SUCCESS'
+                                      : 'shard-FAILED';
                                   return (
                                     <Tooltip
                                       key={b.bucketIndex}

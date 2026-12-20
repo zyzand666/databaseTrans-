@@ -17,12 +17,17 @@ import com.zaxxer.hikari.HikariDataSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.sql.Connection;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -38,6 +43,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class MetaStoreService {
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final Set<String> SUPPORTED_DDL_DB_TYPES = Collections.unmodifiableSet(
+            new HashSet<String>(Arrays.asList("DM8", "OPENGAUSS", "POSTGRESQL", "MYSQL", "ORACLE", "H2")));
 
     private final HotSwappableControlDataSource controlDs;
     private final ControlPlaneDataSourceConfig cpConfig;
@@ -70,7 +77,7 @@ public class MetaStoreService {
         MetaStoreConfig cur = controlDs.getCurrentConfig();
         MetaStoreStatusVo vo = new MetaStoreStatusVo();
         vo.setCurrentConfig(maskConfig(cur));
-        vo.setConfigFilePath(cpConfig.getMetaStoreConfigFile().toAbsolutePath().toString());
+        vo.setConfigFilePath(formatRelativeConfigPath(cpConfig.getMetaStoreConfigFile()));
         vo.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
 
         List<TableStatVo> stats = new ArrayList<TableStatVo>();
@@ -98,7 +105,10 @@ public class MetaStoreService {
 
     public MetaStoreDdlVo generateDdl(String dbType, String schema) {
         String dt = MetaStoreSchemaInitializer.normalizeDbType(dbType, null);
-        String cleanSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
+        if (!SUPPORTED_DDL_DB_TYPES.contains(dt)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "不支持的数据库方言: " + dbType);
+        }
+        String cleanSchema = MetaStoreSchemaInitializer.sanitizeSchema(schema);
         String sql = MetaStoreSchemaInitializer.generateFullDdlScript(dt, cleanSchema);
         MetaStoreDdlVo vo = new MetaStoreDdlVo();
         vo.setDbType(dt);
@@ -149,7 +159,7 @@ public class MetaStoreService {
         MetaStoreSwitchResult result = new MetaStoreSwitchResult();
         result.setTargetDbType(target.getDbType());
         result.setTargetSchema(target.getSchema());
-        result.setTargetJdbcUrl(target.getJdbcUrl());
+        result.setTargetJdbcUrl(DatasourceService.maskJdbcUrl(target.getJdbcUrl()));
 
         try {
             newPool = cpConfig.buildHikariPool(target);
@@ -215,7 +225,7 @@ public class MetaStoreService {
                         target.getDbType() + (target.getSchema() != null ? "." + target.getSchema() : ""),
                         null,
                         String.format("切换系统管控库至 %s (%s)，建表 %d 张，迁移存量数据 %d 条",
-                                target.getDbType(), target.getJdbcUrl(),
+                                target.getDbType(), DatasourceService.maskJdbcUrl(target.getJdbcUrl()),
                                 result.getCreatedTables(), result.getTotalMigratedRows()));
             } else {
                 result.setSwitched(false);
@@ -255,13 +265,22 @@ public class MetaStoreService {
         out.setHost(firstNonBlank(req.getHost(), refDs != null ? refDs.getHost() : null, null));
         out.setPort(req.getPort() != null ? req.getPort() : (refDs != null ? refDs.getPort() : null));
         out.setDatabaseName(firstNonBlank(req.getDatabaseName(), refDs != null ? refDs.getDatabaseName() : null, null));
-        out.setSchema(firstNonBlank(req.getSchema(), refDs != null ? refDs.getDefaultSchema() : null, null));
-        out.setJdbcUrl(firstNonBlank(req.getJdbcUrl(), refDs != null ? refDs.getJdbcUrl() : null, null));
+        out.setSchema(MetaStoreSchemaInitializer.sanitizeSchema(
+                firstNonBlank(req.getSchema(), refDs != null ? refDs.getDefaultSchema() : null, null)));
+        String fallbackUrl = (refDs != null && refDs.getJdbcUrl() != null && !refDs.getJdbcUrl().trim().isEmpty())
+                ? refDs.getJdbcUrl()
+                : (cur != null ? cur.getJdbcUrl() : null);
+        String resolvedUrl = firstNonBlank(req.getJdbcUrl(), refDs != null ? refDs.getJdbcUrl() : null, null);
+        out.setJdbcUrl(DatasourceService.resolveJdbcUrlForSave(resolvedUrl, fallbackUrl));
         out.setDriverClass(firstNonBlank(req.getDriverClass(), refDs != null ? refDs.getDriverClass() : null,
                 ControlPlaneDataSourceConfig.resolveDriverClass(dbType, out.getJdbcUrl(), null)));
         out.setDriverJar(firstNonBlank(req.getDriverJar(), refDs != null ? refDs.getDriverJar() : null, null));
         out.setUsername(firstNonBlank(req.getUsername(), refDs != null ? refDs.getUsername() : null, null));
-        out.setExtParamsJson(firstNonBlank(req.getExtParamsJson(), refDs != null ? refDs.getExtParamsJson() : null, null));
+        String existingExt = (refDs != null && refDs.getExtParamsJson() != null && !refDs.getExtParamsJson().trim().isEmpty())
+                ? refDs.getExtParamsJson()
+                : (cur != null ? cur.getExtParamsJson() : null);
+        String rawExt = firstNonBlank(req.getExtParamsJson(), refDs != null ? refDs.getExtParamsJson() : null, null);
+        out.setExtParamsJson(prepareExtParamsForRuntime(rawExt, existingExt));
         out.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
 
         // Encrypt / preserve password cleanly
@@ -296,7 +315,7 @@ public class MetaStoreService {
         copy.setPort(src.getPort());
         copy.setDatabaseName(src.getDatabaseName());
         copy.setSchema(src.getSchema());
-        copy.setJdbcUrl(src.getJdbcUrl());
+        copy.setJdbcUrl(DatasourceService.maskJdbcUrl(src.getJdbcUrl()));
         copy.setDriverClass(src.getDriverClass());
         copy.setDriverJar(src.getDriverJar());
         copy.setUsername(src.getUsername());
@@ -308,19 +327,96 @@ public class MetaStoreService {
         return copy;
     }
 
+    private String prepareExtParamsForRuntime(String reqExt, String existingExt) {
+        if (reqExt == null || reqExt.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            SshTunnelConfig cfg = objectMapper.readValue(reqExt, SshTunnelConfig.class);
+            SshTunnelConfig prev = null;
+            if (existingExt != null && !existingExt.trim().isEmpty()) {
+                try {
+                    prev = objectMapper.readValue(existingExt, SshTunnelConfig.class);
+                } catch (Exception ignored) {
+                    prev = null;
+                }
+            }
+            if (cfg.getSshPassword() != null && !cfg.getSshPassword().isEmpty() && !"******".equals(cfg.getSshPassword())) {
+                cfg.setSshPasswordEnc(cryptoUtil.encrypt(cfg.getSshPassword()));
+            } else if (cfg.getSshPasswordEnc() == null || cfg.getSshPasswordEnc().isEmpty()) {
+                if (prev != null && prev.getSshPasswordEnc() != null && !prev.getSshPasswordEnc().isEmpty()) {
+                    cfg.setSshPasswordEnc(prev.getSshPasswordEnc());
+                } else if (prev != null && prev.getSshPassword() != null && !prev.getSshPassword().isEmpty()
+                        && !"******".equals(prev.getSshPassword())) {
+                    cfg.setSshPasswordEnc(cryptoUtil.encrypt(prev.getSshPassword()));
+                }
+            }
+            cfg.setSshPassword(null);
+
+            if (cfg.getSshPassphrase() != null && !cfg.getSshPassphrase().isEmpty() && !"******".equals(cfg.getSshPassphrase())) {
+                cfg.setSshPassphraseEnc(cryptoUtil.encrypt(cfg.getSshPassphrase()));
+            } else if (cfg.getSshPassphraseEnc() == null || cfg.getSshPassphraseEnc().isEmpty()) {
+                if (prev != null && prev.getSshPassphraseEnc() != null && !prev.getSshPassphraseEnc().isEmpty()) {
+                    cfg.setSshPassphraseEnc(prev.getSshPassphraseEnc());
+                } else if (prev != null && prev.getSshPassphrase() != null && !prev.getSshPassphrase().isEmpty()
+                        && !"******".equals(prev.getSshPassphrase())) {
+                    cfg.setSshPassphraseEnc(cryptoUtil.encrypt(prev.getSshPassphrase()));
+                }
+            }
+            cfg.setSshPassphrase(null);
+
+            if (prev != null && DatasourceService.isMaskedPrivateKeyPath(cfg.getSshPrivateKeyPath(), prev.getSshPrivateKeyPath())) {
+                cfg.setSshPrivateKeyPath(prev.getSshPrivateKeyPath());
+            }
+            return objectMapper.writeValueAsString(cfg);
+        } catch (Exception ignored) {
+            return "{}";
+        }
+    }
+
     private String maskExtSsh(String ext) {
         if (ext == null || ext.trim().isEmpty()) return ext;
         try {
             SshTunnelConfig c = objectMapper.readValue(ext, SshTunnelConfig.class);
-            if (c.getSshPasswordEnc() != null && !c.getSshPasswordEnc().isEmpty()) {
+            if ((c.getSshPasswordEnc() != null && !c.getSshPasswordEnc().isEmpty())
+                    || (c.getSshPassword() != null && !c.getSshPassword().isEmpty())) {
                 c.setSshPassword("******");
             }
             c.setSshPasswordEnc(null);
+            if ((c.getSshPassphraseEnc() != null && !c.getSshPassphraseEnc().isEmpty())
+                    || (c.getSshPassphrase() != null && !c.getSshPassphrase().isEmpty())) {
+                c.setSshPassphrase("******");
+            }
             c.setSshPassphraseEnc(null);
+            if (c.getSshPrivateKeyPath() != null && !c.getSshPrivateKeyPath().trim().isEmpty()) {
+                c.setSshPrivateKeyPath(DatasourceService.maskPrivateKeyPath(c.getSshPrivateKeyPath()));
+            }
             return objectMapper.writeValueAsString(c);
         } catch (Exception ignored) {
-            return ext;
+            return "{}";
         }
+    }
+
+    private String formatRelativeConfigPath(Path cfgFile) {
+        if (cfgFile == null) {
+            return "./data/" + ControlPlaneDataSourceConfig.META_STORE_FILE;
+        }
+        try {
+            Path cwd = Paths.get("").toAbsolutePath().normalize();
+            Path abs = cfgFile.toAbsolutePath().normalize();
+            if (abs.startsWith(cwd)) {
+                Path rel = cwd.relativize(abs);
+                String normalized = rel.toString().replace('\\', '/');
+                return normalized.startsWith("./") ? normalized : ("./" + normalized);
+            }
+        } catch (Exception ignored) {
+        }
+        Path parent = cfgFile.getParent();
+        String dirName = (parent != null && parent.getFileName() != null)
+                ? parent.getFileName().toString() : "data";
+        String fileName = cfgFile.getFileName() != null
+                ? cfgFile.getFileName().toString() : ControlPlaneDataSourceConfig.META_STORE_FILE;
+        return "./" + dirName + "/" + fileName;
     }
 
     private boolean isSameStore(MetaStoreConfig a, MetaStoreConfig b) {

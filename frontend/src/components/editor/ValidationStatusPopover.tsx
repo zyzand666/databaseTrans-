@@ -313,7 +313,7 @@ export default function ValidationStatusPopover({
       onOpenChange={onOpenChange}
       trigger="click"
       placement="bottomRight"
-      overlayInnerStyle={{ padding: 0 }}
+      styles={{ body: { padding: 0 } }}
       content={content}
     >
       <button type="button" className={`val-status-pill ${pillToneClass}`} aria-label={triggerAriaLabel}>

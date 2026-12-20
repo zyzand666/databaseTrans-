@@ -90,10 +90,23 @@ public class DictService {
     }
 
     public DictPageResult pageGroups(Long projectId, String keyword, int page, int pageSize) {
+        return pageGroups(projectId, keyword, null, page, pageSize);
+    }
+
+    public DictPageResult pageGroups(Long projectId, String keyword, String scope, int page, int pageSize) {
         int safePage = Math.max(1, page);
         int safeSize = Math.min(100, Math.max(1, pageSize));
         LambdaQueryWrapper<MigDictGroup> qw = new LambdaQueryWrapper<MigDictGroup>();
-        if (projectId != null) {
+        String normScope = scope != null ? scope.trim().toUpperCase() : "";
+        if ("GLOBAL".equals(normScope)) {
+            qw.isNull(MigDictGroup::getProjectId);
+        } else if ("PROJECT".equals(normScope)) {
+            if (projectId != null) {
+                qw.eq(MigDictGroup::getProjectId, projectId);
+            } else {
+                qw.isNotNull(MigDictGroup::getProjectId);
+            }
+        } else if (projectId != null) {
             qw.and(w -> w.isNull(MigDictGroup::getProjectId).or().eq(MigDictGroup::getProjectId, projectId));
         }
         if (keyword != null && !keyword.trim().isEmpty()) {

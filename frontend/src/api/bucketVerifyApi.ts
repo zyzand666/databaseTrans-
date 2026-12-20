@@ -22,6 +22,7 @@ export interface BucketFingerprintItem {
   status: 'MATCH' | 'MISMATCH' | 'EMPTY';
   mismatchSummary?: string | null;
   mismatchColumns: string[];
+  collationNote?: string | null;
 }
 
 export interface TableBucketVerifyResult {
@@ -48,6 +49,7 @@ export interface TableBucketVerifyResult {
   elapsedMs: number;
   compareColumns: string[];
   skippedTransformColumns: string[];
+  warnings?: string[];
   buckets: BucketFingerprintItem[];
 }
 
@@ -128,6 +130,8 @@ export interface BisectResult {
   extraCount: number;
   valueMismatchCount: number;
   truncated: boolean;
+  leafTruncated?: boolean;
+  warnings?: string[];
   elapsedMs: number;
   bisectPath: BisectStep[];
   diffRows: DiffRowItem[];

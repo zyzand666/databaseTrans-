@@ -47,7 +47,8 @@ public class DatasourceController {
     public Result<MigDatasource> create(@RequestBody DatasourceService.DatasourceUpsertReq req) {
         MigDatasource ds = datasourceService.create(req);
         auditLogService.recordSuccess("DATASOURCE", "CREATE", ds.getName(), null,
-                String.format("新建数据源 [%s] %s (%s)", ds.getRole(), ds.getDbType(), ds.getJdbcUrl()));
+                String.format("新建数据源 [%s] %s (%s)", ds.getRole(), ds.getDbType(),
+                        DatasourceService.maskJdbcUrl(ds.getJdbcUrl())));
         return Result.ok(ds);
     }
 

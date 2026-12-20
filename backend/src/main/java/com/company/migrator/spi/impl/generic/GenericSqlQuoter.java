@@ -17,10 +17,17 @@ public class GenericSqlQuoter implements SqlQuoter {
             return "";
         }
         String trimmed = identifier.trim();
-        if (trimmed.startsWith(quoteChar) && trimmed.endsWith(quoteChar)) {
+        if (quoteChar == null || quoteChar.isEmpty()) {
             return trimmed;
         }
-        return quoteChar + trimmed.replace(quoteChar, quoteChar + quoteChar) + quoteChar;
+        String doubled = quoteChar + quoteChar;
+        int qLen = quoteChar.length();
+        String inner = trimmed;
+        if (trimmed.length() >= qLen * 2 && trimmed.startsWith(quoteChar) && trimmed.endsWith(quoteChar)) {
+            inner = trimmed.substring(qLen, trimmed.length() - qLen);
+            inner = inner.replace(doubled, quoteChar);
+        }
+        return quoteChar + inner.replace(quoteChar, doubled) + quoteChar;
     }
 
     @Override

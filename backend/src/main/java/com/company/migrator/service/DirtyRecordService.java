@@ -1482,8 +1482,14 @@ public class DirtyRecordService {
 
     private String csvCell(Object val) {
         if (val == null) return "";
-        String s = String.valueOf(val).replace("\"", "\"\"");
-        return "\"" + s + "\"";
+        String s = String.valueOf(val);
+        if (!s.isEmpty()) {
+            char first = s.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+                s = "'" + s;
+            }
+        }
+        return "\"" + s.replace("\"", "\"\"") + "\"";
     }
 
     @Data

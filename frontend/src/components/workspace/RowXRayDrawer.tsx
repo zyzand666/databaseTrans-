@@ -285,6 +285,11 @@ export function RowXRayDrawer({
     });
   }, [result, fieldFilter, fieldKeyword]);
 
+  const diffFieldCount = useMemo(() => {
+    if (!result?.fields) return 0;
+    return result.fields.filter((f) => f.status === 'MISMATCH' || Boolean(f.evalError)).length;
+  }, [result]);
+
   const transformedFieldCount = useMemo(() => {
     if (!result?.fields) return 0;
     return result.fields.filter(
@@ -308,7 +313,7 @@ export function RowXRayDrawer({
         title: '目标列',
         dataIndex: 'targetCol',
         key: 'targetCol',
-        width: 175,
+        width: 145,
         fixed: 'left',
         render: (_: unknown, row: RowXRayFieldTraceItem) => (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -333,7 +338,7 @@ export function RowXRayDrawer({
       {
         title: '来源 / 方式',
         key: 'source',
-        width: 205,
+        width: 165,
         render: (_: unknown, row: RowXRayFieldTraceItem) => {
           const meta = MODE_META[row.mode] || MODE_META.DIRECT;
           return (
@@ -369,7 +374,7 @@ export function RowXRayDrawer({
                       borderRadius: 4,
                       padding: '1px 5px',
                       display: 'inline-block',
-                      maxWidth: 185,
+                      maxWidth: 148,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
@@ -392,7 +397,7 @@ export function RowXRayDrawer({
         title: '老库原始值',
         dataIndex: 'rawValue',
         key: 'rawValue',
-        width: 155,
+        width: 135,
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.mode === 'EXPR' && !row.sourceCol && val == null) {
             return <span style={{ color: 'var(--text-subtle)', fontSize: 12 }}>—</span>;
@@ -411,7 +416,7 @@ export function RowXRayDrawer({
                 style={{
                   fontSize: 12.5,
                   color: 'var(--text-secondary)',
-                  maxWidth: 145,
+                  maxWidth: 122,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
@@ -426,7 +431,7 @@ export function RowXRayDrawer({
       {
         title: '变换步进轨迹（清洗 / 字典 / 公式）',
         key: 'steps',
-        width: 280,
+        width: 225,
         render: (_: unknown, row: RowXRayFieldTraceItem) => {
           if (!row.transformSteps || row.transformSteps.length === 0) {
             return (
@@ -493,7 +498,7 @@ export function RowXRayDrawer({
         title: '理论写入值',
         dataIndex: 'expectedValue',
         key: 'expectedValue',
-        width: 165,
+        width: 145,
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.dynamicKind) {
             return (
@@ -526,7 +531,7 @@ export function RowXRayDrawer({
                   fontSize: 12.5,
                   fontWeight: 500,
                   color: 'var(--text-primary)',
-                  maxWidth: 155,
+                  maxWidth: 132,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
@@ -542,7 +547,7 @@ export function RowXRayDrawer({
         title: '新库实际落盘值',
         dataIndex: 'actualValue',
         key: 'actualValue',
-        width: 165,
+        width: 155,
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.status === 'TARGET_MISSING') {
             return <span style={{ color: 'var(--status-amber-text)', fontSize: 12 }}>未落盘</span>;
@@ -563,7 +568,7 @@ export function RowXRayDrawer({
                   fontSize: 12.5,
                   fontWeight: isMismatch ? 650 : 500,
                   color: isMismatch ? 'var(--status-red-text)' : 'var(--text-primary)',
-                  maxWidth: 155,
+                  maxWidth: 142,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
@@ -579,7 +584,7 @@ export function RowXRayDrawer({
         title: '比对结论',
         dataIndex: 'status',
         key: 'status',
-        width: 112,
+        width: 105,
         fixed: 'right',
         render: (status: RowXRayFieldStatus, row: RowXRayFieldTraceItem) => {
           const meta = FIELD_STATUS_META[status] || { label: status, tone: 'neutral' as PillTone };
@@ -1115,7 +1120,7 @@ export function RowXRayDrawer({
                     onChange={(v) => setFieldFilter(v)}
                     options={[
                       { label: `全部 (${result.fields.length})`, value: 'ALL' },
-                      { label: `仅差异 (${result.summary.mismatchCount})`, value: 'MISMATCH' },
+                      { label: `仅差异 (${diffFieldCount})`, value: 'MISMATCH' },
                       { label: `含变换 (${transformedFieldCount})`, value: 'TRANSFORMED' },
                     ]}
                   />
@@ -1137,13 +1142,13 @@ export function RowXRayDrawer({
                 columns={fieldColumns}
                 dataSource={filteredFields}
                 pagination={false}
-                scroll={{ x: 1120 }}
+                scroll={{ x: 1075 }}
                 onRow={(record) => ({
                   style:
                     record.status === 'MISMATCH'
-                      ? { backgroundColor: '#fef2f2' }
+                      ? { backgroundColor: 'var(--status-red-soft)' }
                       : record.evalError
-                        ? { backgroundColor: '#fffbeb' }
+                        ? { backgroundColor: 'var(--status-amber-soft)' }
                         : undefined,
                 })}
               />

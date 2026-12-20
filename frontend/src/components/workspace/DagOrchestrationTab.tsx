@@ -1035,6 +1035,7 @@ export default function DagOrchestrationTab({
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [lineageOpen, setLineageOpen] = useState(false);
   const [implicitFkOpen, setImplicitFkOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [coverageSummary, setCoverageSummary] = useState<Pick<
     TableCoverageReport,
     'mappedCount' | 'totalSourceTables' | 'ignoredCount' | 'unmappedNonEmptyCount'
@@ -1691,6 +1692,7 @@ export default function DagOrchestrationTab({
 
   useEffect(() => {
     setIsDagCanvasVisible(false);
+    setToolsMenuOpen(false);
     dagVisibleRef.current = false;
     setOnlyDepsInDag(false);
     setIgnoredSourceTables([]);
@@ -1762,6 +1764,7 @@ export default function DagOrchestrationTab({
   }, [project.id, jobsCoverageKey]);
 
   const handleOpenCreate = () => {
+    setToolsMenuOpen(false);
     form.resetFields();
     setCreateSourceMode('SINGLE');
     setShowModeGuide(false);
@@ -2486,6 +2489,7 @@ export default function DagOrchestrationTab({
                 size="small"
                 icon={<Trash2 size={13} strokeWidth={1.8} />}
                 onClick={() => {
+                  setToolsMenuOpen(false);
                   setJobRecycleOpen(true);
                   setSelectedDeletedJobIds([]);
                   void loadDeletedJobs(false);
@@ -2504,7 +2508,10 @@ export default function DagOrchestrationTab({
               <Button
                 size="small"
                 icon={<Link2 size={13} strokeWidth={1.9} />}
-                onClick={() => setImplicitFkOpen(true)}
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setImplicitFkOpen(true);
+                }}
                 style={{
                   borderColor: 'var(--status-violet-border)',
                   background: 'var(--status-violet-soft)',
@@ -2521,7 +2528,10 @@ export default function DagOrchestrationTab({
                 size="small"
                 icon={<ScanEye size={13} strokeWidth={1.9} />}
                 disabled={jobs.length === 0}
-                onClick={() => setLineageOpen(true)}
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setLineageOpen(true);
+                }}
                 style={{
                   borderColor: 'var(--accent-blue-border)',
                   background: 'var(--accent-blue-soft)',
@@ -2536,6 +2546,8 @@ export default function DagOrchestrationTab({
             <Dropdown
               trigger={['click']}
               placement="bottomRight"
+              open={toolsMenuOpen}
+              onOpenChange={setToolsMenuOpen}
               menu={{
                 items: [
                   {
@@ -2552,26 +2564,38 @@ export default function DagOrchestrationTab({
                         )}
                       </div>
                     ),
-                    onClick: () => setCoverageOpen(true),
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setCoverageOpen(true);
+                    },
                   },
                   {
                     key: 'ddl',
                     icon: <Database size={14} strokeWidth={1.8} />,
                     label: '结构迁移 DDL（建表与索引）',
-                    onClick: () => setDdlOpen(true),
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setDdlOpen(true);
+                    },
                   },
                   {
                     key: 'import',
                     icon: <UploadIcon size={14} strokeWidth={1.8} />,
                     label: '导入任务 JSON',
-                    onClick: () => setImportModalOpen(true),
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setImportModalOpen(true);
+                    },
                   },
                   {
                     key: 'batch-lint-all',
                     icon: <ShieldCheck size={14} strokeWidth={1.8} />,
                     label: '全量任务批量体检 (Lint)',
                     disabled: jobs.length === 0,
-                    onClick: () => void handleRunBatchLint(),
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      void handleRunBatchLint();
+                    },
                   },
                   { type: 'divider' },
                   {
@@ -2580,6 +2604,7 @@ export default function DagOrchestrationTab({
                     label: '任务执行流程图 (DAG 编排)',
                     disabled: jobs.length === 0,
                     onClick: () => {
+                      setToolsMenuOpen(false);
                       if (!isDagCanvasVisible) {
                         toggleDagCanvas();
                       }
@@ -2628,7 +2653,10 @@ export default function DagOrchestrationTab({
                 <Button
                   size="small"
                   icon={<Layers size={13} strokeWidth={1.8} />}
-                  onClick={() => setBatchGenOpen(true)}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setBatchGenOpen(true);
+                  }}
                 >
                   批量建任务
                 </Button>
@@ -2694,7 +2722,10 @@ export default function DagOrchestrationTab({
                 <Button
                   type="primary"
                   icon={<Layers size={14} strokeWidth={1.8} />}
-                  onClick={() => setBatchGenOpen(true)}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setBatchGenOpen(true);
+                  }}
                 >
                   批量建任务
                 </Button>
@@ -2784,7 +2815,7 @@ export default function DagOrchestrationTab({
           size="small"
           rowKey="id"
           loading={loading}
-          scroll={{ x: 1520 }}
+          scroll={{ x: 1220 }}
           pagination={{
             current: effectivePage,
             pageSize,
@@ -2810,7 +2841,7 @@ export default function DagOrchestrationTab({
             {
               title: '任务名称 / 编码',
               dataIndex: 'jobName',
-              width: 276,
+              width: 215,
               render: (v: string, r: MigMappingJob) => {
                 const summary = jobSummaryMap.get(r.id);
                 const sourceLabel = summary?.sourceLabel || '';
@@ -2905,7 +2936,7 @@ export default function DagOrchestrationTab({
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
-                              maxWidth: 160,
+                              maxWidth: 125,
                             }}
                           >
                             · {sourceLabel} → {targetLabels.join(', ')}
@@ -2920,7 +2951,7 @@ export default function DagOrchestrationTab({
             {
               title: '迁移模式 / 策略',
               dataIndex: 'mappingType',
-              width: 204,
+              width: 148,
               render: (t: string, r: MigMappingJob) => {
                 const isTruncate = Boolean(
                   r.preCleanModeSummary && r.preCleanModeSummary.toUpperCase().includes('TRUNCATE')
@@ -2953,7 +2984,7 @@ export default function DagOrchestrationTab({
             {
               title: '最近执行',
               key: 'lastRun',
-              width: 148,
+              width: 128,
               render: (_: unknown, r: MigMappingJob) => {
                 if (!r.lastRunStatus) {
                   return <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>未执行</span>;
@@ -2992,11 +3023,11 @@ export default function DagOrchestrationTab({
             {
               title: '波次',
               key: 'wave',
-              width: 78,
+              width: 84,
               render: (_: unknown, r: MigMappingJob) => {
                 const w = waveMap.get(r.jobCode) || 1;
                 return (
-                  <StatusPill tone={w === 1 ? 'green' : 'blue'} mono>
+                  <StatusPill tone={w === 1 ? 'green' : 'blue'} mono style={{ whiteSpace: 'nowrap' }}>
                     波次 {w}
                   </StatusPill>
                 );
@@ -3005,7 +3036,7 @@ export default function DagOrchestrationTab({
             {
               title: '前置依赖任务',
               dataIndex: 'dependsOnJson',
-              width: 220,
+              width: 165,
               render: (_: unknown, r: MigMappingJob) => (
                 <InlineDepsEditor
                   job={r}
@@ -3019,23 +3050,28 @@ export default function DagOrchestrationTab({
             {
               title: '版本',
               dataIndex: 'version',
-              width: 68,
+              width: 56,
               render: (v: number) => <span className="mono">v{v}</span>,
             },
             {
               title: '创建时间',
               dataIndex: 'createdAt',
-              width: 152,
-              render: (v?: string) => (
-                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-                  {v ? v.replace('T', ' ').slice(0, 19) : '-'}
-                </span>
-              ),
+              width: 132,
+              render: (v?: string) => {
+                const full = v ? v.replace('T', ' ').slice(0, 19) : '-';
+                return (
+                  <Tooltip title={v ? full : undefined}>
+                    <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      {v ? full.slice(0, 16) : '-'}
+                    </span>
+                  </Tooltip>
+                );
+              },
             },
             {
               title: '启用',
               dataIndex: 'enabled',
-              width: 68,
+              width: 56,
               render: (v: number, r: MigMappingJob) => (
                 <Switch
                   size="small"
@@ -3047,7 +3083,7 @@ export default function DagOrchestrationTab({
             },
             {
               title: '操作',
-              width: 268,
+              width: 224,
               fixed: 'right',
               align: 'right',
               render: (_: unknown, r: MigMappingJob) => {

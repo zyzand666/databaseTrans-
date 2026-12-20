@@ -181,10 +181,29 @@ export async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promi
 
 export const api = {
   // System & Overview
-  getSystemInfo: (includeCounts = true) =>
-    unwrap<SystemInfo>(
-      http.get('/system/info', { params: includeCounts ? {} : { includeCounts: false } })
-    ),
+  getSystemInfo: (includeCounts = true, forceRefresh = false) => {
+    const fullKey = 'system:info:full';
+    const key = includeCounts ? fullKey : 'system:info:lite';
+    if (!includeCounts && !forceRefresh) {
+      const fullHit = apiReadCache.get(fullKey);
+      if (fullHit && fullHit.expiresAt > Date.now()) {
+        return Promise.resolve(fullHit.value as SystemInfo);
+      }
+      const fullInFlight = apiInFlight.get(fullKey);
+      if (fullInFlight) {
+        return fullInFlight as Promise<SystemInfo>;
+      }
+    }
+    return dedupedGet(
+      key,
+      5000,
+      () =>
+        unwrap<SystemInfo>(
+          http.get('/system/info', { params: includeCounts ? {} : { includeCounts: false } })
+        ),
+      forceRefresh
+    );
+  },
   getSystemBranding: () => unwrap<SystemBranding>(http.get('/system/branding')),
   updateSystemBranding: (payload: {
     projectName?: string;
@@ -282,13 +301,16 @@ export const api = {
 
   // Projects
   listProjects: () => unwrap<MigProject[]>(http.get('/projects')),
-  pageProjects: (params?: { keyword?: string; status?: string; page?: number; pageSize?: number }, signal?: AbortSignal) =>
-    unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })),
+  pageProjects: (
+    params?: { keyword?: string; status?: string; statusGroup?: string; page?: number; pageSize?: number },
+    signal?: AbortSignal
+  ) => unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })),
   getProject: (id: string) =>
     dedupedGet(`project:${id}:detail`, 5000, () => unwrap<MigProject>(http.get(`/projects/${id}`))),
   createProject: async (payload: Partial<MigProject>) => {
     const res = await unwrap<MigProject>(http.post('/projects', payload));
     invalidateApiCache('project:');
+    invalidateApiCache('system:info:');
     return res;
   },
   updateProject: async (id: string, payload: Partial<MigProject>) => {
@@ -299,14 +321,34 @@ export const api = {
   deleteProject: async (id: string) => {
     await unwrap<void>(http.delete(`/projects/${id}`));
     invalidateApiCache(`project:${id}:`);
+    invalidateApiCache('system:info:');
   },
   cloneProject: async (projectId: string, body: CloneProjectRequest) => {
     const res = await unwrap<MigProject>(http.post(`/projects/${projectId}/clone`, body, HEAVY_TIMEOUT));
     invalidateApiCache('project:');
+    invalidateApiCache('system:info:');
     return res;
   },
   listDeletedProjects: () => unwrap<DeletedProjectVo[]>(http.get('/projects/recycle-bin')),
-  restoreProject: (id: string) => unwrap<MigProject>(http.post(`/projects/${id}/restore`)),
+  restoreProject: async (id: string) => {
+    const res = await unwrap<MigProject>(http.post(`/projects/${id}/restore`));
+    invalidateApiCache('project:');
+    invalidateApiCache('system:info:');
+    return res;
+  },
+  purgeRecycledProject: async (id: string) => {
+    await unwrap<void>(http.delete(`/projects/recycle-bin/${encodeURIComponent(id)}`));
+    invalidateApiCache('project:');
+    invalidateApiCache('system:info:');
+  },
+  clearRecycleBin: async () => {
+    const res = await unwrap<{ deletedCount?: number; purgedCount?: number } | void>(
+      http.delete('/projects/recycle-bin')
+    );
+    invalidateApiCache('project:');
+    invalidateApiCache('system:info:');
+    return res;
+  },
   runPrecheck: (projectId: string) => unwrap<PrecheckReport>(http.post(`/projects/${projectId}/precheck`, undefined, HEAVY_TIMEOUT)),
   exportTemplate: (projectId: string) => unwrap<Record<string, unknown>>(http.get(`/projects/${projectId}/template/export`, HEAVY_TIMEOUT)),
   importTemplate: (projectId: string, tpl: Record<string, unknown>) =>
@@ -314,7 +356,7 @@ export const api = {
 
   // Dicts
   listDicts: (projectId?: string) => unwrap<DictGroupVo[]>(http.get('/dicts', { params: projectId ? { projectId } : {} })),
-  pageDicts: (params?: { projectId?: string; keyword?: string; page?: number; pageSize?: number }) =>
+  pageDicts: (params?: { projectId?: string; keyword?: string; scope?: string; page?: number; pageSize?: number }) =>
     unwrap<DictPageResult>(http.get('/dicts/page', { params })),
   createDict: (payload: DictGroupVo) => unwrap<DictGroupVo>(http.post('/dicts', payload)),
   updateDict: (id: string, payload: DictGroupVo) => unwrap<DictGroupVo>(http.put(`/dicts/${id}`, payload)),
@@ -506,10 +548,24 @@ export const api = {
     unwrap<{ valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>(
       http.post('/jobs/validate-expr', { expr, mode })
     ),
-  validateExprBatch: (items: Array<{ key: string; expr: string; mode?: 'condition' | 'expr' }>) =>
-    unwrap<
+  validateExprBatch: (items: Array<{ key: string; expr: string; mode?: 'condition' | 'expr' }>) => {
+    const inflightKey = `post:validate-expr-batch:${JSON.stringify(items)}`;
+    const existing = apiInFlight.get(inflightKey);
+    if (existing) {
+      return existing as Promise<
+        Record<string, { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>
+      >;
+    }
+    const p = unwrap<
       Record<string, { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>
-    >(http.post('/jobs/validate-expr/batch', { items })),
+    >(http.post('/jobs/validate-expr/batch', { items })).finally(() => {
+      if (apiInFlight.get(inflightKey) === p) {
+        apiInFlight.delete(inflightKey);
+      }
+    });
+    apiInFlight.set(inflightKey, p);
+    return p;
+  },
   dryRunJob: (
     jobId: string,
     dslJson?: string,
@@ -683,6 +739,8 @@ export const api = {
       action?: string;
       status?: string;
       keyword?: string;
+      startTime?: string;
+      endTime?: string;
       page?: number;
       pageSize?: number;
     },

@@ -18,6 +18,7 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,7 +46,7 @@ import org.springframework.stereotype.Service;
 /**
  * 全库长尾雷区极值预体检引擎（Preflight Chaos Scanner）：
  * <ul>
- *   <li>单表合并单 SQL 全列聚合扫描（每批最多 20 列，O(1) JVM 内存，仅回传 1 行极值统计）</li>
+ *   <li>单表合并单 SQL 全列聚合扫描（每批最多 35 列，O(1) JVM 内存，仅回传 1 行极值统计）</li>
  *   <li>支持 FAST_SAMPLE（方言 wrapLimit 采样）与 FULL_SCAN（库内全表聚合下推）</li>
  *   <li>精准识别 6 大生产雷区：字节语义超长、字符数超长、NUL 空字符、非空列含 NULL、首尾空格、数值精度溢出</li>
  *   <li>提供跨方言一键扩容 DDL（1.25x 安全余量向上规整）与幂等批量规则加固（自动留存可回滚快照）</li>
@@ -76,9 +77,11 @@ public class PreflightChaosService {
     private static final int DEFAULT_SAMPLE_LIMIT = 5000;
     private static final int MIN_SAMPLE_LIMIT = 100;
     private static final int MAX_SAMPLE_LIMIT = 50000;
-    private static final int MAX_COLS_PER_BATCH = 20;
+    private static final int MAX_COLS_PER_BATCH = 35;
     private static final int MAX_CONCURRENT_SCANS = 6;
     private static final int TABLE_QUERY_TIMEOUT_SEC = 20;
+    private static final int ORACLE_VARCHAR2_MAX_LEN = 4000;
+    private static final int DM8_VARCHAR2_MAX_LEN = 8188;
 
     private static final int[] WIDEN_TIERS = new int[] { 16, 32, 64, 128, 256, 512, 1024, 2000, 4000 };
     private static final BigDecimal TINYINT_MIN = BigDecimal.valueOf(-128L);
@@ -92,6 +95,7 @@ public class PreflightChaosService {
 
     private static final Pattern FORBIDDEN_WHERE_PATTERN = Pattern.compile(
             "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|;");
+    private static final Pattern SAFE_ALIAS_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,30}$");
 
     private final ProjectService projectService;
     private final DatasourceService datasourceService;
@@ -368,7 +372,7 @@ public class PreflightChaosService {
         combined.append("-- 项目: ").append(safeStr(project.getName()))
                 .append(" | 目标方言: ").append(tgtDbType)
                 .append(" | 扩容列数: ").append(merged.size()).append("\n");
-        combined.append("-- 说明: 已按 1.25x 安全余量向上规整至标准长度档位 (16/32/64/128/256/512/1024/2000/4000)\n");
+        combined.append("-- 说明: 已按 1.25x 安全余量向上规整至标准长度档位 (16/32/64/128/256/512/1024/2000/4000)；Oracle >4000 / DM8 >8188 自动输出 CLOB 安全四步迁移脚本\n");
         combined.append("-- ============================================================\n\n");
 
         for (WidenDdlItemReq item : merged.values()) {
@@ -602,33 +606,84 @@ public class PreflightChaosService {
         stmt.setRecommendedLength(finalLen);
 
         String targetType;
+        boolean needSafeClobMigration = false;
         if ("ORACLE".equals(db)) {
-            if (finalLen > 4000) {
+            if (finalLen > ORACLE_VARCHAR2_MAX_LEN) {
                 targetType = "CLOB";
+                needSafeClobMigration = true;
             } else {
                 String unit = "B".equalsIgnoreCase(charUsed) ? "BYTE" : "CHAR";
                 targetType = "VARCHAR2(" + finalLen + " " + unit + ")";
             }
         } else if ("DM8".equals(db)) {
-            if (finalLen > 4000) {
+            if (finalLen > DM8_VARCHAR2_MAX_LEN) {
                 targetType = "CLOB";
+                needSafeClobMigration = true;
             } else if ("C".equalsIgnoreCase(charUsed)) {
                 targetType = "VARCHAR2(" + finalLen + " CHAR)";
             } else {
                 targetType = "VARCHAR2(" + finalLen + ")";
             }
         } else if ("OPENGAUSS".equals(db) || "POSTGRESQL".equals(db)) {
-            targetType = finalLen > 4000 ? "TEXT" : ("VARCHAR(" + finalLen + ")");
+            targetType = finalLen > ORACLE_VARCHAR2_MAX_LEN ? "TEXT" : ("VARCHAR(" + finalLen + ")");
         } else if ("MYSQL".equals(db)) {
-            targetType = finalLen > 4000 ? "TEXT" : ("VARCHAR(" + finalLen + ")");
+            targetType = finalLen > ORACLE_VARCHAR2_MAX_LEN ? "TEXT" : ("VARCHAR(" + finalLen + ")");
         } else {
             // H2 / GENERIC
-            targetType = finalLen > 4000 ? "CLOB" : ("VARCHAR(" + finalLen + ")");
+            targetType = finalLen > ORACLE_VARCHAR2_MAX_LEN ? "CLOB" : ("VARCHAR(" + finalLen + ")");
         }
 
         stmt.setTargetType(targetType);
-        stmt.setAlterSql(formatAlterColumnSql(db, qualifiedTable, quotedCol, targetType, colMeta));
+        if (needSafeClobMigration) {
+            stmt.setAlterSql(buildSafeClobMigrationSql(db, quoter, qualifiedTable, quotedCol, item.getTargetColumn(), colMeta));
+        } else {
+            stmt.setAlterSql(formatAlterColumnSql(db, qualifiedTable, quotedCol, targetType, colMeta));
+        }
         return stmt;
+    }
+
+    private static String buildSafeClobMigrationSql(String db,
+                                                    SqlQuoter quoter,
+                                                    String qualifiedTable,
+                                                    String quotedCol,
+                                                    String rawColName,
+                                                    ColumnMeta colMeta) {
+        String tempColName = buildTempClobColumnName(rawColName);
+        String quotedTempCol = quoter.quoteIdentifier(tempColName);
+        String errHint = "DM8".equals(db)
+                ? "超过 DM8 VARCHAR2(8188) 上限，直接 MODIFY 转 CLOB 将触发 [-2685]"
+                : "超过 Oracle VARCHAR2(4000) 上限，直接 MODIFY 转 CLOB 将触发 ORA-22858";
+        StringBuilder sb = new StringBuilder();
+        sb.append("-- [警告] ").append(db).append(" 不支持将 VARCHAR2 直接升级为 CLOB（").append(errHint).append("）\n");
+        sb.append("-- 请在停机维护窗口分步执行以下 4 步安全迁移脚本（执行前请先核查原列关联的索引、唯一/非空约束及触发器）：\n");
+        sb.append("-- Step 1: 新增临时 CLOB 列\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" ADD (").append(quotedTempCol).append(" CLOB);\n");
+        sb.append("-- Step 2: 拷贝原列数据至临时 CLOB 列\n");
+        sb.append("UPDATE ").append(qualifiedTable).append(" SET ").append(quotedTempCol).append(" = ").append(quotedCol).append(";\n");
+        sb.append("COMMIT;\n");
+        sb.append("-- Step 3: 删除原列\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" DROP COLUMN ").append(quotedCol).append(";\n");
+        sb.append("-- Step 4: 重命名临时 CLOB 列为原列名\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" RENAME COLUMN ").append(quotedTempCol)
+                .append(" TO ").append(quotedCol).append(";");
+        if (colMeta != null && !colMeta.isNullable()) {
+            sb.append("\n-- Step 5 (可选): 原列存在 NOT NULL 约束，确认无空值后请手工恢复约束:\n");
+            sb.append("-- ALTER TABLE ").append(qualifiedTable).append(" MODIFY (").append(quotedCol).append(" NOT NULL);");
+        }
+        return sb.toString();
+    }
+
+    private static String buildTempClobColumnName(String rawCol) {
+        String base = rawCol != null ? rawCol.trim() : "COL";
+        if (base.isEmpty()) {
+            base = "COL";
+        }
+        String suffix = "_TMP_CLOB";
+        int maxBaseLen = 30 - suffix.length(); // Stay within Oracle 11g 30-byte identifier limit
+        if (base.length() > maxBaseLen) {
+            base = base.substring(0, maxBaseLen);
+        }
+        return base + suffix;
     }
 
     private static String formatAlterColumnSql(String db, String qualifiedTable, String quotedCol,
@@ -768,11 +823,13 @@ public class PreflightChaosService {
 
         if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
             if (src.getBaseTable() != null && !isBlank(src.getBaseTable().getTable())) {
-                String alias = !isBlank(src.getBaseTable().getAlias()) ? src.getBaseTable().getAlias().trim() : "t0";
+                String rawBaseAlias = !isBlank(src.getBaseTable().getAlias()) ? src.getBaseTable().getAlias().trim() : "t0";
+                String alias = sanitizeTableAlias(rawBaseAlias, "t0");
+                boolean aliasSanitizedChanged = !alias.equals(rawBaseAlias);
                 String sc = resolveSchema(src.getBaseTable().getSchema(), project.getSourceSchema());
                 String tbl = src.getBaseTable().getTable().trim();
                 String whereForBase = null;
-                if (!isBlank(src.getWhereClause()) && isSafeWhereClause(src.getWhereClause())) {
+                if (!aliasSanitizedChanged && !isBlank(src.getWhereClause()) && isSafeWhereClause(src.getWhereClause())) {
                     if ("SINGLE".equals(srcMode) || !referencesOtherJoinAlias(src.getWhereClause(), alias, src.getJoins())) {
                         whereForBase = src.getWhereClause().trim();
                     }
@@ -788,7 +845,7 @@ public class PreflightChaosService {
                     if (j == null || isBlank(j.getTable())) {
                         continue;
                     }
-                    String alias = !isBlank(j.getAlias()) ? j.getAlias().trim() : ("t" + jIdx++);
+                    String alias = sanitizeTableAlias(j.getAlias(), "t" + jIdx++);
                     String sc = resolveSchema(j.getSchema(), project.getSourceSchema());
                     String tbl = j.getTable().trim();
                     SourceTableRef ref = new SourceTableRef(alias, sc, tbl, null,
@@ -1039,6 +1096,11 @@ public class PreflightChaosService {
                 if (batchRes.whereDropped) {
                     useWhere = false;
                 }
+                if (batchRes.timedOut) {
+                    outcome.warning = new ScanWarning(plan.tableName,
+                            "源表 [" + plan.tableName + "] " + batchRes.errorMsg);
+                    break;
+                }
                 if (batchRes.errorMsg != null) {
                     outcome.warning = new ScanWarning(plan.tableName,
                             "源表 [" + plan.tableName + "] 极值扫描局部降级: " + batchRes.errorMsg);
@@ -1070,6 +1132,11 @@ public class PreflightChaosService {
         try {
             return runMergedBatchSql(conn, srcDbType, srcQuoter, scanMode, sampleLimit, plan, batch, useWhere, true, true);
         } catch (SQLException firstEx) {
+            if (isQueryTimeoutException(firstEx)) {
+                log.warn("Chaos batch SQL timed out on {} (mode={}), aborting retries to prevent scan storm: {}",
+                        plan.tableName, scanMode, firstEx.getMessage());
+                return buildTimeoutResult(firstEx);
+            }
             log.debug("Full chaos batch SQL failed on {} ({}), retrying degraded modes", plan.tableName, firstEx.getMessage());
         }
 
@@ -1080,6 +1147,11 @@ public class PreflightChaosService {
                 res.whereDropped = true;
                 return res;
             } catch (SQLException secondEx) {
+                if (isQueryTimeoutException(secondEx)) {
+                    log.warn("No-where chaos batch SQL timed out on {} (mode={}), aborting retries: {}",
+                            plan.tableName, scanMode, secondEx.getMessage());
+                    return buildTimeoutResult(secondEx);
+                }
                 log.debug("No-where chaos batch SQL failed on {} ({})", plan.tableName, secondEx.getMessage());
             }
         }
@@ -1090,6 +1162,11 @@ public class PreflightChaosService {
             res.whereDropped = useWhere;
             return res;
         } catch (SQLException thirdEx) {
+            if (isQueryTimeoutException(thirdEx)) {
+                log.warn("No-NUL chaos batch SQL timed out on {} (mode={}), aborting retries: {}",
+                        plan.tableName, scanMode, thirdEx.getMessage());
+                return buildTimeoutResult(thirdEx);
+            }
             log.debug("No-NUL chaos batch SQL failed on {} ({})", plan.tableName, thirdEx.getMessage());
         }
 
@@ -1099,10 +1176,65 @@ public class PreflightChaosService {
             res.whereDropped = useWhere;
             return res;
         } catch (SQLException fourthEx) {
+            if (isQueryTimeoutException(fourthEx)) {
+                log.warn("Minimal chaos batch SQL timed out on {} (mode={}): {}",
+                        plan.tableName, scanMode, fourthEx.getMessage());
+                return buildTimeoutResult(fourthEx);
+            }
             BatchExecResult fail = new BatchExecResult();
             fail.errorMsg = fourthEx.getMessage();
             return fail;
         }
+    }
+
+    private static BatchExecResult buildTimeoutResult(SQLException ex) {
+        BatchExecResult timeout = new BatchExecResult();
+        timeout.timedOut = true;
+        timeout.errorMsg = "表数据量较大查询超时，建议改用快速采样模式(FAST_SAMPLE)（单批超时阈值 "
+                + TABLE_QUERY_TIMEOUT_SEC + "s）";
+        return timeout;
+    }
+
+    private static boolean isQueryTimeoutException(Throwable ex) {
+        Throwable cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            if (cur instanceof SQLTimeoutException) {
+                return true;
+            }
+            if (cur instanceof SQLException) {
+                SQLException sqlEx = (SQLException) cur;
+                String sqlState = sqlEx.getSQLState();
+                if ("57014".equals(sqlState) || "HYT00".equalsIgnoreCase(sqlState) || "HYT01".equalsIgnoreCase(sqlState)) {
+                    return true;
+                }
+                if (sqlEx.getErrorCode() == 1013) { // Oracle ORA-01013: user requested cancel of current operation
+                    return true;
+                }
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("timeout") || lower.contains("timed out")
+                        || lower.contains("ora-01013") || lower.contains("57014")
+                        || lower.contains("query canceled") || lower.contains("query cancelled")
+                        || lower.contains("statement canceled") || lower.contains("statement cancelled")
+                        || lower.contains("statement was canceled") || lower.contains("statement was cancelled")
+                        || lower.contains("execution time exceeded") || lower.contains("cancel of current operation")) {
+                    return true;
+                }
+            }
+            Throwable next = cur.getCause();
+            if (next == null && cur instanceof SQLException) {
+                SQLException nextSql = ((SQLException) cur).getNextException();
+                if (nextSql != cur) {
+                    next = nextSql;
+                }
+            }
+            cur = next;
+            depth++;
+        }
+        return false;
     }
 
     private BatchExecResult runMergedBatchSql(Connection conn,
@@ -1121,7 +1253,8 @@ public class PreflightChaosService {
         // Build inner projection selecting only the batch columns (projection pushdown!)
         StringBuilder innerSelect = new StringBuilder();
         innerSelect.append("SELECT ");
-        String tblAliasPrefix = (includeWhere && !isBlank(plan.tableAlias)) ? (plan.tableAlias + ".") : "";
+        String safeAlias = isValidTableAlias(plan.tableAlias) ? plan.tableAlias.trim() : null;
+        String tblAliasPrefix = (includeWhere && safeAlias != null) ? (safeAlias + ".") : "";
         for (int i = 0; i < batch.size(); i++) {
             ColumnMeta cm = batch.get(i);
             if (i > 0) {
@@ -1131,8 +1264,8 @@ public class PreflightChaosService {
                     .append(" AS ").append(srcQuoter.quoteIdentifier("col_" + i));
         }
         innerSelect.append(" FROM ").append(qualifiedTable);
-        if (includeWhere && !isBlank(plan.tableAlias)) {
-            innerSelect.append(" ").append(plan.tableAlias);
+        if (includeWhere && safeAlias != null) {
+            innerSelect.append(" ").append(safeAlias);
         }
         if (includeWhere && !isBlank(plan.whereClause)) {
             innerSelect.append(" WHERE ").append(plan.whereClause);
@@ -1156,7 +1289,7 @@ public class PreflightChaosService {
         for (int i = 0; i < batch.size(); i++) {
             ColumnMeta cm = batch.get(i);
             String colRef = srcQuoter.quoteIdentifier("col_" + i);
-            ColKind kind = classifySourceColumn(cm);
+            ColKind kind = classifySourceColumn(cm, srcDbType);
             ColQueryPlan qp = new ColQueryPlan(cm.getName(), kind);
 
             // Always measure NULL count for every column
@@ -1258,8 +1391,8 @@ public class PreflightChaosService {
         ColumnMeta tgt = b.tgtColMeta;
         CanonicalType tgtType = tgt.getCanonicalType();
         boolean isTruncateEnabled = "TRUNCATE".equalsIgnoreCase(fm.getOnExceedLen());
-        boolean isStringSource = classifySourceColumn(b.srcColMeta) == ColKind.STRING
-                || classifySourceColumn(b.srcColMeta) == ColKind.CLOB_TEXT;
+        ColKind srcKind = classifySourceColumn(b.srcColMeta, srcDbType);
+        boolean isStringSource = srcKind == ColKind.STRING || srcKind == ColKind.CLOB_TEXT;
         boolean isStringTarget = tgtType == CanonicalType.STRING;
         boolean isByteSemanticTarget = isByteSemanticTarget(tgtDbType, tgt);
 
@@ -1271,8 +1404,9 @@ public class PreflightChaosService {
 
             if (finiteTarget && !isTruncateEnabled) {
                 boolean charOverflow = stats.maxCharLen > targetCharCap;
-                boolean byteOverflow = stats.maxByteLen > targetByteCap
-                        && (isByteSemanticTarget || stats.maxByteLen > stats.maxCharLen);
+                // Only byte-semantic target columns (e.g. DM8/Oracle BYTE) suffer UTF-8 byte expansion overflow;
+                // CHAR-semantic targets (openGauss/PostgreSQL/MySQL/H2/Oracle CHAR) measure capacity in characters.
+                boolean byteOverflow = isByteSemanticTarget && stats.maxByteLen > targetByteCap;
 
                 if (byteOverflow) {
                     int recLen = roundUpSafeLength(Math.max(stats.maxByteLen, targetByteCap + 1));
@@ -1311,14 +1445,22 @@ public class PreflightChaosService {
 
         // 3. NUL (\u0000) byte detection
         if (isStringSource && stats.nulRowCount > 0L && !hasTransform(fm, "STRIP_NUL")) {
+            boolean strictNulRejectTarget = "OPENGAUSS".equals(tgtDbType) || "POSTGRESQL".equals(tgtDbType);
             ChaosRiskItem item = createBaseRisk(seq++, RISK_NUL_BYTE_DETECTED, SEVERITY_HIGH, b, sampledRows);
             item.setAffectedRows(stats.nulRowCount);
             item.setMeasuredValue(stats.nulRowCount + " 行含 \\u0000");
-            item.setTargetLimit("openGauss/PG 严禁 NUL 字节");
             item.setSuggestedAction(ACTION_ADD_STRIP_NUL);
-            item.setMessage(String.format(
-                    "检测到 %d 行包含不可见 \\u0000 (NUL) 控制字符，写入 openGauss/PostgreSQL 将直接报错，建议一键追加 STRIP_NUL 清洗算子",
-                    stats.nulRowCount));
+            if (strictNulRejectTarget) {
+                item.setTargetLimit(tgtDbType + " 严禁 NUL 字节");
+                item.setMessage(String.format(
+                        "检测到 %d 行包含不可见 \\u0000 (NUL) 控制字符，写入 %s 将直接报错，建议一键追加 STRIP_NUL 清洗算子",
+                        stats.nulRowCount, tgtDbType));
+            } else {
+                item.setTargetLimit("目标库 (" + tgtDbType + ") 建议清洗 NUL 控制字符");
+                item.setMessage(String.format(
+                        "检测到 %d 行包含不可见 \\u0000 (NUL) 控制字符，当前目标库为 %s，建议一键追加 STRIP_NUL 清洗算子以避免下游兼容隐患",
+                        stats.nulRowCount, tgtDbType));
+            }
             out.add(item);
         }
 
@@ -1631,17 +1773,23 @@ public class PreflightChaosService {
                 || ct == CanonicalType.DECIMAL;
     }
 
-    private static ColKind classifySourceColumn(ColumnMeta cm) {
+    private static ColKind classifySourceColumn(ColumnMeta cm, String srcDbType) {
         if (cm == null) {
             return ColKind.OTHER;
         }
         CanonicalType ct = cm.getCanonicalType();
-        String nativeUp = cm.getNativeType() != null ? cm.getNativeType().toUpperCase(Locale.ROOT) : "";
+        String nativeUp = cm.getNativeType() != null ? cm.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
         if (ct == CanonicalType.BLOB || ct == CanonicalType.BYTES
                 || nativeUp.contains("BLOB") || nativeUp.contains("BINARY") || nativeUp.contains("BYTEA") || nativeUp.contains("RAW")) {
             return ColKind.BINARY_LOB;
         }
-        if (ct == CanonicalType.TEXT || nativeUp.contains("CLOB") || nativeUp.contains("LONG") && !nativeUp.contains("BIGINT")) {
+        // Oracle LONG columns reject DBMS_LOB.GETLENGTH / LENGTH / LENGTHB / INSTR with ORA-00997;
+        // classify as OTHER so merged batch SQL skips string/LOB functions and avoids degrading the whole batch.
+        if ("LONG".equals(nativeUp) || ("ORACLE".equals(srcDbType) && nativeUp.startsWith("LONG"))) {
+            return ColKind.OTHER;
+        }
+        if (ct == CanonicalType.TEXT || nativeUp.contains("CLOB")
+                || (nativeUp.contains("LONG") && !nativeUp.contains("BIGINT"))) {
             return ColKind.CLOB_TEXT;
         }
         if (ct == CanonicalType.STRING || nativeUp.contains("CHAR") || nativeUp.contains("TEXT") || nativeUp.contains("STR")) {
@@ -1726,12 +1874,23 @@ public class PreflightChaosService {
         String lower = whereClause.toLowerCase(Locale.ROOT);
         int idx = 1;
         for (MappingJobDsl.JoinSpec j : joins) {
-            String a = (j != null && !isBlank(j.getAlias())) ? j.getAlias().trim().toLowerCase(Locale.ROOT) : ("t" + idx++);
+            String a = sanitizeTableAlias(j != null ? j.getAlias() : null, "t" + idx++).toLowerCase(Locale.ROOT);
             if (!a.equalsIgnoreCase(baseAlias) && lower.contains(a + ".")) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isValidTableAlias(String alias) {
+        return !isBlank(alias) && SAFE_ALIAS_PATTERN.matcher(alias.trim()).matches();
+    }
+
+    private static String sanitizeTableAlias(String rawAlias, String fallback) {
+        if (isValidTableAlias(rawAlias)) {
+            return rawAlias.trim();
+        }
+        return fallback;
     }
 
     private static boolean isSafeWhereClause(String whereClause) {
@@ -1987,6 +2146,7 @@ public class PreflightChaosService {
     private static final class BatchExecResult {
         long rowCount;
         boolean whereDropped;
+        boolean timedOut;
         String errorMsg;
         final Map<String, ColumnExtremeStats> statsByColUpper = new HashMap<String, ColumnExtremeStats>();
     }

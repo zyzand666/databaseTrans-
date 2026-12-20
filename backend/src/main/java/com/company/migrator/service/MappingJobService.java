@@ -213,6 +213,23 @@ public class MappingJobService {
         return enrichJobSummaries(projectId, raw);
     }
 
+    /**
+     * Ultra-lightweight projection for lineage / cache fingerprint validation.
+     * Only selects scalar columns (id, job_code, enabled, version, updated_at),
+     * avoiding dsl_json CLOB loading, enrichJobSummaries, latest-run queries, and DSL deserialization.
+     */
+    public List<MigMappingJob> listJobFingerprintRows(Long projectId) {
+        return jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getId,
+                                MigMappingJob::getJobCode,
+                                MigMappingJob::getEnabled,
+                                MigMappingJob::getVersion,
+                                MigMappingJob::getUpdatedAt)
+                        .eq(MigMappingJob::getProjectId, projectId)
+                        .orderByAsc(MigMappingJob::getId));
+    }
+
     /** Enriches lightweight MigMappingJob rows into MappingJobSummaryDto using cached parsed DSLs + single grouped latest-run query. */
     private List<MigMappingJob> enrichJobSummaries(Long projectId, List<MigMappingJob> rawJobs) {
         if (rawJobs == null || rawJobs.isEmpty()) {
@@ -369,7 +386,7 @@ public class MappingJobService {
     /** Lightweight pagination excluding heavy dsl_json CLOB/TEXT column, with case- and separator-insensitive fuzzy search. */
     public JobPageResult pageByProject(Long projectId, String keyword, String mappingType,
                                        Integer enabled, int page, int pageSize) {
-        int safePage = Math.max(1, page);
+        int safePage = Math.min(100000, Math.max(1, page));
         int safeSize = Math.min(100, Math.max(1, pageSize));
         String kw = keyword != null ? keyword.trim() : "";
 
@@ -409,11 +426,12 @@ public class MappingJobService {
                 }
             }
             total = matchedIds.size();
-            int fromIdx = (safePage - 1) * safeSize;
-            if (fromIdx >= matchedIds.size()) {
+            long fromIdxLong = (long) (safePage - 1) * safeSize;
+            if (fromIdxLong < 0L || fromIdxLong >= matchedIds.size()) {
                 records = new ArrayList<MigMappingJob>();
             } else {
-                int toIdx = Math.min(matchedIds.size(), fromIdx + safeSize);
+                int fromIdx = (int) fromIdxLong;
+                int toIdx = (int) Math.min((long) matchedIds.size(), fromIdxLong + safeSize);
                 List<Long> pageIds = matchedIds.subList(fromIdx, toIdx);
                 List<MigMappingJob> fetched = jobMapper.selectList(
                         lightweightJobQuery(projectId).in(MigMappingJob::getId, pageIds));

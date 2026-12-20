@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button, Card, Col, DatePicker, Input, Row, Select, Space, Table, Tooltip, message } from 'antd';
 import { Check, Copy, Download, ExternalLink, RefreshCw, RotateCcw, Search, ShieldCheck } from 'lucide-react';
@@ -21,6 +21,9 @@ const MODULE_OPTIONS = [
   { value: 'DICT', label: '代码字典 (DICT)' },
   { value: 'MCP', label: 'AI / MCP 接入 (MCP)' },
   { value: 'META_STORE', label: '系统存储库 (META_STORE)' },
+  { value: 'SYSTEM', label: '系统配置 (SYSTEM)' },
+  { value: 'CHAOS_SCAN', label: '雷区体检 (CHAOS_SCAN)' },
+  { value: 'ADMIN_AUTH', label: '管理鉴权 (ADMIN_AUTH)' },
 ];
 
 const MODULE_TONE: Record<string, PillTone> = {
@@ -35,6 +38,9 @@ const MODULE_TONE: Record<string, PillTone> = {
   DICT: 'neutral',
   MCP: 'blue',
   META_STORE: 'green',
+  SYSTEM: 'neutral',
+  CHAOS_SCAN: 'amber',
+  ADMIN_AUTH: 'violet',
 };
 
 const MODULE_LABEL: Record<string, string> = {
@@ -49,6 +55,9 @@ const MODULE_LABEL: Record<string, string> = {
   DICT: '代码字典',
   MCP: 'AI / MCP',
   META_STORE: '系统存储库',
+  SYSTEM: '系统配置',
+  CHAOS_SCAN: '雷区体检',
+  ADMIN_AUTH: '管理鉴权',
 };
 
 interface AuditFilters {
@@ -67,11 +76,11 @@ const EMPTY_FILTERS: AuditFilters = {
   keyword: '',
 };
 
-function parseLogTimestampMs(ts?: string): number | null {
-  if (!ts) return null;
-  const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T');
-  const ms = Date.parse(normalized);
-  return Number.isNaN(ms) ? null : ms;
+function formatTimeRangeParams(range: RangePickerValue): { startTime?: string; endTime?: string } {
+  return {
+    startTime: range?.[0] ? range[0].format('YYYY-MM-DD HH:mm:ss') : undefined,
+    endTime: range?.[1] ? range[1].format('YYYY-MM-DD HH:mm:ss') : undefined,
+  };
 }
 
 function csvCell(v: unknown): string {
@@ -95,12 +104,23 @@ export default function AuditLogsPage() {
   const [draftFilters, setDraftFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [timeRange, setTimeRange] = useState<RangePickerValue>(null);
+  const [appliedTimeRange, setAppliedTimeRange] = useState<RangePickerValue>(null);
 
-  const loadLogs = async (p = page, ps = pageSize, nextFilters?: AuditFilters) => {
+  const loadLogs = async (
+    p = page,
+    ps = pageSize,
+    nextFilters?: AuditFilters,
+    nextTimeRange?: RangePickerValue
+  ) => {
     const active = nextFilters ?? appliedFilters;
+    const activeRange = nextTimeRange !== undefined ? nextTimeRange : appliedTimeRange;
     if (nextFilters) {
       setAppliedFilters(nextFilters);
     }
+    if (nextTimeRange !== undefined) {
+      setAppliedTimeRange(nextTimeRange);
+    }
+    const { startTime, endTime } = formatTimeRangeParams(activeRange);
     setLoading(true);
     try {
       const res = await api.pageAuditLogs({
@@ -109,6 +129,8 @@ export default function AuditLogsPage() {
         action: active.action.trim() || undefined,
         status: active.status || undefined,
         keyword: active.keyword.trim() || undefined,
+        startTime,
+        endTime,
         page: p,
         pageSize: ps,
       });
@@ -125,23 +147,11 @@ export default function AuditLogsPage() {
 
   useEffect(() => {
     api.getClientIp().then((r) => setMyIp(r.clientIp)).catch(() => {});
-    loadLogs(1, pageSize, EMPTY_FILTERS);
+    loadLogs(1, pageSize, EMPTY_FILTERS, null);
   }, []);
 
-  const hasTimeRange = Boolean(timeRange?.[0] || timeRange?.[1]);
-
-  const displayedRecords = useMemo(() => {
-    const startMs = timeRange?.[0] ? timeRange[0].valueOf() : null;
-    const endMs = timeRange?.[1] ? timeRange[1].valueOf() : null;
-    if (startMs === null && endMs === null) return records;
-    return records.filter((r) => {
-      const ts = parseLogTimestampMs(r.createdAt);
-      if (ts === null) return false;
-      if (startMs !== null && ts < startMs) return false;
-      if (endMs !== null && ts > endMs) return false;
-      return true;
-    });
-  }, [records, timeRange]);
+  const appliedTimeParams = formatTimeRangeParams(appliedTimeRange);
+  const hasTimeRange = Boolean(appliedTimeParams.startTime || appliedTimeParams.endTime);
 
   const isFilteringMyIp = Boolean(myIp && appliedFilters.clientIp.trim() === myIp);
 
@@ -152,21 +162,21 @@ export default function AuditLogsPage() {
       clientIp: isFilteringMyIp ? '' : myIp,
     };
     setDraftFilters(next);
-    loadLogs(1, pageSize, next);
+    loadLogs(1, pageSize, next, timeRange);
   };
 
   const handleSearch = () => {
-    loadLogs(1, pageSize, { ...draftFilters });
+    loadLogs(1, pageSize, { ...draftFilters }, timeRange);
   };
 
   const handleReset = () => {
     setDraftFilters(EMPTY_FILTERS);
     setTimeRange(null);
-    loadLogs(1, pageSize, EMPTY_FILTERS);
+    loadLogs(1, pageSize, EMPTY_FILTERS, null);
   };
 
   const handleExportCsv = () => {
-    if (displayedRecords.length === 0) {
+    if (records.length === 0) {
       message.warning('当前没有可导出的审计日志');
       return;
     }
@@ -181,7 +191,7 @@ export default function AuditLogsPage() {
       '操作详情',
       '错误信息',
     ];
-    const rows = displayedRecords.map((r) =>
+    const rows = records.map((r) =>
       [
         r.createdAt ? r.createdAt.replace('T', ' ').slice(0, 19) : '',
         r.clientIp || '',
@@ -205,7 +215,7 @@ export default function AuditLogsPage() {
     a.download = `audit_logs_${nowTag}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success(`已导出 ${displayedRecords.length} 条审计日志 CSV`);
+    message.success(`已导出 ${records.length} 条审计日志 CSV`);
   };
 
   const handleCopyDetail = async (r: MigAuditLog) => {
@@ -268,14 +278,14 @@ export default function AuditLogsPage() {
             )}
             <Button
               icon={<Download size={14} strokeWidth={1.8} />}
-              disabled={displayedRecords.length === 0}
+              disabled={records.length === 0}
               onClick={handleExportCsv}
             >
               导出 CSV
             </Button>
             <Button
               icon={<RefreshCw size={14} strokeWidth={1.8} />}
-              onClick={() => loadLogs(page, pageSize, appliedFilters)}
+              onClick={() => loadLogs(page, pageSize, appliedFilters, appliedTimeRange)}
             >
               刷新
             </Button>
@@ -372,9 +382,12 @@ export default function AuditLogsPage() {
               showTime
               allowClear
               style={{ width: '100%' }}
-              placeholder={['开始时间（本页过滤）', '结束时间（本页过滤）']}
+              placeholder={['开始时间', '结束时间']}
               value={timeRange}
-              onChange={(values) => setTimeRange(values)}
+              onChange={(values) => {
+                setTimeRange(values);
+                loadLogs(1, pageSize, draftFilters, values);
+              }}
             />
           </Col>
           <Col xs={24} sm={8} lg={14} style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -414,7 +427,7 @@ export default function AuditLogsPage() {
             )}
             {hasTimeRange && (
               <StatusPill tone="blue" mono>
-                时间范围命中：本页 {displayedRecords.length} / {records.length} 条
+                时间范围：{appliedTimeParams.startTime || '不限'} ~ {appliedTimeParams.endTime || '不限'}
               </StatusPill>
             )}
           </Space>
@@ -425,7 +438,7 @@ export default function AuditLogsPage() {
           rowKey="id"
           loading={loading}
           scroll={{ x: 1060 }}
-          dataSource={displayedRecords}
+          dataSource={records}
           expandable={{
             rowExpandable: (r) => Boolean(r.detailText || r.errorMsg || r.projectId),
             expandedRowRender: (r) => {
@@ -539,7 +552,7 @@ export default function AuditLogsPage() {
             showSizeChanger: true,
             pageSizeOptions: [20, 50, 100],
             showTotal: (t) => `共 ${t.toLocaleString()} 条`,
-            onChange: (p, ps) => loadLogs(p, ps, appliedFilters),
+            onChange: (p, ps) => loadLogs(p, ps, appliedFilters, appliedTimeRange),
           }}
           columns={[
             {

@@ -216,6 +216,8 @@ export function ChaosScannerDrawer({
         message.success(
           `已自动加固 ${res.updatedJobs} 个映射任务（生效 ${res.appliedFixes} 条清洗策略，已自动保存可回滚版本快照）`
         );
+        // Refresh chaos scan in the user's current scanMode first and sync back via onReportUpdated,
+        // while notifying parent to refresh structure precheck only (avoids concurrent FAST_SAMPLE overwrite).
         onFixesApplied?.();
         await executeScan(scanMode, sampleLimit);
       } else {

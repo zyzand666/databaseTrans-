@@ -40,9 +40,10 @@ public class DictController {
     public Result<DictService.DictPageResult> page(
             @RequestParam(required = false) Long projectId,
             @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String scope,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "10") int pageSize) {
-        return Result.ok(dictService.pageGroups(projectId, keyword, page, pageSize));
+        return Result.ok(dictService.pageGroups(projectId, keyword, scope, page, pageSize));
     }
 
     @PostMapping

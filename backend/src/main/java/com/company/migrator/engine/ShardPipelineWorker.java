@@ -46,7 +46,10 @@ public class ShardPipelineWorker {
     private static final WriteTask WRITE_POISON_PILL = new WriteTask(null, null, null);
     private static final int LOB_MAX_BATCH_SIZE = 500;
     private static final int LOB_MAX_FETCH_SIZE = 500;
-    private static final int MAX_COMBINED_COMMIT_ROWS = 50_000;
+    private static final int DEFAULT_MAX_COMMIT_BATCH_COUNT = 2;
+    private static final int WIDE_TABLE_COL_THRESHOLD = 30;
+    private static final int WIDE_TABLE_MAX_CELLS_PER_BATCH = 300_000;
+    private static final int MAX_COMBINED_COMMIT_ROWS = 20_000;
 
     public static class ShardMetrics {
         public final AtomicLong readRows = new AtomicLong(0);
@@ -62,6 +65,7 @@ public class ShardPipelineWorker {
         private boolean opengaussAsyncCommit = false;
         private boolean enableStagingUpsert = true;
         private boolean enableClientNotNullPrecheck = true;
+        private ShardMetrics metrics;
 
         public int getCommitBatchCount() { return commitBatchCount; }
         public void setCommitBatchCount(int commitBatchCount) { this.commitBatchCount = Math.max(1, commitBatchCount); }
@@ -75,6 +79,8 @@ public class ShardPipelineWorker {
         public void setEnableStagingUpsert(boolean enableStagingUpsert) { this.enableStagingUpsert = enableStagingUpsert; }
         public boolean isEnableClientNotNullPrecheck() { return enableClientNotNullPrecheck; }
         public void setEnableClientNotNullPrecheck(boolean enableClientNotNullPrecheck) { this.enableClientNotNullPrecheck = enableClientNotNullPrecheck; }
+        public ShardMetrics getMetrics() { return metrics; }
+        public void setMetrics(ShardMetrics metrics) { this.metrics = metrics; }
     }
 
     private static final class WriteTask {
@@ -163,19 +169,23 @@ public class ShardPipelineWorker {
             PipelineOptions options) throws Exception {
 
         final PipelineOptions opts = options != null ? options : new PipelineOptions();
-        final ShardMetrics metrics = new ShardMetrics();
+        final ShardMetrics metrics = opts.getMetrics() != null ? opts.getMetrics() : new ShardMetrics();
         if (dirtySink != null) {
             dirtySink.setCancelledFlag(cancelled);
         }
         final boolean hasLobColumns = detectLobColumns(compiledSource, dsl, targetColMetasByTargetId);
+        final int maxColumnCount = detectMaxColumnCount(compiledSource, dsl);
+        final boolean isWideTable = maxColumnCount > WIDE_TABLE_COL_THRESHOLD;
         final int effectiveFetchSize = hasLobColumns ? Math.min(Math.max(100, fetchSize), LOB_MAX_FETCH_SIZE) : Math.max(200, fetchSize);
         final int effectiveQueueCap = hasLobColumns ? Math.min(Math.max(2, queueCapacity), 4) : Math.max(4, queueCapacity);
-        final int chunkLimit = hasLobColumns ? 100 : 500;
-        final int effectiveCommitCount = hasLobColumns ? 1 : Math.max(1, opts.getCommitBatchCount());
+        final int chunkLimit = hasLobColumns ? 100 : (isWideTable ? 250 : 500);
+        final int effectiveCommitCount = hasLobColumns
+                ? 1 : Math.min(DEFAULT_MAX_COMMIT_BATCH_COUNT, Math.max(1, opts.getCommitBatchCount()));
         if (hasLobColumns) {
             log.info("Detected mapped CLOB/BLOB/TEXT columns on shard #{}; auto-throttling fetchSize={}, batchSize<={}, queueCap={}, chunk={}",
                     shardSpec.getShardIndex(), effectiveFetchSize, LOB_MAX_BATCH_SIZE, effectiveQueueCap, chunkLimit);
         }
+        final boolean needCursorTxn = isPostgresFamilySource(srcDialect);
         final BoundSql shardSql = srcDialect.splitStrategy().buildShardSql(
                 compiledSource.getSql(), shardSpec, srcDialect.sqlQuoter());
         final BlockingQueue<List<RowData>> queue = new ArrayBlockingQueue<List<RowData>>(effectiveQueueCap);
@@ -186,54 +196,63 @@ public class ShardPipelineWorker {
         final AtomicBoolean hasCommitted = new AtomicBoolean(false);
         final AtomicBoolean stopBeforeCommit = new AtomicBoolean(false);
 
-        // 1. Async Reader thread with JDBC streaming fetchSize + backpressure into bounded queue
+        // 1. Async Reader thread with JDBC streaming fetchSize + PG/openGauss server-side cursor + bounded queue backpressure
         Future<?> readerFuture = readerExecutor.submit(new Runnable() {
             @Override
             public void run() {
-                try (PreparedStatement ps = srcConn.prepareStatement(
-                        shardSql.getSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-                    ps.setFetchSize(effectiveFetchSize);
-                    List<Object> params = shardSql.getParams();
-                    for (int i = 0; i < params.size(); i++) {
-                        ps.setObject(i + 1, params.get(i));
+                boolean changedAutoCommit = false;
+                try {
+                    if (needCursorTxn && srcConn.getAutoCommit()) {
+                        srcConn.setAutoCommit(false);
+                        changedAutoCommit = true;
+                        log.debug("Enabled server-side cursor transaction (autoCommit=false, fetchSize={}) for {} shard #{}",
+                                effectiveFetchSize, srcDialect.dbType(), shardSpec.getShardIndex());
                     }
-                    try (ResultSet rs = ps.executeQuery()) {
-                        ResultSetMetaData rsmd = rs.getMetaData();
-                        int colCount = rsmd.getColumnCount();
-                        List<String> colNames = new ArrayList<String>(colCount);
-                        List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colCount);
-                        ColumnMeta[] colMetasArr = new ColumnMeta[colCount];
-                        for (int i = 1; i <= colCount; i++) {
-                            String name = i <= compiledSource.getColumnAliases().size()
-                                    ? compiledSource.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
-                            colNames.add(name);
-                            ColumnMeta cm = i <= compiledSource.getColumnMetas().size()
-                                    ? compiledSource.getColumnMetas().get(i - 1) : null;
-                            colMetasArr[i - 1] = cm;
-                            colTypes.add(cm != null ? cm.getCanonicalType() : CanonicalType.STRING);
+                    try (PreparedStatement ps = srcConn.prepareStatement(
+                            shardSql.getSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                        ps.setFetchSize(effectiveFetchSize);
+                        List<Object> params = shardSql.getParams();
+                        for (int i = 0; i < params.size(); i++) {
+                            ps.setObject(i + 1, params.get(i));
                         }
-                        RowSchema rowSchema = new RowSchema(colNames, colTypes, compiledSource.getPkColumnAliases());
-                        schemaRef.set(rowSchema);
-
-                        List<RowData> chunk = new ArrayList<RowData>(chunkLimit);
-                        while (rs.next()) {
-                            if (cancelled.get() || stopBeforeCommit.get() || writerAborted.get()
-                                    || dirtySink.isFused() || Thread.currentThread().isInterrupted()) {
-                                break;
-                            }
-                            RowData row = new RowData(colCount);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            ResultSetMetaData rsmd = rs.getMetaData();
+                            int colCount = rsmd.getColumnCount();
+                            List<String> colNames = new ArrayList<String>(colCount);
+                            List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colCount);
+                            ColumnMeta[] colMetasArr = new ColumnMeta[colCount];
                             for (int i = 1; i <= colCount; i++) {
-                                row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, colMetasArr[i - 1]));
+                                String name = i <= compiledSource.getColumnAliases().size()
+                                        ? compiledSource.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
+                                colNames.add(name);
+                                ColumnMeta cm = i <= compiledSource.getColumnMetas().size()
+                                        ? compiledSource.getColumnMetas().get(i - 1) : null;
+                                colMetasArr[i - 1] = cm;
+                                colTypes.add(cm != null ? cm.getCanonicalType() : CanonicalType.STRING);
                             }
-                            chunk.add(row);
-                            if (chunk.size() >= chunkLimit) {
+                            RowSchema rowSchema = new RowSchema(colNames, colTypes, compiledSource.getPkColumnAliases());
+                            schemaRef.set(rowSchema);
+
+                            List<RowData> chunk = new ArrayList<RowData>(chunkLimit);
+                            while (rs.next()) {
+                                if (cancelled.get() || stopBeforeCommit.get() || writerAborted.get()
+                                        || dirtySink.isFused() || Thread.currentThread().isInterrupted()) {
+                                    break;
+                                }
+                                RowData row = new RowData(colCount);
+                                for (int i = 1; i <= colCount; i++) {
+                                    row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, colMetasArr[i - 1]));
+                                }
+                                chunk.add(row);
+                                if (chunk.size() >= chunkLimit) {
+                                    offerWithCancel(queue, chunk, cancelled, stopBeforeCommit, writerAborted, dirtySink);
+                                    chunk = new ArrayList<RowData>(chunkLimit);
+                                }
+                            }
+                            if (!chunk.isEmpty() && !cancelled.get() && !stopBeforeCommit.get()
+                                    && !writerAborted.get() && !dirtySink.isFused()) {
                                 offerWithCancel(queue, chunk, cancelled, stopBeforeCommit, writerAborted, dirtySink);
-                                chunk = new ArrayList<RowData>(chunkLimit);
                             }
-                        }
-                        if (!chunk.isEmpty() && !cancelled.get() && !stopBeforeCommit.get()
-                                && !writerAborted.get() && !dirtySink.isFused()) {
-                            offerWithCancel(queue, chunk, cancelled, stopBeforeCommit, writerAborted, dirtySink);
                         }
                     }
                 } catch (Throwable t) {
@@ -241,6 +260,27 @@ public class ShardPipelineWorker {
                         readerErr.set(t);
                     }
                 } finally {
+                    if (changedAutoCommit) {
+                        boolean wasInterrupted = Thread.interrupted();
+                        try {
+                            try {
+                                srcConn.rollback();
+                            } catch (Exception rollbackEx) {
+                                log.debug("Source cursor transaction rollback warning on shard #{}: {}",
+                                        shardSpec.getShardIndex(), rollbackEx.getMessage());
+                            }
+                            try {
+                                srcConn.setAutoCommit(true);
+                            } catch (Exception acEx) {
+                                log.warn("Failed to restore source connection autoCommit=true on shard #{}: {}",
+                                        shardSpec.getShardIndex(), acEx.getMessage());
+                            }
+                        } finally {
+                            if (wasInterrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
                     // Non-deadlocking poison pill enqueue: abort if consumer already exited early
                     try {
                         while (!cancelled.get() && !stopBeforeCommit.get() && !writerAborted.get() && !dirtySink.isFused()) {
@@ -262,7 +302,7 @@ public class ShardPipelineWorker {
         final boolean singleTargetSession = dsl.getTargets().size() == 1;
         final boolean useAsyncWriter = opts.isEnableAsyncWriter() && opts.getWriterExecutor() != null;
         final BlockingQueue<WriteTask> writeQueue = useAsyncWriter
-                ? new ArrayBlockingQueue<WriteTask>(hasLobColumns ? 1 : 2) : null;
+                ? new ArrayBlockingQueue<WriteTask>((hasLobColumns || isWideTable) ? 1 : 2) : null;
         final CountDownLatch writerExited = useAsyncWriter ? new CountDownLatch(1) : null;
         Future<?> writerFuture = null;
 
@@ -314,9 +354,21 @@ public class ShardPipelineWorker {
                 }
                 writeSpec.setTargetColumns(orderedCols);
                 writeSpec.setPkColumns(pkCols);
-                sessions.put(tKey, tgtDialect.bulkWriter().openSession(tgtConn, writeSpec));
+                int colCount = Math.max(orderedCols.size(),
+                        compiledSource != null && compiledSource.getColumnAliases() != null
+                                ? compiledSource.getColumnAliases().size() : 0);
                 int triggerSize = Math.min(MAX_COMBINED_COMMIT_ROWS, Math.max(bs, bs * effectiveCommitCount));
-                buffers.put(tKey, new ArrayList<TargetRow>(triggerSize));
+                if (!hasLobColumns && colCount > WIDE_TABLE_COL_THRESHOLD) {
+                    int wideCap = Math.max(500, WIDE_TABLE_MAX_CELLS_PER_BATCH / colCount);
+                    if (wideCap < triggerSize) {
+                        triggerSize = wideCap;
+                        log.info("Wide table detected ({} cols) on shard #{} target {}; adapting flush triggerSize={}",
+                                colCount, shardSpec.getShardIndex(), ts.getTable(), triggerSize);
+                    }
+                }
+                writeSpec.setBatchSize(Math.min(bs, triggerSize));
+                sessions.put(tKey, tgtDialect.bulkWriter().openSession(tgtConn, writeSpec));
+                buffers.put(tKey, new ArrayList<TargetRow>(Math.min(triggerSize, 4096)));
                 flushThresholds.put(tKey, triggerSize);
             }
 
@@ -392,6 +444,7 @@ public class ShardPipelineWorker {
                 long chunkRead = 0L;
                 for (int rIdx = 0; rIdx < chunk.size(); rIdx++) {
                     RowData row = chunk.get(rIdx);
+                    chunk.set(rIdx, null);
                     if (cancelled.get() || writerAborted.get() || dirtySink.isFused()) {
                         break;
                     }
@@ -433,9 +486,10 @@ public class ShardPipelineWorker {
                                     int triggerSize = flushThresholds.get(tKey).intValue();
                                     if (useAsyncWriter) {
                                         // Swap ownership for zero-copy double buffering
-                                        entry.setValue(new ArrayList<TargetRow>(triggerSize));
+                                        entry.setValue(new ArrayList<TargetRow>(Math.min(triggerSize, 4096)));
                                         if (!offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), buf),
                                                 cancelled, stopBeforeCommit, writerAborted, dirtySink)) {
+                                            releaseRowBuffer(buf);
                                             break;
                                         }
                                     } else {
@@ -570,7 +624,13 @@ public class ShardPipelineWorker {
             }
             if (writeQueue != null) {
                 writerAborted.set(true);
-                writeQueue.clear();
+                List<WriteTask> drained = new ArrayList<WriteTask>();
+                writeQueue.drainTo(drained);
+                for (WriteTask dt : drained) {
+                    if (dt != null && dt != WRITE_POISON_PILL) {
+                        releaseRowBuffer(dt.rows);
+                    }
+                }
                 writeQueue.offer(WRITE_POISON_PILL);
             }
             // Wait/join writer thread cleanly BEFORE closing JDBC sessions to avoid close-while-writing races
@@ -595,6 +655,10 @@ public class ShardPipelineWorker {
                     }
                 }
             }
+            for (List<TargetRow> remBuf : buffers.values()) {
+                releaseRowBuffer(remBuf);
+            }
+            buffers.clear();
             if (dirtySink != null) {
                 dirtySink.flush();
             }
@@ -621,24 +685,71 @@ public class ShardPipelineWorker {
                              Map<String, Integer> flushThresholds,
                              DirtyRecordSink dirtySink, ShardMetrics metrics,
                              AtomicLong liveBatchWrite, AtomicLong liveBatchDirty) throws Exception {
-        if (buf.isEmpty()) return;
-        WriteBatchResult res = session.writeBatch(buf, dirtySink);
-        metrics.writeRows.addAndGet(res.getWrittenCount());
-        metrics.dirtyRows.addAndGet(res.getDirtyCount());
-        if (liveBatchWrite != null && res.getWrittenCount() > 0) {
-            liveBatchWrite.addAndGet(res.getWrittenCount());
+        if (buf == null || buf.isEmpty()) return;
+        try {
+            WriteBatchResult res = session.writeBatch(buf, dirtySink);
+            metrics.writeRows.addAndGet(res.getWrittenCount());
+            metrics.dirtyRows.addAndGet(res.getDirtyCount());
+            if (liveBatchWrite != null && res.getWrittenCount() > 0) {
+                liveBatchWrite.addAndGet(res.getWrittenCount());
+            }
+            if (liveBatchDirty != null && res.getDirtyCount() > 0) {
+                liveBatchDirty.addAndGet(res.getDirtyCount());
+            }
+            // Adaptive batch-size backoff when DB-side dirty rows occur: avoid packing 20,000 rows into failing CopyIn/MERGE batches
+            if (res.getDirtyCount() > 0 && targetKey != null && flushThresholds != null) {
+                Integer cur = flushThresholds.get(targetKey);
+                if (cur != null && cur.intValue() > 500) {
+                    flushThresholds.put(targetKey, 500);
+                }
+            }
+        } finally {
+            releaseRowBuffer(buf);
         }
-        if (liveBatchDirty != null && res.getDirtyCount() > 0) {
-            liveBatchDirty.addAndGet(res.getDirtyCount());
+    }
+
+    private static void releaseRowBuffer(List<TargetRow> buf) {
+        if (buf == null || buf.isEmpty()) {
+            return;
         }
-        // Adaptive batch-size backoff when DB-side dirty rows occur: avoid packing 20,000 rows into failing CopyIn/MERGE batches
-        if (res.getDirtyCount() > 0 && targetKey != null && flushThresholds != null) {
-            Integer cur = flushThresholds.get(targetKey);
-            if (cur != null && cur.intValue() > 500) {
-                flushThresholds.put(targetKey, 500);
+        for (int i = 0; i < buf.size(); i++) {
+            TargetRow tr = buf.get(i);
+            if (tr != null) {
+                tr.setLazySourceRow(null);
+                tr.setLazySourceSchema(null);
+                tr.setSourceRowSnapshot(null);
+                tr.setValues(null);
             }
         }
-        buf.clear();
+        try {
+            buf.clear();
+        } catch (UnsupportedOperationException ignored) {
+            // Collections.emptyList() guard
+        }
+    }
+
+    private static boolean isPostgresFamilySource(DbDialect srcDialect) {
+        if (srcDialect == null || srcDialect.dbType() == null) {
+            return false;
+        }
+        String t = srcDialect.dbType().trim().toUpperCase();
+        return "POSTGRESQL".equals(t) || "OPENGAUSS".equals(t) || "GAUSSDB".equals(t)
+                || "POSTGRES".equals(t) || "PG".equals(t);
+    }
+
+    private static int detectMaxColumnCount(SourceSqlBuilder.CompiledSourceSql compiledSource, MappingJobDsl dsl) {
+        int maxCols = 0;
+        if (compiledSource != null && compiledSource.getColumnAliases() != null) {
+            maxCols = Math.max(maxCols, compiledSource.getColumnAliases().size());
+        }
+        if (dsl != null && dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                if (ts != null && ts.getFieldMappings() != null) {
+                    maxCols = Math.max(maxCols, ts.getFieldMappings().size());
+                }
+            }
+        }
+        return maxCols;
     }
 
     private boolean detectLobColumns(SourceSqlBuilder.CompiledSourceSql compiledSource,

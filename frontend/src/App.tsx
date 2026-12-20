@@ -67,6 +67,19 @@ function RouteFallback() {
 }
 
 const BRANDING_CACHE_KEY = 'db_migrator_system_branding_v1';
+const SIDER_COLLAPSED_STORAGE_KEY = 'db_migrator_sider_collapsed_v1';
+const NARROW_VIEWPORT_BREAKPOINT = 1360;
+
+function readInitialSiderCollapsed(): boolean {
+  try {
+    const saved = window.localStorage.getItem(SIDER_COLLAPSED_STORAGE_KEY);
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+  } catch {
+    // ignore storage errors
+  }
+  return typeof window !== 'undefined' && window.innerWidth < NARROW_VIEWPORT_BREAKPOINT;
+}
 
 const DEFAULT_BRANDING: SystemBranding = {
   projectName: '',
@@ -159,17 +172,21 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
-const DocumentBrandingEffect = React.memo(function DocumentBrandingEffect() {
+const DocumentBrandingEffect = React.memo(function DocumentBrandingEffect({
+  fetchBrandingStandalone = false,
+}: {
+  fetchBrandingStandalone?: boolean;
+}) {
   const branding = useSystemBranding();
 
   useEffect(() => {
-    if (!latestSysSnapshot.info) {
+    if (fetchBrandingStandalone && !latestSysSnapshot.info) {
       api
         .getSystemBranding()
         .then((b) => applyBrandingUpdate(b))
         .catch(() => {});
     }
-  }, []);
+  }, [fetchBrandingStandalone]);
 
   useEffect(() => {
     const title = branding.projectName
@@ -208,17 +225,23 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
   const badgeColor = resolveBrandToneColor(branding.badgeTone);
   const markFontSize = resolveLogoMarkFontSize(branding.displayLogoMark);
 
+  const handleLogoActivate = collapsed ? onOpenEdit : onNavigateOverview;
+
   const logoContent = (
     <div
       className={`geist-logo${collapsed ? ' is-collapsed' : ''}`}
       role="button"
       tabIndex={0}
-      aria-label={`返回迁移总览监控（当前：${branding.displayProjectName}）`}
-      onClick={onNavigateOverview}
+      aria-label={
+        collapsed
+          ? `自定义项目名称（当前：${branding.displayProjectName}）`
+          : `返回迁移总览监控（当前：${branding.displayProjectName}）`
+      }
+      onClick={handleLogoActivate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onNavigateOverview();
+          handleLogoActivate();
         }
       }}
     >
@@ -265,7 +288,7 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
     return (
       <Tooltip
         placement="right"
-        title={`${branding.displayProjectName} · ${branding.displaySubtitle}`}
+        title={`自定义项目名称（${branding.displayProjectName}）`}
       >
         {logoContent}
       </Tooltip>
@@ -332,8 +355,12 @@ function triggerRefreshSysInfo(force = false, isFullscreenEditor = false) {
   if (!force && (document.hidden || isFullscreenEditor)) return;
   if (sysInFlight) return;
   sysInFlight = true;
+  const needCountsForProjects =
+    typeof window !== 'undefined' &&
+    window.location.pathname === '/projects' &&
+    !latestSysSnapshot.info;
   api
-    .getSystemInfo(false)
+    .getSystemInfo(needCountsForProjects, force)
     .then((info) => {
       latestSysSnapshot = { info, online: true };
       if (info?.branding) {
@@ -466,10 +493,22 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
 export default function App() {
   const navigate = useNavigate();
   const location = useLocation();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState<boolean>(readInitialSiderCollapsed);
   const [demoLoading, setDemoLoading] = useState(false);
   const [workspaceProjectName, setWorkspaceProjectName] = useState<string>('');
   const [brandingModalOpen, setBrandingModalOpen] = useState(false);
+
+  const handleToggleCollapsed = useCallback(() => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDER_COLLAPSED_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const handleNavigateOverview = useCallback(() => {
     navigate('/overview');
@@ -498,6 +537,7 @@ export default function App() {
     try {
       const res = await api.initDemoSandbox();
       message.success(res.message);
+      api.invalidateCache('system:info:');
       triggerRefreshSysInfo(true, false);
       navigate(`/projects/${res.projectId}/workspace?tab=dag`);
     } catch (e: unknown) {
@@ -534,7 +574,7 @@ export default function App() {
   if (isFullscreenEditor) {
     return (
       <>
-        <DocumentBrandingEffect />
+        <DocumentBrandingEffect fetchBrandingStandalone />
         <Suspense fallback={<RouteFallback />}>
           <Routes>
             <Route path="/projects/:projectId/jobs/:jobId/editor" element={<MappingEditorPage />} />
@@ -546,7 +586,7 @@ export default function App() {
 
   return (
     <Layout className="geist-shell">
-      <DocumentBrandingEffect />
+      <DocumentBrandingEffect fetchBrandingStandalone={false} />
       <BrandingModalHost open={brandingModalOpen} onClose={handleCloseBrandingModal} />
       <Sider
         className="geist-sider"
@@ -601,7 +641,7 @@ export default function App() {
           <button
             type="button"
             className="geist-collapse-btn"
-            onClick={() => setCollapsed((c) => !c)}
+            onClick={handleToggleCollapsed}
             aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
           >
             {collapsed ? (

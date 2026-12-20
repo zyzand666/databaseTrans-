@@ -1,5 +1,7 @@
 package com.company.migrator.config;
 
+import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
 import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -16,6 +18,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,6 +32,24 @@ public final class MetaStoreSchemaInitializer {
     private static final Logger log = LoggerFactory.getLogger(MetaStoreSchemaInitializer.class);
 
     public static final String TABLE_PREFIX = "MIGZYZ_";
+    public static final Pattern SAFE_SCHEMA_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
+
+    /**
+     * 强制校验 Schema 标识符白名单，防止 SQL 注入与响应头注入。
+     */
+    public static String sanitizeSchema(String schema) {
+        if (schema == null) {
+            return null;
+        }
+        String trimmed = schema.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (!SAFE_SCHEMA_PATTERN.matcher(trimmed).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法的 Schema 标识符");
+        }
+        return trimmed;
+    }
 
     public static class TableDef {
         public final String legacyName;
@@ -368,7 +389,28 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_INDEX, "migzyz_job_watermark", "idx_migzyz_wm_prj_upd", "(project_id, updated_at)"),
             new IncrementalChange(
                     "V3", "2026-12-18", "性能优化：为预导入任务表补充 (project_id, created_at) 索引，加速预导入历史按创建时间倒序查询",
-                    MigrationKind.ADD_INDEX, "migzyz_preimport_job", "idx_migzyz_preimp_prj_ct", "(project_id, created_at)")
+                    MigrationKind.ADD_INDEX, "migzyz_preimport_job", "idx_migzyz_preimp_prj_ct", "(project_id, created_at)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为脏数据表补充 (batch_id, source_pk, created_at, id) 复合索引，加速按主键追溯脏数据",
+                    MigrationKind.ADD_INDEX, "migzyz_dirty_record", "idx_migzyz_dirty_batch_pk", "(batch_id, source_pk, created_at, id)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为脏数据表补充 (batch_id, id) 索引，加速批次脏数据默认分页读取",
+                    MigrationKind.ADD_INDEX, "migzyz_dirty_record", "idx_migzyz_dirty_batch_id", "(batch_id, id)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为脏数据表补充 (batch_id, target_table, error_type, fix_status) 复合索引，加速错误分组聚合统计",
+                    MigrationKind.ADD_INDEX, "migzyz_dirty_record", "idx_migzyz_dirty_batch_agg", "(batch_id, target_table, error_type, fix_status)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为审计日志表补充 (created_at, id) 复合索引，加速审计日志按时间稳定分页",
+                    MigrationKind.ADD_INDEX, "migzyz_audit_log", "idx_migzyz_audit_time_id", "(created_at, id)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为审计日志表补充 (status, created_at, id) 复合索引，加速按状态筛选审计日志",
+                    MigrationKind.ADD_INDEX, "migzyz_audit_log", "idx_migzyz_audit_st_time", "(status, created_at, id)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为审计日志表补充 (module, action, created_at) 复合索引，加速按模块与动作过滤检索",
+                    MigrationKind.ADD_INDEX, "migzyz_audit_log", "idx_migzyz_audit_mod_act", "(module, action, created_at)"),
+            new IncrementalChange(
+                    "V4", "2026-12-20", "性能优化：为映射任务表补充 (deleted, project_id, enabled) 复合索引，加速全局任务统计与启用筛选",
+                    MigrationKind.ADD_INDEX, "migzyz_mapping_job", "idx_migzyz_job_del_prj_en", "(deleted, project_id, enabled)")
     ));
 
     private MetaStoreSchemaInitializer() {
@@ -379,12 +421,13 @@ public final class MetaStoreSchemaInitializer {
      */
     public static int ensureSchema(Connection conn, String dbType, String schema) throws SQLException {
         String dt = normalizeDbType(dbType, conn);
-        applySchemaContext(conn, dt, schema);
+        String cleanSchema = sanitizeSchema(schema);
+        applySchemaContext(conn, dt, cleanSchema);
         int createdCount = 0;
 
         for (TableDef td : TABLES) {
-            String qualified = qualifyTable(dt, schema, td.tableName);
-            if (!tableExists(conn, dt, schema, td.tableName)) {
+            String qualified = qualifyTable(dt, cleanSchema, td.tableName);
+            if (!tableExists(conn, dt, cleanSchema, td.tableName)) {
                 String body = renderColumnTypes(td.createBodyTemplate, dt);
                 String createSql = "CREATE TABLE " + qualified + " (" + body + ")";
                 try (Statement st = conn.createStatement()) {
@@ -398,9 +441,9 @@ public final class MetaStoreSchemaInitializer {
             // Idempotently ensure all baseline indexes exist even on already-created tables (ignores already-exists errors)
             for (String idxTpl : td.indexTemplates) {
                 String idxSql = idxTpl.replace("{TBL}", qualified);
-                if ("DM8".equals(dt) && schema != null && !schema.trim().isEmpty()) {
+                if ("DM8".equals(dt) && cleanSchema != null) {
                     idxSql = idxSql.replaceFirst("(?i)(CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+)([A-Za-z0-9_]+)",
-                            "$1" + schema.trim().toUpperCase() + ".$2");
+                            "$1" + cleanSchema.toUpperCase() + ".$2");
                 }
                 try (Statement st = conn.createStatement()) {
                     st.execute(idxSql);
@@ -411,12 +454,12 @@ public final class MetaStoreSchemaInitializer {
         }
 
         // Apply ordered V2+ incremental migrations idempotently (preserves all existing data)
-        applyIncrementalMigrations(conn, dt, schema);
+        applyIncrementalMigrations(conn, dt, cleanSchema);
         return createdCount;
     }
 
     private static void applyIncrementalMigrations(Connection conn, String dt, String schema) {
-        String cleanSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
+        String cleanSchema = sanitizeSchema(schema);
         for (IncrementalChange ch : INCREMENTAL_MIGRATIONS) {
             try {
                 if (ch.kind == MigrationKind.ADD_COLUMN) {
@@ -459,6 +502,7 @@ public final class MetaStoreSchemaInitializer {
     }
 
     private static String renderIncrementalSql(IncrementalChange ch, String dt, String cleanSchema, boolean forExportScript) {
+        String safeSchema = sanitizeSchema(cleanSchema);
         boolean isDm = "DM8".equals(dt);
         boolean isOg = "OPENGAUSS".equals(dt);
         boolean isPg = "POSTGRESQL".equals(dt);
@@ -468,8 +512,8 @@ public final class MetaStoreSchemaInitializer {
 
         String tblDisplay = (isDm || isOracle) ? ch.tableName.toUpperCase() : ch.tableName.toLowerCase();
         String qualifiedTbl = forExportScript
-                ? formatDdlTableRef(dt, cleanSchema, tblDisplay)
-                : qualifyTable(dt, cleanSchema, ch.tableName);
+                ? formatDdlTableRef(dt, safeSchema, tblDisplay)
+                : qualifyTable(dt, safeSchema, ch.tableName);
         String col = ch.objectName != null ? ch.objectName.trim() : "";
         String def = ch.definitionTemplate != null ? renderColumnTypes(ch.definitionTemplate, dt) : "";
 
@@ -502,12 +546,12 @@ public final class MetaStoreSchemaInitializer {
                 String idxRef;
                 if (isDm || isOracle) {
                     if (forExportScript) {
-                        idxRef = cleanSchema != null
-                                ? ("\"" + cleanSchema.toUpperCase() + "\".\"" + idxBase.toUpperCase() + "\"")
+                        idxRef = safeSchema != null
+                                ? ("\"" + safeSchema.toUpperCase() + "\".\"" + idxBase.toUpperCase() + "\"")
                                 : ("\"" + idxBase.toUpperCase() + "\"");
                     } else {
-                        idxRef = cleanSchema != null
-                                ? (cleanSchema.toUpperCase() + "." + idxBase.toUpperCase())
+                        idxRef = safeSchema != null
+                                ? (safeSchema.toUpperCase() + "." + idxBase.toUpperCase())
                                 : idxBase.toUpperCase();
                     }
                     return (unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") + idxRef + " ON " + qualifiedTbl + " " + def;
@@ -525,15 +569,15 @@ public final class MetaStoreSchemaInitializer {
                     return "DROP INDEX " + idxBase.toLowerCase() + " ON " + qualifiedTbl;
                 }
                 if (isOg || isPg || isH2) {
-                    String idxRef = (cleanSchema != null && forExportScript)
-                            ? ("\"" + cleanSchema + "\".\"" + idxBase.toLowerCase() + "\"")
+                    String idxRef = (safeSchema != null && forExportScript)
+                            ? ("\"" + safeSchema + "\".\"" + idxBase.toLowerCase() + "\"")
                             : idxBase.toLowerCase();
                     return "DROP INDEX IF EXISTS " + idxRef;
                 }
-                String idxRef = cleanSchema != null
+                String idxRef = safeSchema != null
                         ? (forExportScript
-                                ? ("\"" + cleanSchema.toUpperCase() + "\".\"" + idxBase.toUpperCase() + "\"")
-                                : (cleanSchema.toUpperCase() + "." + idxBase.toUpperCase()))
+                                ? ("\"" + safeSchema.toUpperCase() + "\".\"" + idxBase.toUpperCase() + "\"")
+                                : (safeSchema.toUpperCase() + "." + idxBase.toUpperCase()))
                         : (forExportScript ? ("\"" + idxBase.toUpperCase() + "\"") : idxBase.toUpperCase());
                 return "DROP INDEX " + idxRef;
             }
@@ -695,11 +739,12 @@ public final class MetaStoreSchemaInitializer {
     public static Map<String, Long> inspectTableCounts(Connection conn, String dbType, String schema) {
         Map<String, Long> counts = new LinkedHashMap<String, Long>();
         String dt = normalizeDbType(dbType, conn);
+        String cleanSchema = sanitizeSchema(schema);
         // Fast path: 1 single UNION ALL query for all 15 tables instead of 30 sequential round-trips
         StringBuilder unionSql = new StringBuilder();
         for (int i = 0; i < TABLES.size(); i++) {
             TableDef td = TABLES.get(i);
-            String ref = qualifyTable(dt, schema, td.tableName);
+            String ref = qualifyTable(dt, cleanSchema, td.tableName);
             if (i > 0) {
                 unionSql.append(" UNION ALL ");
             }
@@ -718,7 +763,7 @@ public final class MetaStoreSchemaInitializer {
         }
         // Fallback when one or more tables do not exist yet
         for (TableDef td : TABLES) {
-            String ref = qualifyTable(dt, schema, td.tableName);
+            String ref = qualifyTable(dt, cleanSchema, td.tableName);
             try {
                 counts.put(td.tableName, countRows(conn, ref));
             } catch (Exception e) {
@@ -736,10 +781,10 @@ public final class MetaStoreSchemaInitializer {
     }
 
     public static String qualifyTable(String dbType, String schema, String tableName) {
-        if (schema == null || schema.trim().isEmpty()) {
+        String s = sanitizeSchema(schema);
+        if (s == null) {
             return tableName;
         }
-        String s = schema.trim();
         if ("DM8".equals(dbType) || "ORACLE".equals(dbType)) {
             return s.toUpperCase() + "." + tableName.toUpperCase();
         }
@@ -747,10 +792,10 @@ public final class MetaStoreSchemaInitializer {
     }
 
     public static void applySchemaContext(Connection conn, String dbType, String schema) {
-        if (schema == null || schema.trim().isEmpty()) {
+        String s = sanitizeSchema(schema);
+        if (s == null) {
             return;
         }
-        String s = schema.trim();
         try (Statement st = conn.createStatement()) {
             if ("DM8".equals(dbType)) {
                 st.execute("SET SCHEMA \"" + s.toUpperCase() + "\"");
@@ -766,7 +811,8 @@ public final class MetaStoreSchemaInitializer {
 
     public static boolean tableExists(Connection conn, String dbType, String schema, String tableName) {
         // 1. Fast direct probe via SELECT 1 ... WHERE 1=0 (reliable across schemas and case conventions)
-        String ref = qualifyTable(dbType, schema, tableName);
+        String s = sanitizeSchema(schema);
+        String ref = qualifyTable(dbType, s, tableName);
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT 1 FROM " + ref + " WHERE 1=0")) {
             return true;
@@ -775,7 +821,6 @@ public final class MetaStoreSchemaInitializer {
         }
         try {
             DatabaseMetaData md = conn.getMetaData();
-            String s = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
             String t1 = ("DM8".equals(dbType) || "ORACLE".equals(dbType)) ? tableName.toUpperCase() : tableName.toLowerCase();
             String s1 = (s != null && ("DM8".equals(dbType) || "ORACLE".equals(dbType))) ? s.toUpperCase() : s;
             try (ResultSet rs = md.getTables(null, s1, t1, new String[]{"TABLE"})) {
@@ -843,7 +888,7 @@ public final class MetaStoreSchemaInitializer {
      */
     public static String generateFullDdlScript(String dbType, String schema) {
         String dt = normalizeDbType(dbType, null);
-        String cleanSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
+        String cleanSchema = sanitizeSchema(schema);
         boolean isDm = "DM8".equals(dt);
         boolean isOg = "OPENGAUSS".equals(dt);
         boolean isPg = "POSTGRESQL".equals(dt);
@@ -955,13 +1000,14 @@ public final class MetaStoreSchemaInitializer {
     }
 
     private static String formatDdlTableRef(String dt, String cleanSchema, String tblName) {
+        String safeSchema = sanitizeSchema(cleanSchema);
         if ("MYSQL".equals(dt)) {
-            return cleanSchema != null ? ("`" + cleanSchema + "`.`" + tblName + "`") : ("`" + tblName + "`");
+            return safeSchema != null ? ("`" + safeSchema + "`.`" + tblName + "`") : ("`" + tblName + "`");
         }
-        if (cleanSchema == null) {
+        if (safeSchema == null) {
             return "\"" + tblName + "\"";
         }
-        String s = ("DM8".equals(dt) || "ORACLE".equals(dt)) ? cleanSchema.toUpperCase() : cleanSchema;
+        String s = ("DM8".equals(dt) || "ORACLE".equals(dt)) ? safeSchema.toUpperCase() : safeSchema;
         return "\"" + s + "\".\"" + tblName + "\"";
     }
 

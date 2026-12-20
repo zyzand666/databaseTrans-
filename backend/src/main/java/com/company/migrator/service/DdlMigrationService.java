@@ -69,6 +69,19 @@ public class DdlMigrationService {
             "^nextval\\s*\\(\\s*'([^']+)'(?:::regclass)?\\s*\\)$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TS_FRAC_PRECISION_PATTERN = Pattern.compile("\\((\\d+)\\)");
+    private static final Pattern SAFE_DDL_IDENT_PATTERN = Pattern.compile(
+            "^[A-Za-z0-9_$#\\u4e00-\\u9fa5][A-Za-z0-9_$#\\u4e00-\\u9fa5-]{0,127}$");
+    private static final Pattern ALLOWED_DDL_PATTERN = Pattern.compile(
+            "^(?:"
+                    + "CREATE\\s+TABLE\\s+"
+                    + "|CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+"
+                    + "|CREATE\\s+SEQUENCE\\s+"
+                    + "|COMMENT\\s+ON\\s+(?:TABLE|COLUMN|INDEX|SEQUENCE)\\s+"
+                    + "|ALTER\\s+TABLE\\s+(?:ONLY\\s+)?(?:IF\\s+EXISTS\\s+)?"
+                    + "(?:(?:\"[^\"]+\"|`[^`]+`|[A-Za-z0-9_$#]+)\\s*\\.\\s*)?"
+                    + "(?:\"[^\"]+\"|`[^`]+`|[A-Za-z0-9_$#]+)"
+                    + "\\s+(?:MODIFY|ALTER|ADD)\\b"
+                    + ").*$");
 
     private final ProjectService projectService;
     private final DatasourceService datasourceService;
@@ -125,10 +138,10 @@ public class DdlMigrationService {
         double varcharScale = req.getVarcharScale() != null && req.getVarcharScale() >= 1.0 && req.getVarcharScale() <= 4.0
                 ? req.getVarcharScale() : 1.5;
         String prefix = req.getTargetTablePrefix() != null ? req.getTargetTablePrefix().trim() : "";
-        String tgtDbType = tgtDs.getDbType() != null ? tgtDs.getDbType().toUpperCase() : "DM8";
+        String tgtDbType = normalizeDbType(tgtDs.getDbType());
         String casePolicy = req.getCasePolicy() != null && !req.getCasePolicy().trim().isEmpty()
                 ? req.getCasePolicy().trim().toUpperCase()
-                : ("DM8".equals(tgtDbType) ? "UPPER" : "LOWER");
+                : (("DM8".equals(tgtDbType) || "ORACLE".equals(tgtDbType)) ? "UPPER" : "LOWER");
         boolean includeComments = req.getIncludeComments() == null || req.getIncludeComments();
         final boolean forceRefresh = Boolean.TRUE.equals(req.getForceRefresh());
 
@@ -279,14 +292,25 @@ public class DdlMigrationService {
             String qualifiedTgt = tgtQuoter.qualifyTable(targetSchema, tgtTable);
 
             List<String> warnings = new ArrayList<String>();
-            String createTableDdl = buildCreateTableDdl(
-                    qualifiedTgt, targetSchema, prefix, meta, tgtDbType, tgtQuoter, varcharScale, casePolicy,
-                    keyOrIndexedColsLower, warnings);
-            List<String> commentDdls = includeComments
-                    ? buildCommentDdls(qualifiedTgt, meta, tgtDbType, tgtQuoter, casePolicy)
-                    : new ArrayList<String>();
-            List<String> indexDdls = buildIndexDdls(targetSchema, tgtTable, prefix, indexes, tgtDbType, tgtQuoter, casePolicy);
-            totalIndexCount += indexDdls.size();
+            boolean hasColumns = meta.getColumns() != null && !meta.getColumns().isEmpty();
+            String createTableDdl;
+            List<String> commentDdls;
+            List<String> indexDdls;
+            if (!hasColumns) {
+                warnings.add("源表 " + cleanSrc + " 不存在或无可用列元数据，已跳过建表 DDL 生成");
+                createTableDdl = "";
+                commentDdls = new ArrayList<String>();
+                indexDdls = new ArrayList<String>();
+            } else {
+                createTableDdl = buildCreateTableDdl(
+                        qualifiedTgt, targetSchema, prefix, meta, tgtDbType, tgtQuoter, varcharScale, casePolicy,
+                        includeComments, keyOrIndexedColsLower, warnings);
+                commentDdls = includeComments
+                        ? buildCommentDdls(qualifiedTgt, meta, tgtDbType, tgtQuoter, casePolicy)
+                        : new ArrayList<String>();
+                indexDdls = buildIndexDdls(targetSchema, tgtTable, prefix, indexes, tgtDbType, tgtQuoter, casePolicy);
+                totalIndexCount += indexDdls.size();
+            }
 
             DdlTablePreview item = new DdlTablePreview();
             item.setSourceTable(cleanSrc);
@@ -368,11 +392,11 @@ public class DdlMigrationService {
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
         SqlQuoter tgtQuoter = tgtDialect.sqlQuoter();
 
-        String tgtDbType = tgtDs.getDbType() != null ? tgtDs.getDbType().toUpperCase() : "DM8";
+        String tgtDbType = normalizeDbType(tgtDs.getDbType());
         String prefix = req != null && req.getTargetTablePrefix() != null ? req.getTargetTablePrefix().trim() : "";
         String casePolicy = req != null && req.getCasePolicy() != null && !req.getCasePolicy().trim().isEmpty()
                 ? req.getCasePolicy().trim().toUpperCase()
-                : ("DM8".equals(tgtDbType) ? "UPPER" : "LOWER");
+                : (("DM8".equals(tgtDbType) || "ORACLE".equals(tgtDbType)) ? "UPPER" : "LOWER");
         long startOffset = req != null && req.getStartOffset() != null ? Math.max(0L, req.getStartOffset()) : 0L;
         final boolean forceRefresh = req != null && Boolean.TRUE.equals(req.getForceRefresh());
 
@@ -447,7 +471,8 @@ public class DdlMigrationService {
 
     static String buildCreateSequenceDdl(String qualifiedSeq, MetadataService.SequenceObjectMeta sm,
                                          String tgtDbType, long startOffset) {
-        boolean isDm = "DM8".equalsIgnoreCase(tgtDbType);
+        String normDb = normalizeDbType(tgtDbType);
+        boolean isDm = "DM8".equals(normDb) || "ORACLE".equals(normDb);
         BigDecimal inc = sm.getIncrementBy() != null && sm.getIncrementBy().compareTo(BigDecimal.ZERO) != 0
                 ? sm.getIncrementBy() : BigDecimal.ONE;
         boolean ascending = inc.compareTo(BigDecimal.ZERO) > 0;
@@ -522,6 +547,27 @@ public class DdlMigrationService {
         final boolean dropIfExists = Boolean.TRUE.equals(req.getDropIfExists());
         List<DdlExecuteItem> items = req.getItems();
 
+        // Fail-fast upfront validation: strict DDL whitelist, single-statement guard, and DROP identifier safety check
+        if (dropIfExists && project.getTargetSchema() != null && !project.getTargetSchema().trim().isEmpty()) {
+            validateSafeDdlIdentifier(project.getTargetSchema(), "targetSchema");
+        }
+        for (DdlExecuteItem item : items) {
+            if (item == null) {
+                continue;
+            }
+            if (dropIfExists && item.getTargetTable() != null && !item.getTargetTable().trim().isEmpty()) {
+                validateSafeDdlIdentifier(item.getTargetTable(), "targetTable");
+            }
+            if (item.getSqls() != null) {
+                for (String rawSql : item.getSqls()) {
+                    if (rawSql == null || rawSql.trim().isEmpty()) {
+                        continue;
+                    }
+                    validateAndNormalizeDdlSql(rawSql);
+                }
+            }
+        }
+
         DdlExecuteResult result = new DdlExecuteResult();
         List<MigDdlHistory> allHistories = new ArrayList<MigDdlHistory>();
         // Partition sequence items ahead of table items so column DEFAULT nextval('seq') resolves cleanly
@@ -566,7 +612,8 @@ public class DdlMigrationService {
         boolean hasSeq = false;
         for (String raw : item.getSqls()) {
             if (raw == null || raw.trim().isEmpty()) continue;
-            if (raw.trim().toUpperCase().startsWith("CREATE SEQUENCE")) {
+            String norm = validateAndNormalizeDdlSql(raw);
+            if (norm.startsWith("CREATE SEQUENCE ")) {
                 hasSeq = true;
             } else {
                 return false;
@@ -628,10 +675,131 @@ public class DdlMigrationService {
 
     private static boolean supportsDropIfExists(String dbType) {
         if (dbType == null) return false;
+        String u = normalizeDbType(dbType);
+        return "OPENGAUSS".equals(u) || "POSTGRESQL".equals(u)
+                || "MYSQL".equals(u) || "H2".equals(u) || "DM8".equals(u);
+    }
+
+    static String normalizeDbType(String dbType) {
+        if (dbType == null || dbType.trim().isEmpty()) {
+            return "DM8";
+        }
         String u = dbType.trim().toUpperCase();
-        return "OPENGAUSS".equals(u) || "GAUSSDB".equals(u) || "POSTGRESQL".equals(u)
-                || "PG".equals(u) || "POSTGRES".equals(u) || "MYSQL".equals(u)
-                || "MARIADB".equals(u) || "H2".equals(u) || "DM8".equals(u);
+        if ("DM".equals(u) || "DAMENG".equals(u) || "DM8".equals(u)) {
+            return "DM8";
+        }
+        if ("PG".equals(u) || "POSTGRES".equals(u) || "POSTGRESQL".equals(u)) {
+            return "POSTGRESQL";
+        }
+        if ("GAUSSDB".equals(u) || "OPENGAUSS".equals(u)) {
+            return "OPENGAUSS";
+        }
+        if ("MARIADB".equals(u) || "MYSQL".equals(u)) {
+            return "MYSQL";
+        }
+        return u;
+    }
+
+    static void validateSafeDdlIdentifier(String rawIdent, String fieldName) {
+        if (rawIdent == null || rawIdent.trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, fieldName + " 不能为空");
+        }
+        String trimmed = rawIdent.trim();
+        if (trimmed.contains(";") || trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/")
+                || trimmed.indexOf('\r') >= 0 || trimmed.indexOf('\n') >= 0 || trimmed.indexOf('\0') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, fieldName + " 包含非法标识符字符，拒绝执行 DDL: " + trimmed);
+        }
+        String body = trimmed;
+        if (body.length() >= 2 && ((body.startsWith("\"") && body.endsWith("\""))
+                || (body.startsWith("`") && body.endsWith("`")))) {
+            body = body.substring(1, body.length() - 1);
+        }
+        if (body.isEmpty() || body.contains("--") || !SAFE_DDL_IDENT_PATTERN.matcher(body).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, fieldName + " 包含非法标识符字符，拒绝执行 DDL: " + trimmed);
+        }
+    }
+
+    /**
+     * 剥离 SQL 注释与单引号字面量，禁止多语句分号，并严格校验受控 DDL 白名单前缀。
+     * 返回折叠空格且大写的骨架语句用于安全分类与白名单校验。
+     */
+    static String validateAndNormalizeDdlSql(String rawSql) {
+        if (rawSql == null || rawSql.trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句不能为空");
+        }
+        if (rawSql.indexOf('\0') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句包含非法控制字符");
+        }
+        StringBuilder stripped = new StringBuilder(rawSql.length());
+        int len = rawSql.length();
+        boolean inSingleQuote = false;
+        int i = 0;
+        while (i < len) {
+            char c = rawSql.charAt(i);
+            if (inSingleQuote) {
+                if (c == '\'') {
+                    if (i + 1 < len && rawSql.charAt(i + 1) == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    inSingleQuote = false;
+                    stripped.append('\'');
+                }
+                i++;
+                continue;
+            }
+            if (c == '\'') {
+                inSingleQuote = true;
+                stripped.append('\'');
+                i++;
+                continue;
+            }
+            if (c == '-' && i + 1 < len && rawSql.charAt(i + 1) == '-') {
+                stripped.append(' ');
+                i += 2;
+                while (i < len && rawSql.charAt(i) != '\n' && rawSql.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1 < len && rawSql.charAt(i + 1) == '*') {
+                if (i + 2 < len && rawSql.charAt(i + 2) == '!') {
+                    throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句包含禁止的条件可执行注释 (/*! ... */)");
+                }
+                int close = rawSql.indexOf("*/", i + 2);
+                if (close < 0) {
+                    throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句包含未闭合的块注释");
+                }
+                stripped.append(' ');
+                i = close + 2;
+                continue;
+            }
+            if (c == '$' && i + 1 < len && rawSql.charAt(i + 1) == '$') {
+                throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句包含禁止的 $$ 语句块");
+            }
+            stripped.append(c);
+            i++;
+        }
+        if (inSingleQuote) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句包含未闭合的单引号字符串");
+        }
+
+        String skeleton = stripped.toString().trim();
+        if (skeleton.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "DDL 语句为空或仅包含注释");
+        }
+        if (skeleton.endsWith(";")) {
+            skeleton = skeleton.substring(0, skeleton.length() - 1).trim();
+        }
+        if (skeleton.indexOf(';') >= 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "禁止在单条 DDL 中包含分号多语句");
+        }
+        String normalized = skeleton.replaceAll("\\s+", " ").trim().toUpperCase();
+        if (!ALLOWED_DDL_PATTERN.matcher(normalized).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "拒绝执行非白名单 DDL 语句（仅允许 CREATE TABLE / CREATE [UNIQUE] INDEX / CREATE SEQUENCE / COMMENT ON / ALTER TABLE MODIFY|ALTER|ADD）");
+        }
+        return normalized;
     }
 
     private ItemExecOutcome executeSingleItem(Connection tgtConn, String tgtDbType, Long projectId, String targetSchema,
@@ -642,26 +810,32 @@ public class DdlMigrationService {
             return outcome;
         }
         List<String> nonCommentSqls = new ArrayList<String>();
+        List<String> nonCommentNorms = new ArrayList<String>();
         List<String> commentSqls = new ArrayList<String>();
         boolean hasCreateTable = false;
         boolean hasCreateSequence = false;
         for (String rawSql : item.getSqls()) {
             if (rawSql == null || rawSql.trim().isEmpty()) continue;
-            String sql = stripTrailingSemicolon(rawSql.trim());
-            String upper = sql.toUpperCase();
-            if (upper.startsWith("COMMENT ON ")) {
+            String normalized = validateAndNormalizeDdlSql(rawSql);
+            String sql = stripSingleTrailingSemicolon(rawSql.trim());
+            if (normalized.startsWith("COMMENT ON ")) {
                 commentSqls.add(sql);
             } else {
-                if (upper.startsWith("CREATE TABLE")) {
+                if (normalized.startsWith("CREATE TABLE ")) {
                     hasCreateTable = true;
-                } else if (upper.startsWith("CREATE SEQUENCE")) {
+                } else if (normalized.startsWith("CREATE SEQUENCE ")) {
                     hasCreateSequence = true;
                 }
                 nonCommentSqls.add(sql);
+                nonCommentNorms.add(normalized);
             }
         }
 
         if (dropIfExists && item.getTargetTable() != null && !item.getTargetTable().trim().isEmpty()) {
+            if (targetSchema != null && !targetSchema.trim().isEmpty()) {
+                validateSafeDdlIdentifier(targetSchema, "targetSchema");
+            }
+            validateSafeDdlIdentifier(item.getTargetTable(), "targetTable");
             boolean useIfExists = supportsDropIfExists(tgtDbType);
             if (hasCreateTable && ("CREATE_TABLE".equals(ddlType) || "ALL".equals(ddlType))) {
                 String dropSql = (useIfExists ? "DROP TABLE IF EXISTS " : "DROP TABLE ")
@@ -683,16 +857,19 @@ public class DdlMigrationService {
             }
         }
 
-        // 1. Execute primary DDL statements (CREATE TABLE / CREATE INDEX / CREATE SEQUENCE) individually for clear diagnostics
-        for (String sql : nonCommentSqls) {
-            String upperSql = sql.toUpperCase();
+        // 1. Execute primary DDL statements (CREATE TABLE / CREATE INDEX / CREATE SEQUENCE / ALTER TABLE) individually for clear diagnostics
+        for (int idx = 0; idx < nonCommentSqls.size(); idx++) {
+            String sql = nonCommentSqls.get(idx);
+            String upperSql = nonCommentNorms.get(idx);
             String stmtDdlType = ddlType;
-            if (upperSql.startsWith("CREATE INDEX") || upperSql.startsWith("CREATE UNIQUE INDEX")) {
+            if (upperSql.startsWith("CREATE INDEX ") || upperSql.startsWith("CREATE UNIQUE INDEX ")) {
                 stmtDdlType = "CREATE_INDEX";
-            } else if (upperSql.startsWith("CREATE TABLE")) {
+            } else if (upperSql.startsWith("CREATE TABLE ")) {
                 stmtDdlType = "CREATE_TABLE";
-            } else if (upperSql.startsWith("CREATE SEQUENCE")) {
+            } else if (upperSql.startsWith("CREATE SEQUENCE ")) {
                 stmtDdlType = "CREATE_SEQUENCE";
+            } else if (upperSql.startsWith("ALTER TABLE ")) {
+                stmtDdlType = "ALTER_TABLE";
             }
             execSingleDdl(tgtConn, projectId, item, stmtDdlType, sql, clientIp, outcome);
         }
@@ -826,11 +1003,15 @@ public class DdlMigrationService {
 
     private String buildCreateTableDdl(String qualifiedTgt, String targetSchema, String prefix,
                                        TableMeta meta, String tgtDbType, SqlQuoter quoter,
-                                       double varcharScale, String casePolicy,
+                                       double varcharScale, String casePolicy, boolean includeComments,
                                        Set<String> keyOrIndexedColsLower, List<String> warnings) {
+        List<ColumnMeta> cols = meta.getColumns() != null ? meta.getColumns() : new ArrayList<ColumnMeta>();
+        if (cols.isEmpty()) {
+            return "";
+        }
+        boolean isMysql = "MYSQL".equals(normalizeDbType(tgtDbType));
         StringBuilder sb = new StringBuilder();
         sb.append("CREATE TABLE ").append(qualifiedTgt).append(" (\n");
-        List<ColumnMeta> cols = meta.getColumns() != null ? meta.getColumns() : new ArrayList<ColumnMeta>();
         for (int i = 0; i < cols.size(); i++) {
             ColumnMeta c = cols.get(i);
             String colName = applyCase(c.getName(), casePolicy);
@@ -843,6 +1024,9 @@ public class DdlMigrationService {
             }
             if (!c.isNullable()) {
                 sb.append(" NOT NULL");
+            }
+            if (isMysql && includeComments && c.getComment() != null && !c.getComment().trim().isEmpty()) {
+                sb.append(" COMMENT '").append(escapeSql(c.getComment().trim())).append("'");
             }
             if (i < cols.size() - 1 || (meta.getPrimaryKeys() != null && !meta.getPrimaryKeys().isEmpty())) {
                 sb.append(",");
@@ -858,6 +1042,9 @@ public class DdlMigrationService {
             sb.append(")\n");
         }
         sb.append(")");
+        if (isMysql && includeComments && meta.getComment() != null && !meta.getComment().trim().isEmpty()) {
+            sb.append(" COMMENT='").append(escapeSql(meta.getComment().trim())).append("'");
+        }
         return sb.toString();
     }
 
@@ -886,7 +1073,9 @@ public class DdlMigrationService {
             return null;
         }
 
-        boolean isDm = "DM8".equalsIgnoreCase(tgtDbType);
+        String normDb = normalizeDbType(tgtDbType);
+        boolean isDm = "DM8".equals(normDb) || "ORACLE".equals(normDb);
+        boolean isMysql = "MYSQL".equals(normDb);
         String upper = unwrapped.toUpperCase();
 
         // 1. Numeric literal (0, -1, 0.00, 100)
@@ -959,6 +1148,12 @@ public class DdlMigrationService {
                 return null;
             }
             if (seqName != null && !seqName.isEmpty()) {
+                if (isMysql) {
+                    if (warnings != null) {
+                        warnings.add("列 " + c.getName() + " 序列默认值在 MySQL 目标库不支持，已跳过请按需配置 AUTO_INCREMENT");
+                    }
+                    return null;
+                }
                 String tgtSeq = applyCaseStatic((prefix != null ? prefix : "") + seqName, casePolicy);
                 String qualifiedSeq = quoter.qualifyTable(targetSchema, tgtSeq);
                 return isDm ? (qualifiedSeq + ".NEXTVAL") : ("nextval('" + qualifiedSeq.replace("'", "''") + "')");
@@ -972,6 +1167,12 @@ public class DdlMigrationService {
             String seqName = rawRef.contains(".") ? rawRef.substring(rawRef.lastIndexOf('.') + 1) : rawRef;
             seqName = seqName.replace("\"", "").trim();
             if (!seqName.isEmpty()) {
+                if (isMysql) {
+                    if (warnings != null) {
+                        warnings.add("列 " + c.getName() + " 序列默认值在 MySQL 目标库不支持，已跳过请按需配置 AUTO_INCREMENT");
+                    }
+                    return null;
+                }
                 String tgtSeq = applyCaseStatic((prefix != null ? prefix : "") + seqName, casePolicy);
                 String qualifiedSeq = quoter.qualifyTable(targetSchema, tgtSeq);
                 return isDm ? (qualifiedSeq + ".NEXTVAL") : ("nextval('" + qualifiedSeq.replace("'", "''") + "')");
@@ -1011,14 +1212,33 @@ public class DdlMigrationService {
     static String mapColumnType(ColumnMeta c, String tgtDbType, double varcharScale, boolean isKeyOrIndexed) {
         String nt = c.getNativeType() != null ? c.getNativeType().toUpperCase().trim() : "";
         CanonicalType ct = c.getCanonicalType();
-        String uDb = tgtDbType != null ? tgtDbType.trim().toUpperCase() : "DM8";
+        String uDb = normalizeDbType(tgtDbType);
         boolean isDm = "DM8".equals(uDb);
-        boolean isPgLike = "OPENGAUSS".equals(uDb) || "GAUSSDB".equals(uDb)
-                || "POSTGRESQL".equals(uDb) || "PG".equals(uDb) || "POSTGRES".equals(uDb);
-        boolean isMysql = "MYSQL".equals(uDb) || "MARIADB".equals(uDb);
+        boolean isOracle = "ORACLE".equals(uDb);
+        boolean isPgLike = "OPENGAUSS".equals(uDb) || "POSTGRESQL".equals(uDb);
+        boolean isMysql = "MYSQL".equals(uDb);
 
-        if (ct == CanonicalType.BLOB || ct == CanonicalType.BYTES || nt.contains("BLOB") || nt.contains("RAW") || nt.contains("IMAGE") || nt.contains("BYTEA")) {
-            return isDm ? "BLOB" : "BYTEA";
+        boolean isFloatDouble = ct == CanonicalType.FLOAT || ct == CanonicalType.DOUBLE
+                || "BINARY_FLOAT".equals(nt) || "BINARY_DOUBLE".equals(nt);
+        if (!isFloatDouble && (ct == CanonicalType.BLOB || ct == CanonicalType.BYTES
+                || nt.contains("BLOB") || nt.contains("RAW") || nt.contains("IMAGE")
+                || nt.contains("BYTEA") || nt.contains("VARBINARY")
+                || "BINARY".equals(nt) || nt.startsWith("BINARY("))) {
+            if (isDm || isOracle) {
+                return "BLOB";
+            }
+            if (isMysql) {
+                if ((nt.contains("VARBINARY") || nt.contains("RAW")
+                        || "BINARY".equals(nt) || nt.startsWith("BINARY("))
+                        && ct != CanonicalType.BLOB) {
+                    int binLen = c.getLength() > 0 ? c.getLength() : 255;
+                    if (binLen <= 4000) {
+                        return "VARBINARY(" + binLen + ")";
+                    }
+                }
+                return "LONGBLOB";
+            }
+            return "BYTEA";
         }
         // Structured JSON / JSONB types (avoid truncating to VARCHAR(255))
         if ("JSONB".equals(nt) || "JSON".equals(nt)) {
@@ -1028,33 +1248,57 @@ public class DdlMigrationService {
             if (isMysql) {
                 return "JSON";
             }
-            return isDm ? "CLOB" : "TEXT";
+            return (isDm || isOracle) ? "CLOB" : "TEXT";
         }
         // UUID type
         if ("UUID".equals(nt)) {
             if (isPgLike) {
                 return "UUID";
             }
-            return isDm ? "VARCHAR2(36)" : "VARCHAR(36)";
+            return (isDm || isOracle) ? "VARCHAR2(36)" : "VARCHAR(36)";
         }
         if (ct == CanonicalType.TEXT || nt.contains("CLOB") || nt.equals("LONG") || nt.equals("TEXT") || nt.contains("NCLOB")) {
-            return isDm ? "CLOB" : "TEXT";
+            if (isDm || isOracle) {
+                return "CLOB";
+            }
+            if (isMysql) {
+                return "LONGTEXT";
+            }
+            return "TEXT";
         }
         if (ct == CanonicalType.BOOLEAN || nt.equals("BIT") || nt.equals("BOOLEAN") || nt.equals("BOOL")) {
-            return isDm ? "BIT" : "BOOLEAN";
+            if (isDm) {
+                return "BIT";
+            }
+            if (isOracle) {
+                return "NUMBER(1)";
+            }
+            if (isMysql) {
+                return "TINYINT(1)";
+            }
+            return "BOOLEAN";
         }
         // Small / tiny integer types (map cleanly instead of falling through to NUMBER / VARCHAR)
         if (ct == CanonicalType.TINYINT || nt.equals("TINYINT") || nt.startsWith("TINYINT(")) {
+            if (isOracle) {
+                return "NUMBER(3)";
+            }
             if (isPgLike) {
                 return "SMALLINT";
             }
             return "TINYINT";
         }
         if (ct == CanonicalType.SMALLINT || nt.equals("SMALLINT") || nt.startsWith("SMALLINT(") || nt.equals("INT2")) {
+            if (isOracle) {
+                return "NUMBER(5)";
+            }
             return "SMALLINT";
         }
-        // INTERVAL YEAR TO MONTH / INTERVAL DAY TO SECOND (both DM8 and openGauss support standard syntax)
+        // INTERVAL YEAR TO MONTH / INTERVAL DAY TO SECOND (both DM8, Oracle and openGauss support standard syntax)
         if (nt.startsWith("INTERVAL ")) {
+            if (isMysql) {
+                return "VARCHAR(64)";
+            }
             if (nt.contains("YEAR")) {
                 return "INTERVAL YEAR TO MONTH";
             }
@@ -1067,20 +1311,41 @@ public class DdlMigrationService {
         if (ct == CanonicalType.TIMESTAMPTZ || nt.contains("TIME ZONE") || nt.equals("TIMESTAMPTZ")) {
             Matcher m = TS_FRAC_PRECISION_PATTERN.matcher(nt);
             String prec = m.find() ? ("(" + Math.min(6, Math.max(0, Integer.parseInt(m.group(1)))) + ")") : "";
+            if (isMysql) {
+                return "DATETIME" + prec;
+            }
             return "TIMESTAMP" + prec + " WITH TIME ZONE";
         }
         if (ct == CanonicalType.TIMESTAMP || ct == CanonicalType.DATE || nt.equals("DATE") || nt.startsWith("TIMESTAMP") || nt.equals("DATETIME")) {
+            if (isOracle) {
+                return (ct == CanonicalType.DATE || "DATE".equals(nt)) ? "DATE" : "TIMESTAMP";
+            }
+            if (isMysql) {
+                return (ct == CanonicalType.DATE || "DATE".equals(nt)) ? "DATE" : "DATETIME";
+            }
             return "TIMESTAMP";
         }
         if (ct == CanonicalType.TIME || nt.equals("TIME")) {
-            return "TIME";
+            return isOracle ? "VARCHAR2(16)" : "TIME";
         }
         // Floating-point types (BINARY_FLOAT / BINARY_DOUBLE / FLOAT / DOUBLE / REAL)
         if (ct == CanonicalType.FLOAT || nt.equals("BINARY_FLOAT") || nt.equals("FLOAT4") || nt.equals("REAL")) {
+            if (isOracle) {
+                return "BINARY_FLOAT";
+            }
+            if (isMysql) {
+                return "FLOAT";
+            }
             return "REAL";
         }
         if (ct == CanonicalType.DOUBLE || nt.equals("BINARY_DOUBLE") || nt.equals("FLOAT8")
                 || nt.startsWith("DOUBLE") || nt.startsWith("FLOAT")) {
+            if (isOracle) {
+                return "BINARY_DOUBLE";
+            }
+            if (isMysql) {
+                return "DOUBLE";
+            }
             return "DOUBLE PRECISION";
         }
         // Exact numeric & integer types
@@ -1088,31 +1353,36 @@ public class DdlMigrationService {
                 || nt.startsWith("NUMBER") || nt.startsWith("DEC") || nt.startsWith("NUMERIC") || nt.contains("INT")) {
             int p = c.getPrecision();
             int s = c.getScale();
+            String decType = (isDm || isOracle) ? "NUMBER" : (isMysql ? "DECIMAL" : "NUMERIC");
             if (s < 0) {
                 // Negative scale (e.g. Oracle NUMBER(10, -2)) is unsupported in PG/openGauss and strict DM8
-                return isDm ? "NUMBER" : "NUMERIC";
+                return isMysql ? "DECIMAL(38,0)" : decType;
+            }
+            // Native / canonical integer types (s == 0): never downgrade H2 BIGINT (precision=64 bit width) or INT (precision=32) to NUMERIC(38,0)
+            boolean isNativeBigInt = "BIGINT".equals(nt) || "INT8".equals(nt) || nt.startsWith("BIGINT(");
+            boolean isNativeInt = "INT".equals(nt) || "INTEGER".equals(nt) || "INT4".equals(nt)
+                    || nt.startsWith("INT(") || nt.startsWith("INTEGER(");
+            if (s == 0) {
+                if (isNativeBigInt || ct == CanonicalType.BIGINT) {
+                    return isOracle ? "NUMBER(19)" : "BIGINT";
+                }
+                if (isNativeInt || ct == CanonicalType.INT) {
+                    return isOracle ? "NUMBER(10)" : "INTEGER";
+                }
             }
             if (p > 0) {
                 if (s > 0) {
                     int safeP = Math.min(Math.max(p, s), 38);
                     int safeS = Math.min(s, safeP);
-                    return (isDm ? "NUMBER(" : "NUMERIC(") + safeP + "," + safeS + ")";
+                    return decType + "(" + safeP + "," + safeS + ")";
                 }
-                if (p <= 9 && ct == CanonicalType.INT) {
-                    return "INTEGER";
-                }
-                if (p <= 18 && ct == CanonicalType.BIGINT) {
-                    return "BIGINT";
-                }
-                return (isDm ? "NUMBER(" : "NUMERIC(") + Math.min(p, 38) + ",0)";
+                return decType + "(" + Math.min(p, 38) + ",0)";
             }
             if (s > 0) {
                 // Oracle NUMBER(*, s) where precision is null/0 but scale > 0
-                return (isDm ? "NUMBER(38," : "NUMERIC(38,") + Math.min(s, 38) + ")";
+                return decType + "(38," + Math.min(s, 38) + ")";
             }
-            if (ct == CanonicalType.INT) return "INTEGER";
-            if (ct == CanonicalType.BIGINT) return "BIGINT";
-            return isDm ? "NUMBER" : "NUMERIC";
+            return isMysql ? "DECIMAL(38,8)" : decType;
         }
 
         // String / VARCHAR / CHAR
@@ -1129,6 +1399,21 @@ public class DdlMigrationService {
                 return isKeyOrIndexed ? "VARCHAR2(8188)" : "CLOB";
             }
             return "VARCHAR2(" + Math.max(1, scaled) + ")";
+        } else if (isOracle) {
+            // Oracle VARCHAR2 max 4000 bytes (standard mode)
+            double effScale = charSemantic ? Math.max(varcharScale, 2.0) : varcharScale;
+            int scaled = (int) Math.ceil(baseLen * effScale);
+            boolean overflow = scaled > 4000 || (charSemantic && baseLen * 3 > 4000 && baseLen > 1333);
+            if (overflow) {
+                return isKeyOrIndexed ? "VARCHAR2(4000)" : "CLOB";
+            }
+            return "VARCHAR2(" + Math.max(1, scaled) + ")";
+        } else if (isMysql) {
+            int scaled = (int) Math.ceil(baseLen * varcharScale);
+            if (scaled > 4000) {
+                return isKeyOrIndexed ? "VARCHAR(768)" : "TEXT";
+            }
+            return "VARCHAR(" + Math.max(1, scaled) + ")";
         } else {
             int scaled = (int) Math.ceil(baseLen * varcharScale);
             if (scaled > 10000) {
@@ -1141,7 +1426,9 @@ public class DdlMigrationService {
     private List<String> buildCommentDdls(String qualifiedTgt, TableMeta meta, String tgtDbType,
                                           SqlQuoter quoter, String casePolicy) {
         List<String> list = new ArrayList<String>();
-        if ("H2".equals(tgtDbType)) {
+        String normDb = normalizeDbType(tgtDbType);
+        // H2 与 MySQL 不支持标准 COMMENT ON TABLE/COLUMN（MySQL 注释已内联于 CREATE TABLE）
+        if ("H2".equals(normDb) || "MYSQL".equals(normDb)) {
             return list;
         }
         if (meta.getComment() != null && !meta.getComment().trim().isEmpty()) {
@@ -1164,6 +1451,9 @@ public class DdlMigrationService {
                                        SqlQuoter quoter, String casePolicy) {
         List<String> ddls = new ArrayList<String>();
         String qualifiedTgt = quoter.qualifyTable(targetSchema, tgtTable);
+        String normDb = normalizeDbType(tgtDbType);
+        boolean qualifyIdxWithSchema = ("DM8".equals(normDb) || "ORACLE".equals(normDb))
+                && targetSchema != null && !targetSchema.trim().isEmpty();
         for (MetadataService.SecondaryIndexMeta idx : indexes) {
             if (idx.getColumns().isEmpty()) continue;
             String rawIdxName = (prefix != null && !prefix.isEmpty() ? prefix : "") + idx.getName();
@@ -1181,7 +1471,7 @@ public class DdlMigrationService {
                     cols.append(" DESC");
                 }
             }
-            String qualifiedIdx = "DM8".equalsIgnoreCase(tgtDbType) && targetSchema != null && !targetSchema.trim().isEmpty()
+            String qualifiedIdx = qualifyIdxWithSchema
                     ? quoter.qualifyTable(targetSchema, idxName)
                     : quoter.quoteIdentifier(idxName);
             ddls.add("CREATE " + (idx.isUnique() ? "UNIQUE " : "") + "INDEX " + qualifiedIdx
@@ -1244,12 +1534,69 @@ public class DdlMigrationService {
         return s.replace("'", "''");
     }
 
-    private String stripTrailingSemicolon(String sql) {
-        String s = sql;
-        while (s.endsWith(";")) {
-            s = s.substring(0, s.length() - 1).trim();
+    private String stripSingleTrailingSemicolon(String sql) {
+        if (sql == null) {
+            return "";
+        }
+        String s = sql.trim();
+        if (s.endsWith(";")) {
+            return s.substring(0, s.length() - 1).trim();
+        }
+        // Handle optional trailing comment after a single trailing semicolon (e.g. "CREATE TABLE t (id INT); -- ok")
+        int lastSemi = findLastSemicolonOutsideQuotesAndComments(s);
+        if (lastSemi >= 0) {
+            String after = s.substring(lastSemi + 1).trim();
+            if (after.startsWith("--") || (after.startsWith("/*") && after.endsWith("*/"))) {
+                return s.substring(0, lastSemi).trim();
+            }
         }
         return s;
+    }
+
+    private static int findLastSemicolonOutsideQuotesAndComments(String sql) {
+        int lastSemi = -1;
+        int len = sql.length();
+        boolean inSingleQuote = false;
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (inSingleQuote) {
+                if (c == '\'') {
+                    if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    inSingleQuote = false;
+                }
+                i++;
+                continue;
+            }
+            if (c == '\'') {
+                inSingleQuote = true;
+                i++;
+                continue;
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                if (close < 0) {
+                    break;
+                }
+                i = close + 2;
+                continue;
+            }
+            if (c == ';') {
+                lastSemi = i;
+            }
+            i++;
+        }
+        return lastSemi;
     }
 
     private String truncate(String s, int max) {

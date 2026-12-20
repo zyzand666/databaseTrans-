@@ -427,10 +427,10 @@ const EditorTopBar = React.memo(function EditorTopBar({
                   background:
                     job.enabled === 1
                       ? enabledHover
-                        ? '#d1fae5'
+                        ? 'var(--status-green-border)'
                         : 'var(--status-green-soft)'
                       : enabledHover
-                        ? '#e4e4e7'
+                        ? 'var(--border-default)'
                         : 'var(--bg-subtle)',
                   border:
                     job.enabled === 1

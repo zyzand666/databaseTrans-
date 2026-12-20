@@ -34,10 +34,16 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.Data;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -379,6 +385,19 @@ public class MappingJobController {
         return map;
     }
 
+    private static final Pattern TARGET_COL_BRACKET_PATTERN =
+            Pattern.compile("目标列\\s*\\[([A-Za-z0-9_$#]+)\\.([A-Za-z0-9_$#]+)(?:\\([^\\]]*\\))?\\]");
+    private static final Pattern TARGET_TABLE_MISSING_COL_PATTERN =
+            Pattern.compile("目标表\\s*\\[([A-Za-z0-9_$#]+)\\]\\s*中不存在列\\s*\\[([A-Za-z0-9_$#]+)\\]");
+    private static final Pattern GENERIC_BRACKET_TABLE_COL_PATTERN =
+            Pattern.compile("\\[([A-Za-z0-9_$#]+)\\.([A-Za-z0-9_$#]+)(?:\\([^\\]]*\\))?\\]");
+    private static final Pattern TARGET_TABLE_ONLY_PATTERN =
+            Pattern.compile("目标表\\s*\\[([A-Za-z0-9_$#]+)\\]");
+    private static final Pattern BARE_TABLE_COL_PATTERN =
+            Pattern.compile("(?<![A-Za-z0-9_.$])([A-Za-z_][A-Za-z0-9_$#]*)\\.([A-Za-z_][A-Za-z0-9_$#]*)(?![A-Za-z0-9_.$])");
+    private static final Pattern ID_LOOKUP_DOMAIN_PATTERN =
+            Pattern.compile("idLookup\\s*\\(\\s*['\"]([^'\"]+)['\"]");
+
     private Map<String, Object> toStructuredLintIssue(String msg, MappingJobDsl dsl, Map<String, String> idDomainProducerCode) {
         boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失");
         String code = msg.contains("idLookup") ? "ID_LOOKUP_DEP"
@@ -389,17 +408,119 @@ public class MappingJobController {
         item.put("severity", isErr ? "ERROR" : "WARN");
         item.put("code", code);
         item.put("message", msg);
+
+        extractTargetLocation(msg, dsl, item);
+
         if (msg.contains("idLookup") && idDomainProducerCode != null && !idDomainProducerCode.isEmpty()) {
-            java.util.regex.Matcher dm = java.util.regex.Pattern.compile("idLookup\\s*\\(\\s*['\"]([^'\"]+)['\"]").matcher(msg);
+            Matcher dm = ID_LOOKUP_DOMAIN_PATTERN.matcher(msg);
             if (dm.find()) {
-                String producer = idDomainProducerCode.get(dm.group(1).trim().toLowerCase());
-                if (producer != null && (dsl == null || dsl.getDependsOn() == null || !dsl.getDependsOn().contains(producer))) {
+                String producer = idDomainProducerCode.get(dm.group(1).trim().toLowerCase(Locale.ROOT));
+                boolean alreadyDepends = false;
+                if (producer != null && dsl != null && dsl.getDependsOn() != null) {
+                    for (String dep : dsl.getDependsOn()) {
+                        if (dep != null && dep.trim().equalsIgnoreCase(producer)) {
+                            alreadyDepends = true;
+                            break;
+                        }
+                    }
+                }
+                boolean isSelf = producer != null && dsl != null && dsl.getJobCode() != null
+                        && dsl.getJobCode().trim().equalsIgnoreCase(producer);
+                if (producer != null && !alreadyDepends && !isSelf) {
                     item.put("missingDependsOnJobId", producer);
                     item.put("suggestion", "建议将上游任务「" + producer + "」加入前置依赖 dependsOn");
                 }
             }
         }
         return item;
+    }
+
+    private void extractTargetLocation(String msg, MappingJobDsl dsl, Map<String, Object> item) {
+        if (msg == null || msg.isEmpty()) {
+            return;
+        }
+        Set<String> knownTargetTablesLower = new HashSet<String>();
+        if (dsl != null && dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+                if (t != null && t.getTable() != null && !t.getTable().trim().isEmpty()) {
+                    knownTargetTablesLower.add(t.getTable().trim().toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+
+        Matcher m = TARGET_COL_BRACKET_PATTERN.matcher(msg);
+        if (m.find()) {
+            item.put("targetTable", m.group(1));
+            item.put("targetCol", m.group(2));
+            return;
+        }
+
+        m = TARGET_TABLE_MISSING_COL_PATTERN.matcher(msg);
+        if (m.find()) {
+            item.put("targetTable", m.group(1));
+            item.put("targetCol", m.group(2));
+            return;
+        }
+
+        m = GENERIC_BRACKET_TABLE_COL_PATTERN.matcher(msg);
+        String fallbackTable = null;
+        String fallbackCol = null;
+        while (m.find()) {
+            String tbl = m.group(1);
+            String col = m.group(2);
+            if (isReservedLintPrefix(tbl)) {
+                continue;
+            }
+            if (knownTargetTablesLower.contains(tbl.toLowerCase(Locale.ROOT))) {
+                item.put("targetTable", tbl);
+                if (!"routeCondition".equalsIgnoreCase(col)) {
+                    item.put("targetCol", col);
+                }
+                return;
+            }
+            if (fallbackTable == null) {
+                fallbackTable = tbl;
+                fallbackCol = col;
+            }
+        }
+        if (fallbackTable != null && knownTargetTablesLower.isEmpty()) {
+            item.put("targetTable", fallbackTable);
+            if (!"routeCondition".equalsIgnoreCase(fallbackCol)) {
+                item.put("targetCol", fallbackCol);
+            }
+            return;
+        }
+
+        m = TARGET_TABLE_ONLY_PATTERN.matcher(msg);
+        if (m.find()) {
+            item.put("targetTable", m.group(1));
+            return;
+        }
+
+        m = BARE_TABLE_COL_PATTERN.matcher(msg);
+        while (m.find()) {
+            String tbl = m.group(1);
+            String col = m.group(2);
+            if (isReservedLintPrefix(tbl)) {
+                continue;
+            }
+            if (knownTargetTablesLower.isEmpty() || knownTargetTablesLower.contains(tbl.toLowerCase(Locale.ROOT))) {
+                item.put("targetTable", tbl);
+                if (!"routeCondition".equalsIgnoreCase(col)) {
+                    item.put("targetCol", col);
+                }
+                return;
+            }
+        }
+    }
+
+    private static boolean isReservedLintPrefix(String prefix) {
+        if (prefix == null) {
+            return true;
+        }
+        return "contextVars".equalsIgnoreCase(prefix)
+                || "idMappingOutput".equalsIgnoreCase(prefix)
+                || "$ctx".equalsIgnoreCase(prefix);
     }
 
     @PostMapping("/api/jobs/auto-match")
@@ -466,15 +587,25 @@ public class MappingJobController {
         List<Map<String, Object>> structuredIssues = new ArrayList<Map<String, Object>>();
         int errCount = 0;
         int warnCount = 0;
-        if (rawWarnings != null) {
+        if (rawWarnings != null && !rawWarnings.isEmpty()) {
+            boolean hasIdLookup = false;
+            for (String msg : rawWarnings) {
+                if (msg != null && msg.contains("idLookup")) {
+                    hasIdLookup = true;
+                    break;
+                }
+            }
+            Map<String, String> idDomainProducerCode = hasIdLookup
+                    ? buildIdDomainProducerCodeMap(mappingJobService.listByProject(req.getProjectId()))
+                    : Collections.<String, String>emptyMap();
             for (String msg : rawWarnings) {
                 if (msg == null || msg.trim().isEmpty()) continue;
-                boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失");
-                if (isErr) errCount++; else warnCount++;
-                Map<String, Object> item = new LinkedHashMap<String, Object>();
-                item.put("severity", isErr ? "ERROR" : "WARN");
-                item.put("code", msg.contains("idLookup") ? "ID_LOOKUP_DEP" : msg.contains("dict") ? "DICT_MISSING" : msg.contains("$ctx") ? "CTX_UNDECLARED" : "SERVER_LINT");
-                item.put("message", msg);
+                Map<String, Object> item = toStructuredLintIssue(msg, dsl, idDomainProducerCode);
+                if ("ERROR".equals(item.get("severity"))) {
+                    errCount++;
+                } else {
+                    warnCount++;
+                }
                 structuredIssues.add(item);
             }
         }
@@ -530,21 +661,44 @@ public class MappingJobController {
             int measured = item.getMeasuredLen() != null ? item.getMeasuredLen() : 0;
             int currentCap = item.getCurrentCap() != null && item.getCurrentCap() > 0
                     ? item.getCurrentCap() : (colMeta != null ? colMeta.getLength() : 0);
-            int targetSize = computeSafeWidenSize(Math.max(measured, currentCap + 1));
+            boolean isDm = dbType.contains("DM");
+            boolean isOracle = dbType.contains("ORACLE");
+            int targetSize = computeSafeWidenSize(Math.max(measured, currentCap + 1), isDm);
             String charUsed = colMeta != null ? colMeta.getCharUsed() : null;
             String currentType = colMeta != null && colMeta.getNativeType() != null
-                    ? colMeta.getNativeType() + (currentCap > 0 ? "(" + currentCap + ("B".equalsIgnoreCase(charUsed) ? " BYTE" : "") + ")" : "")
+                    ? colMeta.getNativeType() + (currentCap > 0
+                            ? "(" + currentCap
+                                    + ("B".equalsIgnoreCase(charUsed) ? " BYTE" : ("C".equalsIgnoreCase(charUsed) ? " CHAR" : ""))
+                                    + ")"
+                            : "")
                     : "VARCHAR(" + currentCap + ")";
-            String qualifiedTable = (schema != null && !schema.trim().isEmpty())
-                    ? quoter.quoteIdentifier(schema) + "." + quoter.quoteIdentifier(item.getTargetTable())
-                    : quoter.quoteIdentifier(item.getTargetTable());
-            String quotedCol = quoter.quoteIdentifier(item.getTargetCol());
+            String rawTable = item.getTargetTable().trim();
+            String rawCol = item.getTargetCol().trim();
+            String qualifiedTable = quoter.qualifyTable(schema, rawTable);
+            String quotedCol = quoter.quoteIdentifier(rawCol);
 
             String suggestedType;
             String alterSql;
-            if (dbType.contains("ORACLE") || dbType.contains("DM")) {
-                suggestedType = targetSize > 4000 ? "CLOB" : ("VARCHAR2(" + targetSize + " CHAR)");
-                alterSql = "ALTER TABLE " + qualifiedTable + " MODIFY (" + quotedCol + " " + suggestedType + ");";
+            if (isOracle) {
+                if (targetSize > 4000) {
+                    suggestedType = "CLOB";
+                    alterSql = buildSafeClobMigrationSql(dbType, qualifiedTable, rawCol, quoter, colMeta);
+                } else {
+                    String unit = "B".equalsIgnoreCase(charUsed) ? "BYTE" : "CHAR";
+                    suggestedType = "VARCHAR2(" + targetSize + " " + unit + ")";
+                    alterSql = "ALTER TABLE " + qualifiedTable + " MODIFY (" + quotedCol + " " + suggestedType + ");";
+                }
+            } else if (isDm) {
+                if (targetSize > 8188) {
+                    suggestedType = "CLOB";
+                    alterSql = buildSafeClobMigrationSql(dbType, qualifiedTable, rawCol, quoter, colMeta);
+                } else if ("C".equalsIgnoreCase(charUsed)) {
+                    suggestedType = "VARCHAR2(" + targetSize + " CHAR)";
+                    alterSql = "ALTER TABLE " + qualifiedTable + " MODIFY (" + quotedCol + " " + suggestedType + ");";
+                } else {
+                    suggestedType = "VARCHAR2(" + targetSize + ")";
+                    alterSql = "ALTER TABLE " + qualifiedTable + " MODIFY (" + quotedCol + " " + suggestedType + ");";
+                }
             } else if (dbType.contains("POSTGRES") || dbType.contains("GAUSS")) {
                 suggestedType = targetSize > 4000 ? "TEXT" : ("VARCHAR(" + targetSize + ")");
                 alterSql = "ALTER TABLE " + qualifiedTable + " ALTER COLUMN " + quotedCol + " TYPE " + suggestedType + ";";
@@ -553,13 +707,13 @@ public class MappingJobController {
                 String nullClause = (colMeta != null && !colMeta.isNullable()) ? " NOT NULL" : " NULL";
                 alterSql = "ALTER TABLE " + qualifiedTable + " MODIFY COLUMN " + quotedCol + " " + suggestedType + nullClause + ";";
             } else {
-                suggestedType = "VARCHAR(" + targetSize + ")";
-                alterSql = "ALTER TABLE " + qualifiedTable + " ALTER COLUMN " + quotedCol + " " + suggestedType + ";";
+                suggestedType = targetSize > 4000 ? "CLOB" : ("VARCHAR(" + targetSize + ")");
+                alterSql = "ALTER TABLE " + qualifiedTable + " ALTER COLUMN " + quotedCol + " SET DATA TYPE " + suggestedType + ";";
             }
 
             Map<String, Object> outItem = new LinkedHashMap<String, Object>();
-            outItem.put("targetTable", item.getTargetTable());
-            outItem.put("targetCol", item.getTargetCol());
+            outItem.put("targetTable", rawTable);
+            outItem.put("targetCol", rawCol);
             outItem.put("currentType", currentType);
             outItem.put("suggestedType", suggestedType);
             outItem.put("measuredLen", Integer.valueOf(measured));
@@ -578,13 +732,43 @@ public class MappingJobController {
         return Result.ok(res);
     }
 
-    private int computeSafeWidenSize(int minRequired) {
-        int padded = (int) Math.ceil(minRequired * 1.35);
-        int[] tiers = new int[] { 32, 64, 128, 256, 512, 1024, 2000, 4000 };
+    private int computeSafeWidenSize(int minRequired, boolean isDm) {
+        int padded = (int) Math.ceil(Math.max(1, minRequired) * 1.35);
+        int[] tiers = isDm
+                ? new int[] { 32, 64, 128, 256, 512, 1024, 2000, 4000, 8000, 8188 }
+                : new int[] { 32, 64, 128, 256, 512, 1024, 2000, 4000 };
         for (int t : tiers) {
             if (t >= padded) return t;
         }
-        return Math.max(padded, 4001);
+        int maxVarchar = isDm ? 8188 : 4000;
+        return Math.max(padded, maxVarchar + 1);
+    }
+
+    private String buildSafeClobMigrationSql(String dbType, String qualifiedTable, String rawCol,
+                                             SqlQuoter quoter, ColumnMeta colMeta) {
+        String quotedCol = quoter.quoteIdentifier(rawCol);
+        String base = rawCol.length() > 21 ? rawCol.substring(0, 21) : rawCol;
+        String quotedTmpCol = quoter.quoteIdentifier(base + "_CLOB_TMP");
+        boolean isDm = dbType.contains("DM");
+        String dialectLabel = isDm ? "DM8" : "Oracle";
+        String errCode = isDm ? "[-2685]" : "ORA-22858";
+        StringBuilder sb = new StringBuilder();
+        sb.append("-- [警告] ").append(dialectLabel)
+                .append(" 不支持直接将 VARCHAR2 修改为 CLOB（将触发 ").append(errCode)
+                .append("），请在维护窗口备份后按以下四步安全脚本执行：\n");
+        sb.append("-- Step 1: 新增临时 CLOB 列\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" ADD (").append(quotedTmpCol).append(" CLOB);\n");
+        sb.append("-- Step 2: 拷贝原列历史数据至临时 CLOB 列\n");
+        sb.append("UPDATE ").append(qualifiedTable).append(" SET ").append(quotedTmpCol).append(" = ").append(quotedCol).append(";\n");
+        sb.append("COMMIT;\n");
+        sb.append("-- Step 3: 删除原 VARCHAR2 列（如存在索引/约束请先记录并重建）\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" DROP COLUMN ").append(quotedCol).append(";\n");
+        sb.append("-- Step 4: 将临时 CLOB 列重命名为原列名\n");
+        sb.append("ALTER TABLE ").append(qualifiedTable).append(" RENAME COLUMN ").append(quotedTmpCol).append(" TO ").append(quotedCol).append(";");
+        if (colMeta != null && !colMeta.isNullable()) {
+            sb.append("\n-- 注意: 原列为 NOT NULL，请确认无空值后按需补充 NOT NULL 约束");
+        }
+        return sb.toString();
     }
 
     @GetMapping("/api/jobs/{id}/recent-dirty-samples")

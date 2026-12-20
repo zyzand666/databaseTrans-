@@ -8,13 +8,16 @@ import com.company.migrator.spi.SqlQuoter;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -26,27 +29,63 @@ import org.slf4j.LoggerFactory;
  */
 public class SourceSqlBuilder {
     private static final Logger log = LoggerFactory.getLogger(SourceSqlBuilder.class);
+    private static final int MAX_SAFE_ALIAS_BYTES = 30;
+    private static final Pattern SAFE_ALIAS_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,30}$");
     private static final Pattern FORBIDDEN_SQL = Pattern.compile(
-            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
+            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|EXECUTE|CALL|CREATE|COPY|DO|PREPARE)\\b"
+            + "|\\bFOR\\s+UPDATE\\b"
+            + "|\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b"
+            + "|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
 
     public static class CompiledSourceSql {
         private final String sql;
         private final List<String> columnAliases;
         private final List<ColumnMeta> columnMetas;
         private final List<String> pkColumnAliases;
+        private final Map<String, String> physicalAliasMap;
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases) {
+            this(sql, columnAliases, columnMetas, pkColumnAliases, Collections.<String, String>emptyMap());
+        }
+
+        public CompiledSourceSql(String sql, List<String> columnAliases,
+                                 List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
+                                 Map<String, String> physicalAliasMap) {
             this.sql = sql;
             this.columnAliases = columnAliases;
             this.columnMetas = columnMetas;
             this.pkColumnAliases = pkColumnAliases;
+            this.physicalAliasMap = physicalAliasMap != null
+                    ? Collections.unmodifiableMap(new LinkedHashMap<String, String>(physicalAliasMap))
+                    : Collections.<String, String>emptyMap();
         }
 
         public String getSql() { return sql; }
         public List<String> getColumnAliases() { return columnAliases; }
         public List<ColumnMeta> getColumnMetas() { return columnMetas; }
         public List<String> getPkColumnAliases() { return pkColumnAliases; }
+        public Map<String, String> getPhysicalAliasMap() { return physicalAliasMap; }
+
+        /**
+         * Resolves logical column alias (e.g. "t0.VERY_LONG_ORACLE_COLUMN_NAME") to its physical SQL alias
+         * (e.g. "c_0" when shortened for Oracle 11g 30-byte identifier limits), or returns logicalAlias unchanged.
+         */
+        public String resolvePhysicalAlias(String logicalAlias) {
+            if (logicalAlias == null) {
+                return null;
+            }
+            String exact = physicalAliasMap.get(logicalAlias);
+            if (exact != null) {
+                return exact;
+            }
+            for (Map.Entry<String, String> e : physicalAliasMap.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase(logicalAlias)) {
+                    return e.getValue();
+                }
+            }
+            return logicalAlias;
+        }
     }
 
     public static CompiledSourceSql build(MappingJobDsl.SourceSpec source, String defaultSchema,
@@ -131,15 +170,22 @@ public class SourceSqlBuilder {
             throw new BizException(ErrorCode.DSL_INVALID, "source.baseTable.table is required");
         }
         String baseSchema = resolveSchema(base.getSchema(), defaultSchema);
-        String baseAlias = (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0";
+        String baseAlias = validateSafeAlias(
+                (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0",
+                "source.baseTable.alias");
         TableMeta baseMeta = inspector.inspectTable(conn, baseSchema, base.getTable());
+        boolean oracleSource = isOracleSource(conn, quoter);
 
         Set<String> knownAliases = new HashSet<String>();
         knownAliases.add(baseAlias.toLowerCase());
+        List<String> validatedJoinAliases = new ArrayList<String>();
         if ("JOIN".equals(mode) && source.getJoins() != null) {
             int jIdx = 1;
             for (MappingJobDsl.JoinSpec j : source.getJoins()) {
-                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx++);
+                String jAlias = validateSafeAlias(
+                        (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx++),
+                        "source.joins[].alias");
+                validatedJoinAliases.add(jAlias);
                 knownAliases.add(jAlias.toLowerCase());
             }
         }
@@ -159,6 +205,7 @@ public class SourceSqlBuilder {
         List<String> aliases = new ArrayList<String>();
         List<ColumnMeta> metas = new ArrayList<ColumnMeta>();
         List<String> pkAliases = new ArrayList<String>();
+        Map<String, String> physicalAliasMap = new LinkedHashMap<String, String>();
         int totalCandidateCols = baseMeta.getColumns().size();
 
         for (ColumnMeta cm : baseMeta.getColumns()) {
@@ -168,9 +215,11 @@ public class SourceSqlBuilder {
             }
             if (selectCols.length() > 0) selectCols.append(", ");
             String aliasCol = baseAlias + "." + cm.getName();
+            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
             selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
-                    .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+                    .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
             aliases.add(aliasCol);
+            physicalAliasMap.put(aliasCol, physicalAlias);
             metas.add(cm);
             if (cm.isPrimaryKey()) {
                 pkAliases.add(aliasCol);
@@ -181,10 +230,10 @@ public class SourceSqlBuilder {
         fromClause.append(" FROM ").append(quoter.qualifyTable(baseSchema, base.getTable())).append(" ").append(baseAlias);
 
         if ("JOIN".equals(mode) && source.getJoins() != null) {
-            int joinIdx = 1;
-            for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+            for (int ji = 0; ji < source.getJoins().size(); ji++) {
+                MappingJobDsl.JoinSpec j = source.getJoins().get(ji);
                 String jSchema = resolveSchema(j.getSchema(), defaultSchema);
-                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + joinIdx++);
+                String jAlias = validatedJoinAliases.get(ji);
                 TableMeta jMeta = inspector.inspectTable(conn, jSchema, j.getTable());
                 totalCandidateCols += jMeta.getColumns().size();
                 for (ColumnMeta cm : jMeta.getColumns()) {
@@ -193,9 +242,11 @@ public class SourceSqlBuilder {
                     }
                     if (selectCols.length() > 0) selectCols.append(", ");
                     String aliasCol = jAlias + "." + cm.getName();
+                    String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
                     selectCols.append(jAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
-                            .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+                            .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
                     aliases.add(aliasCol);
+                    physicalAliasMap.put(aliasCol, physicalAlias);
                     metas.add(cm);
                 }
                 String joinKw = "LEFT JOIN";
@@ -220,9 +271,11 @@ public class SourceSqlBuilder {
                 }
             }
             String aliasCol = baseAlias + "." + pick.getName();
+            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
             selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(pick.getName()))
-                    .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+                    .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
             aliases.add(aliasCol);
+            physicalAliasMap.put(aliasCol, physicalAlias);
             metas.add(pick);
         }
 
@@ -236,7 +289,7 @@ public class SourceSqlBuilder {
             validateReadOnlyFragment(source.getWhereClause(), "source.whereClause");
             sql.append(" WHERE ").append(source.getWhereClause().trim());
         }
-        return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases);
+        return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases, physicalAliasMap);
     }
 
     private static final class ColumnPruningPlan {
@@ -422,16 +475,20 @@ public class SourceSqlBuilder {
         }
 
         String dbProduct = detectDbProduct(conn);
+        boolean oracleSource = isOracleSource(conn, quoter);
 
         // Pre-compute unified type group and output ColumnMeta for each aligned column
         List<String> aliases = new ArrayList<String>(unionCols.size());
         List<ColumnMeta> metas = new ArrayList<ColumnMeta>(unionCols.size());
+        Map<String, String> physicalAliasMap = new LinkedHashMap<String, String>(unionCols.size());
         List<String> unifiedTypeGroups = new ArrayList<String>(unionCols.size());
         List<ColumnMeta> representativeMetas = new ArrayList<ColumnMeta>(unionCols.size());
 
-        for (MappingJobDsl.UnionColumnSpec uc : unionCols) {
+        for (int c = 0; c < unionCols.size(); c++) {
+            MappingJobDsl.UnionColumnSpec uc = unionCols.get(c);
             String alias = uc.getOutputAlias().trim();
             aliases.add(alias);
+            physicalAliasMap.put(alias, resolveProjectionPhysicalAlias(alias, c, oracleSource));
 
             ColumnMeta firstPhysicalMeta = null;
             Set<String> observedGroups = new HashSet<String>();
@@ -507,7 +564,8 @@ public class SourceSqlBuilder {
                 }
                 MappingJobDsl.UnionColumnSpec uc = unionCols.get(c);
                 String alias = uc.getOutputAlias().trim();
-                String quotedAlias = quoter.quoteIdentifier(alias);
+                String physicalAlias = physicalAliasMap.get(alias);
+                String quotedAlias = quoter.quoteIdentifier(physicalAlias != null ? physicalAlias : alias);
                 String unifiedGroup = unifiedTypeGroups.get(c);
                 ColumnMeta repMeta = representativeMetas.get(c);
                 List<MappingJobDsl.UnionCellSpec> cells = uc.getCells();
@@ -553,10 +611,43 @@ public class SourceSqlBuilder {
                 sb.append(" WHERE ").append(u.getWhereClause().trim());
             }
         }
-        return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>());
+        return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>(), physicalAliasMap);
     }
 
-    private static void validateReadOnlyFragment(String fragment, String fieldName) {
+    public static String validateSafeAlias(String alias, String fieldName) {
+        if (alias == null || !SAFE_ALIAS_PATTERN.matcher(alias).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    fieldName + " contains illegal table alias (only [A-Za-z_][A-Za-z0-9_]{0,30} allowed): " + alias);
+        }
+        return alias;
+    }
+
+    private static String resolveProjectionPhysicalAlias(String logicalAlias, int colIndex, boolean isOracle) {
+        if (logicalAlias == null) {
+            return "c_" + colIndex;
+        }
+        // Only shorten when the identifier exceeds the 30-byte Oracle 11g hard limit
+        if (logicalAlias.getBytes(StandardCharsets.UTF_8).length > MAX_SAFE_ALIAS_BYTES) {
+            return "c_" + colIndex;
+        }
+        return logicalAlias;
+    }
+
+    private static boolean isOracleSource(Connection conn, SqlQuoter quoter) {
+        String dbProduct = detectDbProduct(conn);
+        if (dbProduct.contains("oracle")) {
+            return true;
+        }
+        if (quoter != null) {
+            String cls = quoter.getClass().getName();
+            if (cls.contains("OracleSqlQuoter") || cls.toLowerCase().contains("oracle")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void validateReadOnlyFragment(String fragment, String fieldName) {
         validateReadOnlySql(fragment, fieldName,
                 fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords");
     }
@@ -575,6 +666,8 @@ public class SourceSqlBuilder {
      * Strips single-quoted SQL string literals ('...' with '' escapes), -- line comments,
      * and /* block comments * / so legitimate string literals like WHERE action = 'UPDATE'
      * are not falsely flagged while real DDL/DML injection outside literals is still caught.
+     * Actively rejects cross-dialect parser differential constructs: MySQL conditional comments (/*!),
+     * '#' line comments, backslash-escaped quotes (\') inside literals, and PostgreSQL dollar quotes ($$ / $tag$).
      */
     static String stripSqlLiteralsAndComments(String sql, String fieldName) {
         int len = sql.length();
@@ -586,7 +679,20 @@ public class SourceSqlBuilder {
                 i++;
                 boolean closed = false;
                 while (i < len) {
-                    if (sql.charAt(i) == '\'') {
+                    char ch = sql.charAt(i);
+                    if (ch == '\\') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\\') {
+                            i += 2;
+                            continue;
+                        }
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            throw new BizException(ErrorCode.DSL_INVALID,
+                                    fieldName + " does not allow backslash-escaped quotes (\\') in SQL literals");
+                        }
+                        i++;
+                        continue;
+                    }
+                    if (ch == '\'') {
                         if (i + 1 < len && sql.charAt(i + 1) == '\'') {
                             i += 2;
                             continue;
@@ -603,6 +709,27 @@ public class SourceSqlBuilder {
                 out.append(" '' ");
                 continue;
             }
+            if (c == '#') {
+                throw new BizException(ErrorCode.DSL_INVALID,
+                        fieldName + " does not allow '#' line comment syntax");
+            }
+            if (c == '$') {
+                if (i + 1 < len && sql.charAt(i + 1) == '$') {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            fieldName + " does not allow dollar-quoted SQL syntax ($$)");
+                }
+                boolean prevIsIdent = i > 0 && isSqlIdentPart(sql.charAt(i - 1));
+                if (!prevIsIdent && i + 1 < len && isDollarTagStart(sql.charAt(i + 1))) {
+                    int p = i + 2;
+                    while (p < len && isDollarTagPart(sql.charAt(p))) {
+                        p++;
+                    }
+                    if (p < len && sql.charAt(p) == '$') {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                fieldName + " does not allow dollar-quoted SQL syntax ($tag$)");
+                    }
+                }
+            }
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i += 2;
                 while (i < len && sql.charAt(i) != '\n') {
@@ -612,6 +739,10 @@ public class SourceSqlBuilder {
                 continue;
             }
             if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                if (i + 2 < len && sql.charAt(i + 2) == '!') {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            fieldName + " does not allow MySQL conditional comments (/*! ... */)");
+                }
                 i += 2;
                 boolean closed = false;
                 while (i + 1 < len) {
@@ -632,6 +763,18 @@ public class SourceSqlBuilder {
             i++;
         }
         return out.toString();
+    }
+
+    private static boolean isSqlIdentPart(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
+    private static boolean isDollarTagStart(char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+    }
+
+    private static boolean isDollarTagPart(char c) {
+        return isDollarTagStart(c) || (c >= '0' && c <= '9');
     }
 
     private static String resolveCellKind(MappingJobDsl.UnionCellSpec cell) {

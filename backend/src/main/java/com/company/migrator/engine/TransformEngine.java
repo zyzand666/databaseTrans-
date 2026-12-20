@@ -15,6 +15,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.googlecode.aviator.AviatorEvaluator;
 import com.googlecode.aviator.AviatorEvaluatorInstance;
 import com.googlecode.aviator.Expression;
+import com.googlecode.aviator.Feature;
+import com.googlecode.aviator.Options;
 import com.googlecode.aviator.runtime.function.AbstractFunction;
 import com.googlecode.aviator.runtime.function.AbstractVariadicFunction;
 import com.googlecode.aviator.runtime.function.FunctionUtils;
@@ -26,6 +28,7 @@ import com.googlecode.aviator.runtime.type.AviatorObject;
 import com.googlecode.aviator.runtime.type.AviatorRuntimeJavaType;
 import com.googlecode.aviator.runtime.type.AviatorString;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -44,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,10 +87,59 @@ public class TransformEngine {
     private final ConcurrentHashMap<String, DateTimeFormatter> dateFmtCache = new ConcurrentHashMap<String, DateTimeFormatter>();
     private final SnowflakeIdGenerator snowflake;
 
+    private static final int MAX_AVIATOR_LOOP_COUNT = 10_000;
+    private static final Set<Class<?>> AVIATOR_ALLOWED_CLASSES = Collections.unmodifiableSet(
+            new HashSet<Class<?>>(Arrays.<Class<?>>asList(
+                    String.class,
+                    BigDecimal.class,
+                    BigInteger.class,
+                    Integer.class,
+                    Long.class,
+                    Double.class,
+                    Float.class,
+                    Short.class,
+                    Byte.class,
+                    Boolean.class,
+                    Number.class,
+                    Math.class,
+                    List.class,
+                    Map.class,
+                    java.util.Date.class,
+                    Date.class,
+                    Timestamp.class,
+                    Time.class,
+                    LocalDate.class,
+                    LocalDateTime.class,
+                    LocalTime.class
+            )));
+
     public TransformEngine(SnowflakeIdGenerator snowflake) {
         this.snowflake = snowflake;
         this.aviator = AviatorEvaluator.newInstance();
+        configureAviatorSandbox(this.aviator);
         registerBuiltInFunctions();
+    }
+
+    /**
+     * Hardens AviatorScript against RCE / reflection / module loading / infinite-loop DoS while preserving
+     * safe data transformation capabilities (arithmetic, logic, regex, if/let/fn/lambda, loops <= 10k, built-ins).
+     */
+    private static void configureAviatorSandbox(AviatorEvaluatorInstance engine) {
+        engine.setOption(Options.FEATURE_SET, Feature.asSet(
+                Feature.Assignment,
+                Feature.Return,
+                Feature.If,
+                Feature.ForLoop,
+                Feature.WhileLoop,
+                Feature.Let,
+                Feature.LexicalScope,
+                Feature.Lambda,
+                Feature.Fn,
+                Feature.ExceptionHandle,
+                Feature.StringInterpolation
+        ));
+        engine.setOption(Options.ALLOWED_CLASS_SET, AVIATOR_ALLOWED_CLASSES);
+        engine.setOption(Options.MAX_LOOP_COUNT, MAX_AVIATOR_LOOP_COUNT);
     }
 
     private void registerBuiltInFunctions() {
@@ -2196,12 +2249,44 @@ public class TransformEngine {
         return env;
     }
 
+    private static final Set<String> FORBIDDEN_INTERNAL_VARS = Collections.unmodifiableSet(
+            new HashSet<String>(Arrays.asList(
+                    "__instance__", "__env__", "__exp__", "__args__",
+                    "__seq", "__dicts", "__idMapStore", "__targetLookup"
+            )));
+    private static final Pattern FORBIDDEN_REFLECTION_PROP = Pattern.compile(
+            "(?i)(?:^|\\.)(?:classloader|protectiondomain|declaredmethods|declaredfields)(?:\\.|$)");
+
+    private static void assertSafeCompiledExpression(Expression compiled) {
+        if (compiled == null) {
+            return;
+        }
+        List<String> vars = compiled.getVariableFullNames();
+        if (vars == null || vars.isEmpty()) {
+            return;
+        }
+        for (String v : vars) {
+            if (v == null || v.isEmpty()) {
+                continue;
+            }
+            int dot = v.indexOf('.');
+            String root = dot > 0 ? v.substring(0, dot) : v;
+            if (FORBIDDEN_INTERNAL_VARS.contains(root)) {
+                throw new SecurityException("Expression references forbidden internal variable: " + v);
+            }
+            if (FORBIDDEN_REFLECTION_PROP.matcher(v).find()) {
+                throw new SecurityException("Expression references forbidden reflection property: " + v);
+            }
+        }
+    }
+
     private Expression getOrCompileExpr(String expr) {
         Expression cached = exprCache.get(expr);
         if (cached != null) {
             return cached;
         }
         Expression compiled = aviator.compile(expr, true);
+        assertSafeCompiledExpression(compiled);
         if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
             synchronized (exprCache) {
                 if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
@@ -2298,6 +2383,7 @@ public class TransformEngine {
 
         try {
             Expression compiled = aviator.compile(trimmed, false);
+            assertSafeCompiledExpression(compiled);
             if ("condition".equalsIgnoreCase(mode)) {
                 // Detect accidental single '=' assignment (exclude ==, !=, >=, <=, =~)
                 if (SINGLE_ASSIGN_EQ_PATTERN.matcher(scrubbed).find()) {
@@ -2349,6 +2435,7 @@ public class TransformEngine {
         Expression compiled;
         try {
             compiled = aviator.compile(trimmed, true);
+            assertSafeCompiledExpression(compiled);
         } catch (Exception ex) {
             ExprEvalItem err = new ExprEvalItem();
             err.setOk(false);
@@ -2368,6 +2455,7 @@ public class TransformEngine {
                 String cvName = cv.getName().trim();
                 try {
                     Expression ce = aviator.compile(cv.getExpr().trim(), true);
+                    assertSafeCompiledExpression(ce);
                     ctxVarNames.add(cvName);
                     ctxVarCompiled.add(ce);
                 } catch (Exception ex) {

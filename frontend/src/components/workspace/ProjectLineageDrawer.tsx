@@ -39,6 +39,7 @@ import {
   ExternalLink,
   GitBranch,
   KeyRound,
+  Map as MapIcon,
   Network,
   RefreshCw,
   ScanEye,
@@ -373,6 +374,7 @@ export default function ProjectLineageDrawer({
   const [onlyEnabled, setOnlyEnabled] = useState(false);
   const [onlyTransforms, setOnlyTransforms] = useState(false);
   const [isolateFocused, setIsolateFocused] = useState(false);
+  const [showMiniMap, setShowMiniMap] = useState(false);
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(() => new Set());
   const [xrayFocus, setXrayFocus] = useState<XRayFocus | null>(null);
   const autoHydrateTimerRef = useRef<number | null>(null);
@@ -1131,6 +1133,16 @@ export default function ProjectLineageDrawer({
                     <Button size="small" onClick={() => handleExpandAll(false)}>
                       全部收起
                     </Button>
+                    <Tooltip title={showMiniMap ? '隐藏画布缩略图（避免遮挡边缘节点）' : '展开画布缩略图便于快速平移定位'}>
+                      <Button
+                        size="small"
+                        type={showMiniMap ? 'primary' : 'default'}
+                        icon={<MapIcon size={12} strokeWidth={1.9} />}
+                        onClick={() => setShowMiniMap((v) => !v)}
+                      >
+                        {showMiniMap ? '隐藏缩略图' : '缩略图'}
+                      </Button>
+                    </Tooltip>
                   </>
                 )}
                 {xrayFocus && (
@@ -1156,7 +1168,7 @@ export default function ProjectLineageDrawer({
                   edges={rfEdges}
                   nodeTypes={LINEAGE_NODE_TYPES}
                   fitView
-                  fitViewOptions={{ padding: 0.16, maxZoom: 1 }}
+                  fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
                   minZoom={0.2}
                   maxZoom={1.6}
                   onlyRenderVisibleElements
@@ -1165,8 +1177,9 @@ export default function ProjectLineageDrawer({
                 >
                   <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="var(--border-strong)" />
                   <Controls showInteractive={false} />
-                  {(!isLargeGraph || (isolateFocused && xrayState.active)) && (
+                  {showMiniMap && (!isLargeGraph || (isolateFocused && xrayState.active)) && (
                     <MiniMap
+                      position="bottom-right"
                       pannable
                       zoomable
                       nodeColor={(n) => {
@@ -1174,7 +1187,14 @@ export default function ProjectLineageDrawer({
                         if (n.id.startsWith('tgt::')) return 'var(--status-green)';
                         return 'var(--brand-primary)';
                       }}
-                      style={{ border: '1px solid var(--border-default)', borderRadius: 8 }}
+                      style={{
+                        width: 140,
+                        height: 86,
+                        background: 'var(--bg-surface)',
+                        opacity: 0.92,
+                        border: '1px solid var(--border-default)',
+                        borderRadius: 8,
+                      }}
                     />
                   )}
                 </ReactFlow>

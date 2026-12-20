@@ -290,31 +290,33 @@ public class DryRunExecutor {
             String safeWhere = null;
             if (sampleWhere != null && !sampleWhere.trim().isEmpty()) {
                 safeWhere = sanitizeSampleWhere(sampleWhere);
-                String srcMode = effectiveSource != null && effectiveSource.getMode() != null
-                        ? effectiveSource.getMode().trim().toUpperCase(java.util.Locale.ROOT)
-                        : "SINGLE";
-                if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
-                    // For SINGLE/JOIN modes, SourceSqlBuilder aliases projected columns as "u.COL".
-                    // Wrapping an outer subquery breaks natural WHERE clauses like `u.STATUS_FLAG = 'A'`.
-                    // Merge sampleWhere directly into a shallow copy of SourceSpec.whereClause instead.
-                    MappingJobDsl.SourceSpec copy = new MappingJobDsl.SourceSpec();
-                    copy.setMode(effectiveSource.getMode());
-                    copy.setBaseTable(effectiveSource.getBaseTable());
-                    copy.setJoins(effectiveSource.getJoins());
-                    copy.setUnionSources(effectiveSource.getUnionSources());
-                    copy.setUnionColumns(effectiveSource.getUnionColumns());
-                    copy.setCustomSql(effectiveSource.getCustomSql());
-                    copy.setSplitConfig(effectiveSource.getSplitConfig());
-                    copy.setIncremental(effectiveSource.getIncremental());
-                    String existingWhere = effectiveSource.getWhereClause();
-                    if (existingWhere != null && !existingWhere.trim().isEmpty()) {
-                        copy.setWhereClause("(" + existingWhere.trim() + ") AND (" + safeWhere + ")");
+                if (safeWhere != null && !safeWhere.isEmpty()) {
+                    String srcMode = effectiveSource != null && effectiveSource.getMode() != null
+                            ? effectiveSource.getMode().trim().toUpperCase(java.util.Locale.ROOT)
+                            : "SINGLE";
+                    if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
+                        // For SINGLE/JOIN modes, SourceSqlBuilder aliases projected columns as "u.COL".
+                        // Wrapping an outer subquery breaks natural WHERE clauses like `u.STATUS_FLAG = 'A'`.
+                        // Merge sampleWhere directly into a shallow copy of SourceSpec.whereClause instead.
+                        MappingJobDsl.SourceSpec copy = new MappingJobDsl.SourceSpec();
+                        copy.setMode(effectiveSource.getMode());
+                        copy.setBaseTable(effectiveSource.getBaseTable());
+                        copy.setJoins(effectiveSource.getJoins());
+                        copy.setUnionSources(effectiveSource.getUnionSources());
+                        copy.setUnionColumns(effectiveSource.getUnionColumns());
+                        copy.setCustomSql(effectiveSource.getCustomSql());
+                        copy.setSplitConfig(effectiveSource.getSplitConfig());
+                        copy.setIncremental(effectiveSource.getIncremental());
+                        String existingWhere = effectiveSource.getWhereClause();
+                        if (existingWhere != null && !existingWhere.trim().isEmpty()) {
+                            copy.setWhereClause("(" + existingWhere.trim() + ") AND (" + safeWhere + ")");
+                        } else {
+                            copy.setWhereClause(safeWhere);
+                        }
+                        effectiveSource = copy;
                     } else {
-                        copy.setWhereClause(safeWhere);
+                        applyOuterSniper = true;
                     }
-                    effectiveSource = copy;
-                } else {
-                    applyOuterSniper = true;
                 }
             }
             // Validate incremental watermark column / SQL syntax cleanly when incremental mode is enabled
@@ -331,8 +333,8 @@ public class DryRunExecutor {
                     effectiveDsl, project.getSourceSchema(), srcConn,
                     cachedSrcInspector, srcDialect.sqlQuoter(), transformEngine, enablePruning);
             String baseSql = compiled.getSql();
-            if (applyOuterSniper && safeWhere != null) {
-                baseSql = "SELECT * FROM (" + baseSql + ") _mig_sniper WHERE (" + safeWhere + ")";
+            if (applyOuterSniper && safeWhere != null && !safeWhere.isEmpty()) {
+                baseSql = "SELECT * FROM (" + baseSql + ") v_sniper WHERE (" + safeWhere + ")";
             }
             String sampleSql = srcDialect.sqlQuoter().wrapLimit(baseSql, limit);
             result.setSampleSql(sampleSql);
@@ -385,19 +387,14 @@ public class DryRunExecutor {
 
     private String sanitizeSampleWhere(String rawWhere) {
         String s = rawWhere.trim();
-        if (s.toUpperCase().startsWith("WHERE ")) {
-            s = s.substring(6).trim();
+        if (s.length() >= 5 && s.regionMatches(true, 0, "WHERE", 0, 5)
+                && (s.length() == 5 || Character.isWhitespace(s.charAt(5)))) {
+            s = s.substring(5).trim();
         }
-        if (s.contains(";") || s.contains("--") || s.contains("/*")) {
-            throw new IllegalArgumentException("定向抓样 WHERE 条件不允许包含分号或 SQL 注释");
+        if (s.isEmpty()) {
+            return null;
         }
-        String upper = " " + s.toUpperCase() + " ";
-        String[] forbidden = new String[] { " INSERT ", " UPDATE ", " DELETE ", " DROP ", " ALTER ", " TRUNCATE ", " EXEC ", " MERGE " };
-        for (String kw : forbidden) {
-            if (upper.contains(kw)) {
-                throw new IllegalArgumentException("定向抓样 WHERE 条件不允许包含写操作关键字：" + kw.trim());
-            }
-        }
+        SourceSqlBuilder.validateReadOnlyFragment(s, "sampleWhere");
         return s;
     }
 
@@ -817,12 +814,15 @@ public class DryRunExecutor {
         }
         MappingJobDsl.TableRef base = source.getBaseTable();
         String baseSchema = resolveSchema(base.getSchema(), project.getSourceSchema());
-        String baseAlias = (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0";
+        String baseAlias = SourceSqlBuilder.validateSafeAlias(
+                (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0",
+                "source.baseTable.alias");
         String wmColRaw = inc.getWatermarkColumn().trim();
         String qualifiedCol;
         int dot = wmColRaw.indexOf('.');
         if (dot > 0 && dot < wmColRaw.length() - 1) {
-            qualifiedCol = wmColRaw.substring(0, dot).trim() + "."
+            String wmAlias = SourceSqlBuilder.validateSafeAlias(wmColRaw.substring(0, dot).trim(), "incremental.watermarkColumn");
+            qualifiedCol = wmAlias + "."
                     + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw.substring(dot + 1).trim());
         } else {
             qualifiedCol = baseAlias + "." + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw);
@@ -839,7 +839,9 @@ public class DryRunExecutor {
                     continue;
                 }
                 String jSchema = resolveSchema(j.getSchema(), project.getSourceSchema());
-                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx);
+                String jAlias = SourceSqlBuilder.validateSafeAlias(
+                        (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx),
+                        "source.joins[].alias");
                 String jType = j.getType() != null ? j.getType().trim().toUpperCase() : "LEFT_JOIN";
                 String joinKw = ("INNER_JOIN".equals(jType) || "INNER JOIN".equals(jType)) ? " INNER JOIN "
                         : (("RIGHT_JOIN".equals(jType) || "RIGHT JOIN".equals(jType)) ? " RIGHT JOIN " : " LEFT JOIN ");
@@ -847,12 +849,14 @@ public class DryRunExecutor {
                         .append(srcDialect.sqlQuoter().qualifyTable(jSchema, j.getTable().trim()))
                         .append(" ").append(jAlias);
                 if (j.getOn() != null && !j.getOn().trim().isEmpty()) {
+                    SourceSqlBuilder.validateReadOnlyFragment(j.getOn(), "joins[].on");
                     probeSql.append(" ON ").append(j.getOn().trim());
                 }
                 jIdx++;
             }
         }
         if (source.getWhereClause() != null && !source.getWhereClause().trim().isEmpty()) {
+            SourceSqlBuilder.validateReadOnlyFragment(source.getWhereClause(), "source.whereClause");
             probeSql.append(" WHERE (").append(source.getWhereClause().trim()).append(") AND 1=0");
         } else {
             probeSql.append(" WHERE 1=0");

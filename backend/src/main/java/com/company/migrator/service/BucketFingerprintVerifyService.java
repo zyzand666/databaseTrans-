@@ -428,6 +428,7 @@ public class BucketFingerprintVerifyService {
             int matchedCount = 0;
             int mismatchCount = 0;
             int emptyCount = 0;
+            Set<String> collationWarnCols = new LinkedHashSet<String>();
             for (int i = 0; i < intervals.size(); i++) {
                 BucketInterval iv = intervals.get(i);
                 BucketAgg sa = srcAggs.get(i);
@@ -435,7 +436,7 @@ public class BucketFingerprintVerifyService {
                 if (sa == null) sa = BucketAgg.empty(ctx.numericCols.size(), ctx.textCols.size());
                 if (ta == null) ta = BucketAgg.empty(ctx.numericCols.size(), ctx.textCols.size());
 
-                BucketFingerprintItem item = compareBucketAgg(iv, sa, ta, ctx);
+                BucketFingerprintItem item = compareBucketAgg(iv, sa, ta, ctx, collationWarnCols);
                 res.getBuckets().add(item);
                 if ("EMPTY".equals(item.getStatus())) {
                     emptyCount++;
@@ -444,6 +445,11 @@ public class BucketFingerprintVerifyService {
                 } else {
                     mismatchCount++;
                 }
+            }
+            if (!collationWarnCols.isEmpty()) {
+                res.getWarnings().add("跨库方言 (" + srcDialect.dbType() + " → " + tgtDialect.dbType()
+                        + ") 文本排序规则存在差异，列 [" + joinStrings(collationWarnCols, ", ")
+                        + "] 仅 MIN/MAX 文本序不同，已按行数、字符总长、空值与长度极值一致兼容通过");
             }
 
             res.setMatchedBucketCount(matchedCount);
@@ -505,8 +511,15 @@ public class BucketFingerprintVerifyService {
                     if (ctx.skipReason != null) {
                         throw new BizException(ErrorCode.INVALID_PARAM, ctx.skipReason);
                     }
-                    if (req.getPkIsNumeric() != null) {
+                    boolean metaPkIsNumeric = ctx.pkIsNumeric;
+                    if (req.getPkIsNumeric() != null && !metaPkIsNumeric) {
                         ctx.pkIsNumeric = req.getPkIsNumeric().booleanValue();
+                    }
+                    String trimmedMinPk = req.getMinPk().trim();
+                    String trimmedMaxPk = req.getMaxPk().trim();
+                    if (ctx.pkIsNumeric) {
+                        validateNumericPkBound(trimmedMinPk, "minPk");
+                        validateNumericPkBound(trimmedMaxPk, "maxPk");
                     }
 
                     TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema);
@@ -516,19 +529,24 @@ public class BucketFingerprintVerifyService {
                     result.setTargetTable(candidate.targetSpec.getTable());
                     result.setPkColumn(ctx.tgtPkCol);
                     result.setPkIsNumeric(ctx.pkIsNumeric);
-                    result.setMinPk(req.getMinPk().trim());
-                    result.setMaxPk(req.getMaxPk().trim());
+                    result.setMinPk(trimmedMinPk);
+                    result.setMaxPk(trimmedMaxPk);
 
                     BisectState state = new BisectState(maxDiffRows, projectDicts, idMapStore, lookupCache);
                     bisectRecursive(srcConn, tgtConn, ctx,
-                            req.getMinPk().trim(), req.getMaxPk().trim(),
-                            minInclusive, maxInclusive, 0, state, result);
+                            trimmedMinPk, trimmedMaxPk,
+                            minInclusive, maxInclusive, 0, -1L, -1L, state, result);
 
                     result.setTotalSteps(result.getBisectPath().size());
                     result.setPrunedSteps(state.prunedSteps);
                     result.setLeafInspections(state.leafInspections);
                     result.setMaxDepthReached(state.maxDepth);
                     result.setTruncated(state.truncated);
+                    result.setLeafTruncated(state.leafTruncated);
+                    if (state.leafTruncated) {
+                        result.getWarnings().add("叶子区间数据量超过单次拉取上限 (" + MAX_LEAF_FETCH_LIMIT
+                                + " 行) 已截断比对，建议继续缩小主键区间下钻或先定向修复后再复核");
+                    }
                     int missingCnt = 0;
                     int extraCnt = 0;
                     int mismatchCnt = 0;
@@ -561,6 +579,8 @@ public class BucketFingerprintVerifyService {
             boolean minInc,
             boolean maxInc,
             int depth,
+            long parentSrcCount,
+            long parentTgtCount,
             BisectState state,
             BisectResult result) throws Exception {
         if (result.getDiffRows().size() >= state.maxDiffRows) {
@@ -593,7 +613,7 @@ public class BucketFingerprintVerifyService {
             return;
         }
 
-        BucketFingerprintItem cmp = compareBucketAgg(range, srcAgg, tgtAgg, ctx);
+        BucketFingerprintItem cmp = compareBucketAgg(range, srcAgg, tgtAgg, ctx, null);
         boolean aggMatched = "MATCH".equals(cmp.getStatus());
         long maxSide = Math.max(srcAgg.count, tgtAgg.count);
 
@@ -609,11 +629,11 @@ public class BucketFingerprintVerifyService {
         step.setMismatchSummary(cmp.getMismatchSummary());
 
         // Leaf inspection if small enough or reached max depth
-        boolean canSplit = canSplitInterval(ctx.pkIsNumeric, minPk, maxPk);
+        boolean canSplit = canSplitInterval(ctx.pkIsNumeric, minPk, maxPk, minInc, maxInc);
         if (maxSide <= BISECT_LEAF_THRESHOLD || depth >= MAX_BISECT_DEPTH || !canSplit) {
             step.setAction("LEAF_INSPECT");
             int beforeDiffs = result.getDiffRows().size();
-            inspectLeafRange(srcConn, tgtConn, ctx, range, state, result);
+            inspectLeafRange(srcConn, tgtConn, ctx, range, srcAgg.count, tgtAgg.count, state, result);
             step.setFoundDiffs(result.getDiffRows().size() - beforeDiffs);
             step.setElapsedMs(elapsedMs(stepStart));
             result.getBisectPath().add(step);
@@ -621,12 +641,18 @@ public class BucketFingerprintVerifyService {
             return;
         }
 
-        // Split interval into two halves
-        SplitPair split = splitInterval(srcConn, tgtConn, ctx, range, srcAgg.count, tgtAgg.count);
+        // Detect severe skew on sparse numeric PKs (e.g. one side had 0 rows and this side holds all parent rows)
+        long parentMax = Math.max(parentSrcCount, parentTgtCount);
+        boolean severeNumericSkew = ctx.pkIsNumeric && depth > 0 && parentMax > 0L
+                && ((srcAgg.count == parentSrcCount && tgtAgg.count == parentTgtCount)
+                    || (maxSide * 20L >= parentMax * 19L && maxSide > BISECT_LEAF_THRESHOLD));
+
+        // Split interval into two halves (tightening sparse numeric bounds via lightweight MIN/MAX on skew)
+        SplitPair split = splitInterval(srcConn, tgtConn, ctx, range, srcAgg.count, tgtAgg.count, severeNumericSkew);
         if (split == null) {
             step.setAction("LEAF_INSPECT");
             int beforeDiffs = result.getDiffRows().size();
-            inspectLeafRange(srcConn, tgtConn, ctx, range, state, result);
+            inspectLeafRange(srcConn, tgtConn, ctx, range, srcAgg.count, tgtAgg.count, state, result);
             step.setFoundDiffs(result.getDiffRows().size() - beforeDiffs);
             step.setElapsedMs(elapsedMs(stepStart));
             result.getBisectPath().add(step);
@@ -640,11 +666,11 @@ public class BucketFingerprintVerifyService {
 
         bisectRecursive(srcConn, tgtConn, ctx,
                 split.leftMin, split.leftMax, split.leftMinInc, split.leftMaxInc,
-                depth + 1, state, result);
+                depth + 1, srcAgg.count, tgtAgg.count, state, result);
         if (result.getDiffRows().size() < state.maxDiffRows) {
             bisectRecursive(srcConn, tgtConn, ctx,
                     split.rightMin, split.rightMax, split.rightMinInc, split.rightMaxInc,
-                    depth + 1, state, result);
+                    depth + 1, srcAgg.count, tgtAgg.count, state, result);
         } else {
             state.truncated = true;
         }
@@ -655,13 +681,18 @@ public class BucketFingerprintVerifyService {
             Connection tgtConn,
             ResolvedTableContext ctx,
             BucketInterval range,
+            long srcRangeCount,
+            long tgtRangeCount,
             BisectState state,
             BisectResult result) throws Exception {
+        if (srcRangeCount > MAX_LEAF_FETCH_LIMIT || tgtRangeCount > MAX_LEAF_FETCH_LIMIT) {
+            state.leafTruncated = true;
+        }
         // 1. Fetch source rows in leaf range & transform via TransformEngine to compute real expected target rows
         Map<String, Map<String, String>> expectedByPk = loadExpectedTargetRowsInRange(srcConn, ctx, range, state);
 
         // 2. Fetch actual target rows in leaf range
-        Map<String, Map<String, String>> actualByPk = loadActualTargetRowsInRange(tgtConn, ctx, range);
+        Map<String, Map<String, String>> actualByPk = loadActualTargetRowsInRange(tgtConn, ctx, range, state);
 
         // 3. Collect union of PKs in deterministic order
         List<String> allPks = new ArrayList<String>();
@@ -1315,13 +1346,16 @@ public class BucketFingerprintVerifyService {
         }
         for (int i = 0; i < ctx.textCols.size(); i++) {
             String alias = "s_" + i;
-            String lenExpr = charLengthExpr(dialect.dbType(), alias);
+            String normExpr = normalizedTextColExpr(dialect.dbType(), alias);
+            String lenExpr = charLengthExpr(dialect.dbType(), normExpr);
             outerSelect.append(", SUM(COALESCE(").append(lenExpr).append(", 0))")
-                    .append(", MIN(").append(alias).append(")")
-                    .append(", MAX(").append(alias).append(")")
-                    .append(", SUM(CASE WHEN ").append(alias).append(" IS NULL OR COALESCE(")
+                    .append(", MIN(").append(normExpr).append(")")
+                    .append(", MAX(").append(normExpr).append(")")
+                    .append(", SUM(CASE WHEN ").append(normExpr).append(" IS NULL OR COALESCE(")
                     .append(lenExpr).append(", 0) = 0 THEN 1 ELSE 0 END)")
-                    .append(", COUNT(DISTINCT ").append(alias).append(")");
+                    .append(", MAX(COALESCE(").append(lenExpr).append(", 0))")
+                    .append(", COALESCE(MIN(CASE WHEN COALESCE(").append(lenExpr)
+                    .append(", 0) > 0 THEN ").append(lenExpr).append(" ELSE NULL END), 0)");
         }
 
         String sql = outerSelect.toString()
@@ -1418,13 +1452,16 @@ public class BucketFingerprintVerifyService {
         }
         for (CompareColPair cp : ctx.textCols) {
             String qCol = dialect.sqlQuoter().quoteIdentifier(isSource ? cp.sourceAlias : cp.targetCol);
-            String lenExpr = charLengthExpr(dialect.dbType(), qCol);
+            String normExpr = normalizedTextColExpr(dialect.dbType(), qCol);
+            String lenExpr = charLengthExpr(dialect.dbType(), normExpr);
             select.append(", SUM(COALESCE(").append(lenExpr).append(", 0))")
-                    .append(", MIN(").append(qCol).append(")")
-                    .append(", MAX(").append(qCol).append(")")
-                    .append(", SUM(CASE WHEN ").append(qCol).append(" IS NULL OR COALESCE(")
+                    .append(", MIN(").append(normExpr).append(")")
+                    .append(", MAX(").append(normExpr).append(")")
+                    .append(", SUM(CASE WHEN ").append(normExpr).append(" IS NULL OR COALESCE(")
                     .append(lenExpr).append(", 0) = 0 THEN 1 ELSE 0 END)")
-                    .append(", COUNT(DISTINCT ").append(qCol).append(")");
+                    .append(", MAX(COALESCE(").append(lenExpr).append(", 0))")
+                    .append(", COALESCE(MIN(CASE WHEN COALESCE(").append(lenExpr)
+                    .append(", 0) > 0 THEN ").append(lenExpr).append(" ELSE NULL END), 0)");
         }
 
         String opLo = range.minInclusive ? " >= ? " : " > ? ";
@@ -1460,13 +1497,19 @@ public class BucketFingerprintVerifyService {
             agg.txtMins[i] = readSafeString(rs, idx++);
             agg.txtMaxs[i] = readSafeString(rs, idx++);
             agg.txtNulls[i] = rs.getLong(idx++);
-            agg.txtDistincts[i] = rs.getLong(idx++);
+            agg.txtMaxLens[i] = rs.getLong(idx++);
+            agg.txtMinLens[i] = rs.getLong(idx++);
         }
         return agg;
     }
 
     private BucketFingerprintItem compareBucketAgg(
-            BucketInterval iv, BucketAgg sa, BucketAgg ta, ResolvedTableContext ctx) {
+            BucketInterval iv, BucketAgg sa, BucketAgg ta, ResolvedTableContext ctx,
+            Set<String> collationWarnColsOut) {
+        boolean crossDialectCollation = hasCrossDialectCollationRisk(
+                ctx.srcDialect != null ? ctx.srcDialect.dbType() : null,
+                ctx.tgtDialect != null ? ctx.tgtDialect.dbType() : null);
+
         BucketFingerprintItem item = new BucketFingerprintItem();
         item.setBucketIndex(iv.index);
         item.setMinPk(iv.minPk);
@@ -1477,8 +1520,8 @@ public class BucketFingerprintVerifyService {
         item.setSourceCount(sa.count);
         item.setTargetCount(ta.count);
         item.setCountDiff(ta.count - sa.count);
-        item.setSourceFingerprint(computeFingerprintHash(sa));
-        item.setTargetFingerprint(computeFingerprintHash(ta));
+        item.setSourceFingerprint(computeFingerprintHash(sa, crossDialectCollation));
+        item.setTargetFingerprint(computeFingerprintHash(ta, crossDialectCollation));
 
         if (sa.count == 0L && ta.count == 0L) {
             item.setStatus("EMPTY");
@@ -1486,6 +1529,7 @@ public class BucketFingerprintVerifyService {
         }
 
         List<String> reasons = new ArrayList<String>();
+        List<String> collationCols = new ArrayList<String>();
         if (sa.count != ta.count) {
             long d = ta.count - sa.count;
             reasons.add("行数差异: 源 " + sa.count + " vs 目标 " + ta.count + " (" + (d > 0 ? "+" + d : d) + ")");
@@ -1511,19 +1555,35 @@ public class BucketFingerprintVerifyService {
             String col = ctx.textCols.get(i).targetCol;
             boolean lenOk = sa.txtLenSums[i] == ta.txtLenSums[i];
             boolean nullOk = sa.txtNulls[i] == ta.txtNulls[i];
+            boolean maxLenOk = sa.txtMaxLens[i] == ta.txtMaxLens[i];
+            boolean minLenOk = sa.txtMinLens[i] == ta.txtMinLens[i];
             boolean minOk = equalsCell(sa.txtMins[i], ta.txtMins[i]);
             boolean maxOk = equalsCell(sa.txtMaxs[i], ta.txtMaxs[i]);
-            boolean distinctOk = sa.txtDistincts[i] == ta.txtDistincts[i];
-            if (!lenOk || !nullOk || !minOk || !maxOk || !distinctOk) {
+            if (!lenOk || !nullOk || !maxLenOk || !minLenOk) {
                 item.getMismatchColumns().add(col);
                 if (!lenOk) {
                     reasons.add(col + " 字符总长差异: 源 " + sa.txtLenSums[i] + " vs 目标 " + ta.txtLenSums[i]);
-                } else if (!distinctOk) {
-                    reasons.add(col + " 去重基数差异: 源 " + sa.txtDistincts[i] + " vs 目标 " + ta.txtDistincts[i]);
+                } else if (!nullOk) {
+                    reasons.add(col + " 空值/空串计数差异: 源 " + sa.txtNulls[i] + " vs 目标 " + ta.txtNulls[i]);
                 } else {
-                    reasons.add(col + " 文本极值/空值指纹差异");
+                    reasons.add(col + " 文本长度极值差异: 源 [" + sa.txtMinLens[i] + "~" + sa.txtMaxLens[i]
+                            + "] vs 目标 [" + ta.txtMinLens[i] + "~" + ta.txtMaxLens[i] + "]");
+                }
+            } else if (!minOk || !maxOk) {
+                if (crossDialectCollation) {
+                    collationCols.add(col);
+                    if (collationWarnColsOut != null) {
+                        collationWarnColsOut.add(col);
+                    }
+                } else {
+                    item.getMismatchColumns().add(col);
+                    reasons.add(col + " 文本极值指纹差异");
                 }
             }
+        }
+
+        if (!collationCols.isEmpty()) {
+            item.setCollationNote("跨库排序规则差异已兼容忽略列: " + joinStrings(collationCols, ", "));
         }
 
         if (reasons.isEmpty()) {
@@ -1551,7 +1611,7 @@ public class BucketFingerprintVerifyService {
         String opHi = range.maxInclusive ? " <= ?" : " < ?";
         String baseSql = "SELECT * FROM (" + ctx.compiledSource.getSql() + ") v_src WHERE "
                 + qSrcPk + opLo + "AND " + qSrcPk + opHi + " ORDER BY " + qSrcPk;
-        String sql = ctx.srcDialect.sqlQuoter().wrapLimit(baseSql, MAX_LEAF_FETCH_LIMIT);
+        String sql = ctx.srcDialect.sqlQuoter().wrapLimit(baseSql, MAX_LEAF_FETCH_LIMIT + 1);
 
         List<RowData> srcRows = new ArrayList<RowData>();
         RowSchema schema;
@@ -1564,6 +1624,10 @@ public class BucketFingerprintVerifyService {
                 int pkIdx = resolvePkIndex(schema, ctx.srcPkAlias);
                 int colCount = schema.size();
                 while (rs.next()) {
+                    if (srcRows.size() >= MAX_LEAF_FETCH_LIMIT) {
+                        state.leafTruncated = true;
+                        break;
+                    }
                     RowData rd = new RowData(colCount);
                     for (int i = 0; i < colCount; i++) {
                         rd.set(i, readCellValue(rs, i + 1));
@@ -1643,7 +1707,7 @@ public class BucketFingerprintVerifyService {
     }
 
     private Map<String, Map<String, String>> loadActualTargetRowsInRange(
-            Connection tgtConn, ResolvedTableContext ctx, BucketInterval range) throws Exception {
+            Connection tgtConn, ResolvedTableContext ctx, BucketInterval range, BisectState state) throws Exception {
         List<MappingJobDsl.FieldMappingSpec> mappings = ctx.targetSpec.getFieldMappings();
         StringBuilder colsSql = new StringBuilder();
         for (int i = 0; i < mappings.size(); i++) {
@@ -1655,15 +1719,21 @@ public class BucketFingerprintVerifyService {
         String opHi = range.maxInclusive ? " <= ?" : " < ?";
         String baseSql = "SELECT " + colsSql + " FROM " + ctx.qualifiedTgt
                 + " WHERE " + qTgtPk + opLo + "AND " + qTgtPk + opHi + " ORDER BY " + qTgtPk;
-        String sql = ctx.tgtDialect.sqlQuoter().wrapLimit(baseSql, MAX_LEAF_FETCH_LIMIT);
+        String sql = ctx.tgtDialect.sqlQuoter().wrapLimit(baseSql, MAX_LEAF_FETCH_LIMIT + 1);
 
         Map<String, Map<String, String>> actualByPk = new LinkedHashMap<String, Map<String, String>>();
+        int fetchedRows = 0;
         try (PreparedStatement ps = tgtConn.prepareStatement(sql)) {
             applyQueryTimeout(ps);
             bindJdbcParam(ps, 1, parsePkParam(range.minPk, ctx.pkIsNumeric, ctx.tgtPkColMeta));
             bindJdbcParam(ps, 2, parsePkParam(range.maxPk, ctx.pkIsNumeric, ctx.tgtPkColMeta));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
+                    if (fetchedRows >= MAX_LEAF_FETCH_LIMIT) {
+                        state.leafTruncated = true;
+                        break;
+                    }
+                    fetchedRows++;
                     Map<String, String> rowMap = new LinkedHashMap<String, String>();
                     String pkStr = null;
                     for (int i = 0; i < mappings.size(); i++) {
@@ -1792,25 +1862,62 @@ public class BucketFingerprintVerifyService {
     // Bisect Interval Split Helpers
     // =========================================================================
 
-    private boolean canSplitInterval(boolean numeric, String minPk, String maxPk) {
+    private boolean canSplitInterval(boolean numeric, String minPk, String maxPk, boolean minInc, boolean maxInc) {
         if (minPk == null || maxPk == null) return false;
         if (numeric) {
             BigInteger lo = toBigInteger(minPk);
             BigInteger hi = toBigInteger(maxPk);
-            return lo != null && hi != null && hi.compareTo(lo) > 0;
+            if (lo == null || hi == null) return false;
+            if (!minInc) lo = lo.add(BigInteger.ONE);
+            if (!maxInc) hi = hi.subtract(BigInteger.ONE);
+            return hi.compareTo(lo) > 0;
         }
         return !minPk.equals(maxPk);
     }
 
     private SplitPair splitInterval(
             Connection srcConn, Connection tgtConn, ResolvedTableContext ctx,
-            BucketInterval range, long srcCount, long tgtCount) {
+            BucketInterval range, long srcCount, long tgtCount, boolean severeNumericSkew) {
         if (ctx.pkIsNumeric) {
             BigInteger lo = toBigInteger(range.minPk);
             BigInteger hi = toBigInteger(range.maxPk);
-            if (lo == null || hi == null || hi.compareTo(lo) <= 0) {
+            if (lo == null || hi == null) {
                 return null;
             }
+            if (!range.minInclusive) lo = lo.add(BigInteger.ONE);
+            if (!range.maxInclusive) hi = hi.subtract(BigInteger.ONE);
+            if (hi.compareTo(lo) <= 0) {
+                return null;
+            }
+
+            BigInteger origSpan = hi.subtract(lo);
+            BucketInterval activeRange = new BucketInterval(0, lo.toString(), hi.toString(), true, true);
+            if (severeNumericSkew) {
+                BigInteger[] tightened = queryRangeNumericMinMax(srcConn, tgtConn, ctx, activeRange);
+                if (tightened != null && tightened[0] != null && tightened[1] != null) {
+                    BigInteger tLo = tightened[0].compareTo(lo) > 0 ? tightened[0] : lo;
+                    BigInteger tHi = tightened[1].compareTo(hi) < 0 ? tightened[1] : hi;
+                    if (tHi.compareTo(tLo) <= 0) {
+                        return null;
+                    }
+                    BigInteger newSpan = tHi.subtract(tLo);
+                    lo = tLo;
+                    hi = tHi;
+                    activeRange = new BucketInterval(0, lo.toString(), hi.toString(), true, true);
+                    // If MIN/MAX could not shrink the range meaningfully (outliers at both ends), try median split
+                    long maxSide = Math.max(srcCount, tgtCount);
+                    if (origSpan.compareTo(BigInteger.ZERO) > 0
+                            && newSpan.multiply(BigInteger.valueOf(10L)).compareTo(origSpan.multiply(BigInteger.valueOf(9L))) > 0
+                            && maxSide <= 200_000L) {
+                        SplitPair medianSplit = splitNumericByRowNumberMedian(
+                                srcConn, tgtConn, ctx, activeRange, lo, hi, srcCount, tgtCount);
+                        if (medianSplit != null) {
+                            return medianSplit;
+                        }
+                    }
+                }
+            }
+
             BigInteger mid = lo.add(hi).divide(BigInteger.valueOf(2L));
             BigInteger rightLo = mid.add(BigInteger.ONE);
             if (rightLo.compareTo(hi) > 0) {
@@ -1851,6 +1958,98 @@ public class BucketFingerprintVerifyService {
             }
         } catch (Exception ex) {
             log.debug("字符串区间中位点查询失败，回退叶子检查: {}", ex.getMessage());
+        }
+        return null;
+    }
+
+    private BigInteger[] queryRangeNumericMinMax(
+            final Connection srcConn, final Connection tgtConn, final ResolvedTableContext ctx,
+            final BucketInterval range) {
+        try {
+            BigInteger[] srcPair;
+            BigInteger[] tgtPair;
+            if (ioExecutor != null) {
+                Future<BigInteger[]> tgtFut = ioExecutor.submit(new Callable<BigInteger[]>() {
+                    @Override
+                    public BigInteger[] call() throws Exception {
+                        return executeRangeNumericMinMax(tgtConn, ctx, range, false);
+                    }
+                });
+                srcPair = executeRangeNumericMinMax(srcConn, ctx, range, true);
+                tgtPair = tgtFut.get();
+            } else {
+                srcPair = executeRangeNumericMinMax(srcConn, ctx, range, true);
+                tgtPair = executeRangeNumericMinMax(tgtConn, ctx, range, false);
+            }
+            BigInteger lo = minBigInt(srcPair != null ? srcPair[0] : null, tgtPair != null ? tgtPair[0] : null);
+            BigInteger hi = maxBigInt(srcPair != null ? srcPair[1] : null, tgtPair != null ? tgtPair[1] : null);
+            if (lo != null && hi != null) {
+                return new BigInteger[] { lo, hi };
+            }
+        } catch (Exception ex) {
+            log.debug("稀疏数值主键区间 MIN/MAX 收紧失败，继续均值切分: {}", ex.getMessage());
+        }
+        return null;
+    }
+
+    private BigInteger[] executeRangeNumericMinMax(
+            Connection conn, ResolvedTableContext ctx, BucketInterval range, boolean isSource) throws SQLException {
+        DbDialect dialect = isSource ? ctx.srcDialect : ctx.tgtDialect;
+        String qPk = dialect.sqlQuoter().quoteIdentifier(isSource ? ctx.srcPkAlias : ctx.tgtPkCol);
+        String fromClause = isSource ? "(" + ctx.compiledSource.getSql() + ") v_src" : ctx.qualifiedTgt;
+        String opLo = range.minInclusive ? " >= ? " : " > ? ";
+        String opHi = range.maxInclusive ? " <= ?" : " < ?";
+        String sql = "SELECT MIN(" + qPk + "), MAX(" + qPk + ") FROM " + fromClause
+                + " WHERE " + qPk + opLo + "AND " + qPk + opHi;
+        ColumnMeta pkMeta = isSource ? ctx.srcPkColMeta : ctx.tgtPkColMeta;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            applyQueryTimeout(ps);
+            bindJdbcParam(ps, 1, parsePkParam(range.minPk, true, pkMeta));
+            bindJdbcParam(ps, 2, parsePkParam(range.maxPk, true, pkMeta));
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    BigInteger lo = toBigInteger(formatPkValue(rs.getObject(1), true));
+                    BigInteger hi = toBigInteger(formatPkValue(rs.getObject(2), true));
+                    return new BigInteger[] { lo, hi };
+                }
+            }
+        }
+        return null;
+    }
+
+    private SplitPair splitNumericByRowNumberMedian(
+            Connection srcConn, Connection tgtConn, ResolvedTableContext ctx,
+            BucketInterval range, BigInteger lo, BigInteger hi, long srcCount, long tgtCount) {
+        boolean useSource = srcCount >= tgtCount;
+        long total = Math.max(srcCount, tgtCount);
+        if (total < 2L) return null;
+        long midRn = total / 2L;
+        DbDialect dialect = useSource ? ctx.srcDialect : ctx.tgtDialect;
+        String qPk = dialect.sqlQuoter().quoteIdentifier(useSource ? ctx.srcPkAlias : ctx.tgtPkCol);
+        String fromPart = useSource ? "(" + ctx.compiledSource.getSql() + ") v_src" : ctx.qualifiedTgt;
+        ColumnMeta pkMeta = useSource ? ctx.srcPkColMeta : ctx.tgtPkColMeta;
+        String sql = "SELECT pk_val FROM ("
+                + "SELECT " + qPk + " AS pk_val, ROW_NUMBER() OVER (ORDER BY " + qPk + ") AS rn "
+                + "FROM " + fromPart + " WHERE " + qPk + " >= ? AND " + qPk + " <= ?"
+                + ") v_mid WHERE rn = " + midRn;
+        try (PreparedStatement ps = (useSource ? srcConn : tgtConn).prepareStatement(sql)) {
+            applyQueryTimeout(ps);
+            bindJdbcParam(ps, 1, parsePkParam(range.minPk, true, pkMeta));
+            bindJdbcParam(ps, 2, parsePkParam(range.maxPk, true, pkMeta));
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    BigInteger mid = toBigInteger(formatPkValue(rs.getObject(1), true));
+                    if (mid != null && mid.compareTo(lo) >= 0 && mid.compareTo(hi) < 0) {
+                        BigInteger rightLo = mid.add(BigInteger.ONE);
+                        if (rightLo.compareTo(hi) <= 0) {
+                            return new SplitPair(lo.toString(), mid.toString(), true, true,
+                                    rightLo.toString(), hi.toString(), true, true);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("稀疏数值主键中位点查询失败，回退均值切分: {}", ex.getMessage());
         }
         return null;
     }
@@ -2062,6 +2261,59 @@ public class BucketFingerprintVerifyService {
         return res;
     }
 
+    private static String normalizedTextColExpr(String dbType, String colExpr) {
+        String dt = dbType != null ? dbType.toUpperCase() : "";
+        if ("ORACLE".equals(dt)) {
+            return colExpr;
+        }
+        return "CASE WHEN " + colExpr + " = '' THEN NULL ELSE " + colExpr + " END";
+    }
+
+    private static String normalizeDialectFamily(String dbType) {
+        String dt = dbType != null ? dbType.trim().toUpperCase() : "";
+        if (dt.contains("ORACLE")) return "ORACLE";
+        if (dt.contains("DM") || dt.contains("DAMENG")) return "DM";
+        if (dt.contains("POSTGRES") || dt.contains("OPENGAUSS") || dt.contains("KINGBASE")) return "PG";
+        if (dt.contains("MYSQL") || dt.contains("MARIADB")) return "MYSQL";
+        if (dt.contains("SQLSERVER") || dt.contains("MSSQL")) return "MSSQL";
+        if (dt.contains("H2")) return "H2";
+        return dt;
+    }
+
+    private static boolean hasCrossDialectCollationRisk(String srcDbType, String tgtDbType) {
+        String sf = normalizeDialectFamily(srcDbType);
+        String tf = normalizeDialectFamily(tgtDbType);
+        if (sf.isEmpty() || tf.isEmpty() || sf.equals(tf)) {
+            return false;
+        }
+        return "PG".equals(sf) || "PG".equals(tf)
+                || "MYSQL".equals(sf) || "MYSQL".equals(tf)
+                || "MSSQL".equals(sf) || "MSSQL".equals(tf);
+    }
+
+    private static void validateNumericPkBound(String raw, String fieldName) {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数值型主键区间边界必须为合法数字 (" + fieldName + ")");
+        }
+        try {
+            new BigDecimal(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数值型主键区间边界必须为合法数字 (" + fieldName + ")");
+        }
+    }
+
+    private static String joinStrings(java.util.Collection<String> items, String sep) {
+        if (items == null || items.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (String s : items) {
+            if (!first) sb.append(sep);
+            sb.append(s);
+            first = false;
+        }
+        return sb.toString();
+    }
+
     private static String charLengthExpr(String dbType, String colExpr) {
         String dt = dbType != null ? dbType.toUpperCase() : "";
         if (dt.contains("MYSQL") || dt.contains("MARIADB")) {
@@ -2202,7 +2454,7 @@ public class BucketFingerprintVerifyService {
         });
     }
 
-    private static String computeFingerprintHash(BucketAgg agg) {
+    private static String computeFingerprintHash(BucketAgg agg, boolean ignoreTextCollationOrder) {
         StringBuilder sb = new StringBuilder(128);
         sb.append("c=").append(agg.count);
         for (int i = 0; i < agg.numSums.length; i++) {
@@ -2214,11 +2466,14 @@ public class BucketFingerprintVerifyService {
         }
         for (int i = 0; i < agg.txtLenSums.length; i++) {
             sb.append("|s").append(i).append('=')
-                    .append(agg.txtLenSums[i]).append(',')
-                    .append(agg.txtMins[i] != null ? agg.txtMins[i].trim() : "").append(',')
-                    .append(agg.txtMaxs[i] != null ? agg.txtMaxs[i].trim() : "").append(',')
-                    .append(agg.txtNulls[i]).append(',')
-                    .append(agg.txtDistincts[i]);
+                    .append(agg.txtLenSums[i]).append(',');
+            if (!ignoreTextCollationOrder) {
+                sb.append(agg.txtMins[i] != null ? agg.txtMins[i].trim() : "").append(',')
+                        .append(agg.txtMaxs[i] != null ? agg.txtMaxs[i].trim() : "").append(',');
+            }
+            sb.append(agg.txtNulls[i]).append(',')
+                    .append(agg.txtMaxLens[i]).append(',')
+                    .append(agg.txtMinLens[i]);
         }
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -2239,10 +2494,14 @@ public class BucketFingerprintVerifyService {
         Map<String, String> map = new HashMap<String, String>();
         if (compiled.getColumnAliases() != null) {
             for (String a : compiled.getColumnAliases()) {
-                map.put(a.toLowerCase(), a);
+                String phys = compiled.resolvePhysicalAlias(a);
+                map.put(a.toLowerCase(), phys);
+                if (phys != null && !phys.equalsIgnoreCase(a)) {
+                    map.putIfAbsent(phys.toLowerCase(), phys);
+                }
                 int dot = a.lastIndexOf('.');
                 if (dot > 0 && dot < a.length() - 1) {
-                    map.putIfAbsent(a.substring(dot + 1).toLowerCase(), a);
+                    map.putIfAbsent(a.substring(dot + 1).toLowerCase(), phys);
                 }
             }
         }
@@ -2258,6 +2517,10 @@ public class BucketFingerprintVerifyService {
                 ColumnMeta cm = compiled.getColumnMetas().get(i);
                 if (alias != null && cm != null) {
                     map.put(alias.toLowerCase(), cm);
+                    String phys = compiled.resolvePhysicalAlias(alias);
+                    if (phys != null) {
+                        map.put(phys.toLowerCase(), cm);
+                    }
                 }
             }
         }
@@ -2524,7 +2787,8 @@ public class BucketFingerprintVerifyService {
         final String[] txtMins;
         final String[] txtMaxs;
         final long[] txtNulls;
-        final long[] txtDistincts;
+        final long[] txtMaxLens;
+        final long[] txtMinLens;
 
         BucketAgg(int numCount, int txtCount) {
             this.numSums = new BigDecimal[numCount];
@@ -2535,7 +2799,8 @@ public class BucketFingerprintVerifyService {
             this.txtMins = new String[txtCount];
             this.txtMaxs = new String[txtCount];
             this.txtNulls = new long[txtCount];
-            this.txtDistincts = new long[txtCount];
+            this.txtMaxLens = new long[txtCount];
+            this.txtMinLens = new long[txtCount];
         }
 
         static BucketAgg empty(int numCount, int txtCount) {
@@ -2575,6 +2840,7 @@ public class BucketFingerprintVerifyService {
         int leafInspections;
         int maxDepth;
         boolean truncated;
+        boolean leafTruncated;
 
         BisectState(int maxDiffRows, Map<String, Map<String, String>> projectDicts,
                     IdMapStore idMapStore, TargetLookupCache lookupCache) {
@@ -2693,6 +2959,7 @@ public class BucketFingerprintVerifyService {
         private long elapsedMs;
         private List<String> compareColumns = new ArrayList<String>();
         private List<String> skippedTransformColumns = new ArrayList<String>();
+        private List<String> warnings = new ArrayList<String>();
         private List<BucketFingerprintItem> buckets = new ArrayList<BucketFingerprintItem>();
     }
 
@@ -2711,6 +2978,7 @@ public class BucketFingerprintVerifyService {
         private String targetFingerprint;
         private String status; // MATCH / MISMATCH / EMPTY
         private String mismatchSummary;
+        private String collationNote;
         private List<String> mismatchColumns = new ArrayList<String>();
     }
 
@@ -2744,7 +3012,9 @@ public class BucketFingerprintVerifyService {
         private int extraCount;
         private int valueMismatchCount;
         private boolean truncated;
+        private boolean leafTruncated;
         private long elapsedMs;
+        private List<String> warnings = new ArrayList<String>();
         private List<BisectStep> bisectPath = new ArrayList<BisectStep>();
         private List<DiffRowItem> diffRows = new ArrayList<DiffRowItem>();
     }

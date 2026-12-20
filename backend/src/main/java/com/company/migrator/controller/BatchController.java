@@ -33,6 +33,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -147,10 +148,13 @@ public class BatchController {
 
     @PostMapping("/api/batches/{batchId}/pause")
     public Result<Void> pause(@PathVariable Long batchId) {
-        orchestrator.pauseBatch(batchId);
         MigExecBatch b = batchMapper.selectById(batchId);
-        auditLogService.recordSuccess("BATCH", "PAUSE", b != null ? b.getBatchNo() : ("batch#" + batchId),
-                b != null ? b.getProjectId() : null, "暂停迁移批次 ID=" + batchId);
+        if (b == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
+        }
+        orchestrator.pauseBatch(batchId);
+        auditLogService.recordSuccess("BATCH", "PAUSE", b.getBatchNo(),
+                b.getProjectId(), "暂停迁移批次 " + b.getBatchNo() + " (ID=" + batchId + ")");
         return Result.ok();
     }
 
@@ -164,15 +168,39 @@ public class BatchController {
 
     @PostMapping("/api/batches/{batchId}/cancel")
     public Result<Void> cancel(@PathVariable Long batchId) {
-        orchestrator.cancelBatch(batchId);
         MigExecBatch b = batchMapper.selectById(batchId);
-        auditLogService.recordSuccess("BATCH", "CANCEL", b != null ? b.getBatchNo() : ("batch#" + batchId),
-                b != null ? b.getProjectId() : null, "取消迁移批次 ID=" + batchId);
+        if (b == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
+        }
+        orchestrator.cancelBatch(batchId);
+        auditLogService.recordSuccess("BATCH", "CANCEL", b.getBatchNo(),
+                b.getProjectId(), "取消迁移批次 " + b.getBatchNo() + " (ID=" + batchId + ")");
         return Result.ok();
     }
 
-    @GetMapping(value = "/api/batches/{batchId}/metrics/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter streamMetrics(@PathVariable Long batchId) {
+    @GetMapping("/api/batches/{batchId}/metrics/stream")
+    public SseEmitter streamMetrics(@PathVariable Long batchId,
+                                    @RequestHeader(value = "Accept", required = false) String accept) {
+        MigExecBatch batch = batchMapper.selectById(batchId);
+        if (batch == null) {
+            String lowerAccept = accept != null ? accept.toLowerCase() : "";
+            boolean sseOnlyAccept = lowerAccept.contains(MediaType.TEXT_EVENT_STREAM_VALUE)
+                    && !lowerAccept.contains(MediaType.APPLICATION_JSON_VALUE)
+                    && !lowerAccept.contains("*/*");
+            if (sseOnlyAccept) {
+                SseEmitter errEmitter = new SseEmitter(5_000L);
+                try {
+                    errEmitter.send(SseEmitter.event()
+                            .name("error")
+                            .data(Result.fail(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId),
+                                    MediaType.APPLICATION_JSON));
+                } catch (IOException ignored) {
+                }
+                errEmitter.complete();
+                return errEmitter;
+            }
+            throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
+        }
         final SseEmitter emitter = new SseEmitter(600_000L);
         final AtomicBoolean closed = new AtomicBoolean(false);
         final AtomicInteger ticks = new AtomicInteger(0);

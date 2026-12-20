@@ -17,51 +17,65 @@ public class ThreadPoolConfig {
     @Bean(name = "etlJobExecutor", destroyMethod = "shutdown")
     public ExecutorService etlJobExecutor(MigratorProperties props) {
         int maxJobs = Math.max(2, props.getMaxConcurrentJobs());
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 maxJobs, maxJobs * 2,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(256),
                 namedFactory("etl-batch-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     @Bean(name = "etlTaskExecutor", destroyMethod = "shutdown")
     public ExecutorService etlTaskExecutor(MigratorProperties props) {
         int maxJobs = Math.max(2, props.getMaxConcurrentJobs());
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 maxJobs, maxJobs * 2,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(2048),
                 namedFactory("etl-task-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
+    /**
+     * 分片执行线程池：BatchOrchestrator 会在提交前先通过任务级/批次级/JVM 全局并发闸门获取许可，
+     * 避免阻塞任务占满核心线程引发队头饥饿，并防止多批次并发击穿数据源连接池上限。
+     */
     @Bean(name = "etlShardExecutor", destroyMethod = "shutdown")
     public ExecutorService etlShardExecutor(MigratorProperties props) {
         int maxShards = Math.max(4, props.getMaxConcurrentShards());
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 maxShards, maxShards * 2,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(1024),
                 namedFactory("etl-shard-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     @Bean(name = "etlReaderExecutor", destroyMethod = "shutdown")
     public ExecutorService etlReaderExecutor(MigratorProperties props) {
         int maxShards = Math.max(4, props.getMaxConcurrentShards());
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 maxShards, maxShards * 2,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(1024),
                 namedFactory("etl-reader-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     @Bean(name = "etlWriterExecutor", destroyMethod = "shutdown")
     public ExecutorService etlWriterExecutor(MigratorProperties props) {
         int maxShards = Math.max(4, props.getMaxConcurrentShards());
-        return new ThreadPoolExecutor(
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 maxShards, maxShards * 2,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(1024),
                 namedFactory("etl-writer-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     /**

@@ -3214,7 +3214,9 @@ public class McpToolService {
                 String low = k.toLowerCase(Locale.ROOT);
                 if ("password".equals(low) || "passwordenc".equals(low)
                         || "sshpassword".equals(low) || "sshpasswordenc".equals(low)
-                        || "sshprivatekey".equals(low) || "sshprivatekeyenc".equals(low)) {
+                        || "sshprivatekey".equals(low) || "sshprivatekeyenc".equals(low)
+                        || "sshpassphrase".equals(low) || "sshpassphraseenc".equals(low)
+                        || "sshprivatekeypath".equals(low)) {
                     continue;
                 }
                 out.put(k, sanitizeSensitiveKeys(e.getValue()));

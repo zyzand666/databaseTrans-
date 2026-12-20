@@ -162,6 +162,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
 
   const [precheck, setPrecheck] = useState<PrecheckReport | null>(() => readPersistedPrecheck(project.id));
   const [chaosReport, setChaosReport] = useState<ChaosScanReport | null>(() => readPersistedChaos(project.id));
+  const [chaosError, setChaosError] = useState<string | null>(null);
   const [prechecking, setPrechecking] = useState(false);
   const [chaosRescanning, setChaosRescanning] = useState(false);
   const [precheckViewTab, setPrecheckViewTab] = useState<'structure' | 'chaos'>('structure');
@@ -248,6 +249,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     setSchemas([]);
     setPrecheck(readPersistedPrecheck(project.id));
     setChaosReport(readPersistedChaos(project.id));
+    setChaosError(null);
     setPrecheckViewTab('structure');
     setRiskSeverityFilter('ALL');
     setRiskKeyword('');
@@ -453,6 +455,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
 
   const handleRunPrecheck = async () => {
     setPrechecking(true);
+    setChaosError(null);
     try {
       const [preRes, chaosRes] = await Promise.allSettled([
         api.runPrecheck(project.id),
@@ -473,8 +476,18 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
       let nextChaos: ChaosScanReport | null = null;
       if (chaosRes.status === 'fulfilled') {
         nextChaos = chaosRes.value;
+        setChaosError(null);
         setChaosReport(nextChaos);
         writePersistedChaos(project.id, nextChaos);
+      } else {
+        const chaosErrMsg =
+          chaosRes.reason instanceof Error
+            ? chaosRes.reason.message
+            : typeof chaosRes.reason === 'string'
+              ? chaosRes.reason
+              : '数据极值雷区扫描失败';
+        setChaosError(chaosErrMsg);
+        message.warning(`数据极值雷区扫描失败：${chaosErrMsg}`);
       }
 
       if (nextPrecheck) {
@@ -494,20 +507,34 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     }
   };
 
+  const handleRefreshPrecheckStructureOnly = useCallback(async () => {
+    try {
+      const nextPrecheck = await api.runPrecheck(project.id);
+      setPrecheck(nextPrecheck);
+      writePersistedPrecheck(project.id, nextPrecheck);
+    } catch {
+      // non-blocking structure refresh after chaos fixes
+    }
+  }, [project.id]);
+
   const handleRunChaosOnly = async (mode: ChaosScanMode) => {
     setChaosRescanning(true);
+    setChaosError(null);
     try {
       const rep = await chaosScanApi.runChaosScan(project.id, {
         mode,
         sampleLimit: mode === 'FAST_SAMPLE' ? 5000 : undefined,
       });
+      setChaosError(null);
       setChaosReport(rep);
       writePersistedChaos(project.id, rep);
       message.success(
         `${mode === 'FULL_SCAN' ? '全表极值深扫' : '极速采样扫描'}完成：扫描 ${rep.scannedTables} 表 / ${rep.scannedColumns} 列，发现 ${rep.totalRisks} 条雷区（${rep.elapsedMs}ms）`
       );
     } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '数据极值扫描失败');
+      const errMsg = e instanceof Error ? e.message : '数据极值扫描失败';
+      setChaosError(errMsg);
+      message.error(errMsg);
     } finally {
       setChaosRescanning(false);
     }
@@ -1153,7 +1180,9 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                     },
                     {
                       value: 'chaos',
-                      label: `数据极值雷区 (${chaosReport?.totalRisks ?? 0})`,
+                      label: chaosError
+                        ? '数据极值雷区 (扫描失败)'
+                        : `数据极值雷区 (${chaosReport?.totalRisks ?? 0})`,
                     },
                   ]}
                 />
@@ -1265,7 +1294,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                     <Table
                       size="small"
                       rowKey="_rowKey"
-                      scroll={{ x: 'max-content' }}
+                      scroll={{ x: 540 }}
                       pagination={{ pageSize: 8, showTotal: (t) => `共 ${t.toLocaleString()} 条` }}
                       locale={{
                         emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前筛选条件下无匹配风险项" />,
@@ -1275,7 +1304,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                         {
                           title: '级别',
                           dataIndex: 'level',
-                          width: 106,
+                          width: 86,
                           render: (lvl: string) => (
                             <StatusPill
                               tone={lvl === 'ERROR' ? 'red' : lvl === 'WARN' ? 'amber' : 'blue'}
@@ -1289,9 +1318,12 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                         {
                           title: '表名',
                           dataIndex: 'tableName',
-                          width: 170,
+                          width: 140,
                           render: (v: string) => (
-                            <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
+                            <span
+                              className="mono"
+                              style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', wordBreak: 'break-word' }}
+                            >
                               {v}
                             </span>
                           ),
@@ -1299,14 +1331,45 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                         {
                           title: '列名',
                           dataIndex: 'columnName',
-                          width: 135,
-                          render: (v?: string) => <span className="mono">{v || '-'}</span>,
+                          width: 112,
+                          render: (v?: string) => (
+                            <span className="mono" style={{ wordBreak: 'break-word' }}>
+                              {v || '-'}
+                            </span>
+                          ),
                         },
-                        { title: '风险说明与处理建议', dataIndex: 'message' },
+                        {
+                          title: '风险说明与处理建议',
+                          dataIndex: 'message',
+                          width: 220,
+                          render: (v?: string) => (
+                            <span style={{ whiteSpace: 'normal', wordBreak: 'break-word', fontSize: 'var(--fs-xs)' }}>
+                              {v}
+                            </span>
+                          ),
+                        },
                       ]}
                     />
                   </>
                 )
+              ) : chaosError ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  message="数据极值雷区扫描失败"
+                  description={chaosError}
+                  action={
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={chaosRescanning}
+                      icon={<RefreshCw size={12} strokeWidth={1.8} />}
+                      onClick={() => void handleRunChaosOnly(chaosReport?.scanMode || 'FAST_SAMPLE')}
+                    >
+                      重试扫描
+                    </Button>
+                  }
+                />
               ) : !chaosReport || chaosReport.scannedTables === 0 ? (
                 <Alert
                   type="info"
@@ -1344,14 +1407,14 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                   <Table<ChaosRiskItem>
                     size="small"
                     rowKey="riskId"
-                    scroll={{ x: 'max-content' }}
+                    scroll={{ x: 560 }}
                     pagination={{ pageSize: 8, showTotal: (t) => `共 ${t.toLocaleString()} 条` }}
                     dataSource={chaosReport.risks}
                     columns={[
                       {
                         title: '雷区类型',
                         dataIndex: 'riskType',
-                        width: 112,
+                        width: 96,
                         render: (rt: ChaosRiskType) => {
                           const meta = CHAOS_RISK_LABELS[rt] || { label: rt, tone: 'amber' as const };
                           return (
@@ -1363,9 +1426,9 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                       },
                       {
                         title: '目标表.列',
-                        width: 200,
+                        width: 165,
                         render: (_: unknown, r: ChaosRiskItem) => (
-                          <div style={{ minWidth: 0 }}>
+                          <div style={{ minWidth: 0, wordBreak: 'break-all' }}>
                             <div className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
                               {r.targetTable}.{r.targetColumn}
                             </div>
@@ -1377,7 +1440,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                       },
                       {
                         title: '实测极值 / 容量',
-                        width: 155,
+                        width: 130,
                         render: (_: unknown, r: ChaosRiskItem) => (
                           <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
                             <span style={{ color: r.severity === 'HIGH' ? 'var(--status-red-text)' : 'var(--status-amber-text)', fontWeight: 600 }}>
@@ -1390,6 +1453,12 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                       {
                         title: '风险说明',
                         dataIndex: 'message',
+                        width: 210,
+                        render: (v?: string) => (
+                          <span style={{ whiteSpace: 'normal', wordBreak: 'break-word', fontSize: 'var(--fs-xs)' }}>
+                            {v}
+                          </span>
+                        ),
                       },
                     ]}
                   />
@@ -1423,12 +1492,13 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
             projectId={project.id}
             initialReport={chaosReport}
             onReportUpdated={(rep) => {
+              setChaosError(null);
               setChaosReport(rep);
               writePersistedChaos(project.id, rep);
             }}
             onClose={() => setChaosOpen(false)}
             onFixesApplied={() => {
-              void handleRunPrecheck();
+              void handleRefreshPrecheckStructureOnly();
             }}
           />
         </Suspense>

@@ -63,7 +63,18 @@ interface Props {
 
 const SHARD_COLLAPSE_LIMIT = 16;
 
-const renderStatusPill = (status?: string) => {
+const renderStatusPill = (
+  status?: string,
+  metrics?: { readRows?: number; writeRows?: number; dirtyRows?: number }
+) => {
+  const dirtyRows = metrics?.dirtyRows ?? 0;
+  if (status === 'SUCCESS' && dirtyRows > 0) {
+    return (
+      <StatusPill tone="amber" dot>
+        含异常
+      </StatusPill>
+    );
+  }
   const map: Record<string, { tone: PillTone; label: string; pulse?: boolean }> = {
     SUCCESS: { tone: 'green', label: '已完成' },
     RUNNING: { tone: 'blue', label: '执行中', pulse: true },
@@ -81,6 +92,11 @@ const renderStatusPill = (status?: string) => {
     </StatusPill>
   );
 };
+
+function formatTimestamp(ts?: string): string {
+  if (!ts) return '-';
+  return ts.replace('T', ' ').replace(/\.\d+(Z|[+-]\d{2}:?\d{2})?$/, '').slice(0, 19);
+}
 
 function parseTimestampMs(ts?: string): number | null {
   if (!ts) return null;
@@ -760,7 +776,9 @@ export default function ExecutionMonitorTab({
   const batchProgressColor =
     effectiveStatus === 'FAILED' || effectiveStatus === 'FUSED'
       ? 'var(--status-red)'
-      : effectiveStatus === 'PARTIAL_FAIL' || effectiveStatus === 'PAUSED'
+      : effectiveStatus === 'PARTIAL_FAIL' ||
+          effectiveStatus === 'PAUSED' ||
+          (effectiveStatus === 'SUCCESS' && totalDirty > 0)
         ? 'var(--status-amber)'
         : effectiveStatus === 'SUCCESS'
           ? 'var(--status-green)'
@@ -802,7 +820,6 @@ export default function ExecutionMonitorTab({
             size="small"
             rowKey="id"
             loading={loading}
-            scroll={{ x: 'max-content' }}
             pagination={{ pageSize: 8 }}
             dataSource={batches}
             rowClassName={(r) => (r.id === activeId ? 'geist-row-selected' : '')}
@@ -819,35 +836,55 @@ export default function ExecutionMonitorTab({
                   const rowRead = isActiveRow ? totalRead : r.totalRead;
                   const rowWrite = isActiveRow ? totalWrite : r.totalWrite;
                   const rowDirty = isActiveRow ? totalDirty : r.totalDirty;
+                  const rowStatus = isActiveRow ? effectiveStatus : r.status;
                   return (
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="code-inline" style={{ fontSize: 'var(--fs-xs)' }}>
-                          {v}
-                        </span>
-                        <StatusPill tone={r.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
-                          {r.triggerType === 'SELECTED' ? `自选·${r.totalJobs}任务` : '全量'}
-                        </StatusPill>
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', minWidth: 0 }}>
+                          <span className="code-inline" style={{ fontSize: 11.5 }}>
+                            {v}
+                          </span>
+                          <StatusPill tone={r.triggerType === 'SELECTED' ? 'blue' : 'neutral'} style={{ fontSize: 11, padding: '0 6px' }}>
+                            {r.triggerType === 'SELECTED' ? `自选·${r.totalJobs}` : '全量'}
+                          </StatusPill>
+                        </div>
+                        {renderStatusPill(rowStatus, {
+                          readRows: rowRead,
+                          writeRows: rowWrite,
+                          dirtyRows: rowDirty,
+                        })}
                       </div>
                       <div
                         className="mono"
-                        style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 4 }}
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '2px 8px',
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          marginTop: 4,
+                          lineHeight: 1.4,
+                        }}
                       >
-                        读 {rowRead.toLocaleString()} · 写 {rowWrite.toLocaleString()} · 失败{' '}
-                        {rowDirty.toLocaleString()}
+                        <span>读 {rowRead.toLocaleString()}</span>
+                        <span style={{ color: 'var(--status-green-text)' }}>
+                          写 {rowWrite.toLocaleString()}
+                        </span>
+                        <span style={{ color: rowDirty > 0 ? 'var(--status-red-text)' : undefined }}>
+                          失败 {rowDirty.toLocaleString()}
+                        </span>
                       </div>
                     </div>
                   );
                 },
-              },
-              {
-                title: '状态',
-                dataIndex: 'status',
-                width: 112,
-                fixed: 'right',
-                align: 'right',
-                render: (s: string, r: MigExecBatch) =>
-                  renderStatusPill(r.id === activeId ? effectiveStatus : s),
               },
             ]}
           />
@@ -873,7 +910,11 @@ export default function ExecutionMonitorTab({
                   <StatusPill tone={batch.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
                     {batch.triggerType === 'SELECTED' ? `自选 (${batch.totalJobs}个任务)` : '全量'}
                   </StatusPill>
-                  {renderStatusPill(effectiveStatus)}
+                  {renderStatusPill(effectiveStatus, {
+                    readRows: totalRead,
+                    writeRows: totalWrite,
+                    dirtyRows: totalDirty,
+                  })}
                   {isRunning && (
                     <Tooltip
                       title={
@@ -1036,14 +1077,14 @@ export default function ExecutionMonitorTab({
                     <Clock size={12} />
                     开始时间：
                     <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                      {batch.startTime || batch.createdAt || '-'}
+                      {formatTimestamp(batch.startTime || batch.createdAt)}
                     </span>
                   </span>
                   {batch.endTime && (
                     <span>
                       结束时间：
                       <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                        {batch.endTime}
+                        {formatTimestamp(batch.endTime)}
                       </span>
                     </span>
                   )}
@@ -1326,7 +1367,9 @@ export default function ExecutionMonitorTab({
               const progressColor =
                 jr.status === 'FAILED' || jr.status === 'FUSED'
                   ? 'var(--status-red)'
-                  : jr.status === 'PARTIAL_FAIL' || jr.status === 'PAUSED'
+                  : jr.status === 'PARTIAL_FAIL' ||
+                      jr.status === 'PAUSED' ||
+                      (jr.status === 'SUCCESS' && jr.dirtyRows > 0)
                     ? 'var(--status-amber)'
                     : jr.status === 'SUCCESS'
                       ? 'var(--status-green)'
@@ -1370,7 +1413,13 @@ export default function ExecutionMonitorTab({
                           {jobDisplayName}
                         </span>
                       </Tooltip>
-                      <span style={{ flexShrink: 0 }}>{renderStatusPill(jr.status)}</span>
+                      <span style={{ flexShrink: 0 }}>
+                        {renderStatusPill(jr.status, {
+                          readRows: jr.readRows,
+                          writeRows: jr.writeRows,
+                          dirtyRows: jr.dirtyRows,
+                        })}
+                      </span>
                       {isSingleStreamRunning && (
                         <StatusPill tone="blue" dot pulse style={{ flexShrink: 0 }}>
                           流式迁移中
@@ -1438,7 +1487,9 @@ export default function ExecutionMonitorTab({
                         </b>
                       </span>
                       {jr.startTime && (
-                        <Tooltip title={`开始: ${jr.startTime}${jr.endTime ? ` · 结束: ${jr.endTime}` : ''}`}>
+                        <Tooltip
+                          title={`开始: ${formatTimestamp(jr.startTime)}${jr.endTime ? ` · 结束: ${formatTimestamp(jr.endTime)}` : ''}`}
+                        >
                           <span>
                             {isJobRunning ? '已耗时' : '耗时'}{' '}
                             <b style={{ color: 'var(--text-primary)' }}>
@@ -1651,7 +1702,11 @@ export default function ExecutionMonitorTab({
             <Space size={8} wrap>
               <span>{inspectShard.jobDisplayName}</span>
               <span className="code-inline">第 {inspectShard.shard.shardIndex + 1} 段</span>
-              {renderStatusPill(inspectShard.shard.status)}
+              {renderStatusPill(inspectShard.shard.status, {
+                readRows: inspectShard.shard.readRows,
+                writeRows: inspectShard.shard.writeRows,
+                dirtyRows: inspectShard.shard.dirtyRows,
+              })}
             </Space>
           ) : (
             '分片详情'
@@ -1661,7 +1716,7 @@ export default function ExecutionMonitorTab({
         {inspectShard && (
           <Spin spinning={shardDetailLoading}>
             <Space direction="vertical" style={{ width: '100%' }} size={12}>
-              <Descriptions size="small" bordered column={2}>
+              <Descriptions size="small" bordered column={2} labelStyle={{ whiteSpace: 'nowrap' }}>
                 <Descriptions.Item label="拆分策略">
                   <span className="mono">{inspectShard.shard.splitStrategy || '-'}</span>
                 </Descriptions.Item>
@@ -1694,10 +1749,14 @@ export default function ExecutionMonitorTab({
                   </span>
                 </Descriptions.Item>
                 <Descriptions.Item label="开始时间">
-                  <span className="mono">{inspectShard.shard.startTime || '-'}</span>
+                  <span className="mono" style={{ whiteSpace: 'nowrap' }}>
+                    {formatTimestamp(inspectShard.shard.startTime)}
+                  </span>
                 </Descriptions.Item>
                 <Descriptions.Item label="结束时间">
-                  <span className="mono">{inspectShard.shard.endTime || '-'}</span>
+                  <span className="mono" style={{ whiteSpace: 'nowrap' }}>
+                    {formatTimestamp(inspectShard.shard.endTime)}
+                  </span>
                 </Descriptions.Item>
               </Descriptions>
 

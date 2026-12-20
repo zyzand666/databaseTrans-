@@ -19,13 +19,32 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (!id.includes('node_modules')) return;
-          if (id.includes('@codemirror') || id.includes('@lezer')) return 'vendor-codemirror';
-          if (id.includes('@xyflow')) return 'vendor-xyflow';
-          if (id.includes('lucide-react')) return 'vendor-icons';
-          if (id.includes('axios')) return 'vendor-http';
-          if (id.includes('antd') || id.includes('@ant-design') || id.includes('rc-')) return 'vendor-antd';
-          if (id.includes('react-dom') || id.includes('react-router') || id.includes('/react/')) return 'vendor-react';
+          const normalizedId = id.replace(/\\/g, '/');
+          if (normalizedId.includes('commonjsHelpers')) return 'vendor-react';
+          if (!normalizedId.includes('/node_modules/')) return;
+          if (normalizedId.includes('/@codemirror/') || normalizedId.includes('/@lezer/')) return 'vendor-codemirror';
+          if (normalizedId.includes('/@xyflow/')) return 'vendor-xyflow';
+          if (normalizedId.includes('/@tanstack/')) return 'vendor-virtual';
+          if (normalizedId.includes('/lucide-react/')) return 'vendor-icons';
+          if (normalizedId.includes('/axios/')) return 'vendor-http';
+          if (normalizedId.includes('/dayjs/')) return 'vendor-dayjs';
+          if (
+            normalizedId.includes('/react-dom/') ||
+            normalizedId.includes('/react-router') ||
+            normalizedId.includes('/@remix-run/') ||
+            normalizedId.includes('/scheduler/') ||
+            normalizedId.includes('/react/')
+          ) {
+            return 'vendor-react';
+          }
+          if (
+            normalizedId.includes('/antd/') ||
+            normalizedId.includes('/@ant-design/') ||
+            normalizedId.includes('/rc-') ||
+            normalizedId.includes('/@rc-component/')
+          ) {
+            return 'vendor-antd';
+          }
         },
       },
     },

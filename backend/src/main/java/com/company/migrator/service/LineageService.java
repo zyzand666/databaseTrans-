@@ -116,12 +116,13 @@ public class LineageService {
         long startNs = System.nanoTime();
         MigProject project = projectService.getById(projectId);
 
-        // 1. Lightweight job summary query (no heavy dsl_json CLOB) to compute version fingerprint
-        List<MigMappingJob> summaries = mappingJobService.listSummaryByProject(projectId);
-        String fingerprint = buildFingerprint(project, summaries);
+        // 1. Ultra-lightweight scalar query (only id, job_code, enabled, version, updated_at —
+        //    no dsl_json CLOB, no enrichJobSummaries, no latest-run queries, no DSL deserialization)
+        List<MigMappingJob> fingerprintRows = mappingJobService.listJobFingerprintRows(projectId);
+        String fingerprint = buildFingerprint(project, fingerprintRows);
 
         // Fast empty-project exit (0 remote DB queries, < 5ms)
-        if (summaries.isEmpty()) {
+        if (fingerprintRows.isEmpty()) {
             ProjectLineageGraph empty = buildEmptyGraph(project);
             empty.setElapsedMs(elapsedMs(startNs));
             empty.setFromCache(false);
@@ -708,12 +709,13 @@ public class LineageService {
     }
 
     private String buildFingerprint(MigProject project, List<MigMappingJob> summaries) {
-        StringBuilder sb = new StringBuilder(summaries.size() * 32 + 64);
+        StringBuilder sb = new StringBuilder(summaries.size() * 40 + 64);
         sb.append(project.getSourceDsId()).append('|').append(project.getSourceSchema())
                 .append('|').append(project.getTargetDsId()).append('|').append(project.getTargetSchema())
                 .append('|').append(summaries.size());
         for (MigMappingJob j : summaries) {
             sb.append(';').append(j.getId())
+                    .append(':').append(j.getJobCode())
                     .append(':').append(j.getVersion())
                     .append(':').append(j.getEnabled())
                     .append(':').append(j.getUpdatedAt());

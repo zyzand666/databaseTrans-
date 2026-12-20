@@ -18,6 +18,8 @@ import com.company.migrator.service.DemoSandboxService;
 import com.company.migrator.service.EngineTuningService;
 import com.company.migrator.service.SystemBrandingService;
 import com.company.migrator.spi.DialectRegistry;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,8 +83,8 @@ public class SystemController {
             @RequestBody SystemBrandingService.SystemBrandingUpdateRequest req) {
         SystemBrandingService.SystemBrandingConfig res = systemBrandingService.updateBranding(req);
         auditLogService.recordSuccess("SYSTEM", "UPDATE_BRANDING", "system-branding", null,
-                String.format("更新左上角项目显示名称: name=%s, subtitle=%s, mark=%s, tone=%s",
-                        res.getDisplayProjectName(), res.getDisplaySubtitle(),
+                String.format("更新左上角项目显示名称: name=%s, mark=%s, tone=%s",
+                        res.getDisplayProjectName(),
                         res.getDisplayLogoMark(), res.getBadgeTone()));
         return Result.ok(res);
     }
@@ -138,8 +140,8 @@ public class SystemController {
         info.put("appName", "通用异构数据库迁移平台 (DB Migrator)");
         info.put("version", "1.0.0-MVP");
         info.put("javaVersion", System.getProperty("java.version"));
-        info.put("workDir", workDirManager.getWorkDir().toAbsolutePath().toString());
-        info.put("driversDir", workDirManager.getDriversDir().toAbsolutePath().toString());
+        info.put("workDir", formatDisplayPath(workDirManager.getWorkDir(), "./data"));
+        info.put("driversDir", formatDisplayPath(workDirManager.getDriversDir(), "./drivers"));
         info.put("dialectCount", dialectRegistry.listDescriptors().size());
 
         if (includeCounts) {
@@ -217,6 +219,35 @@ public class SystemController {
 
     private static long safeCount(Long val) {
         return val != null ? val : 0L;
+    }
+
+    private static String formatDisplayPath(Path path, String fallback) {
+        if (path == null) {
+            return fallback;
+        }
+        if (!path.isAbsolute()) {
+            String normalized = path.normalize().toString().replace('\\', '/');
+            if (normalized.isEmpty() || ".".equals(normalized)) {
+                return ".";
+            }
+            if (normalized.startsWith("./") || normalized.startsWith("../")) {
+                return normalized;
+            }
+            return "./" + normalized;
+        }
+        try {
+            Path cwd = Paths.get("").toAbsolutePath().normalize();
+            Path abs = path.toAbsolutePath().normalize();
+            if (abs.startsWith(cwd)) {
+                String rel = cwd.relativize(abs).toString().replace('\\', '/');
+                return rel.isEmpty() ? "." : "./" + rel;
+            }
+            Path name = abs.getFileName();
+            return name != null ? "./" + name.toString() : fallback;
+        } catch (Exception ignored) {
+            Path name = path.getFileName();
+            return name != null ? "./" + name.toString() : fallback;
+        }
     }
 
     private static String buildStoreKey(MetaStoreConfig ms) {

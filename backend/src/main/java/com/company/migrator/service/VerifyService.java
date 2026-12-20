@@ -48,13 +48,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
@@ -94,7 +95,7 @@ public class VerifyService {
 
     @Autowired(required = false)
     @Qualifier("controlPlaneIoExecutor")
-    private ExecutorService sharedIoExecutor;
+    private ExecutorService controlPlaneIoExecutor;
 
     public VerifyService(MigExecBatchMapper batchMapper, MigExecJobRunMapper jobRunMapper,
                          MigVerifyReportMapper verifyMapper, MigDirtyRecordMapper dirtyMapper,
@@ -205,59 +206,66 @@ public class VerifyService {
         final Map<String, TableMeta> tgtMetaCache = new ConcurrentHashMap<String, TableMeta>();
         final AtomicBoolean sourceAvailableFlag = new AtomicBoolean(true);
 
-        ExecutorService prewarmPool = Executors.newFixedThreadPool(2);
-        try {
-            Future<?> srcPrewarm = prewarmPool.submit(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        if (srcTablesBySchema.isEmpty()) {
-                            try (Connection probe = dsManager.getConnection(srcDs)) {
-                                // connectivity check for CUSTOM_SQL-only batches
-                            }
-                        } else {
-                            for (Map.Entry<String, Set<String>> e : srcTablesBySchema.entrySet()) {
-                                String schema = e.getKey().isEmpty() ? null : e.getKey();
-                                Map<String, TableMeta> batchMeta = metadataService.inspectTablesBatch(
-                                        srcDs.getId(), schema, e.getValue(), false);
-                                for (Map.Entry<String, TableMeta> me : batchMeta.entrySet()) {
-                                    if (me.getKey() != null && me.getValue() != null) {
-                                        srcMetaCache.put(schemaTableKey(schema, me.getKey()), me.getValue());
-                                    }
-                                }
-                            }
+        Runnable srcPrewarmTask = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (srcTablesBySchema.isEmpty()) {
+                        try (Connection probe = dsManager.getConnection(srcDs)) {
+                            // connectivity check for CUSTOM_SQL-only batches
                         }
-                    } catch (Exception srcEx) {
-                        sourceAvailableFlag.set(false);
-                        log.warn("核验时源库连接不可用，将仅执行 L1 目标行数核验: {}", srcEx.getMessage());
-                    }
-                }
-            });
-            Future<?> tgtPrewarm = prewarmPool.submit(new Runnable() {
-                @Override
-                public void run() {
-                    for (Map.Entry<String, Set<String>> e : tgtTablesBySchema.entrySet()) {
-                        String schema = e.getKey().isEmpty() ? null : e.getKey();
-                        try {
+                    } else {
+                        for (Map.Entry<String, Set<String>> e : srcTablesBySchema.entrySet()) {
+                            String schema = e.getKey().isEmpty() ? null : e.getKey();
                             Map<String, TableMeta> batchMeta = metadataService.inspectTablesBatch(
-                                    tgtDs.getId(), schema, e.getValue(), false);
+                                    srcDs.getId(), schema, e.getValue(), false);
                             for (Map.Entry<String, TableMeta> me : batchMeta.entrySet()) {
                                 if (me.getKey() != null && me.getValue() != null) {
-                                    tgtMetaCache.put(schemaTableKey(schema, me.getKey()), me.getValue());
+                                    srcMetaCache.put(schemaTableKey(schema, me.getKey()), me.getValue());
                                 }
                             }
-                        } catch (Exception tgtEx) {
-                            log.debug("Batch pre-warm target metadata skipped for schema {}: {}", schema, tgtEx.getMessage());
                         }
                     }
+                } catch (Exception srcEx) {
+                    sourceAvailableFlag.set(false);
+                    log.warn("核验时源库连接不可用，将仅执行 L1 目标行数核验: {}", srcEx.getMessage());
                 }
-            });
-            srcPrewarm.get();
-            tgtPrewarm.get();
-        } catch (Exception e) {
-            log.debug("Metadata pre-warm interrupted: {}", e.getMessage());
-        } finally {
-            prewarmPool.shutdownNow();
+            }
+        };
+        Runnable tgtPrewarmTask = new Runnable() {
+            @Override
+            public void run() {
+                for (Map.Entry<String, Set<String>> e : tgtTablesBySchema.entrySet()) {
+                    String schema = e.getKey().isEmpty() ? null : e.getKey();
+                    try {
+                        Map<String, TableMeta> batchMeta = metadataService.inspectTablesBatch(
+                                tgtDs.getId(), schema, e.getValue(), false);
+                        for (Map.Entry<String, TableMeta> me : batchMeta.entrySet()) {
+                            if (me.getKey() != null && me.getValue() != null) {
+                                tgtMetaCache.put(schemaTableKey(schema, me.getKey()), me.getValue());
+                            }
+                        }
+                    } catch (Exception tgtEx) {
+                        log.debug("Batch pre-warm target metadata skipped for schema {}: {}", schema, tgtEx.getMessage());
+                    }
+                }
+            }
+        };
+
+        if (controlPlaneIoExecutor != null) {
+            try {
+                CompletableFuture<Void> srcPrewarm = CompletableFuture.runAsync(srcPrewarmTask, controlPlaneIoExecutor);
+                CompletableFuture<Void> tgtPrewarm = CompletableFuture.runAsync(tgtPrewarmTask, controlPlaneIoExecutor);
+                CompletableFuture.allOf(srcPrewarm, tgtPrewarm).get();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                log.debug("Metadata pre-warm interrupted: {}", ie.getMessage());
+            } catch (Exception e) {
+                log.debug("Metadata pre-warm failed: {}", e.getMessage());
+            }
+        } else {
+            srcPrewarmTask.run();
+            tgtPrewarmTask.run();
         }
 
         final boolean sourceAvailable = sourceAvailableFlag.get();
@@ -269,46 +277,68 @@ public class VerifyService {
                 ? loadFixedRetryOkCountsByJobRunAndTable(batchId)
                 : Collections.<String, Long>emptyMap();
 
-        // 4. Verify independent jobRuns in parallel across a bounded thread pool
+        // 4. Verify independent jobRuns in parallel via shared controlPlaneIoExecutor (bounded concurrency, no nested pool blocking)
         List<MigVerifyReport> reports = Collections.synchronizedList(new ArrayList<MigVerifyReport>());
         try {
-            if (inputs.size() == 1) {
-                List<MigVerifyReport> singleOut = verifySingleJobRun(
-                        batchId, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                        sourceAvailable, cachedSrcInspector, tgtMetaCache, fixedOkCountsByRunAndTable,
-                        inputs.get(0), targetFilterLower);
-                reports.addAll(singleOut);
+            if (inputs.size() == 1 || controlPlaneIoExecutor == null) {
+                boolean allowNested = (controlPlaneIoExecutor != null);
+                for (JobRunVerifyInput input : inputs) {
+                    List<MigVerifyReport> singleOut = verifySingleJobRun(
+                            batchId, project, srcDs, tgtDs, srcDialect, tgtDialect,
+                            sourceAvailable, cachedSrcInspector, tgtMetaCache, fixedOkCountsByRunAndTable,
+                            input, targetFilterLower, allowNested);
+                    if (singleOut != null && !singleOut.isEmpty()) {
+                        reports.addAll(singleOut);
+                    }
+                }
             } else {
-                int poolSize = Math.min(MAX_VERIFY_WORKERS, Math.max(1, inputs.size()));
-                ExecutorService verifyPool = Executors.newFixedThreadPool(poolSize);
-                List<Future<List<MigVerifyReport>>> futures = new ArrayList<Future<List<MigVerifyReport>>>(inputs.size());
-                try {
-                    for (final JobRunVerifyInput input : inputs) {
-                        futures.add(verifyPool.submit(new Callable<List<MigVerifyReport>>() {
-                            @Override
-                            public List<MigVerifyReport> call() throws Exception {
+                final Semaphore permits = new Semaphore(Math.min(MAX_VERIFY_WORKERS, inputs.size()));
+                List<CompletableFuture<List<MigVerifyReport>>> futures =
+                        new ArrayList<CompletableFuture<List<MigVerifyReport>>>(inputs.size());
+                for (final JobRunVerifyInput input : inputs) {
+                    futures.add(CompletableFuture.supplyAsync(new Supplier<List<MigVerifyReport>>() {
+                        @Override
+                        public List<MigVerifyReport> get() {
+                            boolean acquired = false;
+                            try {
+                                permits.acquire();
+                                acquired = true;
                                 return verifySingleJobRun(
                                         batchId, project, srcDs, tgtDs, srcDialect, tgtDialect,
                                         sourceAvailable, cachedSrcInspector, tgtMetaCache, fixedOkCountsByRunAndTable,
-                                        input, targetFilterLower);
+                                        input, targetFilterLower, false);
+                            } catch (BizException be) {
+                                throw be;
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new BizException(ErrorCode.ENGINE_ERR, "执行对账被中断", ie);
+                            } catch (Exception ex) {
+                                throw new CompletionException(ex);
+                            } finally {
+                                if (acquired) {
+                                    permits.release();
+                                }
                             }
-                        }));
-                    }
-                    for (Future<List<MigVerifyReport>> f : futures) {
+                        }
+                    }, controlPlaneIoExecutor));
+                }
+                try {
+                    for (CompletableFuture<List<MigVerifyReport>> f : futures) {
                         List<MigVerifyReport> sub = f.get();
                         if (sub != null && !sub.isEmpty()) {
                             reports.addAll(sub);
                         }
                     }
                 } catch (ExecutionException ee) {
-                    Throwable cause = ee.getCause();
+                    Throwable cause = unwrapCompletionCause(ee.getCause());
                     if (cause instanceof BizException) {
                         throw (BizException) cause;
                     }
                     throw new BizException(ErrorCode.ENGINE_ERR,
                             "执行对账失败: " + (cause != null ? cause.getMessage() : ee.getMessage()), cause);
-                } finally {
-                    verifyPool.shutdownNow();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new BizException(ErrorCode.ENGINE_ERR, "执行对账被中断", ie);
                 }
             }
         } catch (BizException be) {
@@ -336,12 +366,20 @@ public class VerifyService {
         return false;
     }
 
+    private static Throwable unwrapCompletionCause(Throwable t) {
+        Throwable cur = t;
+        while (cur instanceof CompletionException && cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur;
+    }
+
     private List<MigVerifyReport> verifySingleJobRun(
             Long batchId, MigProject project, MigDatasource srcDs, MigDatasource tgtDs,
             DbDialect srcDialect, DbDialect tgtDialect, boolean sourceAvailable,
             MetadataInspector cachedSrcInspector, Map<String, TableMeta> tgtMetaCache,
             Map<String, Long> fixedOkCountsByRunAndTable, JobRunVerifyInput input,
-            Set<String> targetFilterLower) throws Exception {
+            Set<String> targetFilterLower, boolean allowNestedParallel) throws Exception {
         MigExecJobRun jr = input.jobRun;
         MappingJobDsl dsl = input.dsl;
         List<MigVerifyReport> localReports = new ArrayList<MigVerifyReport>();
@@ -483,7 +521,7 @@ public class VerifyService {
 
                 // === L2: Numeric SUM / MIN / MAX / NULL_CNT ===
                 runL2AggregateChecks(batchId, jr.getId(), ts, tgtMeta, qualifiedTgt,
-                        compiledSource, srcConn, tgtConn, srcDialect, tgtDialect, localReports);
+                        compiledSource, srcConn, tgtConn, srcDialect, tgtDialect, localReports, allowNestedParallel);
 
                 // === L3: Primary Key Sample Field-by-Field Diff ===
                 runL3SampleCheck(batchId, jr.getId(), ts, tgtMeta, qualifiedTgt,
@@ -700,7 +738,7 @@ public class VerifyService {
             Long batchId, Long jobRunId, MappingJobDsl.TargetTableSpec ts, TableMeta tgtMeta,
             String qualifiedTgt, SourceSqlBuilder.CompiledSourceSql compiledSource,
             Connection srcConn, Connection tgtConn, DbDialect srcDialect, DbDialect tgtDialect,
-            List<MigVerifyReport> reports) {
+            List<MigVerifyReport> reports, boolean allowNestedParallel) {
         Map<String, ColumnMeta> tgtByLower = new HashMap<String, ColumnMeta>();
         for (ColumnMeta c : tgtMeta.getColumns()) {
             tgtByLower.put(c.getName().toLowerCase(), c);
@@ -749,9 +787,17 @@ public class VerifyService {
             final int totalMetrics = targetNumCols.size() * 4;
             final BigDecimal[] srcAggAll;
             final BigDecimal[] tgtAggAll;
-            if (sharedIoExecutor != null) {
-                Future<BigDecimal[]> tgtFuture = sharedIoExecutor.submit(
-                        () -> queryMultiNumericAgg(tgtConn, tgtSql, totalMetrics));
+            if (allowNestedParallel && controlPlaneIoExecutor != null) {
+                CompletableFuture<BigDecimal[]> tgtFuture = CompletableFuture.supplyAsync(new Supplier<BigDecimal[]>() {
+                    @Override
+                    public BigDecimal[] get() {
+                        try {
+                            return queryMultiNumericAgg(tgtConn, tgtSql, totalMetrics);
+                        } catch (Exception ex) {
+                            throw new CompletionException(ex);
+                        }
+                    }
+                }, controlPlaneIoExecutor);
                 srcAggAll = queryMultiNumericAgg(srcConn, srcSql, totalMetrics);
                 tgtAggAll = tgtFuture.get();
             } else {
@@ -1261,11 +1307,15 @@ public class VerifyService {
         Map<String, String> map = new HashMap<String, String>();
         if (compiled.getColumnAliases() != null) {
             for (String a : compiled.getColumnAliases()) {
-                map.put(a.toLowerCase(), a);
+                String phys = compiled.resolvePhysicalAlias(a);
+                map.put(a.toLowerCase(), phys);
+                if (phys != null && !phys.equalsIgnoreCase(a)) {
+                    map.putIfAbsent(phys.toLowerCase(), phys);
+                }
                 int dot = a.lastIndexOf('.');
                 if (dot > 0 && dot < a.length() - 1) {
                     String shortName = a.substring(dot + 1).toLowerCase();
-                    map.putIfAbsent(shortName, a);
+                    map.putIfAbsent(shortName, phys);
                 }
             }
         }

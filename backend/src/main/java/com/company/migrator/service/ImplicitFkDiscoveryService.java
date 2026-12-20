@@ -41,6 +41,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -80,6 +81,8 @@ public class ImplicitFkDiscoveryService {
     private static final int IN_QUERY_TIMEOUT_SEC = 8;
     private static final int ORPHAN_QUERY_TIMEOUT_SEC = 15;
     private static final int ORPHAN_COUNT_CAP = 100000;
+    private static final int MAX_CONCURRENT_SAMPLING = 6;
+    private static final int JDBC_META_FALLBACK_TABLE_CAP = 80;
 
     private static final String[] TABLE_PREFIXES = new String[]{
             "T_", "TB_", "TBL_", "SYS_", "OLD_", "BIZ_", "MIG_", "ODS_", "DWD_", "DIM_",
@@ -471,6 +474,9 @@ public class ImplicitFkDiscoveryService {
         // Keep the best parent per (childTable, childColumn) unless another physical FK also exists
         List<ImplicitFkRelation> deduped = deduplicateBestParentPerChildColumn(rawRelations);
 
+        // Suppress reverse 1:0..1 master->extension false-positive noise (e.g. OLD_CUSTOMER -> OLD_CUSTOMER_EXT)
+        deduped = disambiguateSymmetricMasterExtensionPairs(deduped, metaByUpper, sampleSize);
+
         // Final presentation order: actionable DAG deps first, then confidence DESC, then childTable ASC
         Collections.sort(deduped, new Comparator<ImplicitFkRelation>() {
             @Override
@@ -716,8 +722,18 @@ public class ImplicitFkDiscoveryService {
                     .append(" AS pk_").append(i);
         }
 
-        String joinAndWhere = " FROM " + childQual + " c LEFT JOIN " + parentQual + " p ON c." + childColQ
-                + " = p." + parentColQ + " WHERE c." + childColQ + " IS NOT NULL AND p." + parentColQ + " IS NULL";
+        String srcDbType = normalizeDbType(sourceDs.getDbType());
+        TypeCompatibility typeCompat = evaluateTypeCompatibility(childCol, parentCol);
+        boolean needCrossTypeCast = typeCompat == TypeCompatibility.LOOSE_CROSS_FAMILY
+                && ("OPENGAUSS".equals(srcDbType) || "POSTGRESQL".equals(srcDbType));
+        String leftJoinExpr = needCrossTypeCast
+                ? ("CAST(c." + childColQ + " AS VARCHAR)") : ("c." + childColQ);
+        String rightJoinExpr = needCrossTypeCast
+                ? ("CAST(p." + parentColQ + " AS VARCHAR)") : ("p." + parentColQ);
+
+        String joinAndWhere = " FROM " + childQual + " c LEFT JOIN " + parentQual + " p ON "
+                + leftJoinExpr + " = " + rightJoinExpr
+                + " WHERE c." + childColQ + " IS NOT NULL AND p." + parentColQ + " IS NULL";
         String sampleBaseSql = "SELECT " + selectCols.toString() + joinAndWhere;
         String wrappedSampleSql = quoter.wrapLimit(sampleBaseSql, sampleLimit);
 
@@ -771,7 +787,7 @@ public class ImplicitFkDiscoveryService {
                 String boundedInner = quoter.wrapLimit("SELECT c." + childColQ + " AS orphan_fk_val" + joinAndWhere,
                         ORPHAN_COUNT_CAP + 1);
                 String countSql = "SELECT COUNT(*) AS cnt, COUNT(DISTINCT orphan_fk_val) AS dist_cnt FROM ("
-                        + boundedInner + ") _mig_orphan_cnt";
+                        + boundedInner + ") v_orphan_cnt";
                 try (Statement st2 = conn.createStatement()) {
                     try { st2.setQueryTimeout(ORPHAN_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
                     try (ResultSet rs2 = st2.executeQuery(countSql)) {
@@ -1256,7 +1272,8 @@ public class ImplicitFkDiscoveryService {
         }
 
         final int rowCap = Math.min(Math.max(sampleSize * 5, 500), 5000);
-        int poolSize = Math.min(8, Math.max(1, requiredColsByTable.size()));
+        final Semaphore concurrencyGate = new Semaphore(MAX_CONCURRENT_SAMPLING);
+        int poolSize = Math.min(MAX_CONCURRENT_SAMPLING, Math.max(1, requiredColsByTable.size()));
         boolean ownExec = (sharedIoExecutor == null);
         ExecutorService exec = ownExec ? Executors.newFixedThreadPool(poolSize) : sharedIoExecutor;
         List<Future<?>> futures = new ArrayList<Future<?>>(requiredColsByTable.size());
@@ -1273,16 +1290,32 @@ public class ImplicitFkDiscoveryService {
                     continue;
                 }
 
-                futures.add(exec.submit(new Runnable() {
-                    @Override
-                    public void run() {
-                        TableSampleData sample = sampleSingleTableOnce(
-                                sourceDs, dialect, effectiveSchema, meta, colsToSample, sampleSize, rowCap, queryCounter);
-                        if (sample != null) {
-                            out.put(tableUpper, sample);
+                try {
+                    concurrencyGate.acquire();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    log.warn("Implicit FK table sampling interrupted while acquiring concurrency permit");
+                    break;
+                }
+                try {
+                    futures.add(exec.submit(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                TableSampleData sample = sampleSingleTableOnce(
+                                        sourceDs, dialect, effectiveSchema, meta, colsToSample, sampleSize, rowCap, queryCounter);
+                                if (sample != null) {
+                                    out.put(tableUpper, sample);
+                                }
+                            } finally {
+                                concurrencyGate.release();
+                            }
                         }
-                    }
-                }));
+                    }));
+                } catch (RuntimeException submitEx) {
+                    concurrencyGate.release();
+                    log.warn("Implicit FK table sampling submit failed for {}: {}", tableUpper, submitEx.getMessage());
+                }
             }
 
             for (Future<?> f : futures) {
@@ -1389,7 +1422,8 @@ public class ImplicitFkDiscoveryService {
             return hitsByParentKey;
         }
 
-        int poolSize = Math.min(6, Math.max(1, lookupTasks.size()));
+        final Semaphore concurrencyGate = new Semaphore(MAX_CONCURRENT_SAMPLING);
+        int poolSize = Math.min(MAX_CONCURRENT_SAMPLING, Math.max(1, lookupTasks.size()));
         boolean ownExec = (sharedIoExecutor == null);
         ExecutorService exec = ownExec ? Executors.newFixedThreadPool(poolSize) : sharedIoExecutor;
         List<Future<?>> futures = new ArrayList<Future<?>>(lookupTasks.size());
@@ -1398,14 +1432,30 @@ public class ImplicitFkDiscoveryService {
             for (final Map.Entry<String, ParentLookupTask> entry : lookupTasks.entrySet()) {
                 final String pKey = entry.getKey();
                 final ParentLookupTask task = entry.getValue();
-                futures.add(exec.submit(new Runnable() {
-                    @Override
-                    public void run() {
-                        Set<String> matched = verifyParentValuesInBatches(
-                                sourceDs, dialect, effectiveSchema, task, inQueryCounter);
-                        hitsByParentKey.put(pKey, matched);
-                    }
-                }));
+                try {
+                    concurrencyGate.acquire();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    log.warn("Implicit FK IN verification interrupted while acquiring concurrency permit");
+                    break;
+                }
+                try {
+                    futures.add(exec.submit(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Set<String> matched = verifyParentValuesInBatches(
+                                        sourceDs, dialect, effectiveSchema, task, inQueryCounter);
+                                hitsByParentKey.put(pKey, matched);
+                            } finally {
+                                concurrencyGate.release();
+                            }
+                        }
+                    }));
+                } catch (RuntimeException submitEx) {
+                    concurrencyGate.release();
+                    log.warn("Implicit FK IN verification submit failed for {}: {}", pKey, submitEx.getMessage());
+                }
             }
             for (Future<?> f : futures) {
                 try {
@@ -1481,10 +1531,300 @@ public class ImplicitFkDiscoveryService {
                                                 String effectiveSchema,
                                                 Map<String, TableMeta> metaByUpper) {
         Set<String> result = new HashSet<String>();
-        if (metaByUpper.isEmpty() || metaByUpper.size() > 80) {
+        if (metaByUpper.isEmpty()) {
             return result;
         }
+        String dbType = normalizeDbType(sourceDs.getDbType());
         try (Connection conn = dsManager.getConnection(sourceDs)) {
+            boolean batchLoaded = false;
+            if ("ORACLE".equals(dbType) || "DM8".equals(dbType)) {
+                batchLoaded = loadOracleOrDmPhysicalFks(conn, effectiveSchema, metaByUpper, result);
+            } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType)) {
+                batchLoaded = loadPgOrOpenGaussPhysicalFks(conn, effectiveSchema, metaByUpper, result);
+            } else if ("MYSQL".equals(dbType)) {
+                batchLoaded = loadMysqlPhysicalFks(conn, effectiveSchema, metaByUpper, result);
+            }
+            if (!batchLoaded) {
+                if ("H2".equals(dbType) || metaByUpper.size() <= JDBC_META_FALLBACK_TABLE_CAP) {
+                    loadPhysicalForeignKeysViaJdbcMeta(conn, effectiveSchema, metaByUpper, result);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return result;
+    }
+
+    /**
+     * Single-view batch catalog lookup for Oracle & DM8 physical FKs (no N+1 getImportedKeys, no 80-table cap).
+     */
+    private boolean loadOracleOrDmPhysicalFks(Connection conn,
+                                              String effectiveSchema,
+                                              Map<String, TableMeta> metaByUpper,
+                                              Set<String> out) {
+        String owner = resolveUpperOwner(conn, effectiveSchema);
+        if (isBlank(owner)) {
+            return false;
+        }
+        String loginUser = resolveLoginUserUpper(conn);
+        boolean useUserViews = loginUser != null && loginUser.equalsIgnoreCase(owner);
+        String fkSql = useUserViews
+                ? "SELECT constraint_name, table_name, r_owner, r_constraint_name "
+                + "FROM user_constraints WHERE constraint_type = 'R'"
+                : "SELECT constraint_name, table_name, r_owner, r_constraint_name "
+                + "FROM all_constraints WHERE owner = ? AND constraint_type = 'R'";
+
+        List<OracleFkConstraint> fkList = new ArrayList<OracleFkConstraint>();
+        Set<String> neededOwners = new LinkedHashSet<String>();
+        Set<String> neededConsNames = new HashSet<String>();
+        try (PreparedStatement ps = conn.prepareStatement(fkSql)) {
+            if (!useUserViews) {
+                ps.setString(1, owner);
+            }
+            try { ps.setQueryTimeout(SAMPLE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+            try { ps.setFetchSize(2000); } catch (Throwable ignored) {}
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String consName = trimToNull(rs.getString(1));
+                    String tblName = trimToNull(rs.getString(2));
+                    String rOwner = trimToNull(rs.getString(3));
+                    String rConsName = trimToNull(rs.getString(4));
+                    if (consName == null || tblName == null || rConsName == null) {
+                        continue;
+                    }
+                    String tblUpper = tblName.toUpperCase(Locale.ROOT);
+                    if (!metaByUpper.containsKey(tblUpper)) {
+                        continue;
+                    }
+                    String fkOwnerUpper = owner.toUpperCase(Locale.ROOT);
+                    String rOwnerUpper = rOwner != null ? rOwner.toUpperCase(Locale.ROOT) : fkOwnerUpper;
+                    String fkConsUpper = consName.toUpperCase(Locale.ROOT);
+                    String rConsUpper = rConsName.toUpperCase(Locale.ROOT);
+                    fkList.add(new OracleFkConstraint(fkOwnerUpper, fkConsUpper, tblUpper, rOwnerUpper, rConsUpper));
+                    neededOwners.add(fkOwnerUpper);
+                    neededOwners.add(rOwnerUpper);
+                    neededConsNames.add(fkConsUpper);
+                    neededConsNames.add(rConsUpper);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Batch Oracle/DM8 constraints FK query failed (owner={}): {}", owner, e.getMessage());
+            return false;
+        }
+
+        if (fkList.isEmpty()) {
+            return true;
+        }
+
+        boolean allOwnSchema = useUserViews && neededOwners.size() == 1
+                && neededOwners.contains(owner.toUpperCase(Locale.ROOT));
+        Map<String, Map<Integer, ConsColRef>> colsByConsKey = new HashMap<String, Map<Integer, ConsColRef>>();
+        if (allOwnSchema) {
+            String colSql = "SELECT constraint_name, table_name, column_name, position "
+                    + "FROM user_cons_columns WHERE position IS NOT NULL";
+            try (PreparedStatement ps = conn.prepareStatement(colSql)) {
+                try { ps.setQueryTimeout(SAMPLE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(2000); } catch (Throwable ignored) {}
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String cn = trimToNull(rs.getString(1));
+                        String tn = trimToNull(rs.getString(2));
+                        String col = trimToNull(rs.getString(3));
+                        int pos = rs.getInt(4);
+                        if (cn == null || tn == null || col == null || rs.wasNull()) {
+                            continue;
+                        }
+                        String cnUpper = cn.toUpperCase(Locale.ROOT);
+                        if (!neededConsNames.contains(cnUpper)) {
+                            continue;
+                        }
+                        String key = owner.toUpperCase(Locale.ROOT) + "\u0000" + cnUpper;
+                        Map<Integer, ConsColRef> posMap = colsByConsKey.get(key);
+                        if (posMap == null) {
+                            posMap = new HashMap<Integer, ConsColRef>();
+                            colsByConsKey.put(key, posMap);
+                        }
+                        posMap.put(Integer.valueOf(pos),
+                                new ConsColRef(tn.toUpperCase(Locale.ROOT), col.toUpperCase(Locale.ROOT)));
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Batch Oracle/DM8 user_cons_columns FK query failed (owner={}): {}", owner, e.getMessage());
+                return false;
+            }
+        } else {
+            List<String> ownerList = new ArrayList<String>(neededOwners);
+            String colSql = "SELECT owner, constraint_name, table_name, column_name, position "
+                    + "FROM all_cons_columns WHERE owner IN (" + buildPlaceholders(ownerList.size())
+                    + ") AND position IS NOT NULL";
+            try (PreparedStatement ps = conn.prepareStatement(colSql)) {
+                for (int i = 0; i < ownerList.size(); i++) {
+                    ps.setString(i + 1, ownerList.get(i));
+                }
+                try { ps.setQueryTimeout(SAMPLE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(2000); } catch (Throwable ignored) {}
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String ow = trimToNull(rs.getString(1));
+                        String cn = trimToNull(rs.getString(2));
+                        String tn = trimToNull(rs.getString(3));
+                        String col = trimToNull(rs.getString(4));
+                        int pos = rs.getInt(5);
+                        if (ow == null || cn == null || tn == null || col == null || rs.wasNull()) {
+                            continue;
+                        }
+                        String cnUpper = cn.toUpperCase(Locale.ROOT);
+                        if (!neededConsNames.contains(cnUpper)) {
+                            continue;
+                        }
+                        String key = ow.toUpperCase(Locale.ROOT) + "\u0000" + cnUpper;
+                        Map<Integer, ConsColRef> posMap = colsByConsKey.get(key);
+                        if (posMap == null) {
+                            posMap = new HashMap<Integer, ConsColRef>();
+                            colsByConsKey.put(key, posMap);
+                        }
+                        posMap.put(Integer.valueOf(pos),
+                                new ConsColRef(tn.toUpperCase(Locale.ROOT), col.toUpperCase(Locale.ROOT)));
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Batch Oracle/DM8 all_cons_columns FK query failed (owner={}): {}", owner, e.getMessage());
+                return false;
+            }
+        }
+
+        for (OracleFkConstraint fk : fkList) {
+            Map<Integer, ConsColRef> fkCols = colsByConsKey.get(fk.fkOwner + "\u0000" + fk.fkConsName);
+            Map<Integer, ConsColRef> pkCols = colsByConsKey.get(fk.rOwner + "\u0000" + fk.rConsName);
+            if (fkCols == null || pkCols == null) {
+                continue;
+            }
+            for (Map.Entry<Integer, ConsColRef> entry : fkCols.entrySet()) {
+                ConsColRef fkCol = entry.getValue();
+                ConsColRef pkCol = pkCols.get(entry.getKey());
+                if (fkCol != null && pkCol != null) {
+                    out.add(fkCol.tableUpper + "|" + fkCol.colUpper + "->" + pkCol.tableUpper + "|" + pkCol.colUpper);
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Single-query pg_constraint catalog lookup for PostgreSQL & openGauss (PG 9.2+ compatible, no WITH ORDINALITY).
+     */
+    private boolean loadPgOrOpenGaussPhysicalFks(Connection conn,
+                                                 String effectiveSchema,
+                                                 Map<String, TableMeta> metaByUpper,
+                                                 Set<String> out) {
+        String targetSchema = !isBlank(effectiveSchema) ? effectiveSchema.trim() : null;
+        if (isBlank(targetSchema)) {
+            try {
+                targetSchema = conn.getSchema();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (isBlank(targetSchema)) {
+            targetSchema = "public";
+        }
+        List<String> schemaCandidates = collectCaseVariants(targetSchema);
+        String sql = "SELECT fk.fk_table, a_fk.attname AS fk_col, fk.pk_table, a_pk.attname AS pk_col "
+                + "FROM ("
+                + "  SELECT sub.conrelid, sub.confrelid, sub.fk_table, sub.pk_table, "
+                + "         sub.conkey[sub.idx] AS fk_attnum, sub.confkey[sub.idx] AS pk_attnum "
+                + "  FROM ("
+                + "    SELECT con.conrelid, con.confrelid, c.relname AS fk_table, p.relname AS pk_table, "
+                + "           con.conkey, con.confkey, generate_subscripts(con.conkey, 1) AS idx "
+                + "    FROM pg_constraint con "
+                + "    JOIN pg_class c ON c.oid = con.conrelid "
+                + "    JOIN pg_namespace nc ON nc.oid = c.relnamespace "
+                + "    JOIN pg_class p ON p.oid = con.confrelid "
+                + "    WHERE con.contype = 'f' AND nc.nspname IN (" + buildPlaceholders(schemaCandidates.size()) + ")"
+                + "  ) sub"
+                + ") fk "
+                + "JOIN pg_attribute a_fk ON a_fk.attrelid = fk.conrelid AND a_fk.attnum = fk.fk_attnum "
+                + "JOIN pg_attribute a_pk ON a_pk.attrelid = fk.confrelid AND a_pk.attnum = fk.pk_attnum";
+
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < schemaCandidates.size(); i++) {
+                ps.setString(i + 1, schemaCandidates.get(i));
+            }
+            try { ps.setQueryTimeout(SAMPLE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+            try { ps.setFetchSize(2000); } catch (Throwable ignored) {}
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String fkTable = trimToNull(rs.getString(1));
+                    String fkCol = trimToNull(rs.getString(2));
+                    String pkTable = trimToNull(rs.getString(3));
+                    String pkCol = trimToNull(rs.getString(4));
+                    if (fkTable != null && fkCol != null && pkTable != null && pkCol != null) {
+                        String fkTableUpper = fkTable.toUpperCase(Locale.ROOT);
+                        if (!metaByUpper.containsKey(fkTableUpper)) {
+                            continue;
+                        }
+                        out.add(fkTableUpper + "|" + fkCol.toUpperCase(Locale.ROOT) + "->"
+                                + pkTable.toUpperCase(Locale.ROOT) + "|" + pkCol.toUpperCase(Locale.ROOT));
+                    }
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            log.debug("Batch PG/openGauss pg_constraint FK query failed (schema={}): {}", targetSchema, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Single-query information_schema.KEY_COLUMN_USAGE lookup for MySQL / MariaDB.
+     */
+    private boolean loadMysqlPhysicalFks(Connection conn,
+                                         String effectiveSchema,
+                                         Map<String, TableMeta> metaByUpper,
+                                         Set<String> out) {
+        String targetSchema = !isBlank(effectiveSchema) ? effectiveSchema.trim() : null;
+        if (isBlank(targetSchema)) {
+            try {
+                targetSchema = conn.getCatalog();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (isBlank(targetSchema)) {
+            return false;
+        }
+        String sql = "SELECT table_name, column_name, referenced_table_name, referenced_column_name "
+                + "FROM information_schema.KEY_COLUMN_USAGE "
+                + "WHERE table_schema = ? AND referenced_table_name IS NOT NULL AND referenced_column_name IS NOT NULL";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, targetSchema);
+            try { ps.setQueryTimeout(SAMPLE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+            try { ps.setFetchSize(2000); } catch (Throwable ignored) {}
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String fkTable = trimToNull(rs.getString(1));
+                    String fkCol = trimToNull(rs.getString(2));
+                    String pkTable = trimToNull(rs.getString(3));
+                    String pkCol = trimToNull(rs.getString(4));
+                    if (fkTable != null && fkCol != null && pkTable != null && pkCol != null) {
+                        String fkTableUpper = fkTable.toUpperCase(Locale.ROOT);
+                        if (!metaByUpper.containsKey(fkTableUpper)) {
+                            continue;
+                        }
+                        out.add(fkTableUpper + "|" + fkCol.toUpperCase(Locale.ROOT) + "->"
+                                + pkTable.toUpperCase(Locale.ROOT) + "|" + pkCol.toUpperCase(Locale.ROOT));
+                    }
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            log.debug("Batch MySQL KEY_COLUMN_USAGE FK query failed (schema={}): {}", targetSchema, e.getMessage());
+            return false;
+        }
+    }
+
+    private void loadPhysicalForeignKeysViaJdbcMeta(Connection conn,
+                                                    String effectiveSchema,
+                                                    Map<String, TableMeta> metaByUpper,
+                                                    Set<String> result) {
+        try {
             DatabaseMetaData dmd = conn.getMetaData();
             String catalog = null;
             try {
@@ -1512,7 +1852,6 @@ public class ImplicitFkDiscoveryService {
             }
         } catch (Throwable ignored) {
         }
-        return result;
     }
 
     // =========================================================================
@@ -1738,6 +2077,103 @@ public class ImplicitFkDiscoveryService {
             }
         }
         return out;
+    }
+
+    /**
+     * Disambiguates symmetric reverse pairs (A.k -> B.k and B.k -> A.k) typical of 1:0..1 master/extension tables.
+     * Suppresses the lower-inclusion reverse false positive (e.g. OLD_CUSTOMER -> OLD_CUSTOMER_EXT) so master rows
+     * without optional extension records are not falsely flagged as orphan-key risks.
+     */
+    private List<ImplicitFkRelation> disambiguateSymmetricMasterExtensionPairs(List<ImplicitFkRelation> relations,
+                                                                               Map<String, TableMeta> metaByUpper,
+                                                                               int sampleSize) {
+        if (relations == null || relations.size() < 2) {
+            return relations;
+        }
+        Map<String, ImplicitFkRelation> byDirectedKey = new HashMap<String, ImplicitFkRelation>(relations.size() * 2);
+        for (ImplicitFkRelation rel : relations) {
+            if (rel == null || rel.isSelfReference()) {
+                continue;
+            }
+            byDirectedKey.put(directedEdgeKey(rel), rel);
+        }
+
+        Set<String> suppressedKeys = new HashSet<String>();
+        for (ImplicitFkRelation relA : relations) {
+            if (relA == null || relA.isSelfReference()) {
+                continue;
+            }
+            String keyA = directedEdgeKey(relA);
+            if (suppressedKeys.contains(keyA)) {
+                continue;
+            }
+            String revKey = reverseDirectedEdgeKey(relA);
+            ImplicitFkRelation relB = byDirectedKey.get(revKey);
+            if (relB == null || relB == relA) {
+                continue;
+            }
+            // Never suppress declared physical foreign keys
+            if (relA.isPhysicalFk() || relB.isPhysicalFk()) {
+                continue;
+            }
+
+            double incA = relA.getInclusionRatio();
+            double incB = relB.getInclusionRatio();
+            TableMeta metaA = metaByUpper.get(safeStr(relA.getChildTable()).trim().toUpperCase(Locale.ROOT));
+            TableMeta metaB = metaByUpper.get(safeStr(relB.getChildTable()).trim().toUpperCase(Locale.ROOT));
+            long rowsA = resolveTableCardinalityHint(metaA, relA.getSampleChildDistinct(), sampleSize);
+            long rowsB = resolveTableCardinalityHint(metaB, relB.getSampleChildDistinct(), sampleSize);
+
+            boolean aDominatesB = (incA >= 0.99 && (incA - incB) >= 0.05)
+                    || (incA > incB + 0.0001 && rowsA > 0L && rowsB > 0L && rowsA <= (long) Math.floor(rowsB * 0.95));
+            boolean bDominatesA = (incB >= 0.99 && (incB - incA) >= 0.05)
+                    || (incB > incA + 0.0001 && rowsA > 0L && rowsB > 0L && rowsB <= (long) Math.floor(rowsA * 0.95));
+
+            if (aDominatesB && !bDominatesA) {
+                suppressedKeys.add(revKey);
+            } else if (bDominatesA && !aDominatesB) {
+                suppressedKeys.add(keyA);
+            }
+        }
+
+        if (suppressedKeys.isEmpty()) {
+            return relations;
+        }
+        List<ImplicitFkRelation> filtered = new ArrayList<ImplicitFkRelation>(relations.size() - suppressedKeys.size());
+        for (ImplicitFkRelation rel : relations) {
+            if (rel == null) {
+                continue;
+            }
+            if (!rel.isSelfReference() && suppressedKeys.contains(directedEdgeKey(rel))) {
+                continue;
+            }
+            filtered.add(rel);
+        }
+        return filtered;
+    }
+
+    private static String directedEdgeKey(ImplicitFkRelation rel) {
+        return safeStr(rel.getChildTable()).trim().toUpperCase(Locale.ROOT) + "|"
+                + safeStr(rel.getChildColumn()).trim().toUpperCase(Locale.ROOT) + "->"
+                + safeStr(rel.getParentTable()).trim().toUpperCase(Locale.ROOT) + "|"
+                + safeStr(rel.getParentColumn()).trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static String reverseDirectedEdgeKey(ImplicitFkRelation rel) {
+        return safeStr(rel.getParentTable()).trim().toUpperCase(Locale.ROOT) + "|"
+                + safeStr(rel.getParentColumn()).trim().toUpperCase(Locale.ROOT) + "->"
+                + safeStr(rel.getChildTable()).trim().toUpperCase(Locale.ROOT) + "|"
+                + safeStr(rel.getChildColumn()).trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static long resolveTableCardinalityHint(TableMeta meta, int sampleDistinct, int sampleSize) {
+        if (sampleDistinct > 0 && sampleDistinct < sampleSize) {
+            return sampleDistinct;
+        }
+        if (meta != null && meta.getEstimatedRows() != null && meta.getEstimatedRows().longValue() > 0L) {
+            return meta.getEstimatedRows().longValue();
+        }
+        return sampleDistinct;
     }
 
     // =========================================================================
@@ -2160,6 +2596,62 @@ public class ImplicitFkDiscoveryService {
         return null;
     }
 
+    private static String normalizeDbType(String raw) {
+        if (isBlank(raw)) return "GENERIC";
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        if ("DM".equals(up) || "DAMENG".equals(up) || "DM8".equals(up)) return "DM8";
+        if ("GAUSSDB".equals(up) || "OPENGAUSS".equals(up)) return "OPENGAUSS";
+        if ("PG".equals(up) || "POSTGRES".equals(up) || "POSTGRESQL".equals(up)) return "POSTGRESQL";
+        if ("MARIADB".equals(up) || "MYSQL".equals(up)) return "MYSQL";
+        if ("ORACLE".equals(up)) return "ORACLE";
+        if ("H2".equals(up)) return "H2";
+        return up;
+    }
+
+    private static String resolveUpperOwner(Connection conn, String schema) {
+        if (!isBlank(schema)) {
+            return schema.trim().toUpperCase(Locale.ROOT);
+        }
+        try {
+            String cs = conn.getSchema();
+            if (!isBlank(cs)) {
+                return cs.trim().toUpperCase(Locale.ROOT);
+            }
+        } catch (Throwable ignored) {
+        }
+        return resolveLoginUserUpper(conn);
+    }
+
+    private static String resolveLoginUserUpper(Connection conn) {
+        try {
+            String user = conn.getMetaData() != null ? conn.getMetaData().getUserName() : null;
+            if (!isBlank(user)) {
+                return user.trim().toUpperCase(Locale.ROOT);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static List<String> collectCaseVariants(String name) {
+        Set<String> variants = new LinkedHashSet<String>();
+        if (!isBlank(name)) {
+            String trimmed = name.trim();
+            variants.add(trimmed);
+            variants.add(trimmed.toLowerCase(Locale.ROOT));
+            variants.add(trimmed.toUpperCase(Locale.ROOT));
+        }
+        return new ArrayList<String>(variants);
+    }
+
+    private static String trimToNull(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        return t.isEmpty() ? null : t;
+    }
+
     private static boolean isBlank(String s) {
         return s == null || s.trim().isEmpty();
     }
@@ -2279,6 +2771,32 @@ public class ImplicitFkDiscoveryService {
         JobBinding(MigMappingJob job, boolean isBaseTable) {
             this.job = job;
             this.isBaseTable = isBaseTable;
+        }
+    }
+
+    private static final class OracleFkConstraint {
+        final String fkOwner;
+        final String fkConsName;
+        final String fkTableUpper;
+        final String rOwner;
+        final String rConsName;
+
+        OracleFkConstraint(String fkOwner, String fkConsName, String fkTableUpper, String rOwner, String rConsName) {
+            this.fkOwner = fkOwner;
+            this.fkConsName = fkConsName;
+            this.fkTableUpper = fkTableUpper;
+            this.rOwner = rOwner;
+            this.rConsName = rConsName;
+        }
+    }
+
+    private static final class ConsColRef {
+        final String tableUpper;
+        final String colUpper;
+
+        ConsColRef(String tableUpper, String colUpper) {
+            this.tableUpper = tableUpper;
+            this.colUpper = colUpper;
         }
     }
 

@@ -1,6 +1,7 @@
 package com.company.migrator.controller;
 
 import com.company.migrator.common.Result;
+import com.company.migrator.config.MetaStoreSchemaInitializer;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.service.MetaStoreService;
 import java.nio.charset.StandardCharsets;
@@ -44,17 +45,22 @@ public class MetaStoreController {
     public Result<MetaStoreService.MetaStoreDdlVo> previewDdl(
             @RequestParam(defaultValue = "DM8") String dbType,
             @RequestParam(required = false) String schema) {
-        return Result.ok(metaStoreService.generateDdl(dbType, schema));
+        String safeSchema = MetaStoreSchemaInitializer.sanitizeSchema(schema);
+        return Result.ok(metaStoreService.generateDdl(dbType, safeSchema));
     }
 
     @GetMapping("/ddl/download")
     public ResponseEntity<byte[]> downloadDdl(
             @RequestParam(defaultValue = "DM8") String dbType,
             @RequestParam(required = false) String schema) {
-        MetaStoreService.MetaStoreDdlVo ddl = metaStoreService.generateDdl(dbType, schema);
+        String safeSchema = MetaStoreSchemaInitializer.sanitizeSchema(schema);
+        MetaStoreService.MetaStoreDdlVo ddl = metaStoreService.generateDdl(dbType, safeSchema);
         byte[] bytes = ddl.getSql().getBytes(StandardCharsets.UTF_8);
+        String safeFileName = ddl.getFileName() != null
+                ? ddl.getFileName().replaceAll("[^A-Za-z0-9._-]", "_")
+                : "migzyz_init.sql";
         return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=" + ddl.getFileName())
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeFileName + "\"")
                 .contentType(MediaType.parseMediaType("application/sql;charset=UTF-8"))
                 .body(bytes);
     }

@@ -263,6 +263,9 @@ export default function DatasourcesPage() {
       sshEnabled: false,
       sshPort: 22,
       sshAuthType: 'PRIVATE_KEY',
+      sshPrivateKeyPath: '',
+      sshPassphrase: '',
+      sshPassword: '',
       sshRemoteHost: '127.0.0.1',
       sshRemotePort: defaultDialect?.defaultPort || 5432,
     });
@@ -294,6 +297,10 @@ export default function DatasourcesPage() {
         : sshObj.sshEnabled && sshObj.sshAuthType === 'PASSWORD'
           ? '******'
           : '';
+    const existingSshPassphrase =
+      typeof sshObj.sshPassphrase === 'string' && sshObj.sshPassphrase.length > 0
+        ? sshObj.sshPassphrase
+        : '';
     form.setFieldsValue({
       ...record,
       password: '******',
@@ -303,6 +310,7 @@ export default function DatasourcesPage() {
       sshUsername: (sshObj.sshUsername as string) || '',
       sshAuthType: (sshObj.sshAuthType as string) || 'PRIVATE_KEY',
       sshPrivateKeyPath: (sshObj.sshPrivateKeyPath as string) || '',
+      sshPassphrase: existingSshPassphrase,
       sshPassword: existingSshPassword,
       sshRemoteHost: (sshObj.sshRemoteHost as string) || '127.0.0.1',
       sshRemotePort: (sshObj.sshRemotePort as number) || record.port || 5432,
@@ -318,6 +326,7 @@ export default function DatasourcesPage() {
       sshUsername,
       sshAuthType: sat,
       sshPrivateKeyPath,
+      sshPassphrase,
       sshPassword,
       sshRemoteHost,
       sshRemotePort,
@@ -331,6 +340,7 @@ export default function DatasourcesPage() {
           sshUsername,
           sshAuthType: sat || 'PRIVATE_KEY',
           sshPrivateKeyPath,
+          sshPassphrase,
           sshPassword,
           sshRemoteHost: sshRemoteHost || '127.0.0.1',
           sshRemotePort: sshRemotePort || rest.port || 5432,
@@ -1393,23 +1403,38 @@ export default function DatasourcesPage() {
                       />
                     </Form.Item>
                   </Col>
-                  <Col span={16}>
-                    {sshAuthType === 'PASSWORD' ? (
+                  {sshAuthType === 'PASSWORD' ? (
+                    <Col span={16}>
                       <Form.Item name="sshPassword" label="SSH 密码">
                         <Input.Password
                           placeholder={editing ? '留 ****** 或留空表示不修改原 SSH 密码' : '请输入 SSH 登录密码'}
                         />
                       </Form.Item>
-                    ) : (
-                      <Form.Item
-                        name="sshPrivateKeyPath"
-                        label="私钥文件路径"
-                        rules={[{ required: true, whitespace: true, message: '请输入私钥文件路径' }]}
-                      >
-                        <Input className="mono" placeholder="如 /path/to/id_rsa.pem" />
-                      </Form.Item>
-                    )}
-                  </Col>
+                    </Col>
+                  ) : (
+                    <>
+                      <Col span={9}>
+                        <Form.Item
+                          name="sshPrivateKeyPath"
+                          label="私钥文件路径"
+                          rules={[{ required: true, whitespace: true, message: '请输入私钥文件路径' }]}
+                        >
+                          <Input className="mono" placeholder="如 /path/to/id_rsa.pem" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={7}>
+                        <Form.Item
+                          name="sshPassphrase"
+                          label="私钥口令"
+                          tooltip="私钥加密口令（Passphrase），无口令可留空；将经 AES-256-GCM 加密存储"
+                        >
+                          <Input.Password
+                            placeholder={editing ? '留 ****** 不修改 / 无口令留空' : '可选，无口令留空'}
+                          />
+                        </Form.Item>
+                      </Col>
+                    </>
+                  )}
                 </Row>
                 <Row gutter={16}>
                   <Col span={12}>

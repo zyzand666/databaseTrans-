@@ -10,12 +10,14 @@ import com.company.migrator.spi.TableWriteSession;
 import com.company.migrator.spi.TypeMapper;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.DialectDescriptor;
+import com.company.migrator.spi.model.TableSummary;
 import com.company.migrator.spi.model.TargetWriteSpec;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
@@ -31,10 +33,37 @@ public class H2Dialect implements DbDialect {
         }
     };
     private final TypeMapper typeMapper = new GenericTypeMapper();
-    private final MetadataInspector inspector = new GenericMetadataInspector(typeMapper, quoter);
+    private final MetadataInspector inspector = new H2MetadataInspector(typeMapper, quoter);
     private final SplitStrategy splitStrategy = new GenericSplitStrategy(quoter);
     private final BulkWriter bulkWriter = new H2BulkWriter(quoter);
     private final LifecycleHook lifecycleHook = new GenericLifecycleHook();
+
+    private static class H2MetadataInspector extends GenericMetadataInspector {
+        H2MetadataInspector(TypeMapper typeMapper, SqlQuoter quoter) {
+            super(typeMapper, quoter);
+        }
+
+        @Override
+        public List<TableSummary> listTables(Connection conn, String schema) throws SQLException {
+            List<TableSummary> list = super.listTables(conn, schema);
+            if (!list.isEmpty() || schema == null || schema.trim().isEmpty()) {
+                return list;
+            }
+            String trimmed = schema.trim();
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            if (!lower.equals(trimmed)) {
+                list = super.listTables(conn, lower);
+                if (!list.isEmpty()) {
+                    return list;
+                }
+            }
+            String upper = trimmed.toUpperCase(Locale.ROOT);
+            if (!upper.equals(trimmed) && !upper.equals(lower)) {
+                list = super.listTables(conn, upper);
+            }
+            return list;
+        }
+    }
 
     private static class H2BulkWriter extends GenericJdbcBulkWriter {
         H2BulkWriter(SqlQuoter sqlQuoter) {

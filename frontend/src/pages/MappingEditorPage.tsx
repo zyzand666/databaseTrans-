@@ -81,31 +81,106 @@ import type {
 } from '../types/migrator';
 import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
 import EditorTopBar from '../components/editor/EditorTopBar';
-import ExpressionEditor, {
-  getCachedExprValidation,
-  primeExprValidationCache,
-  type ExpressionValidationReport,
-} from '../components/editor/ExpressionEditor';
+import type { ExpressionValidationReport } from '../components/editor/ExpressionEditor';
 import FieldMappingGrid, { type FieldMappingGridHandle } from '../components/editor/FieldMappingGrid';
-import {
-  findUnknownVariables,
-  type ExpressionCompletionContextData,
-} from '../components/editor/expressionCompletions';
+import type { ExpressionCompletionContextData } from '../components/editor/expressionCompletions';
 import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
 import InlineDictControl from '../components/editor/InlineDictControl';
 import InlineSampleCell from '../components/editor/InlineSampleCell';
 import type { QuickDictSeedItem } from '../components/editor/QuickDictCreateModal';
-import RouteConditionInput from '../components/editor/RouteConditionInput';
 import SourceProfileBadge from '../components/editor/SourceProfileBadge';
 
 const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
+const ExpressionEditor = lazy(() => import('../components/editor/ExpressionEditor'));
 const JsonCodeEditor = lazy(() => import('../components/editor/JsonCodeEditor'));
 const QuickDictCreateModal = lazy(() => import('../components/editor/QuickDictCreateModal'));
+const RouteConditionInput = lazy(() => import('../components/editor/RouteConditionInput'));
 const SnapshotHistoryDrawer = lazy(() => import('../components/editor/SnapshotHistoryDrawer'));
 const SqlCodeEditor = lazy(() => import('../components/editor/SqlCodeEditor'));
 const UnionAlignModal = lazy(() => import('../components/editor/UnionAlignModal'));
 const UnmappedSourceDrawer = lazy(() => import('../components/editor/UnmappedSourceDrawer'));
 const VisualFieldMapper = lazy(() => import('../components/editor/VisualFieldMapper'));
+
+const EXPR_BUILTIN_IDENTIFIERS = new Set([
+  'nil',
+  'true',
+  'false',
+  'string',
+  'math',
+  'seq',
+  '$ctx',
+]);
+
+interface CachedBatchExprValidation {
+  valid: boolean;
+  severity: 'ok' | 'warning' | 'error';
+  message: string;
+  variables: string[];
+}
+
+const exprBatchValidationCache = new Map<string, CachedBatchExprValidation>();
+const MAX_BATCH_EXPR_CACHE_SIZE = 300;
+
+function getLocalExprValidationCache(
+  mode: 'expr' | 'condition',
+  expr: string
+): CachedBatchExprValidation | undefined {
+  const trimmed = (expr || '').trim();
+  if (!trimmed) return undefined;
+  return exprBatchValidationCache.get(`${mode}::${trimmed}`);
+}
+
+function setLocalExprValidationCache(
+  mode: 'expr' | 'condition',
+  entries: Array<{ expr: string; result: CachedBatchExprValidation }>
+) {
+  entries.forEach(({ expr, result }) => {
+    const trimmed = (expr || '').trim();
+    if (!trimmed) return;
+    if (exprBatchValidationCache.size >= MAX_BATCH_EXPR_CACHE_SIZE) {
+      const firstKey = exprBatchValidationCache.keys().next().value;
+      if (firstKey !== undefined) exprBatchValidationCache.delete(firstKey);
+    }
+    exprBatchValidationCache.set(`${mode}::${trimmed}`, result);
+  });
+}
+
+function findUnknownExprVariables(
+  variables: string[],
+  data: ExpressionCompletionContextData
+): string[] {
+  if (!variables || variables.length === 0) return [];
+  if (data.sourceColumns.length === 0) return [];
+
+  const known = new Set<string>();
+  EXPR_BUILTIN_IDENTIFIERS.forEach((b) => known.add(b.toLowerCase()));
+
+  for (const col of data.sourceColumns) {
+    known.add(col.name.toLowerCase());
+    const dotIdx = col.name.indexOf('.');
+    if (dotIdx > 0) {
+      known.add(col.name.slice(0, dotIdx).toLowerCase());
+      known.add(col.name.slice(dotIdx + 1).toLowerCase());
+    }
+  }
+  if (data.explodeItemAlias) {
+    known.add(data.explodeItemAlias.toLowerCase());
+  }
+  for (const cv of data.contextVars || []) {
+    if (cv.name) {
+      known.add(`$ctx.${cv.name}`.toLowerCase());
+    }
+  }
+
+  const unknown: string[] = [];
+  for (const v of variables) {
+    const low = v.toLowerCase();
+    if (known.has(low)) continue;
+    if (low.startsWith('string.') || low.startsWith('math.') || low.startsWith('seq.')) continue;
+    unknown.push(v);
+  }
+  return unknown;
+}
 
 const DRY_RUN_SAMPLE_OPTIONS = [20, 50, 100, 200] as const;
 const DRY_RUN_SAMPLE_SIZE_STORAGE_KEY = 'db_migrator_dryrun_sample_size';
@@ -828,6 +903,8 @@ export default function MappingEditorPage() {
   const lastSrcFetchRef = useRef(0);
   const lastTgtFetchRef = useRef(0);
   const [srcColumns, setSrcColumns] = useState<SourceColItem[]>([]);
+  const srcColumnsRef = useRef<SourceColItem[]>(srcColumns);
+  srcColumnsRef.current = srcColumns;
   const [srcColumnsMetaSig, setSrcColumnsMetaSig] = useState<string>('');
   const srcColumnsReqSeqRef = useRef<number>(0);
   const commitSrcColumns = useCallback((cols: SourceColItem[], source?: MappingJobDsl['source']) => {
@@ -876,6 +953,7 @@ export default function MappingEditorPage() {
   const fieldGridRef = useRef<FieldMappingGridHandle | null>(null);
   const fieldSearchInputRef = useRef<InputRef | null>(null);
   const batchValidateSeqRef = useRef(0);
+  const lastValidatedExprSigRef = useRef<string>('');
   const [newlyMatchedUids, setNewlyMatchedUids] = useState<Set<string>>(() => new Set());
   const [autoMatchNotice, setAutoMatchNotice] = useState<{
     total: number;
@@ -1476,6 +1554,7 @@ export default function MappingEditorPage() {
         redoStackRef.current = [];
         lastEditGroupRef.current = null;
         setHistoryMeta({ canUndo: false, canRedo: false, undoCount: 0, redoCount: 0 });
+        lastValidatedExprSigRef.current = '';
         setExprValidations({});
         setJsonSyntaxError(null);
         setFieldSearch('');
@@ -1955,9 +2034,9 @@ export default function MappingEditorPage() {
   );
 
   // Batch-validate all uncached EXPR formulas across targets in 1 HTTP call (eliminates N-request mount storm)
-  // Also runs findUnknownVariables against live source columns / contextVars / rowExplode alias so typoed column names surface immediately.
+  // Waits for initial metadata readiness + 150ms debounce + payload signature dedup to prevent duplicate first-paint requests.
   useEffect(() => {
-    if (!debouncedDsl) return;
+    if (!debouncedDsl || metaLoading) return;
     if (srcColumnsMetaSig && srcColumnsMetaSig !== buildSourceMetaSig(debouncedDsl.source)) {
       return;
     }
@@ -1968,7 +2047,7 @@ export default function MappingEditorPage() {
       if (!res.valid || res.severity === 'error') {
         return { severity: 'error', message: res.message || '表达式语法错误' };
       }
-      const unknown = findUnknownVariables(res.variables || [], ctx);
+      const unknown = findUnknownExprVariables(res.variables || [], ctx);
       if (unknown.length > 0) {
         return {
           severity: 'warning',
@@ -2015,7 +2094,7 @@ export default function MappingEditorPage() {
           title: `目标列「${fm.targetCol || rIdx + 1}」Aviator 表达式校验`,
           location: { area: 'field_mapping' as const, targetIdx: tIdx, rowIdx: rIdx, colField: 'source' as const },
         };
-        const cached = getCachedExprValidation('expr', expr);
+        const cached = getLocalExprValidationCache('expr', expr);
         if (cached) {
           const evaluated = evaluateBatchResult(cached, tgtCtx);
           immediateUpdates[key] = evaluated ? { ...evaluated, ...meta } : null;
@@ -2053,49 +2132,62 @@ export default function MappingEditorPage() {
     });
 
     if (toBatch.length === 0) return;
-    const seq = ++batchValidateSeqRef.current;
-    api
-      .validateExprBatch(toBatch.map((b) => ({ key: b.key, expr: b.expr, mode: b.mode })))
-      .then((resMap) => {
-        if (seq !== batchValidateSeqRef.current || !resMap) return;
-        const cacheEntries: Array<{ expr: string; result: { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] } }> = [];
-        setExprValidations((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          toBatch.forEach((item) => {
-            const r = resMap[item.key];
-            if (!r) return;
-            cacheEntries.push({ expr: item.expr, result: r });
-            const evaluated = evaluateBatchResult(r, item.ctx);
-            if (!evaluated) {
-              if (item.key in next) {
-                delete next[item.key];
-                changed = true;
+    const batchSig = toBatch.map((b) => `${b.key}\u0000${b.mode}\u0000${b.expr}`).join('\u0001');
+    if (batchSig === lastValidatedExprSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (batchSig === lastValidatedExprSigRef.current) return;
+      lastValidatedExprSigRef.current = batchSig;
+      const seq = ++batchValidateSeqRef.current;
+      api
+        .validateExprBatch(toBatch.map((b) => ({ key: b.key, expr: b.expr, mode: b.mode })))
+        .then((resMap) => {
+          if (seq !== batchValidateSeqRef.current || !resMap) return;
+          const cacheEntries: Array<{ expr: string; result: CachedBatchExprValidation }> = [];
+          const latestCols = srcColumnsRef.current;
+          setExprValidations((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            toBatch.forEach((item) => {
+              const r = resMap[item.key];
+              if (!r) return;
+              cacheEntries.push({ expr: item.expr, result: r });
+              const evaluated = evaluateBatchResult(r, { ...item.ctx, sourceColumns: latestCols });
+              if (!evaluated) {
+                if (item.key in next) {
+                  delete next[item.key];
+                  changed = true;
+                }
+              } else {
+                const old = next[item.key];
+                if (!old || old.severity !== evaluated.severity || old.message !== evaluated.message) {
+                  next[item.key] = {
+                    severity: evaluated.severity,
+                    message: evaluated.message,
+                    scopeLabel: item.meta.scopeLabel,
+                    title: item.meta.title,
+                    location: item.meta.location,
+                  };
+                  changed = true;
+                }
               }
-            } else {
-              const old = next[item.key];
-              if (!old || old.severity !== evaluated.severity || old.message !== evaluated.message) {
-                next[item.key] = {
-                  severity: evaluated.severity,
-                  message: evaluated.message,
-                  scopeLabel: item.meta.scopeLabel,
-                  title: item.meta.title,
-                  location: item.meta.location,
-                };
-                changed = true;
-              }
-            }
+            });
+            return changed ? next : prev;
           });
-          return changed ? next : prev;
+          if (cacheEntries.length > 0) {
+            setLocalExprValidationCache('expr', cacheEntries);
+          }
+        })
+        .catch(() => {
+          if (lastValidatedExprSigRef.current === batchSig) {
+            lastValidatedExprSigRef.current = '';
+          }
+          // non-blocking
         });
-        if (cacheEntries.length > 0) {
-          primeExprValidationCache('expr', cacheEntries);
-        }
-      })
-      .catch(() => {
-        // non-blocking
-      });
-  }, [debouncedDsl, srcColumns, srcColumnsMetaSig]);
+    }, 150);
+
+    return () => window.clearTimeout(timer);
+  }, [debouncedDsl, srcColumns, srcColumnsMetaSig, metaLoading]);
 
   // Signature for server-side DryRun refresh: only depends on server-evaluated fields (avoids JSON.stringify on every DIRECT/CONST keystroke)
   const inlineSampleServerSig = useMemo(() => {
@@ -3521,14 +3613,21 @@ export default function MappingEditorPage() {
 
     if (rewrittenCount > 0) {
       if (nextMode === 'UNION' || nextMode === 'CUSTOM_SQL') {
-        message.info(
-          `已自动移除 ${rewrittenCount} 处原表别名前缀（${nextMode === 'UNION' ? '纵向 UNION 合并结果为统一列名，无需 t0. 别名' : '自定义 SQL 直接按输出列名引用'}）`
-        );
+        message.info({
+          key: 'source-mode-rewrite-tip',
+          content: `已自动移除 ${rewrittenCount} 处原表别名前缀（${nextMode === 'UNION' ? '纵向 UNION 合并结果为统一列名，无需 t0. 别名' : '自定义 SQL 直接按输出列名引用'}）`,
+        });
       } else {
-        message.info(`已自动为 ${rewrittenCount} 个来源列补充主表别名 ${appliedAlias}. 前缀`);
+        message.info({
+          key: 'source-mode-rewrite-tip',
+          content: `已自动为 ${rewrittenCount} 个来源列补充主表别名 ${appliedAlias}. 前缀`,
+        });
       }
     } else if (tipMessage) {
-      message.info(tipMessage);
+      message.info({
+        key: 'source-mode-rewrite-tip',
+        content: tipMessage,
+      });
     }
   };
 
@@ -7270,33 +7369,35 @@ export default function MappingEditorPage() {
                             />
                           </Col>
                           <Col span={14}>
-                            <ExpressionEditor
-                              value={cv.expr}
-                              contextData={sourceExprContextData}
-                              allowClear
-                              showInlineMessage
-                              placeholder="如 seqNext('目标表名')，输入自动提示"
-                              onValidationChange={(rep) =>
-                                handleReportExprValidation(
-                                  `ctx:${idx}`,
-                                  {
-                                    scopeLabel: `公共临时变量 #${idx + 1}`,
-                                    title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
-                                    location: { area: 'source_advanced', field: 'contextVars', index: idx },
-                                  },
-                                  rep
-                                )
-                              }
-                              onChange={(val) =>
-                                updateDsl(
-                                  (d) => {
-                                    d.contextVars[idx].expr = val;
-                                    return d;
-                                  },
-                                  { groupKey: `ctxExpr_${idx}` }
-                                )
-                              }
-                            />
+                            <Suspense fallback={<Input size="small" disabled placeholder="加载表达式编辑器..." />}>
+                              <ExpressionEditor
+                                value={cv.expr}
+                                contextData={sourceExprContextData}
+                                allowClear
+                                showInlineMessage
+                                placeholder="如 seqNext('目标表名')，输入自动提示"
+                                onValidationChange={(rep) =>
+                                  handleReportExprValidation(
+                                    `ctx:${idx}`,
+                                    {
+                                      scopeLabel: `公共临时变量 #${idx + 1}`,
+                                      title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
+                                      location: { area: 'source_advanced', field: 'contextVars', index: idx },
+                                    },
+                                    rep
+                                  )
+                                }
+                                onChange={(val) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.contextVars[idx].expr = val;
+                                      return d;
+                                    },
+                                    { groupKey: `ctxExpr_${idx}` }
+                                  )
+                                }
+                              />
+                            </Suspense>
                           </Col>
                           <Col span={2}>
                             <Button
@@ -7431,62 +7532,66 @@ export default function MappingEditorPage() {
                         />
                         <Row gutter={[6, 6]}>
                           <Col span={24}>
-                            <ExpressionEditor
-                              addonBefore="老主键"
-                              value={dsl.idMappingOutput.oldKeyExpr}
-                              contextData={sourceExprContextData}
-                              showInlineMessage
-                              placeholder="如 ID 或 t0.CUST_ID"
-                              onValidationChange={(rep) =>
-                                handleReportExprValidation(
-                                  'idmap:old',
-                                  {
-                                    scopeLabel: '新旧主键对照',
-                                    title: '「老主键」表达式校验异常',
-                                    location: { area: 'source_advanced', field: 'idMappingOutput' },
-                                  },
-                                  rep
-                                )
-                              }
-                              onChange={(val) =>
-                                updateDsl(
-                                  (d) => {
-                                    d.idMappingOutput!.oldKeyExpr = val;
-                                    return d;
-                                  },
-                                  { groupKey: 'idMapOld' }
-                                )
-                              }
-                            />
+                            <Suspense fallback={<Input size="small" addonBefore="老主键" disabled placeholder="加载表达式编辑器..." />}>
+                              <ExpressionEditor
+                                addonBefore="老主键"
+                                value={dsl.idMappingOutput.oldKeyExpr}
+                                contextData={sourceExprContextData}
+                                showInlineMessage
+                                placeholder="如 ID 或 t0.CUST_ID"
+                                onValidationChange={(rep) =>
+                                  handleReportExprValidation(
+                                    'idmap:old',
+                                    {
+                                      scopeLabel: '新旧主键对照',
+                                      title: '「老主键」表达式校验异常',
+                                      location: { area: 'source_advanced', field: 'idMappingOutput' },
+                                    },
+                                    rep
+                                  )
+                                }
+                                onChange={(val) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.idMappingOutput!.oldKeyExpr = val;
+                                      return d;
+                                    },
+                                    { groupKey: 'idMapOld' }
+                                  )
+                                }
+                              />
+                            </Suspense>
                           </Col>
                           <Col span={24}>
-                            <ExpressionEditor
-                              addonBefore="新主键"
-                              value={dsl.idMappingOutput.newKeyExpr}
-                              contextData={sourceExprContextData}
-                              showInlineMessage
-                              placeholder="如 $ctx.newUid"
-                              onValidationChange={(rep) =>
-                                handleReportExprValidation(
-                                  'idmap:new',
-                                  {
-                                    scopeLabel: '新旧主键对照',
-                                    title: '「新主键」表达式校验异常',
-                                    location: { area: 'source_advanced', field: 'idMappingOutput' },
-                                  },
-                                  rep
-                                )
-                              }
-                              onChange={(val) =>
-                                updateDsl(
-                                  (d) => {
-                                    d.idMappingOutput!.newKeyExpr = val;
-                                    return d;
-                                  },
-                                  { groupKey: 'idMapNew' }
-                                )
-                              }
-                            />
+                            <Suspense fallback={<Input size="small" addonBefore="新主键" disabled placeholder="加载表达式编辑器..." />}>
+                              <ExpressionEditor
+                                addonBefore="新主键"
+                                value={dsl.idMappingOutput.newKeyExpr}
+                                contextData={sourceExprContextData}
+                                showInlineMessage
+                                placeholder="如 $ctx.newUid"
+                                onValidationChange={(rep) =>
+                                  handleReportExprValidation(
+                                    'idmap:new',
+                                    {
+                                      scopeLabel: '新旧主键对照',
+                                      title: '「新主键」表达式校验异常',
+                                      location: { area: 'source_advanced', field: 'idMappingOutput' },
+                                    },
+                                    rep
+                                  )
+                                }
+                                onChange={(val) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.idMappingOutput!.newKeyExpr = val;
+                                      return d;
+                                    },
+                                    { groupKey: 'idMapNew' }
+                                  )
+                                }
+                              />
+                            </Suspense>
                           </Col>
                         </Row>
                       </Space>
@@ -8096,41 +8201,43 @@ export default function MappingEditorPage() {
                                     : undefined,
                               }}
                             >
-                              <RouteConditionInput
-                                value={currentTarget.routeCondition}
-                                sourceColumns={srcColumns}
-                                sourceMode={dsl.source.mode}
-                                contextVars={dsl.contextVars}
-                                dicts={dictOptionsForExpr}
-                                targetTables={targetTableOptionsForExpr}
-                                idDomains={idMappingDomains}
-                                onValidationChange={(rep) =>
-                                  handleReportExprValidation(
-                                    `rc:${activeTargetIdx}`,
-                                    {
-                                      scopeLabel: currentTarget.table
-                                        ? `目标表 ${currentTarget.table}`
-                                        : `目标表 #${activeTargetIdx + 1}`,
-                                      title: '条件写入表达式校验异常',
-                                      location: {
-                                        area: 'target',
-                                        targetIdx: activeTargetIdx,
-                                        field: 'routeCondition',
+                              <Suspense fallback={<Input size="small" disabled placeholder="加载条件编辑器..." />}>
+                                <RouteConditionInput
+                                  value={currentTarget.routeCondition}
+                                  sourceColumns={srcColumns}
+                                  sourceMode={dsl.source.mode}
+                                  contextVars={dsl.contextVars}
+                                  dicts={dictOptionsForExpr}
+                                  targetTables={targetTableOptionsForExpr}
+                                  idDomains={idMappingDomains}
+                                  onValidationChange={(rep) =>
+                                    handleReportExprValidation(
+                                      `rc:${activeTargetIdx}`,
+                                      {
+                                        scopeLabel: currentTarget.table
+                                          ? `目标表 ${currentTarget.table}`
+                                          : `目标表 #${activeTargetIdx + 1}`,
+                                        title: '条件写入表达式校验异常',
+                                        location: {
+                                          area: 'target',
+                                          targetIdx: activeTargetIdx,
+                                          field: 'routeCondition',
+                                        },
                                       },
-                                    },
-                                    rep
-                                  )
-                                }
-                                onChange={(nextVal) =>
-                                  updateDsl(
-                                    (d) => {
-                                      d.targets[activeTargetIdx].routeCondition = nextVal;
-                                      return d;
-                                    },
-                                    { groupKey: `routeCond_${activeTargetIdx}` }
-                                  )
-                                }
-                              />
+                                      rep
+                                    )
+                                  }
+                                  onChange={(nextVal) =>
+                                    updateDsl(
+                                      (d) => {
+                                        d.targets[activeTargetIdx].routeCondition = nextVal;
+                                        return d;
+                                      },
+                                      { groupKey: `routeCond_${activeTargetIdx}` }
+                                    )
+                                  }
+                                />
+                              </Suspense>
                             </div>
 
                             {/* Row 2: Balanced 2-Column Equal-Height Cards */}

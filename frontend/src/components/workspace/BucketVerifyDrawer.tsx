@@ -102,16 +102,32 @@ export function BucketVerifyDrawer({
 
   const reqSeqRef = useRef(0);
   const lastLoadedBatchRef = useRef<string | null>(null);
+  const bucketCountRef = useRef(bucketCount);
+  bucketCountRef.current = bucketCount;
+  const onResultUpdatedRef = useRef(onResultUpdated);
+  onResultUpdatedRef.current = onResultUpdated;
+  const lastEmittedResultRef = useRef<BucketVerifyBatchResult | null>(null);
+  const syncedInitRef = useRef<{
+    open: boolean;
+    batchId: string | null;
+    initialResult: BucketVerifyBatchResult | null | undefined;
+    initialTableKey: string | undefined;
+  }>({ open: false, batchId: null, initialResult: undefined, initialTableKey: undefined });
 
   const runVerify = useCallback(
-    async (targetBatchId: string, count: number, keepActiveTable?: string) => {
+    async (
+      targetBatchId: string,
+      count: number,
+      keepActiveTable?: string
+    ): Promise<BucketVerifyBatchResult | null> => {
       const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const data = await bucketVerifyApi.runBucketVerify(targetBatchId, { bucketCount: count });
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== reqSeqRef.current) return null;
+        lastEmittedResultRef.current = data;
         setResult(data);
-        onResultUpdated?.(data);
+        onResultUpdatedRef.current?.(data);
         setSelectedBucket(null);
         setBisectResult(null);
         setSelectedDiffPks([]);
@@ -124,9 +140,11 @@ export function BucketVerifyDrawer({
           const pick = firstMismatch || verifiedTables[0] || data.tables?.[0];
           setActiveTableKey(pick ? `${pick.jobCode}::${pick.targetTable}` : '');
         }
+        return data;
       } catch (e: unknown) {
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== reqSeqRef.current) return null;
         message.error(e instanceof Error ? e.message : '执行分桶指纹核对失败');
+        return null;
       } finally {
         if (seq === reqSeqRef.current) {
           setLoading(false);
@@ -137,29 +155,52 @@ export function BucketVerifyDrawer({
   );
 
   useEffect(() => {
-    if (!open || !batchId) return;
-    if (initialResult && String(initialResult.batchId) === String(batchId)) {
+    if (!open) {
+      syncedInitRef.current.open = false;
+      return;
+    }
+    if (!batchId) return;
+
+    const prevSync = syncedInitRef.current;
+    const justOpened = !prevSync.open;
+    const batchChanged = prevSync.batchId !== batchId;
+    const tableKeyChanged = prevSync.initialTableKey !== initialTableKey;
+    const isExternalInitialResult =
+      Boolean(initialResult) &&
+      String(initialResult!.batchId) === String(batchId) &&
+      initialResult !== lastEmittedResultRef.current;
+    const hasNewExternalResult = isExternalInitialResult && initialResult !== prevSync.initialResult;
+
+    if (isExternalInitialResult && (justOpened || batchChanged || hasNewExternalResult)) {
+      syncedInitRef.current = { open: true, batchId, initialResult, initialTableKey };
       lastLoadedBatchRef.current = batchId;
-      setResult(initialResult);
-      setBucketCount(initialResult.bucketCount || 16);
+      setResult(initialResult!);
+      setBucketCount(initialResult!.bucketCount || 16);
       setSelectedBucket(null);
       setBisectResult(null);
       setSelectedDiffPks([]);
-      const verified = (initialResult.tables || []).filter((t) => t.status !== 'SKIPPED');
+      const verified = (initialResult!.tables || []).filter((t) => t.status !== 'SKIPPED');
       if (initialTableKey && verified.some((t) => `${t.jobCode}::${t.targetTable}` === initialTableKey)) {
         setActiveTableKey(initialTableKey);
       } else {
         const firstMismatch = verified.find((t) => t.status === 'MISMATCH');
-        const pick = firstMismatch || verified[0] || initialResult.tables?.[0];
+        const pick = firstMismatch || verified[0] || initialResult!.tables?.[0];
         setActiveTableKey(pick ? `${pick.jobCode}::${pick.targetTable}` : '');
       }
       return;
     }
+
+    if (justOpened && tableKeyChanged && initialTableKey) {
+      setActiveTableKey(initialTableKey);
+    }
+
+    syncedInitRef.current = { open: true, batchId, initialResult, initialTableKey };
+
     if (lastLoadedBatchRef.current !== batchId) {
       lastLoadedBatchRef.current = batchId;
-      void runVerify(batchId, bucketCount);
+      void runVerify(batchId, bucketCountRef.current, initialTableKey);
     }
-  }, [open, batchId, bucketCount, initialResult, initialTableKey, runVerify]);
+  }, [open, batchId, initialResult, initialTableKey, runVerify]);
 
   const verifiedTables = useMemo(
     () => (result?.tables || []).filter((t) => t.status !== 'SKIPPED'),
@@ -245,10 +286,12 @@ export function BucketVerifyDrawer({
       }
       const prevBucket = selectedBucket;
       const prevKey = `${activeTable.jobCode}::${activeTable.targetTable}`;
-      await runVerify(batchId, bucketCount, prevKey);
+      const refreshed = await runVerify(batchId, bucketCount, prevKey);
       if (prevBucket) {
         // Re-run bisect on the previously inspected bucket so user sees 0 diffs immediately
-        await handleBisect(activeTable, prevBucket);
+        const refreshedTable =
+          refreshed?.tables?.find((t) => `${t.jobCode}::${t.targetTable}` === prevKey) || activeTable;
+        await handleBisect(refreshedTable, prevBucket);
       }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '一键精准修复失败');
@@ -599,10 +642,10 @@ export function BucketVerifyDrawer({
                           borderRadius: '50%',
                           background:
                             t.status === 'PASS'
-                              ? '#10b981'
+                              ? 'var(--status-green)'
                               : t.status === 'MISMATCH'
-                              ? '#ef4444'
-                              : '#f59e0b',
+                              ? 'var(--status-red)'
+                              : 'var(--status-amber)',
                         }}
                       />
                       <span className="mono">{t.targetTable}</span>
@@ -614,7 +657,7 @@ export function BucketVerifyDrawer({
                             borderRadius: 999,
                             fontSize: 11,
                             background: isActive ? 'rgba(239, 68, 68, 0.25)' : 'var(--status-red-soft)',
-                            color: isActive ? '#fecaca' : 'var(--status-red-text)',
+                            color: isActive ? 'var(--status-red-border)' : 'var(--status-red-text)',
                           }}
                         >
                           {t.mismatchBucketCount} 异
@@ -729,13 +772,13 @@ export function BucketVerifyDrawer({
                       <span>分桶指纹热力矩阵（点击任意分桶执行 Merkle 二分定位差异行）</span>
                       <Space size={12}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <CheckCircle2 size={12} color="#10b981" /> 一致 ({activeTable.matchedBucketCount})
+                          <CheckCircle2 size={12} color="var(--status-green)" /> 一致 ({activeTable.matchedBucketCount})
                         </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <AlertTriangle size={12} color="#ef4444" /> 差异 ({activeTable.mismatchBucketCount})
+                          <AlertTriangle size={12} color="var(--status-red)" /> 差异 ({activeTable.mismatchBucketCount})
                         </span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <SkipForward size={12} color="#71717a" /> 空桶 ({activeTable.emptyBucketCount})
+                          <SkipForward size={12} color="var(--text-subtle)" /> 空桶 ({activeTable.emptyBucketCount})
                         </span>
                       </Space>
                     </div>
@@ -917,6 +960,14 @@ export function BucketVerifyDrawer({
                             })}
                           </div>
                         </div>
+                      )}
+
+                      {(bisectResult as BisectResult & { leafTruncated?: boolean }).leafTruncated && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          message="该区间差异行超过 2,000 行上限已截断，建议缩小区间或定向修复后复核"
+                        />
                       )}
 
                       {bisectResult.truncated && (

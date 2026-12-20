@@ -6,11 +6,13 @@ import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.config.HotSwappableControlDataSource;
 import com.company.migrator.entity.MigDictGroup;
 import com.company.migrator.entity.MigDictItem;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigMappingSnapshot;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigDatasourceMapper;
 import com.company.migrator.mapper.MigDictGroupMapper;
 import com.company.migrator.mapper.MigDictItemMapper;
 import com.company.migrator.mapper.MigMappingJobMapper;
@@ -21,8 +23,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,25 +43,42 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Slf4j
 @Service
 public class ProjectService {
+    private static final List<String> STATUS_GROUP_ACTIVE = Collections.unmodifiableList(
+            Arrays.asList("RUNNING", "ACTIVE", "READY", "DRAFT"));
+    private static final List<String> STATUS_GROUP_DONE = Collections.unmodifiableList(
+            Arrays.asList("COMPLETED", "DONE", "SUCCESS"));
+    private static final List<String> STATUS_GROUP_FAILED = Collections.unmodifiableList(
+            Arrays.asList("FAILED", "ERROR", "PARTIAL_FAIL", "FUSED", "PAUSED"));
+    private static final List<String> STATUS_GROUP_RUNNING = Collections.unmodifiableList(
+            Arrays.asList("RUNNING", "PENDING", "ACTIVE"));
+    private static final List<String> STATUS_GROUP_NOT_STARTED = Collections.unmodifiableList(
+            Arrays.asList("READY", "DRAFT", "NOT_STARTED", "CANCELLED"));
+
     private final MigProjectMapper projectMapper;
     private final MigMappingJobMapper jobMapper;
+    private final MigDatasourceMapper datasourceMapper;
     private final DictService dictService;
     private final SqlSessionFactory sqlSessionFactory;
+    private final HotSwappableControlDataSource controlDs;
     private final ObjectMapper objectMapper;
 
     public ProjectService(MigProjectMapper projectMapper, MigMappingJobMapper jobMapper,
-                          DictService dictService, SqlSessionFactory sqlSessionFactory,
+                          MigDatasourceMapper datasourceMapper, DictService dictService,
+                          SqlSessionFactory sqlSessionFactory, HotSwappableControlDataSource controlDs,
                           ObjectMapper objectMapper) {
         this.projectMapper = projectMapper;
         this.jobMapper = jobMapper;
+        this.datasourceMapper = datasourceMapper;
         this.dictService = dictService;
         this.sqlSessionFactory = sqlSessionFactory;
+        this.controlDs = controlDs;
         this.objectMapper = objectMapper;
     }
 
@@ -63,14 +86,18 @@ public class ProjectService {
         return projectMapper.selectList(
                 new LambdaQueryWrapper<MigProject>()
                         .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()))
-                        .orderByDesc(MigProject::getUpdatedAt));
+                        .orderByDesc(MigProject::getUpdatedAt, MigProject::getId));
     }
 
     public ProjectPageResult pageProjects(String keyword, int page, int pageSize) {
-        return pageProjects(keyword, null, page, pageSize);
+        return pageProjects(keyword, null, null, page, pageSize);
     }
 
     public ProjectPageResult pageProjects(String keyword, String status, int page, int pageSize) {
+        return pageProjects(keyword, status, null, page, pageSize);
+    }
+
+    public ProjectPageResult pageProjects(String keyword, String status, String statusGroup, int page, int pageSize) {
         int safePage = Math.max(1, page);
         int safeSize = Math.min(100, Math.max(1, pageSize));
         LambdaQueryWrapper<MigProject> qw = new LambdaQueryWrapper<MigProject>()
@@ -78,6 +105,7 @@ public class ProjectService {
         if (status != null && !status.trim().isEmpty()) {
             qw.eq(MigProject::getStatus, status.trim().toUpperCase());
         }
+        applyStatusGroupFilter(qw, statusGroup);
         if (keyword != null && !keyword.trim().isEmpty()) {
             String kw = keyword.trim();
             qw.and(w -> w.like(MigProject::getName, kw)
@@ -86,7 +114,7 @@ public class ProjectService {
                     .or().like(MigProject::getTargetSchema, kw)
                     .or().like(MigProject::getRemark, kw));
         }
-        qw.orderByDesc(MigProject::getUpdatedAt);
+        qw.orderByDesc(MigProject::getUpdatedAt, MigProject::getId);
 
         Page<MigProject> p = projectMapper.selectPage(new Page<MigProject>(safePage, safeSize), qw);
         ProjectPageResult res = new ProjectPageResult();
@@ -95,6 +123,29 @@ public class ProjectService {
         res.setPage(safePage);
         res.setPageSize(safeSize);
         return res;
+    }
+
+    private static void applyStatusGroupFilter(LambdaQueryWrapper<MigProject> qw, String statusGroup) {
+        if (statusGroup == null || statusGroup.trim().isEmpty()) {
+            return;
+        }
+        String group = statusGroup.trim().toUpperCase();
+        if ("ALL".equals(group)) {
+            return;
+        }
+        if ("ACTIVE".equals(group)) {
+            qw.in(MigProject::getStatus, STATUS_GROUP_ACTIVE);
+        } else if ("DONE".equals(group) || "COMPLETED".equals(group) || "SUCCESS".equals(group)) {
+            qw.in(MigProject::getStatus, STATUS_GROUP_DONE);
+        } else if ("FAILED".equals(group) || "WARNING".equals(group) || "ERROR".equals(group)) {
+            qw.in(MigProject::getStatus, STATUS_GROUP_FAILED);
+        } else if ("RUNNING".equals(group)) {
+            qw.in(MigProject::getStatus, STATUS_GROUP_RUNNING);
+        } else if ("NOT_STARTED".equals(group)) {
+            qw.in(MigProject::getStatus, STATUS_GROUP_NOT_STARTED);
+        } else {
+            qw.eq(MigProject::getStatus, group);
+        }
     }
 
     @Data
@@ -114,9 +165,20 @@ public class ProjectService {
     }
 
     public MigProject create(MigProject req) {
+        return create(req, false);
+    }
+
+    public MigProject create(MigProject req, boolean verifyDatasources) {
+        if (req == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "迁移批次参数不能为空");
+        }
         req.setId(null);
         String name = normalizeAndCheckName(req.getName(), null);
         req.setName(name);
+        validateRequiredEndpointFields(
+                req.getSourceDsId(), req.getTargetDsId(),
+                req.getSourceSchema(), req.getTargetSchema(),
+                verifyDatasources);
         if (req.getProjectCode() == null || req.getProjectCode().trim().isEmpty()) {
             req.setProjectCode("PRJ_" + System.currentTimeMillis() + "_"
                     + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
@@ -135,29 +197,41 @@ public class ProjectService {
     }
 
     public MigProject update(Long id, MigProject req) {
+        return update(id, req, false);
+    }
+
+    public MigProject update(Long id, MigProject req, boolean verifyDatasources) {
+        if (req == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "迁移批次参数不能为空");
+        }
         MigProject existing = getById(id);
         String oldSourceSchema = trimToNull(existing.getSourceSchema());
         String oldTargetSchema = trimToNull(existing.getTargetSchema());
+        if (req.getSourceSchema() != null && trimToNull(req.getSourceSchema()) == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "源 Schema 不能为空");
+        }
+        if (req.getTargetSchema() != null && trimToNull(req.getTargetSchema()) == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "目标 Schema 不能为空");
+        }
+        Long effectiveSourceDsId = req.getSourceDsId() != null ? req.getSourceDsId() : existing.getSourceDsId();
+        Long effectiveTargetDsId = req.getTargetDsId() != null ? req.getTargetDsId() : existing.getTargetDsId();
         String newSourceSchema = req.getSourceSchema() != null ? trimToNull(req.getSourceSchema()) : oldSourceSchema;
         String newTargetSchema = req.getTargetSchema() != null ? trimToNull(req.getTargetSchema()) : oldTargetSchema;
 
         String name = normalizeAndCheckName(req.getName(), id);
+        validateRequiredEndpointFields(
+                effectiveSourceDsId, effectiveTargetDsId,
+                newSourceSchema, newTargetSchema,
+                verifyDatasources);
+
         existing.setName(name);
         if (req.getProjectCode() != null && !req.getProjectCode().trim().isEmpty()) {
             existing.setProjectCode(normalizeAndCheckCode(req.getProjectCode(), id));
         }
-        if (req.getSourceDsId() != null) {
-            existing.setSourceDsId(req.getSourceDsId());
-        }
-        if (req.getSourceSchema() != null) {
-            existing.setSourceSchema(newSourceSchema);
-        }
-        if (req.getTargetDsId() != null) {
-            existing.setTargetDsId(req.getTargetDsId());
-        }
-        if (req.getTargetSchema() != null) {
-            existing.setTargetSchema(newTargetSchema);
-        }
+        existing.setSourceDsId(effectiveSourceDsId);
+        existing.setSourceSchema(newSourceSchema);
+        existing.setTargetDsId(effectiveTargetDsId);
+        existing.setTargetSchema(newTargetSchema);
         if (req.getGlobalConfigJson() != null) {
             existing.setGlobalConfigJson(req.getGlobalConfigJson());
         }
@@ -177,6 +251,31 @@ public class ProjectService {
                     tgtChanged ? newTargetSchema : null);
         }
         return existing;
+    }
+
+    private void validateRequiredEndpointFields(Long sourceDsId, Long targetDsId,
+                                                String sourceSchema, String targetSchema,
+                                                boolean verifyDatasources) {
+        if (sourceDsId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "源数据源不能为空");
+        }
+        if (targetDsId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "目标数据源不能为空");
+        }
+        if (trimToNull(sourceSchema) == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "源 Schema 不能为空");
+        }
+        if (trimToNull(targetSchema) == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "目标 Schema 不能为空");
+        }
+        if (verifyDatasources) {
+            if (datasourceMapper.selectById(sourceDsId) == null) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "源数据源不存在或已删除: " + sourceDsId);
+            }
+            if (datasourceMapper.selectById(targetDsId) == null) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "目标数据源不存在或已删除: " + targetDsId);
+            }
+        }
     }
 
     /**
@@ -362,7 +461,7 @@ public class ProjectService {
     public void delete(Long id) {
         MigProject existing = projectMapper.selectById(id);
         if (existing == null) {
-            return;
+            throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + id);
         }
         // Suffix projectCode with #id before soft-deleting so uk_mig_project_code(project_code, deleted) never collides on repeated deletes
         String raw = existing.getProjectCode() != null ? existing.getProjectCode() : "PRJ";
@@ -373,6 +472,107 @@ public class ProjectService {
         existing.setUpdatedAt(LocalDateTime.now());
         projectMapper.updateById(existing);
         projectMapper.deleteById(id);
+    }
+
+    /**
+     * Permanently purges a single soft-deleted project from the recycle bin along with all its child records
+     * (preserving audit logs for compliance). Refuses to purge active (non-deleted) projects.
+     */
+    @Transactional
+    public PurgeProjectResult purgeDeletedProject(Long id) {
+        MigProject deleted = projectMapper.selectDeletedById(id);
+        if (deleted == null) {
+            if (projectMapper.selectById(id) != null) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "迁移批次尚未移入回收站，仅允许彻底删除回收站中的项目");
+            }
+            throw new BizException(ErrorCode.NOT_FOUND, "回收站中未找到该迁移批次: " + id);
+        }
+        Connection conn = DataSourceUtils.getConnection(controlDs);
+        try {
+            purgeProjectDataOnConnection(conn, id);
+        } catch (SQLException ex) {
+            throw new BizException(ErrorCode.ENGINE_ERR, "永久删除回收站项目失败: " + ex.getMessage(), ex);
+        } finally {
+            DataSourceUtils.releaseConnection(conn, controlDs);
+        }
+        dictService.evictDictCache();
+        PurgeProjectResult res = new PurgeProjectResult();
+        res.setProjectId(id);
+        res.setProjectCode(stripArchivedSuffix(deleted.getProjectCode(), id));
+        res.setProjectName(deleted.getName());
+        res.setPurgedCount(1);
+        return res;
+    }
+
+    /**
+     * Permanently purges all soft-deleted projects in the recycle bin along with all their child records.
+     */
+    @Transactional
+    public ClearRecycleBinResult clearRecycleBin() {
+        List<MigProject> deletedList = projectMapper.selectDeletedList();
+        ClearRecycleBinResult res = new ClearRecycleBinResult();
+        if (deletedList == null || deletedList.isEmpty()) {
+            res.setPurgedCount(0);
+            res.setPurgedIds(Collections.<Long>emptyList());
+            return res;
+        }
+        List<Long> purgedIds = new ArrayList<Long>(deletedList.size());
+        Connection conn = DataSourceUtils.getConnection(controlDs);
+        try {
+            for (MigProject p : deletedList) {
+                if (p == null || p.getId() == null) {
+                    continue;
+                }
+                purgeProjectDataOnConnection(conn, p.getId());
+                purgedIds.add(p.getId());
+            }
+        } catch (SQLException ex) {
+            throw new BizException(ErrorCode.ENGINE_ERR, "清空回收站失败: " + ex.getMessage(), ex);
+        } finally {
+            DataSourceUtils.releaseConnection(conn, controlDs);
+        }
+        dictService.evictDictCache();
+        res.setPurgedCount(purgedIds.size());
+        res.setPurgedIds(purgedIds);
+        return res;
+    }
+
+    private static void purgeProjectDataOnConnection(Connection conn, Long projectId) throws SQLException {
+        String[] childDeleteSqls = new String[]{
+                "DELETE FROM migzyz_dirty_record WHERE batch_id IN (SELECT id FROM migzyz_exec_batch WHERE project_id = ?)",
+                "DELETE FROM migzyz_verify_report WHERE batch_id IN (SELECT id FROM migzyz_exec_batch WHERE project_id = ?)",
+                "DELETE FROM migzyz_exec_shard WHERE batch_id IN (SELECT id FROM migzyz_exec_batch WHERE project_id = ?)",
+                "DELETE FROM migzyz_exec_job_run WHERE batch_id IN (SELECT id FROM migzyz_exec_batch WHERE project_id = ?)",
+                "DELETE FROM migzyz_exec_batch WHERE project_id = ?",
+                "DELETE FROM migzyz_mapping_snapshot WHERE job_id IN (SELECT id FROM migzyz_mapping_job WHERE project_id = ?)",
+                "DELETE FROM migzyz_mapping_job WHERE project_id = ?",
+                "DELETE FROM migzyz_dict_item WHERE group_id IN (SELECT id FROM migzyz_dict_group WHERE project_id = ?)",
+                "DELETE FROM migzyz_dict_group WHERE project_id = ?",
+                "DELETE FROM migzyz_preimport_job WHERE project_id = ?",
+                "DELETE FROM migzyz_job_watermark WHERE project_id = ?",
+                "DELETE FROM migzyz_ddl_history WHERE project_id = ?",
+                "DELETE FROM migzyz_project WHERE id = ? AND deleted <> 0"
+        };
+        for (String sql : childDeleteSqls) {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setLong(1, projectId.longValue());
+                ps.executeUpdate();
+            }
+        }
+    }
+
+    @Data
+    public static class PurgeProjectResult {
+        private Long projectId;
+        private String projectCode;
+        private String projectName;
+        private int purgedCount;
+    }
+
+    @Data
+    public static class ClearRecycleBinResult {
+        private int purgedCount;
+        private List<Long> purgedIds;
     }
 
     /** Lists soft-deleted migration batches in the recycle bin, enriched with active child job counts. */

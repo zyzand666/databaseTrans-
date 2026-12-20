@@ -27,9 +27,12 @@ public class AuditLogController {
             @RequestParam(required = false) String action,
             @RequestParam(required = false) String status,
             @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String startTime,
+            @RequestParam(required = false) String endTime,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int pageSize) {
-        return Result.ok(auditLogService.pageLogs(clientIp, module, action, status, keyword, page, pageSize));
+        return Result.ok(auditLogService.pageLogs(
+                clientIp, module, action, status, keyword, startTime, endTime, page, pageSize));
     }
 
     @GetMapping("/client-ip")

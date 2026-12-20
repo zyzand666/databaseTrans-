@@ -46,9 +46,10 @@ public class ProjectController {
     public Result<ProjectService.ProjectPageResult> page(
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String status,
+            @RequestParam(required = false) String statusGroup,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "10") int pageSize) {
-        return Result.ok(projectService.pageProjects(keyword, status, page, pageSize));
+        return Result.ok(projectService.pageProjects(keyword, status, statusGroup, page, pageSize));
     }
 
     @GetMapping("/{id}")
@@ -58,7 +59,7 @@ public class ProjectController {
 
     @PostMapping
     public Result<MigProject> create(@RequestBody MigProject req) {
-        MigProject created = projectService.create(req);
+        MigProject created = projectService.create(req, true);
         auditLogService.recordSuccess("PROJECT", "CREATE", created.getProjectCode(), created.getId(),
                 String.format("创建迁移项目 %s (%s -> %s)", created.getName(),
                         created.getSourceSchema(), created.getTargetSchema()));
@@ -67,7 +68,7 @@ public class ProjectController {
 
     @PutMapping("/{id}")
     public Result<MigProject> update(@PathVariable Long id, @RequestBody MigProject req) {
-        MigProject updated = projectService.update(id, req);
+        MigProject updated = projectService.update(id, req, true);
         auditLogService.recordSuccess("PROJECT", "UPDATE", updated.getProjectCode(), id,
                 "更新项目配置 " + updated.getName());
         return Result.ok(updated);
@@ -76,6 +77,25 @@ public class ProjectController {
     @GetMapping("/recycle-bin")
     public Result<List<ProjectService.DeletedProjectVo>> recycleBin() {
         return Result.ok(projectService.listDeletedProjects());
+    }
+
+    @DeleteMapping("/recycle-bin/{id}")
+    public Result<ProjectService.PurgeProjectResult> purgeRecycledProject(@PathVariable Long id) {
+        ProjectService.PurgeProjectResult res = projectService.purgeDeletedProject(id);
+        String code = res.getProjectCode() != null && !res.getProjectCode().isEmpty()
+                ? res.getProjectCode() : ("project#" + id);
+        auditLogService.recordSuccess("PROJECT", "PURGE", code, id,
+                String.format("从回收站永久删除迁移批次 %s (ID=%d) 及关联子表数据",
+                        res.getProjectName() != null ? res.getProjectName() : code, id));
+        return Result.ok(res);
+    }
+
+    @DeleteMapping("/recycle-bin")
+    public Result<ProjectService.ClearRecycleBinResult> clearRecycleBin() {
+        ProjectService.ClearRecycleBinResult res = projectService.clearRecycleBin();
+        auditLogService.recordSuccess("PROJECT", "CLEAR_RECYCLE_BIN", "recycle-bin", null,
+                "清空回收站：共永久清理 " + res.getPurgedCount() + " 个已软删迁移批次及关联子表数据");
+        return Result.ok(res);
     }
 
     @PostMapping("/{id}/restore")

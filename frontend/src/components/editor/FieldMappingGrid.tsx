@@ -178,10 +178,25 @@ function renderCompactCellMessages(
   const fix = onQuickFixIssue && resolveQuickFixMeta ? resolveQuickFixMeta(first) : null;
   const fullTooltip = sorted.map((i) => `${i.severity === 'error' ? '错误' : '提醒'}：${i.detail}`).join('\n');
   const displayDetail = narrow && first.detail.length > 12 ? (isErr ? '配置异常' : '超长风险') : first.detail;
+  const compactFixLabel =
+    narrow && fix && fix.label === '改为自动截断' ? '自动截断' : fix?.label;
   return (
-    <div className={`cell-validation-msg is-${isErr ? 'error' : 'warning'}${narrow ? ' is-narrow' : ''}`}>
+    <div
+      className={`cell-validation-msg is-${isErr ? 'error' : 'warning'}${narrow ? ' is-narrow' : ''}`}
+      style={
+        narrow
+          ? {
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              gap: 3,
+              maxWidth: '100%',
+            }
+          : undefined
+      }
+    >
       <Tooltip title={<div style={{ whiteSpace: 'pre-line' }}>{fullTooltip}</div>}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', flex: 1 }}>
           {isErr ? (
             <AlertCircle size={11} strokeWidth={2.2} style={{ flexShrink: 0 }} />
           ) : (
@@ -198,14 +213,14 @@ function renderCompactCellMessages(
           <button
             type="button"
             className="cell-quickfix-btn"
-            style={{ whiteSpace: 'nowrap' }}
+            style={{ whiteSpace: 'nowrap', maxWidth: '100%' }}
             onClick={(e) => {
               e.stopPropagation();
               onQuickFixIssue(first);
             }}
           >
             <Wand2 size={10} strokeWidth={2} />
-            <span>{fix.label}</span>
+            <span>{compactFixLabel}</span>
           </button>
         </Tooltip>
       )}
@@ -976,9 +991,9 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                         <span
                           className="fm-light-tag mono"
                           style={{
-                            background: '#f1f5f9',
-                            borderColor: '#cbd5e1',
-                            color: '#334155',
+                            background: 'var(--bg-subtle)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
                             maxWidth: 140,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -1465,10 +1480,10 @@ const FieldMappingGrid = React.memo(
   const someVisibleSelected = !allVisibleSelected && rows.some((r) => selectedUidSet.has(r.uid));
 
   const gridTemplateColumns = inlineSampleEnabled
-    ? '34px 48px minmax(200px, 1.15fr) 104px minmax(195px, 1.1fr) minmax(175px, 0.95fr) 104px 196px 64px'
-    : '34px 48px minmax(225px, 1.25fr) 104px minmax(215px, 1.15fr) minmax(190px, 1fr) 106px 64px';
+    ? '34px 48px minmax(196px, 1.12fr) 92px minmax(192px, 1.08fr) minmax(172px, 0.92fr) 118px minmax(224px, 1.05fr) 64px'
+    : '34px 48px minmax(225px, 1.25fr) 92px minmax(215px, 1.15fr) minmax(190px, 1fr) 118px 64px';
 
-  const minGridWidth = inlineSampleEnabled ? 1120 : 940;
+  const minGridWidth = inlineSampleEnabled ? 1140 : 986;
 
   const virtualItems = virtualizer.getVirtualItems();
 
@@ -1477,14 +1492,15 @@ const FieldMappingGrid = React.memo(
       ref={gridRootRef}
       tabIndex={-1}
       className="fm-vgrid-root"
-      style={{ outline: 'none' }}
+      style={{ outline: 'none', minWidth: 0 }}
       onKeyDown={handleGridKeyDown}
     >
       <div
         ref={scrollContainerRef}
         className="fm-vgrid-scroll"
+        style={{ overflowX: 'auto', overflowY: 'auto' }}
       >
-        <div style={{ minWidth: minGridWidth }}>
+        <div style={{ minWidth: minGridWidth, width: '100%' }}>
           {/* Single-Tier Color-Coded Sticky Header (Plan A: merges group band + column labels) */}
           <div className="fm-vgrid-header-wrap">
             <div className="fm-vgrid-header fm-vgrid-header-unified" style={{ gridTemplateColumns }}>
