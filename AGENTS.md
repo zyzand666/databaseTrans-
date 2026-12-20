@@ -1,5 +1,5 @@
 ---
-description: DB Migrator 项目前端设计开发规范（Vercel Geist / shadcn Zinc 极简工程风）以及代码变更后的强制重新打包重启流程。
+description: DB Migrator 项目前端设计开发规范（Vercel Geist / shadcn Zinc 极简工程风）、代码变更后的强制重新打包重启流程以及自动 Git 提交推送规范。
 ---
 
 # DB Migrator 项目开发与交付规范
@@ -117,3 +117,20 @@ Windows PowerShell 5.1 的 `Invoke-RestMethod` / `Invoke-WebRequest` 在服务�
    - **第一部分（PART 1 · V1 基线建表脚本）**：仅供全新空库首次初始化使用；
    - **第二部分（PART 2 · V2+ 增量变更脚本）**：按版本号列出所有 `ALTER TABLE` / `CREATE INDEX` / `DROP INDEX` 增量语句；**全新库顺序执行整份脚本即可得到最新结构，已有老库原地升级只需复制 PART 2 对应版本之后的增量 SQL 交由 DBA 执行，100% 保留原有数据**。
    - 若未来新增全新的一张管控表（如第 16 张表），也需标注版本号并确保可安全幂等追加，不影响已有表数据。
+
+---
+
+## 5. 代码变更后的 Git 自动提交与推送规范（每次验证通过后必执行）
+
+本项目已接入 GitHub 远程仓库（`origin -> git@github.com:zyzand666/databaseTrans-.git`，默认分支 `main`，对象格式 `SHA-256`）。**每次完成代码或文档修改、并通过第 2 节构建/打包/重启校验后，必须自动执行 Git 提交与推送，确保每次交付均有清晰可追溯的版本记录**：
+
+1. **先做敏感文件与工作区检查**：
+   - 执行 `git status --short` 核对变更清单，确认 `.gitignore` 生效，**严禁提交** `data/`（含 `.secret.key`、`meta-store.json`、H2/MapDB 库与日志）、`backend/target/`、`frontend/dist/`、`frontend/node_modules/`、`drivers/*.jar` 或任何临时调试文件与明文密码。
+2. **仅在构建与校验通过后提交**：
+   - 前端改动需通过 `npx.cmd tsc --noEmit` 与 `npm.cmd run build`，后端改动需通过 `mvn.cmd clean package` 并完成 `8899` 服务健康校验后，再执行 `git add` 与 `git commit`（纯文档/配置变更可直接提交）。
+3. **规范化提交信息（Conventional Commits）**：
+   - 提交信息简明扼要、准确概括本次改动，使用标准前缀：`feat:`、`fix:`、`refactor:`、`perf:`、`style:`、`docs:`、`chore:`（例如 `fix: support forceSave flag for mapping job snapshots`）。
+4. **自动推送到远端 `origin/main`**：
+   - 提交后立即执行 `git push origin main`，并在最终回复中给出本次 Commit Hash 与推送状态。
+   - 若旧终端进程尚未刷新 `PATH`，可回退调用 `C:\Program Files\Git\cmd\git.exe`。
+   - 严禁使用 `git push --force` 强推 `main` 分支，也严禁在未确认的情况下丢弃用户未提交的本地修改。
