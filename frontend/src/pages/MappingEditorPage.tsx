@@ -828,6 +828,12 @@ export default function MappingEditorPage() {
   const lastSrcFetchRef = useRef(0);
   const lastTgtFetchRef = useRef(0);
   const [srcColumns, setSrcColumns] = useState<SourceColItem[]>([]);
+  const [srcColumnsMetaSig, setSrcColumnsMetaSig] = useState<string>('');
+  const srcColumnsReqSeqRef = useRef<number>(0);
+  const commitSrcColumns = useCallback((cols: SourceColItem[], source?: MappingJobDsl['source']) => {
+    setSrcColumns(cols);
+    setSrcColumnsMetaSig(buildSourceMetaSig(source));
+  }, []);
   const [unionTableColsMap, setUnionTableColsMap] = useState<Record<string, ColumnMeta[]>>({});
   const [targetColsMap, setTargetColsMap] = useState<Record<string, ColumnMeta[]>>({});
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
@@ -1176,6 +1182,7 @@ export default function MappingEditorPage() {
     currentDsl: MappingJobDsl,
     forceRefresh = false
   ): Promise<string | null> => {
+    const reqSeq = ++srcColumnsReqSeqRef.current;
     const cols: SourceColItem[] = [];
     const mode = currentDsl.source.mode || 'SINGLE';
     let firstErr: string | null = null;
@@ -1212,6 +1219,7 @@ export default function MappingEditorPage() {
         const sc = u.schema || p.sourceSchema;
         nextUnionMap[u.table] = colsByKey.get(`${sc}::${u.table.toLowerCase()}`) || [];
       });
+      if (reqSeq !== srcColumnsReqSeqRef.current) return firstErr;
       setUnionTableColsMap(nextUnionMap);
       const unionCols = currentDsl.source.unionColumns || [];
       if (unionCols.length > 0) {
@@ -1270,7 +1278,8 @@ export default function MappingEditorPage() {
           }
         }
       }
-      setSrcColumns(cols);
+      if (reqSeq !== srcColumnsReqSeqRef.current) return firstErr;
+      commitSrcColumns(cols, currentDsl.source);
       return firstErr;
     }
 
@@ -1293,7 +1302,8 @@ export default function MappingEditorPage() {
           }
         }
       }
-      setSrcColumns(cols);
+      if (reqSeq !== srcColumnsReqSeqRef.current) return firstErr;
+      commitSrcColumns(cols, currentDsl.source);
       return firstErr;
     }
 
@@ -1326,7 +1336,8 @@ export default function MappingEditorPage() {
       const columns = colsByKey.get(`${t.schema}::${t.table.toLowerCase()}`) || [];
       columns.forEach((c) => pushColMeta(`${t.alias}.${c.name}`, c));
     });
-    setSrcColumns(cols);
+    if (reqSeq !== srcColumnsReqSeqRef.current) return firstErr;
+    commitSrcColumns(cols, currentDsl.source);
     return firstErr;
   };
 
@@ -1947,6 +1958,9 @@ export default function MappingEditorPage() {
   // Also runs findUnknownVariables against live source columns / contextVars / rowExplode alias so typoed column names surface immediately.
   useEffect(() => {
     if (!debouncedDsl) return;
+    if (srcColumnsMetaSig && srcColumnsMetaSig !== buildSourceMetaSig(debouncedDsl.source)) {
+      return;
+    }
     const evaluateBatchResult = (
       res: { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables?: string[] },
       ctx: ExpressionCompletionContextData
@@ -2081,7 +2095,7 @@ export default function MappingEditorPage() {
       .catch(() => {
         // non-blocking
       });
-  }, [debouncedDsl, srcColumns]);
+  }, [debouncedDsl, srcColumns, srcColumnsMetaSig]);
 
   // Signature for server-side DryRun refresh: only depends on server-evaluated fields (avoids JSON.stringify on every DIRECT/CONST keystroke)
   const inlineSampleServerSig = useMemo(() => {
@@ -2691,9 +2705,11 @@ export default function MappingEditorPage() {
         missingNotNullByTarget: new Map(),
       };
     }
+    const isSrcColumnsAligned =
+      !srcColumnsMetaSig || srcColumnsMetaSig === buildSourceMetaSig(baseDsl.source);
     const base = validateMappingDsl({
       dsl: baseDsl,
-      srcColumns,
+      srcColumns: isSrcColumnsAligned ? srcColumns : [],
       targetColsMap,
       unionTableColsMap,
       tgtTables,
@@ -2826,6 +2842,7 @@ export default function MappingEditorPage() {
   }, [
     debouncedDsl,
     srcColumns,
+    srcColumnsMetaSig,
     targetColsMap,
     unionTableColsMap,
     tgtTables,
@@ -3418,7 +3435,8 @@ export default function MappingEditorPage() {
     tipMessage?: string
   ) => {
     if (!project || !dslRef.current) return;
-    const prevMode = dslRef.current.source.mode || 'SINGLE';
+    const prevDsl = dslRef.current;
+    const prevMode = prevDsl.source.mode || 'SINGLE';
     if (prevMode === nextMode) {
       if (tipMessage) message.info(tipMessage);
       return;
@@ -3465,7 +3483,41 @@ export default function MappingEditorPage() {
       return d;
     });
 
-    if (next) void refreshSourceColumns(project, next);
+    if (next) {
+      // Flush debouncedDsl immediately on discrete mode switch so validation never runs against stale prefix refs
+      setDebouncedDsl(next);
+      // Optimistically project srcColumns when switching between SINGLE and UNION on the same seed table to avoid any frame flicker
+      if (
+        prevMode === 'SINGLE' &&
+        nextMode === 'UNION' &&
+        !(next.source.unionColumns && next.source.unionColumns.length > 0) &&
+        next.source.unionSources?.[0]?.table &&
+        next.source.unionSources[0].table.toLowerCase() === (prevDsl.source.baseTable?.table || '').toLowerCase() &&
+        srcColumns.length > 0
+      ) {
+        commitSrcColumns(
+          srcColumns.map((c) => ({ ...c, name: stripAliasPrefix(c.name) || c.name })),
+          next.source
+        );
+      } else if (
+        prevMode === 'UNION' &&
+        nextMode === 'SINGLE' &&
+        !(prevDsl.source.unionColumns && prevDsl.source.unionColumns.length > 0) &&
+        next.source.baseTable?.table &&
+        next.source.baseTable.table.toLowerCase() === (prevDsl.source.unionSources?.[0]?.table || '').toLowerCase() &&
+        srcColumns.length > 0
+      ) {
+        const aliasPrefix = `${appliedAlias}.`;
+        commitSrcColumns(
+          srcColumns.map((c) => ({
+            ...c,
+            name: c.name.includes('.') ? c.name : `${aliasPrefix}${c.name}`,
+          })),
+          next.source
+        );
+      }
+      void refreshSourceColumns(project, next);
+    }
 
     if (rewrittenCount > 0) {
       if (nextMode === 'UNION' || nextMode === 'CUSTOM_SQL') {
@@ -4052,7 +4104,10 @@ export default function MappingEditorPage() {
     try {
       const res = await api.previewSource(project.id, dsl.source, 10);
       if (dsl.source.mode === 'CUSTOM_SQL' && res.columns.length > 0) {
-        setSrcColumns(res.columns.map((cn) => ({ name: cn })));
+        commitSrcColumns(
+          res.columns.map((cn) => ({ name: cn })),
+          dsl.source
+        );
       }
       setPreviewData(res);
       setPreviewOpen(true);
@@ -4297,6 +4352,7 @@ export default function MappingEditorPage() {
     const newSrcSet = new Set(nextSrcCols.map((c) => c.name.toLowerCase()));
     let autoMatchedCount = 0;
 
+    let updatedAfterAlign: MappingJobDsl | null = null;
     if (options.autoMatchTarget && currentTarget && currentTargetColMetas.length > 0) {
       try {
         const tCols = currentTargetColMetas.map((c) => ({
@@ -4312,7 +4368,7 @@ export default function MappingEditorPage() {
         const pairMap = new Map(pairs.map((p) => [p.targetCol.toLowerCase(), p.sourceCol]));
         autoMatchedCount = pairs.length;
 
-        updateDsl((draft) => {
+        updatedAfterAlign = updateDsl((draft) => {
           draft.source.unionColumns = unionColumns;
           (draft.source.unionSources || []).forEach((u) => {
             u.selectColumns = [];
@@ -4342,7 +4398,7 @@ export default function MappingEditorPage() {
           return draft;
         });
       } catch {
-        updateDsl((draft) => {
+        updatedAfterAlign = updateDsl((draft) => {
           draft.source.unionColumns = unionColumns;
           (draft.source.unionSources || []).forEach((u) => {
             u.selectColumns = [];
@@ -4351,7 +4407,7 @@ export default function MappingEditorPage() {
         });
       }
     } else {
-      updateDsl((draft) => {
+      updatedAfterAlign = updateDsl((draft) => {
         draft.source.unionColumns = unionColumns;
         (draft.source.unionSources || []).forEach((u) => {
           u.selectColumns = [];
@@ -4360,7 +4416,10 @@ export default function MappingEditorPage() {
       });
     }
 
-    setSrcColumns(nextSrcCols);
+    if (updatedAfterAlign) {
+      setDebouncedDsl(updatedAfterAlign);
+    }
+    commitSrcColumns(nextSrcCols, updatedAfterAlign?.source || dslRef.current?.source);
     setUnionAlignOpen(false);
     if (options.autoMatchTarget && autoMatchedCount > 0) {
       message.success(`已应用 ${unionColumns.length} 个合并对齐列，并自动关联 ${autoMatchedCount} 个目标表字段`);
@@ -6689,7 +6748,7 @@ export default function MappingEditorPage() {
                     try {
                       const metas = await api.probeSqlColumns(project.id, dsl.source);
                       if (metas && metas.length > 0) {
-                        setSrcColumns(
+                        commitSrcColumns(
                           metas.map((c) => ({
                             name: c.name,
                             comment: c.comment,
@@ -6700,12 +6759,16 @@ export default function MappingEditorPage() {
                             scale: c.scale,
                             nullable: c.nullable,
                             primaryKey: c.primaryKey,
-                          }))
+                          })),
+                          dsl.source
                         );
                         message.success(`已精准探测出 ${metas.length} 个 SQL 源列（含完整数据类型与长度）`);
                       } else {
                         const res = await api.previewSource(project.id, dsl.source, 1);
-                        setSrcColumns(res.columns.map((cn) => ({ name: cn })));
+                        commitSrcColumns(
+                          res.columns.map((cn) => ({ name: cn })),
+                          dsl.source
+                        );
                         message.success(`已从 SQL 自动识别出 ${res.columns.length} 个源端输出列`);
                       }
                     } catch (e: unknown) {
