@@ -1,0 +1,161 @@
+package com.company.migrator.dto.dsl;
+
+import java.util.ArrayList;
+import java.util.List;
+import lombok.Data;
+
+@Data
+public class MappingJobDsl {
+    private String jobCode;
+    private String jobName;
+    private List<String> dependsOn = new ArrayList<String>();
+    private SourceSpec source = new SourceSpec();
+    private List<ContextVarSpec> contextVars = new ArrayList<ContextVarSpec>();
+    private IdMappingOutputSpec idMappingOutput;
+    private List<TargetTableSpec> targets = new ArrayList<TargetTableSpec>();
+    private RuntimePolicySpec runtimePolicy = new RuntimePolicySpec();
+
+    @Data
+    public static class SourceSpec {
+        private String mode = "SINGLE"; // SINGLE / JOIN / UNION / CUSTOM_SQL
+        private TableRef baseTable;
+        private List<JoinSpec> joins = new ArrayList<JoinSpec>();
+        private List<UnionSourceSpec> unionSources = new ArrayList<UnionSourceSpec>();
+        private List<UnionColumnSpec> unionColumns = new ArrayList<UnionColumnSpec>();
+        private String customSql;
+        private String whereClause;
+        private SplitConfigSpec splitConfig = new SplitConfigSpec();
+        private IncrementalSpec incremental;
+    }
+
+    @Data
+    public static class IncrementalSpec {
+        private boolean enabled;
+        private String watermarkColumn;
+        private String watermarkType = "TIMESTAMP"; // TIMESTAMP / NUMBER / STRING
+        private String initialValue;
+        /** Persisted inside jobRun dslSnapshotJson to preserve exact upper bound across RESUME. */
+        private String lockedUpperBound;
+    }
+
+    @Data
+    public static class TableRef {
+        private String alias;
+        private String schema;
+        private String table;
+        private List<String> pkColumns = new ArrayList<String>();
+    }
+
+    @Data
+    public static class JoinSpec {
+        private String type = "LEFT_JOIN"; // LEFT_JOIN / INNER_JOIN / RIGHT_JOIN
+        private String alias;
+        private String schema;
+        private String table;
+        private String on;
+    }
+
+    @Data
+    public static class UnionSourceSpec {
+        private String schema;
+        private String table;
+        private List<String> selectColumns = new ArrayList<String>();
+        private String whereClause;
+    }
+
+    @Data
+    public static class UnionColumnSpec {
+        private String outputAlias;
+        private String canonicalType; // STRING / NUMBER / DATE / BOOLEAN / BINARY
+        private boolean autoCast;
+        private List<UnionCellSpec> cells = new ArrayList<UnionCellSpec>();
+    }
+
+    @Data
+    public static class UnionCellSpec {
+        private String kind = "COLUMN"; // COLUMN / NULL / CONST
+        private String value;
+    }
+
+    @Data
+    public static class SplitConfigSpec {
+        private String strategy = "AUTO"; // AUTO / ORACLE_ROWID / PK_RANGE / SINGLE_STREAM
+        private String splitTableAlias;
+        private String splitColumn;
+        /** 0 means auto-decide based on source table row count (capped by maxAutoShards). */
+        private int shardCount = 0;
+    }
+
+    @Data
+    public static class ContextVarSpec {
+        private String name;
+        private String expr;
+    }
+
+    @Data
+    public static class IdMappingOutputSpec {
+        private boolean enabled;
+        private String domain;
+        private String oldKeyExpr;
+        private String newKeyExpr;
+    }
+
+    @Data
+    public static class TargetTableSpec {
+        private String targetId;
+        private String schema;
+        private String table;
+        private PkStrategySpec pkStrategy = new PkStrategySpec();
+        private WriteStrategySpec writeStrategy = new WriteStrategySpec();
+        private String routeCondition = "true";
+        private RowExplodeSpec rowExplode;
+        private List<FieldMappingSpec> fieldMappings = new ArrayList<FieldMappingSpec>();
+    }
+
+    @Data
+    public static class PkStrategySpec {
+        private String mode = "KEEP_SOURCE"; // KEEP_SOURCE / ALLOC_AUTO_INC / EXPR
+        private String pkColumn;
+        private String sequenceName;
+        private boolean autoSyncSeq = true;
+    }
+
+    @Data
+    public static class WriteStrategySpec {
+        private String writeMode = "AUTO"; // AUTO / COPY / JDBC_BATCH / UPSERT / SKIP_DUPLICATE
+        private String preCleanMode = "NONE"; // NONE / TRUNCATE
+        private int batchSize = 5000;
+    }
+
+    @Data
+    public static class RowExplodeSpec {
+        private boolean enabled;
+        private String mode = "COLUMNS"; // COLUMNS / SPLIT_STR
+        private List<String> sourceCols = new ArrayList<String>();
+        private String delimiter = ",";
+        private String itemAlias = "item";
+        private boolean skipEmpty = true;
+    }
+
+    @Data
+    public static class FieldMappingSpec {
+        private String targetCol;
+        private String mode = "DIRECT"; // DIRECT / CONST / DICT / TRANSFORM / EXPR
+        private String sourceCol;
+        private String constVal;
+        private String dictCode;
+        private List<String> transforms = new ArrayList<String>();
+        private String expr;
+        private String defaultVal;
+        private String onExceedLen = "ERROR"; // ERROR / TRUNCATE
+    }
+
+    @Data
+    public static class RuntimePolicySpec {
+        private int maxDirtyRows = 10000;
+        private double maxDirtyRatio = 0.05;
+        private boolean stripNul = true;
+        private int parallelShards = 4;
+        private int fetchSize = 2000;
+    }
+}

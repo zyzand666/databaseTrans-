@@ -1,0 +1,888 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Alert,
+  Button,
+  InputNumber,
+  Popconfirm,
+  Slider,
+  Space,
+  Spin,
+  Switch,
+  Tooltip,
+  message,
+} from 'antd';
+import {
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  FileText,
+  Layers,
+  Network,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  SlidersHorizontal,
+  Zap,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type { EngineTuningConfig, EngineTuningPreset, EngineTuningView } from '../types/migrator';
+import { PageHeader, StatusPill } from '../components/ui/GeistUI';
+
+type TuningSectionId = 'concurrency' | 'pipeline' | 'features' | 'pool';
+
+type NumericConfigKey = {
+  [K in keyof EngineTuningConfig]: EngineTuningConfig[K] extends number ? K : never;
+}[keyof EngineTuningConfig];
+
+type BooleanConfigKey = {
+  [K in keyof EngineTuningConfig]: EngineTuningConfig[K] extends boolean ? K : never;
+}[keyof EngineTuningConfig];
+
+interface NumericParamMeta {
+  key: NumericConfigKey;
+  label: string;
+  desc: string;
+  min: number;
+  max: number;
+  step: number;
+  unit?: string;
+}
+
+interface BooleanParamMeta {
+  key: BooleanConfigKey;
+  label: string;
+  impact: string;
+  desc: string;
+}
+
+const CONCURRENCY_PARAMS: NumericParamMeta[] = [
+  {
+    key: 'maxConcurrentJobs',
+    label: '单次执行最大并行任务',
+    desc: 'DAG 同层无依赖任务的最大并发执行数（范围 1~16）',
+    min: 1,
+    max: 16,
+    step: 1,
+    unit: '任务',
+  },
+  {
+    key: 'maxConcurrentShards',
+    label: '全局最大并行分片',
+    desc: '本地/内网直连时单次执行允许同时运行的最高分片线程数（范围 1~64）',
+    min: 1,
+    max: 64,
+    step: 1,
+    unit: '分片',
+  },
+  {
+    key: 'sshMaxConcurrentShards',
+    label: 'SSH 隧道分片上限',
+    desc: '检测到数据源启用 SSH 隧道时自动生效的并发硬上限，防止单条隧道带宽打满触发建连超时',
+    min: 1,
+    max: 32,
+    step: 1,
+    unit: '分片',
+  },
+  {
+    key: 'maxAutoShards',
+    label: 'AUTO 自动分片上限',
+    desc: '单表分片策略为 AUTO 且未手填分片数时的最高自动拆分数（范围 1~16）',
+    min: 1,
+    max: 16,
+    step: 1,
+    unit: '片',
+  },
+  {
+    key: 'defaultParallelShards',
+    label: '单任务默认并行分片',
+    desc: '任务未显式设置 parallelShards 时的默认单表并发分片数（范围 1~16）',
+    min: 1,
+    max: 16,
+    step: 1,
+    unit: '片',
+  },
+];
+
+const PIPELINE_PARAMS: NumericParamMeta[] = [
+  {
+    key: 'defaultFetchSize',
+    label: '源库流式抓取行数 (fetchSize)',
+    desc: 'JDBC ResultSet 默认流式抓取行数（含 CLOB/BLOB 大字段表自动收敛至 ≤500）',
+    min: 200,
+    max: 20000,
+    step: 200,
+    unit: '行',
+  },
+  {
+    key: 'defaultBatchSize',
+    label: '单次批量写入行数 (batchSize)',
+    desc: '目标库单次微批 executeBatch / CopyIn 默认行数（LOB 表自动限流至 ≤500）',
+    min: 200,
+    max: 20000,
+    step: 500,
+    unit: '行',
+  },
+  {
+    key: 'defaultCommitBatchCount',
+    label: '合并提交批次数',
+    desc: '每积攒 N 个微批执行一次事务提交（单次上限 50,000 行；LOB 表固定为 1）',
+    min: 1,
+    max: 10,
+    step: 1,
+    unit: '批',
+  },
+  {
+    key: 'defaultQueueCapacity',
+    label: '读转背压队列深度',
+    desc: 'Reader → Transform 之间的有界阻塞队列块数，平衡吞吐与堆内存占用',
+    min: 4,
+    max: 64,
+    step: 2,
+    unit: '块',
+  },
+  {
+    key: 'defaultMaxDirtyRows',
+    label: '默认熔断脏数据行数',
+    desc: '单任务未配置熔断阈值时的默认最大容忍异常记录行数',
+    min: 100,
+    max: 200000,
+    step: 500,
+    unit: '行',
+  },
+  {
+    key: 'defaultMaxDirtyRatio',
+    label: '默认熔断脏数据比例',
+    desc: '异常脏数据占已读行数比例上限（0.05 表示 5%，范围 0.001~1.0）',
+    min: 0.001,
+    max: 1,
+    step: 0.01,
+    unit: '',
+  },
+];
+
+const FEATURE_PARAMS: BooleanParamMeta[] = [
+  {
+    key: 'enableAsyncWriter',
+    label: '双缓冲异步写流水线',
+    impact: '吞吐 +45%',
+    desc: '开启独立 Writer 线程与 Transform 线程并行重叠执行，显著消除网络往返空闲等待。',
+  },
+  {
+    key: 'enableColumnPruning',
+    label: '投影下推（列裁剪）',
+    impact: '弱网最高 2.5×',
+    desc: '源端 SELECT 仅查询映射/表达式/条件引用的列，宽表自动跳过未映射的 CLOB 与冗余列。',
+  },
+  {
+    key: 'opengaussAsyncCommit',
+    label: 'openGauss 异步提交',
+    impact: '低 RTT 刷盘',
+    desc: '写入会话自动执行 SET synchronous_commit = off，大幅降低高 RTT 链路 WAL 刷盘延迟。',
+  },
+  {
+    key: 'enableStagingUpsert',
+    label: '高速 UPSERT / 去重通道',
+    impact: '批量 MERGE',
+    desc: 'openGauss 使用 pg_temp 临时表 CopyIn+MERGE，DM8 使用多行 UNION ALL MERGE 及 SELECT IN 预检。',
+  },
+  {
+    key: 'enableClientNotNullPrecheck',
+    label: '客户端非空前置拦截',
+    impact: '防 COPY 回滚',
+    desc: '在进入目标库 CopyIn/Batch 前于内存拦截目标 NOT NULL 列空值并归档至脏数据表，避免整批回滚二分。',
+  },
+];
+
+const POOL_PARAMS: NumericParamMeta[] = [
+  {
+    key: 'maxPoolSize',
+    label: '连接池最大连接数',
+    desc: '单个动态数据源 HikariCP 最大活跃连接数（范围 10~128）',
+    min: 10,
+    max: 128,
+    step: 2,
+    unit: '条',
+  },
+  {
+    key: 'sshMinimumIdle',
+    label: 'SSH 预热空闲连接数',
+    desc: 'SSH 隧道数据源连接池保持的最小空闲连接数，降低多表并发突发时的建连抖动',
+    min: 1,
+    max: 16,
+    step: 1,
+    unit: '条',
+  },
+  {
+    key: 'connectionTimeoutMs',
+    label: '普通库建连超时',
+    desc: '本地/内网直连数据源获取连接的等待超时毫秒数（范围 3,000~120,000 ms）',
+    min: 3000,
+    max: 120000,
+    step: 1000,
+    unit: 'ms',
+  },
+  {
+    key: 'sshConnectionTimeoutMs',
+    label: 'SSH 隧道建连超时',
+    desc: 'SSH 隧道数据源在高并发数据流抢占带宽时的获取连接超时（范围 5,000~180,000 ms）',
+    min: 5000,
+    max: 180000,
+    step: 5000,
+    unit: 'ms',
+  },
+  {
+    key: 'oracleReadTimeoutMs',
+    label: 'Oracle Socket 读超时',
+    desc: 'Oracle Thin JDBC Socket ReadTimeout 毫秒数，防止超大表或大 CLOB 查询假死',
+    min: 10000,
+    max: 1800000,
+    step: 10000,
+    unit: 'ms',
+  },
+];
+
+const SECTIONS: Array<{
+  id: TuningSectionId;
+  title: string;
+  desc: string;
+  badge?: string;
+  icon: React.ReactNode;
+  keys: Array<keyof EngineTuningConfig>;
+}> = [
+  {
+    id: 'concurrency',
+    title: '并发与分片调度',
+    desc: '控制 DAG 同层任务并发度、全局分片线程上限及 SSH 隧道防抖动护栏',
+    badge: '核心',
+    icon: <SlidersHorizontal size={15} strokeWidth={1.8} />,
+    keys: CONCURRENCY_PARAMS.map((p) => p.key),
+  },
+  {
+    id: 'pipeline',
+    title: '流水线与批处理',
+    desc: '调节源库流式抓取、内存背压队列深度、目标微批提交窗口与脏数据熔断阈值',
+    badge: '吞吐',
+    icon: <Layers size={15} strokeWidth={1.8} />,
+    keys: PIPELINE_PARAMS.map((p) => p.key),
+  },
+  {
+    id: 'features',
+    title: '加速特性开关',
+    desc: '5 项实测验证的架构级零侵入优化特性，支持按部署环境独立启停',
+    badge: '5 项特性',
+    icon: <ShieldCheck size={15} strokeWidth={1.8} />,
+    keys: FEATURE_PARAMS.map((p) => p.key),
+  },
+  {
+    id: 'pool',
+    title: '连接池与超时',
+    desc: 'HikariCP 连接池上限、SSH 空闲预热及超长链路超时保护（专家级参数）',
+    badge: '高级',
+    icon: <Network size={15} strokeWidth={1.8} />,
+    keys: POOL_PARAMS.map((p) => p.key),
+  },
+];
+
+const ALL_PARAM_LABELS: Record<keyof EngineTuningConfig, { label: string; unit?: string }> = {
+  ...Object.fromEntries(CONCURRENCY_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
+  ...Object.fromEntries(PIPELINE_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
+  ...Object.fromEntries(FEATURE_PARAMS.map((p) => [p.key, { label: p.label }])),
+  ...Object.fromEntries(POOL_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
+} as Record<keyof EngineTuningConfig, { label: string; unit?: string }>;
+
+function valueEquals(a: unknown, b: unknown): boolean {
+  if (typeof a === 'number' && typeof b === 'number') {
+    return Math.abs(a - b) < 1e-6;
+  }
+  return a === b;
+}
+
+function configEquals(a?: EngineTuningConfig | null, b?: EngineTuningConfig | null): boolean {
+  if (!a || !b) return false;
+  return (Object.keys(a) as Array<keyof EngineTuningConfig>).every((k) => valueEquals(a[k], b[k]));
+}
+
+function formatParamValue(val: number | boolean, unit?: string): string {
+  if (typeof val === 'boolean') return val ? '开启' : '关闭';
+  if (unit === 'ms' && val >= 1000 && val % 1000 === 0) {
+    return `${val / 1000}s`;
+  }
+  if (!Number.isInteger(val)) {
+    return `${Number(val.toFixed(3))}`;
+  }
+  return `${val.toLocaleString()}${unit ? ` ${unit}` : ''}`;
+}
+
+export default function EngineTuningPage() {
+  const [view, setView] = useState<EngineTuningView | null>(null);
+  const [draft, setDraft] = useState<EngineTuningConfig | null>(null);
+  const [activeSection, setActiveSection] = useState<TuningSectionId>('concurrency');
+  const [showDiffDetails, setShowDiffDetails] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
+
+  const loadTuning = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await api.getEngineTuning();
+      setView(data);
+      setDraft({ ...data.current });
+      setShowDiffDetails(false);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载性能调优参数失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTuning();
+  }, [loadTuning]);
+
+  const dirtyEntries = useMemo(() => {
+    if (!view?.current || !draft) return [];
+    const out: Array<{
+      key: keyof EngineTuningConfig;
+      label: string;
+      unit?: string;
+      from: number | boolean;
+      to: number | boolean;
+    }> = [];
+    for (const k of Object.keys(view.current) as Array<keyof EngineTuningConfig>) {
+      if (!valueEquals(view.current[k], draft[k])) {
+        const meta = ALL_PARAM_LABELS[k];
+        out.push({
+          key: k,
+          label: meta?.label || k,
+          unit: meta?.unit,
+          from: view.current[k],
+          to: draft[k],
+        });
+      }
+    }
+    return out;
+  }, [view, draft]);
+
+  const dirtyKeySet = useMemo(() => new Set(dirtyEntries.map((e) => e.key)), [dirtyEntries]);
+  const isDirty = dirtyEntries.length > 0;
+
+  const matchedPresetCode = useMemo(() => {
+    if (!view || !draft) return '';
+    const hit = view.presets.find((p) => configEquals(p.config, draft));
+    return hit ? hit.code : '';
+  }, [view, draft]);
+
+  const footprint = useMemo(() => {
+    if (!draft) return null;
+    const peakConns = Math.min(draft.maxPoolSize, draft.maxConcurrentShards * 2 + 2);
+    const commitRows = draft.defaultBatchSize * draft.defaultCommitBatchCount;
+    const memMB = Math.max(
+      8,
+      Math.round((draft.maxConcurrentShards * draft.defaultQueueCapacity * draft.defaultFetchSize * 0.22) / 1024)
+    );
+    const featuresOn = FEATURE_PARAMS.filter((f) => Boolean(draft[f.key])).length;
+    const sshSafe = draft.sshMaxConcurrentShards <= 8 && draft.sshConnectionTimeoutMs >= 45000;
+    return { peakConns, commitRows, memMB, featuresOn, sshSafe };
+  }, [draft]);
+
+  const updateField = <K extends keyof EngineTuningConfig>(key: K, value: EngineTuningConfig[K]) => {
+    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+  };
+
+  const handleApplyPreset = (preset: EngineTuningPreset) => {
+    setDraft({ ...preset.config });
+    message.info(`已填充「${preset.name}」参数，可在底部悬浮条预览差异并保存热生效`);
+  };
+
+  const handleDiscard = () => {
+    if (!view?.current) return;
+    setDraft({ ...view.current });
+    setShowDiffDetails(false);
+    message.info('已放弃未保存修改');
+  };
+
+  const handleSave = async () => {
+    if (!draft) return;
+    setSaving(true);
+    try {
+      const res = await api.updateEngineTuning(draft);
+      message.success(res.message);
+      if (res.current) {
+        setView((prev) =>
+          prev
+            ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
+            : prev
+        );
+        setDraft({ ...res.current });
+        setShowDiffDetails(false);
+      } else {
+        await loadTuning();
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '保存性能参数失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReset = async () => {
+    setResetting(true);
+    try {
+      const res = await api.resetEngineTuning();
+      message.success(res.message);
+      if (res.current) {
+        setView((prev) =>
+          prev
+            ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
+            : prev
+        );
+        setDraft({ ...res.current });
+        setShowDiffDetails(false);
+      } else {
+        await loadTuning();
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '恢复默认参数失败');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  if (loading && !view) {
+    return (
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 12,
+          padding: 96,
+        }}
+      >
+        <Spin size="large" />
+        <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
+          加载引擎性能调优配置...
+        </span>
+      </div>
+    );
+  }
+
+  const currentSection = SECTIONS.find((s) => s.id === activeSection) || SECTIONS[0];
+
+  const renderNumericList = (items: NumericParamMeta[]) => {
+    if (!draft) return null;
+    const defaults = view?.defaults;
+    return items.map((item) => {
+      const val = draft[item.key];
+      const recVal = defaults ? defaults[item.key] : undefined;
+      const isModified = dirtyKeySet.has(item.key);
+      const isDeviatingDefault = recVal !== undefined && !valueEquals(val, recVal);
+
+      return (
+        <div key={item.key} className={`settings-row${isModified ? ' is-modified' : ''}`}>
+          <div style={{ minWidth: 0 }}>
+            <div className="settings-row-label">
+              {isModified && <span className="settings-dirty-dot" title="已修改（未保存）" />}
+              <span>{item.label}</span>
+              {isDeviatingDefault && recVal !== undefined && (
+                <button
+                  type="button"
+                  className="settings-reset-link mono"
+                  onClick={() => updateField(item.key, recVal)}
+                >
+                  恢复推荐 ({formatParamValue(recVal, item.unit)})
+                </button>
+              )}
+            </div>
+            <div className="settings-row-help">{item.desc}</div>
+          </div>
+
+          <div className="settings-row-control">
+            <Slider
+              min={item.min}
+              max={item.max}
+              step={item.step}
+              value={val}
+              tooltip={{ formatter: (v) => (v !== undefined ? formatParamValue(v, item.unit) : '') }}
+              onChange={(v) => {
+                if (typeof v === 'number') updateField(item.key, v);
+              }}
+              style={{ flex: 1, margin: '0 4px' }}
+            />
+            <InputNumber
+              className="mono"
+              min={item.min}
+              max={item.max}
+              step={item.step}
+              value={val}
+              onChange={(v) => {
+                if (typeof v === 'number' && !Number.isNaN(v)) {
+                  updateField(item.key, v);
+                }
+              }}
+              addonAfter={
+                item.unit ? (
+                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                    {item.unit}
+                  </span>
+                ) : undefined
+              }
+              style={{ width: item.unit ? 136 : 112, flexShrink: 0 }}
+            />
+          </div>
+        </div>
+      );
+    });
+  };
+
+  const renderFeatureList = () => {
+    if (!draft) return null;
+    const defaults = view?.defaults;
+    return FEATURE_PARAMS.map((item) => {
+      const checked = Boolean(draft[item.key]);
+      const recVal = defaults ? Boolean(defaults[item.key]) : true;
+      const isModified = dirtyKeySet.has(item.key);
+      return (
+        <div
+          key={item.key}
+          className={`settings-row settings-row-toggle${isModified ? ' is-modified' : ''}`}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div className="settings-row-label">
+              {isModified && <span className="settings-dirty-dot" title="已修改（未保存）" />}
+              <span>{item.label}</span>
+              <StatusPill tone={checked ? 'green' : 'neutral'} mono>
+                {item.impact}
+              </StatusPill>
+              {checked !== recVal && (
+                <button
+                  type="button"
+                  className="settings-reset-link"
+                  onClick={() => updateField(item.key, recVal)}
+                >
+                  恢复推荐 ({recVal ? '开启' : '关闭'})
+                </button>
+              )}
+            </div>
+            <div className="settings-row-help">{item.desc}</div>
+          </div>
+
+          <Switch
+            checked={checked}
+            checkedChildren="开启"
+            unCheckedChildren="关闭"
+            onChange={(next) => updateField(item.key, next)}
+          />
+        </div>
+      );
+    });
+  };
+
+  return (
+    <div style={{ paddingBottom: isDirty ? 86 : 12 }}>
+      <PageHeader
+        title="引擎性能调优"
+        subtitle="出厂默认采用实测最优生产参数，支持按内网直连 / 公网 SSH 隧道等场景一键预设或分组微调，保存后立即热生效"
+        extra={
+          <Space size={8} wrap>
+            <StatusPill tone={view?.customized ? 'blue' : 'green'} dot>
+              {view?.customized ? '自定义持久化' : '默认最优配置'}
+            </StatusPill>
+            <Button
+              icon={<RefreshCw size={14} strokeWidth={1.8} />}
+              onClick={() => void loadTuning()}
+              loading={loading}
+            >
+              刷新
+            </Button>
+            <Popconfirm
+              title="恢复生产推荐最优默认参数？"
+              description="将覆盖自定义配置并恢复实测最优基准值，无需重启服务。"
+              okText="确认恢复"
+              cancelText="取消"
+              onConfirm={handleReset}
+            >
+              <Button icon={<RotateCcw size={14} strokeWidth={1.8} />} loading={resetting}>
+                恢复最优默认
+              </Button>
+            </Popconfirm>
+            <Button
+              type="primary"
+              icon={<Save size={14} strokeWidth={1.8} />}
+              onClick={() => void handleSave()}
+              loading={saving}
+              disabled={!isDirty}
+            >
+              保存并热生效
+            </Button>
+          </Space>
+        }
+      />
+
+      {view?.activeBatchRunning && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16, borderRadius: 8 }}
+          message="当前存在运行中的迁移执行"
+          description="线程池与调度参数可立即保存并在新执行中生效；连接池超时/上限调整将在活跃执行结束后下一次重建连接池时生效。"
+        />
+      )}
+
+      {/* Compact One-click Scenario Presets */}
+      <div className="settings-preset-grid">
+        {(view?.presets || []).map((preset) => {
+          const active = matchedPresetCode === preset.code;
+          return (
+            <button
+              key={preset.code}
+              type="button"
+              className={`settings-preset-card${active ? ' is-active' : ''}`}
+              onClick={() => handleApplyPreset(preset)}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontWeight: 650, fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}>
+                  {preset.name}
+                </span>
+                <StatusPill tone={active ? 'green' : 'neutral'}>
+                  {active ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Check size={12} strokeWidth={2.2} /> 当前匹配
+                    </span>
+                  ) : (
+                    preset.tag
+                  )}
+                </StatusPill>
+              </div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                {preset.description}
+              </div>
+              <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                {preset.config.maxConcurrentJobs} 任务 · {preset.config.maxConcurrentShards} 分片 · SSH≤
+                {preset.config.sshMaxConcurrentShards} · {preset.config.defaultBatchSize.toLocaleString()}×
+                {preset.config.defaultCommitBatchCount} 批
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Vercel / Linear Sidebar Settings Layout */}
+      <div className="settings-shell">
+        <aside className="settings-aside">
+          <nav className="settings-nav-card" aria-label="引擎性能调优分组">
+            <div className="settings-nav-heading">调优参数分组</div>
+            {SECTIONS.map((sec) => {
+              const active = sec.id === activeSection;
+              const dirtyCount = sec.keys.filter((k) => dirtyKeySet.has(k)).length;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  className={`settings-nav-btn${active ? ' is-active' : ''}`}
+                  onClick={() => setActiveSection(sec.id)}
+                >
+                  <span className="settings-nav-btn-left">
+                    {sec.icon}
+                    <span>{sec.title}</span>
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    {dirtyCount > 0 && (
+                      <StatusPill tone="amber" mono>
+                        {dirtyCount}
+                      </StatusPill>
+                    )}
+                    {sec.id === 'pool' && dirtyCount === 0 && (
+                      <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>高级</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Live Resource Footprint Telemetry */}
+          {footprint && draft && (
+            <div className="settings-footprint-card">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  paddingBottom: 6,
+                  borderBottom: '1px solid var(--border-muted)',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 'var(--fs-xs)',
+                    fontWeight: 650,
+                    color: 'var(--text-primary)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <Cpu size={13} strokeWidth={1.9} />
+                  实时资源水位估算
+                </span>
+                <StatusPill tone={footprint.sshSafe ? 'green' : 'amber'} dot>
+                  {footprint.sshSafe ? 'SSH 稳健' : 'SSH 高压'}
+                </StatusPill>
+              </div>
+              <div className="settings-footprint-row">
+                <span>峰值连接估算</span>
+                <span className="mono settings-footprint-val">
+                  ~{footprint.peakConns} / {draft.maxPoolSize}
+                </span>
+              </div>
+              <div className="settings-footprint-row">
+                <span>单事务提交窗口</span>
+                <span className="mono settings-footprint-val">
+                  {footprint.commitRows.toLocaleString()} 行
+                </span>
+              </div>
+              <div className="settings-footprint-row">
+                <span>背压缓冲内存</span>
+                <span className="mono settings-footprint-val">~{footprint.memMB} MB</span>
+              </div>
+              <div className="settings-footprint-row">
+                <span>SSH 隧道保护</span>
+                <span className="mono settings-footprint-val">
+                  ≤{draft.sshMaxConcurrentShards} 片 / {Math.round(draft.sshConnectionTimeoutMs / 1000)}s
+                </span>
+              </div>
+              <div className="settings-footprint-row">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Zap size={12} strokeWidth={1.9} />
+                  加速特性开启
+                </span>
+                <span className="mono settings-footprint-val">
+                  {footprint.featuresOn} / {FEATURE_PARAMS.length}
+                </span>
+              </div>
+              {view?.configFilePath && (
+                <div
+                  style={{
+                    paddingTop: 8,
+                    marginTop: 2,
+                    borderTop: '1px solid var(--border-muted)',
+                    fontSize: 12,
+                    color: 'var(--text-subtle)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 5,
+                  }}
+                >
+                  <FileText size={12} strokeWidth={1.8} style={{ flexShrink: 0 }} />
+                  <Tooltip title={`持久化配置文件：${view.configFilePath}`}>
+                    <span
+                      className="mono"
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
+                      {view.configFilePath}
+                    </span>
+                  </Tooltip>
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+
+        {/* Focused Single-Column Settings Panel */}
+        <section className="settings-panel">
+          <div className="settings-panel-head">
+            <div>
+              <div className="settings-panel-title">
+                {currentSection.icon}
+                <span>{currentSection.title}</span>
+              </div>
+              <div className="settings-panel-desc">{currentSection.desc}</div>
+            </div>
+            <Space size={6}>
+              {currentSection.badge && <StatusPill tone="neutral">{currentSection.badge}</StatusPill>}
+              {isDirty && (
+                <StatusPill tone="amber" mono dot>
+                  {dirtyEntries.length} 项待保存
+                </StatusPill>
+              )}
+            </Space>
+          </div>
+
+          <div>
+            {activeSection === 'concurrency' && renderNumericList(CONCURRENCY_PARAMS)}
+            {activeSection === 'pipeline' && renderNumericList(PIPELINE_PARAMS)}
+            {activeSection === 'features' && renderFeatureList()}
+            {activeSection === 'pool' && renderNumericList(POOL_PARAMS)}
+          </div>
+        </section>
+      </div>
+
+      {/* Sticky Floating Diff & Save Bar */}
+      {isDirty && (
+        <div className="settings-save-bar" role="region" aria-label="未保存调优参数操作条">
+          {showDiffDetails && (
+            <div className="settings-save-diff">
+              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
+                待热生效参数变更明细（共 {dirtyEntries.length} 项）
+              </div>
+              {dirtyEntries.map((d) => (
+                <div key={d.key} className="settings-save-diff-row">
+                  <span style={{ color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {d.label}
+                  </span>
+                  <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <span style={{ textDecoration: 'line-through', color: 'var(--text-subtle)' }}>
+                      {formatParamValue(d.from, d.unit)}
+                    </span>
+                    <ArrowRight size={11} color="var(--text-subtle)" />
+                    <span style={{ fontWeight: 650, color: 'var(--accent-blue-text)' }}>
+                      {formatParamValue(d.to, d.unit)}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="settings-save-bar-main">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 'var(--fs-sm)' }}>
+              <span className="settings-dirty-dot" />
+              <span>
+                已修改 <strong className="mono">{dirtyEntries.length}</strong> 项参数
+              </span>
+              <button
+                type="button"
+                className="settings-reset-link"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                onClick={() => setShowDiffDetails((v) => !v)}
+              >
+                <span>{showDiffDetails ? '收起对比' : '查看差异对比'}</span>
+                {showDiffDetails ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+              </button>
+            </div>
+            <Space size={8}>
+              <Button size="small" onClick={handleDiscard} disabled={saving}>
+                放弃修改
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                icon={<Save size={13} strokeWidth={2} />}
+                loading={saving}
+                onClick={() => void handleSave()}
+              >
+                保存并热生效
+              </Button>
+            </Space>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

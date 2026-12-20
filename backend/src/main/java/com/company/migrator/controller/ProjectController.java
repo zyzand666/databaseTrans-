@@ -1,0 +1,124 @@
+package com.company.migrator.controller;
+
+import com.company.migrator.common.Result;
+import com.company.migrator.entity.MigProject;
+import com.company.migrator.service.AuditLogService;
+import com.company.migrator.service.MetadataService;
+import com.company.migrator.service.ProjectService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/api/projects")
+public class ProjectController {
+    private final ProjectService projectService;
+    private final MetadataService metadataService;
+    private final ObjectMapper objectMapper;
+    private final AuditLogService auditLogService;
+
+    public ProjectController(ProjectService projectService,
+                             MetadataService metadataService,
+                             ObjectMapper objectMapper,
+                             AuditLogService auditLogService) {
+        this.projectService = projectService;
+        this.metadataService = metadataService;
+        this.objectMapper = objectMapper;
+        this.auditLogService = auditLogService;
+    }
+
+    @GetMapping
+    public Result<List<MigProject>> list() {
+        return Result.ok(projectService.listAll());
+    }
+
+    @GetMapping("/page")
+    public Result<ProjectService.ProjectPageResult> page(
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String status,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "10") int pageSize) {
+        return Result.ok(projectService.pageProjects(keyword, status, page, pageSize));
+    }
+
+    @GetMapping("/{id}")
+    public Result<MigProject> getById(@PathVariable Long id) {
+        return Result.ok(projectService.getById(id));
+    }
+
+    @PostMapping
+    public Result<MigProject> create(@RequestBody MigProject req) {
+        MigProject created = projectService.create(req);
+        auditLogService.recordSuccess("PROJECT", "CREATE", created.getProjectCode(), created.getId(),
+                String.format("创建迁移项目 %s (%s -> %s)", created.getName(),
+                        created.getSourceSchema(), created.getTargetSchema()));
+        return Result.ok(created);
+    }
+
+    @PutMapping("/{id}")
+    public Result<MigProject> update(@PathVariable Long id, @RequestBody MigProject req) {
+        MigProject updated = projectService.update(id, req);
+        auditLogService.recordSuccess("PROJECT", "UPDATE", updated.getProjectCode(), id,
+                "更新项目配置 " + updated.getName());
+        return Result.ok(updated);
+    }
+
+    @GetMapping("/recycle-bin")
+    public Result<List<ProjectService.DeletedProjectVo>> recycleBin() {
+        return Result.ok(projectService.listDeletedProjects());
+    }
+
+    @PostMapping("/{id}/restore")
+    public Result<MigProject> restore(@PathVariable Long id) {
+        MigProject restored = projectService.restore(id);
+        auditLogService.recordSuccess("PROJECT", "RESTORE", restored.getProjectCode(), restored.getId(),
+                "从回收站一键恢复迁移批次 " + restored.getName());
+        return Result.ok(restored);
+    }
+
+    @DeleteMapping("/{id}")
+    public Result<Void> delete(@PathVariable Long id) {
+        projectService.delete(id);
+        auditLogService.recordSuccess("PROJECT", "DELETE", "project#" + id, id,
+                "移入回收站：迁移批次 ID=" + id);
+        return Result.ok();
+    }
+
+    @PostMapping("/{id}/precheck")
+    public Result<MetadataService.PrecheckReport> precheck(@PathVariable Long id) {
+        return Result.ok(metadataService.runProjectPrecheck(id));
+    }
+
+    @GetMapping("/{id}/template/export")
+    public Result<Map<String, Object>> exportTemplate(@PathVariable Long id) {
+        return Result.ok(projectService.exportTemplate(id));
+    }
+
+    @PostMapping("/{id}/template/import")
+    public Result<Map<String, Object>> importTemplate(@PathVariable Long id,
+                                                      @RequestBody Map<String, Object> template) {
+        int imported = projectService.importTemplate(id, template, objectMapper);
+        auditLogService.recordSuccess("PROJECT", "IMPORT_TEMPLATE", "project#" + id, id,
+                "导入迁移模板，新增/覆盖任务数=" + imported);
+        return Result.ok(Collections.<String, Object>singletonMap("importedJobs", imported));
+    }
+
+    @PostMapping("/{id}/clone")
+    public Result<MigProject> cloneProject(@PathVariable Long id,
+                                           @RequestBody ProjectService.CloneProjectReq req) {
+        MigProject cloned = projectService.cloneProject(id, req);
+        auditLogService.recordSuccess("PROJECT", "CLONE", cloned.getProjectCode(), cloned.getId(),
+                String.format("克隆迁移批次 project#%d -> %s (%s)", id, cloned.getName(), cloned.getProjectCode()));
+        return Result.ok(cloned);
+    }
+}

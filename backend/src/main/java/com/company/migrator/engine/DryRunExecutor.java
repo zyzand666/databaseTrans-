@@ -1,0 +1,1135 @@
+package com.company.migrator.engine;
+
+import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.config.MigratorProperties;
+import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.entity.MigDatasource;
+import com.company.migrator.entity.MigProject;
+import com.company.migrator.service.MetadataService;
+import com.company.migrator.spi.DbDialect;
+import com.company.migrator.spi.DialectRegistry;
+import com.company.migrator.spi.MetadataInspector;
+import com.company.migrator.spi.SqlQuoter;
+import com.company.migrator.spi.impl.generic.GenericJdbcBulkWriter;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.RowData;
+import com.company.migrator.spi.model.RowSchema;
+import com.company.migrator.spi.model.SequenceMeta;
+import com.company.migrator.spi.model.TableMeta;
+import com.company.migrator.spi.model.TableSummary;
+import com.company.migrator.spi.model.TargetRow;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.sql.Statement;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.stereotype.Component;
+
+/**
+ * Zero-write in-memory Dry-Run engine: samples Top N real rows, runs TransformEngine, and highlights field errors.
+ */
+@Component
+public class DryRunExecutor {
+    private static final long DEFAULT_DRY_RUN_SEQ_SEED = 900_000_001L;
+
+    private final DynamicDataSourceManager dsManager;
+    private final DialectRegistry dialectRegistry;
+    private final MetadataService metadataService;
+    private final TransformEngine transformEngine;
+
+    @Autowired(required = false)
+    private MigratorProperties properties;
+
+    @Autowired(required = false)
+    @Lazy
+    private BatchOrchestrator batchOrchestrator;
+
+    public DryRunExecutor(DynamicDataSourceManager dsManager, DialectRegistry dialectRegistry,
+                          MetadataService metadataService, SnowflakeIdGenerator snowflake) {
+        this.dsManager = dsManager;
+        this.dialectRegistry = dialectRegistry;
+        this.metadataService = metadataService;
+        this.transformEngine = new TransformEngine(snowflake);
+    }
+
+    /**
+     * Evaluates an Aviator expression in sandbox mode, wiring TargetLookupCache for dbLookup(...)
+     * whenever targetDs is available and a synthetic IdMapStore fallback when idLookup(...) is referenced.
+     */
+    public List<TransformEngine.ExprEvalItem> evalExpressionSandbox(
+            MigProject project,
+            MigDatasource targetDs,
+            String expr,
+            String mode,
+            List<Map<String, Object>> rows,
+            Map<String, Map<String, String>> dicts,
+            List<MappingJobDsl.ContextVarSpec> contextVars) {
+        boolean needsDbLookup = containsFunctionCall(expr, "dbLookup")
+                || contextVarsContain(contextVars, "dbLookup");
+        boolean needsIdLookup = containsFunctionCall(expr, "idLookup")
+                || contextVarsContain(contextVars, "idLookup");
+        TargetLookupCache lookupCache = null;
+        if (needsDbLookup && targetDs != null) {
+            try {
+                DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
+                String defaultSchema = project != null ? project.getTargetSchema() : null;
+                lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, defaultSchema);
+            } catch (Exception ignored) {
+            }
+        }
+        DryRunIdMapStore dryIdMap = null;
+        try {
+            if (needsIdLookup) {
+                dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
+            }
+            List<Map<String, Object>> effectiveRows = rows;
+            if (lookupCache != null || dryIdMap != null) {
+                List<Map<String, Object>> srcRows = (rows != null && !rows.isEmpty())
+                        ? rows : Collections.singletonList(Collections.<String, Object>emptyMap());
+                List<Map<String, Object>> enriched = new ArrayList<Map<String, Object>>(srcRows.size());
+                for (Map<String, Object> r : srcRows) {
+                    Map<String, Object> copy = new LinkedHashMap<String, Object>();
+                    if (r != null) {
+                        copy.putAll(r);
+                    }
+                    if (lookupCache != null) {
+                        copy.put("__targetLookup", lookupCache);
+                    }
+                    if (dryIdMap != null) {
+                        copy.put("__idMapStore", dryIdMap);
+                    }
+                    enriched.add(copy);
+                }
+                effectiveRows = enriched;
+            }
+            return transformEngine.evalExpressionSandbox(expr, mode, effectiveRows, dicts, contextVars);
+        } finally {
+            if (dryIdMap != null) {
+                dryIdMap.close();
+            }
+        }
+    }
+
+    public DryRunResult execute(MigProject project, MigDatasource sourceDs, MigDatasource targetDs,
+                                MappingJobDsl dsl, Map<String, Map<String, String>> dicts, int sampleSize) throws Exception {
+        return execute(project, sourceDs, targetDs, dsl, dicts, sampleSize, false);
+    }
+
+    public DryRunResult execute(MigProject project, MigDatasource sourceDs, MigDatasource targetDs,
+                                MappingJobDsl dsl, Map<String, Map<String, String>> dicts,
+                                int sampleSize, boolean sandboxWrite) throws Exception {
+        return execute(project, sourceDs, targetDs, dsl, dicts, sampleSize, sandboxWrite, null, null);
+    }
+
+    public DryRunResult execute(MigProject project, MigDatasource sourceDs, MigDatasource targetDs,
+                                MappingJobDsl dsl, Map<String, Map<String, String>> dicts,
+                                int sampleSize, boolean sandboxWrite,
+                                String sampleWhere,
+                                List<Map<String, Object>> customSourceRows) throws Exception {
+        int limit = Math.min(Math.max(1, sampleSize), 500);
+        DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
+        DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
+
+        DryRunResult result = new DryRunResult();
+        Map<String, List<ColumnMeta>> targetColMetas = new LinkedHashMap<String, List<ColumnMeta>>();
+        Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget = new LinkedHashMap<String, List<SandboxRowEnvelope>>();
+        SequenceBlockAllocator mockAlloc = new SequenceBlockAllocator();
+
+        // Load target TableMeta via cached MetadataService (batch per schema when >1 targets)
+        Map<String, Set<String>> targetTablesBySchema = new LinkedHashMap<String, Set<String>>();
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            String tSchema = resolveSchema(ts.getSchema(), project.getTargetSchema());
+            String sKey = tSchema != null ? tSchema : "";
+            targetTablesBySchema.computeIfAbsent(sKey, k -> new LinkedHashSet<String>()).add(ts.getTable());
+        }
+        Map<String, TableMeta> prefetchedTargets = new HashMap<String, TableMeta>();
+        for (Map.Entry<String, Set<String>> entry : targetTablesBySchema.entrySet()) {
+            String tSchema = entry.getKey().isEmpty() ? null : entry.getKey();
+            if (entry.getValue().size() > 1) {
+                Map<String, TableMeta> batch = metadataService.inspectTablesBatch(targetDs.getId(), tSchema, entry.getValue());
+                for (Map.Entry<String, TableMeta> me : batch.entrySet()) {
+                    prefetchedTargets.put(metaCacheKey(tSchema, me.getKey()), me.getValue());
+                }
+            }
+        }
+        Map<String, TableMeta> resolvedTargetMetas = new LinkedHashMap<String, TableMeta>();
+        boolean anyNeedsSeq = false;
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+            String tSchema = resolveSchema(ts.getSchema(), project.getTargetSchema());
+            TableMeta tm = prefetchedTargets.get(metaCacheKey(tSchema, ts.getTable()));
+            if (tm == null) {
+                tm = metadataService.inspectTable(targetDs.getId(), tSchema, ts.getTable());
+            }
+            resolvedTargetMetas.put(tKey, tm);
+            targetColMetas.put(tKey, tm.getColumns());
+            if (needsSequenceAllocator(dsl, ts)) {
+                anyNeedsSeq = true;
+            }
+            TargetPreview tp = new TargetPreview();
+            tp.setTargetId(tKey);
+            tp.setTableName(ts.getTable());
+            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                tp.getColumns().add(fm.getTargetCol());
+            }
+            result.getTargets().put(tKey, tp);
+        }
+
+        // Probe non-colliding sequence seed from target DB when sequence allocation is used (or use high offset fallback)
+        if (anyNeedsSeq) {
+            try (Connection probeConn = dsManager.getConnection(targetDs)) {
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+                    TableMeta tm = resolvedTargetMetas.get(tKey);
+                    long seed = DEFAULT_DRY_RUN_SEQ_SEED;
+                    if (needsSequenceAllocator(dsl, ts)) {
+                        String pkCol = resolveTargetPkCol(ts, tm);
+                        if (pkCol != null) {
+                            try {
+                                String tSchema = resolveSchema(ts.getSchema(), project.getTargetSchema());
+                                SequenceMeta seqMeta = tgtDialect.metadataInspector()
+                                        .inspectAutoIncrement(probeConn, tSchema, ts.getTable(), pkCol);
+                                if (seqMeta != null) {
+                                    long maxTbl = seqMeta.getMaxTableValue() != null ? seqMeta.getMaxTableValue() : 0L;
+                                    long seqVal = seqMeta.getCurrentValue() != null ? seqMeta.getCurrentValue() : 0L;
+                                    seed = Math.max(DEFAULT_DRY_RUN_SEQ_SEED, Math.max(maxTbl, seqVal) + 1_000_001L);
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                    mockAlloc.initTableCursor(ts.getTable(), seed);
+                }
+            } catch (Exception ignored) {
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    mockAlloc.initTableCursor(ts.getTable(), DEFAULT_DRY_RUN_SEQ_SEED);
+                }
+            }
+        } else {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                mockAlloc.initTableCursor(ts.getTable(), DEFAULT_DRY_RUN_SEQ_SEED);
+            }
+        }
+
+        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema());
+        DryRunIdMapStore dryIdMap = dslUsesIdLookup(dsl) ? openDryRunIdMapStore(project.getId()) : null;
+        try {
+        TransformEngine.TransformContext ctx = new TransformEngine.TransformContext(
+                mockAlloc.newShardSequenceView(), dicts, dryIdMap, lookupCache);
+
+        // Path A: Evaluate user-provided custom source rows directly (e.g. real dirty rows or pinned boundary rows)
+        if (customSourceRows != null && !customSourceRows.isEmpty()) {
+            result.setSampleSql("-- CUSTOM_SOURCE_ROWS (inline dirty/pinned sample replay, " + Math.min(customSourceRows.size(), limit) + " rows)");
+            LinkedHashSet<String> allKeys = new LinkedHashSet<String>();
+            int maxRows = Math.min(customSourceRows.size(), limit);
+            for (int i = 0; i < maxRows; i++) {
+                Map<String, Object> r = customSourceRows.get(i);
+                if (r != null) {
+                    allKeys.addAll(r.keySet());
+                }
+            }
+            List<String> colNames = new ArrayList<String>(allKeys);
+            List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colNames.size());
+            for (int i = 0; i < colNames.size(); i++) {
+                colTypes.add(CanonicalType.STRING);
+            }
+            RowSchema rowSchema = new RowSchema(colNames, colTypes);
+            result.setSourceColumns(colNames);
+            TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+
+            for (int idx = 0; idx < maxRows; idx++) {
+                int rowNum = idx + 1;
+                Map<String, Object> rawMap = customSourceRows.get(idx);
+                RowData row = new RowData(colNames.size());
+                for (int c = 0; c < colNames.size(); c++) {
+                    row.set(c, rawMap != null ? rawMap.get(colNames.get(c)) : null);
+                }
+                result.getSourceRows().add(rawMap != null ? new LinkedHashMap<String, Object>(rawMap) : new LinkedHashMap<String, Object>());
+                evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+            }
+
+            if (sandboxWrite) {
+                runZeroCommitSandboxWrite(project, targetDs, tgtDialect, dsl, targetColMetas, sandboxRowsByTarget, limit, result);
+            }
+            return result;
+        }
+
+        MetadataInspector cachedSrcInspector = buildCachedSourceInspector(
+                sourceDs.getId(), project.getSourceSchema(), dsl.getSource(), srcDialect.metadataInspector());
+
+        try (Connection srcConn = dsManager.getConnection(sourceDs)) {
+            MappingJobDsl.SourceSpec effectiveSource = dsl.getSource();
+            boolean applyOuterSniper = false;
+            String safeWhere = null;
+            if (sampleWhere != null && !sampleWhere.trim().isEmpty()) {
+                safeWhere = sanitizeSampleWhere(sampleWhere);
+                String srcMode = effectiveSource != null && effectiveSource.getMode() != null
+                        ? effectiveSource.getMode().trim().toUpperCase(java.util.Locale.ROOT)
+                        : "SINGLE";
+                if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
+                    // For SINGLE/JOIN modes, SourceSqlBuilder aliases projected columns as "u.COL".
+                    // Wrapping an outer subquery breaks natural WHERE clauses like `u.STATUS_FLAG = 'A'`.
+                    // Merge sampleWhere directly into a shallow copy of SourceSpec.whereClause instead.
+                    MappingJobDsl.SourceSpec copy = new MappingJobDsl.SourceSpec();
+                    copy.setMode(effectiveSource.getMode());
+                    copy.setBaseTable(effectiveSource.getBaseTable());
+                    copy.setJoins(effectiveSource.getJoins());
+                    copy.setUnionSources(effectiveSource.getUnionSources());
+                    copy.setUnionColumns(effectiveSource.getUnionColumns());
+                    copy.setCustomSql(effectiveSource.getCustomSql());
+                    copy.setSplitConfig(effectiveSource.getSplitConfig());
+                    copy.setIncremental(effectiveSource.getIncremental());
+                    String existingWhere = effectiveSource.getWhereClause();
+                    if (existingWhere != null && !existingWhere.trim().isEmpty()) {
+                        copy.setWhereClause("(" + existingWhere.trim() + ") AND (" + safeWhere + ")");
+                    } else {
+                        copy.setWhereClause(safeWhere);
+                    }
+                    effectiveSource = copy;
+                } else {
+                    applyOuterSniper = true;
+                }
+            }
+            // Validate incremental watermark column / SQL syntax cleanly when incremental mode is enabled
+            validateIncrementalWatermarkInDryRun(srcConn, srcDialect, project, dsl.getSource(), result);
+
+            // Build source SQL with column pruning parity matching real execution (disabled only when outer sniper wraps subquery)
+            MappingJobDsl effectiveDsl = new MappingJobDsl();
+            effectiveDsl.setSource(effectiveSource);
+            effectiveDsl.setTargets(dsl.getTargets());
+            effectiveDsl.setContextVars(dsl.getContextVars());
+            effectiveDsl.setIdMappingOutput(dsl.getIdMappingOutput());
+            boolean enablePruning = (properties == null || properties.isEnableColumnPruning()) && !applyOuterSniper;
+            SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
+                    effectiveDsl, project.getSourceSchema(), srcConn,
+                    cachedSrcInspector, srcDialect.sqlQuoter(), transformEngine, enablePruning);
+            String baseSql = compiled.getSql();
+            if (applyOuterSniper && safeWhere != null) {
+                baseSql = "SELECT * FROM (" + baseSql + ") _mig_sniper WHERE (" + safeWhere + ")";
+            }
+            String sampleSql = srcDialect.sqlQuoter().wrapLimit(baseSql, limit);
+            result.setSampleSql(sampleSql);
+
+            try (Statement st = srcConn.createStatement()) {
+                try { st.setQueryTimeout(30); } catch (Throwable ignored) {}
+                try { st.setMaxRows(limit); } catch (Throwable ignored) {}
+                try (ResultSet rs = st.executeQuery(sampleSql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int colCount = rsmd.getColumnCount();
+                List<String> colNames = new ArrayList<String>();
+                List<CanonicalType> colTypes = new ArrayList<CanonicalType>();
+                for (int i = 1; i <= colCount; i++) {
+                    String name = i <= compiled.getColumnAliases().size()
+                            ? compiled.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
+                    colNames.add(name);
+                    colTypes.add(i <= compiled.getColumnMetas().size()
+                            ? compiled.getColumnMetas().get(i - 1).getCanonicalType() : CanonicalType.STRING);
+                }
+                RowSchema rowSchema = new RowSchema(colNames, colTypes);
+                result.setSourceColumns(colNames);
+
+                TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+
+                int rowNum = 0;
+                while (rs.next()) {
+                    rowNum++;
+                    RowData row = new RowData(colCount);
+                    for (int i = 1; i <= colCount; i++) {
+                        ColumnMeta cm = i <= compiled.getColumnMetas().size() ? compiled.getColumnMetas().get(i - 1) : null;
+                        row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, cm));
+                    }
+                    result.getSourceRows().add(row.toMap(rowSchema));
+                    evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+                }
+                }
+            }
+        }
+
+        if (sandboxWrite) {
+            runZeroCommitSandboxWrite(project, targetDs, tgtDialect, dsl, targetColMetas, sandboxRowsByTarget, limit, result);
+        }
+        return result;
+        } finally {
+            if (dryIdMap != null) {
+                dryIdMap.close();
+            }
+        }
+    }
+
+    private String sanitizeSampleWhere(String rawWhere) {
+        String s = rawWhere.trim();
+        if (s.toUpperCase().startsWith("WHERE ")) {
+            s = s.substring(6).trim();
+        }
+        if (s.contains(";") || s.contains("--") || s.contains("/*")) {
+            throw new IllegalArgumentException("定向抓样 WHERE 条件不允许包含分号或 SQL 注释");
+        }
+        String upper = " " + s.toUpperCase() + " ";
+        String[] forbidden = new String[] { " INSERT ", " UPDATE ", " DELETE ", " DROP ", " ALTER ", " TRUNCATE ", " EXEC ", " MERGE " };
+        for (String kw : forbidden) {
+            if (upper.contains(kw)) {
+                throw new IllegalArgumentException("定向抓样 WHERE 条件不允许包含写操作关键字：" + kw.trim());
+            }
+        }
+        return s;
+    }
+
+    private void evaluateDryRunRow(int rowNum,
+                                   RowData row,
+                                   RowSchema rowSchema,
+                                   MappingJobDsl dsl,
+                                   Map<String, List<ColumnMeta>> targetColMetas,
+                                   DbDialect tgtDialect,
+                                   TransformEngine.TransformContext ctx,
+                                   TransformEngine.PreparedTransformPlan plan,
+                                   boolean sandboxWrite,
+                                   Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
+                                   DryRunResult result) {
+        try {
+            TransformEngine.TransformResult tr = transformEngine.transformRow(
+                    row, rowSchema, dsl, targetColMetas, tgtDialect.typeMapper(), ctx, plan);
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+                TargetPreview tp = result.getTargets().get(tKey);
+                List<TargetRow> emitted = tr.getRowsByTarget().get(tKey);
+                if (emitted != null && !emitted.isEmpty()) {
+                    List<Map<String, Object>> bucket = new ArrayList<Map<String, Object>>(emitted.size());
+                    for (TargetRow targetRow : emitted) {
+                        Map<String, Object> m = new LinkedHashMap<String, Object>();
+                        Object[] vals = targetRow.getValues();
+                        List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
+                        for (int j = 0; j < fms.size() && j < vals.length; j++) {
+                            m.put(fms.get(j).getTargetCol(), vals[j]);
+                        }
+                        tp.getPreviewRows().add(m);
+                        bucket.add(m);
+                        validateNullability(rowNum, tKey, m, targetColMetas.get(tKey), result);
+                        if (sandboxWrite) {
+                            sandboxRowsByTarget.computeIfAbsent(tKey, k -> new ArrayList<SandboxRowEnvelope>())
+                                    .add(new SandboxRowEnvelope(rowNum, targetRow));
+                        }
+                    }
+                    // 0-based sourceRowIndex -> emitted rows for exact inline-sample alignment
+                    tp.getPreviewRowsBySourceRow().put(rowNum - 1, bucket);
+                } else {
+                    tp.setSkippedCount(tp.getSkippedCount() + 1);
+                    tp.getSkippedSourceRows().add(rowNum - 1);
+                }
+            }
+        } catch (Exception ex) {
+            RowError err = new RowError();
+            err.setRowIndex(rowNum);
+            String errMsg = ex.getMessage();
+            if (ex instanceof TransformEngine.TransformRowException) {
+                TransformEngine.TransformRowException tre = (TransformEngine.TransformRowException) ex;
+                String tgtTbl = tre.getTargetTable();
+                if (tgtTbl != null) {
+                    for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                        if (tgtTbl.equalsIgnoreCase(ts.getTable())) {
+                            err.setTargetId(ts.getTargetId() != null ? ts.getTargetId() : ts.getTable());
+                            err.setColumnName(inferColumnFromTransformError(errMsg, ts.getFieldMappings()));
+                            break;
+                        }
+                    }
+                }
+            }
+            err.setMessage(errMsg);
+            result.getErrors().add(err);
+        }
+    }
+
+    /**
+     * Zero-Commit Target DB Sandbox Dry-Run:
+     * Opens a single target JDBC connection with autoCommit=false, executes real INSERTs for up to {@code maxRows} sample rows
+     * with per-row Savepoints to capture authentic DB constraints (UNIQUE/FK/CHECK/BYTE-LENGTH/TRIGGER),
+     * and unconditionally rolls back in finally so zero rows are ever persisted.
+     */
+    private void runZeroCommitSandboxWrite(MigProject project,
+                                           MigDatasource targetDs,
+                                           DbDialect tgtDialect,
+                                           MappingJobDsl dsl,
+                                           Map<String, List<ColumnMeta>> targetColMetas,
+                                           Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
+                                           int maxRows,
+                                           DryRunResult result) {
+        result.setSandboxWriteExecuted(true);
+        SqlQuoter quoter = tgtDialect.sqlQuoter();
+        Connection tgtConn = null;
+        boolean origAutoCommit = true;
+        boolean rolledBack = false;
+        try {
+            tgtConn = dsManager.getConnection(targetDs);
+            origAutoCommit = tgtConn.getAutoCommit();
+            tgtConn.setAutoCommit(false);
+
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+                List<SandboxRowEnvelope> envelopes = sandboxRowsByTarget.get(tKey);
+                if (envelopes == null || envelopes.isEmpty()) {
+                    continue;
+                }
+                List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
+                if (fms == null || fms.isEmpty()) {
+                    continue;
+                }
+                List<ColumnMeta> allTargetCols = targetColMetas.get(tKey);
+                Map<String, ColumnMeta> colMetaMap = new HashMap<String, ColumnMeta>();
+                if (allTargetCols != null) {
+                    for (ColumnMeta cm : allTargetCols) {
+                        colMetaMap.put(cm.getName().toLowerCase(), cm);
+                    }
+                }
+
+                String tSchema = resolveSchema(ts.getSchema(), project.getTargetSchema());
+                StringBuilder colsSql = new StringBuilder();
+                StringBuilder phSql = new StringBuilder();
+                List<ColumnMeta> orderedMetas = new ArrayList<ColumnMeta>(fms.size());
+                for (int i = 0; i < fms.size(); i++) {
+                    String colName = fms.get(i).getTargetCol();
+                    if (i > 0) {
+                        colsSql.append(", ");
+                        phSql.append(", ");
+                    }
+                    colsSql.append(quoter.quoteIdentifier(colName));
+                    phSql.append("?");
+                    orderedMetas.add(colMetaMap.get(colName.toLowerCase()));
+                }
+                String qualifiedTarget = quoter.qualifyTable(tSchema, ts.getTable());
+                String insertSql = "INSERT INTO " + qualifiedTarget
+                        + " (" + colsSql + ") VALUES (" + phSql + ")";
+                boolean skipDup = ts.getWriteStrategy() != null
+                        && "SKIP_DUPLICATE".equalsIgnoreCase(ts.getWriteStrategy().getWriteMode());
+                boolean isUpsert = ts.getWriteStrategy() != null
+                        && "UPSERT".equalsIgnoreCase(ts.getWriteStrategy().getWriteMode());
+                boolean isDm = "DM8".equalsIgnoreCase(tgtDialect.dbType());
+                boolean hasIdentityCol = false;
+                if (isDm) {
+                    for (ColumnMeta om : orderedMetas) {
+                        if (om != null && om.isAutoIncrement()) {
+                            hasIdentityCol = true;
+                            break;
+                        }
+                    }
+                }
+                boolean identityInsertEnabled = false;
+                if (isDm && hasIdentityCol) {
+                    try (Statement idSt = tgtConn.createStatement()) {
+                        idSt.execute("SET IDENTITY_INSERT " + qualifiedTarget + " ON");
+                        identityInsertEnabled = true;
+                    } catch (SQLException ignored) {
+                    }
+                }
+
+                int cap = Math.min(envelopes.size(), Math.max(1, maxRows));
+                try (PreparedStatement ps = tgtConn.prepareStatement(insertSql)) {
+                    try { ps.setQueryTimeout(10); } catch (Throwable ignored) {}
+                    for (int idx = 0; idx < cap; idx++) {
+                        SandboxRowEnvelope env = envelopes.get(idx);
+                        Savepoint sp = null;
+                        try {
+                            sp = tgtConn.setSavepoint();
+                        } catch (SQLException ignored) {
+                            // Some drivers may not support savepoints; proceed safely inside outer rollback
+                        }
+                        try {
+                            bindSandboxRow(ps, env.row, orderedMetas);
+                            ps.executeUpdate();
+                            result.setSandboxWriteOkCount(result.getSandboxWriteOkCount() + 1);
+                            if (sp != null) {
+                                try { tgtConn.releaseSavepoint(sp); } catch (SQLException ignored) {}
+                            }
+                        } catch (SQLException rowEx) {
+                            if (sp != null) {
+                                try { tgtConn.rollback(sp); } catch (SQLException ignored) {}
+                                try { tgtConn.releaseSavepoint(sp); } catch (SQLException ignored) {}
+                            }
+                            String errType = GenericJdbcBulkWriter.JdbcBatchSession.classifySqlError(rowEx);
+                            if ("UNIQUE_CONFLICT".equals(errType) && (skipDup || isUpsert)) {
+                                result.setSandboxSkippedDuplicateCount(result.getSandboxSkippedDuplicateCount() + 1);
+                                continue;
+                            }
+                            result.setSandboxWriteFailCount(result.getSandboxWriteFailCount() + 1);
+                            RowError err = new RowError();
+                            err.setRowIndex(env.rowNum);
+                            err.setTargetId(tKey);
+                            err.setColumnName(inferColumnFromDbError(rowEx.getMessage(), fms));
+                            err.setSource("SANDBOX_DB");
+                            err.setMessage("[目标库真写拦截 · " + errType + "] " + sanitizeDbMsg(rowEx.getMessage()));
+                            result.getSandboxErrors().add(err);
+                            result.getErrors().add(err);
+                        }
+                    }
+                } finally {
+                    if (identityInsertEnabled) {
+                        try (Statement idSt = tgtConn.createStatement()) {
+                            idSt.execute("SET IDENTITY_INSERT " + qualifiedTarget + " OFF");
+                        } catch (SQLException ignored) {
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            RowError err = new RowError();
+            err.setRowIndex(-1);
+            err.setSource("SANDBOX_DB");
+            err.setMessage("[目标库事务沙盒初始化失败] " + ex.getMessage());
+            result.getSandboxErrors().add(err);
+            result.getErrors().add(err);
+        } finally {
+            if (tgtConn != null) {
+                try {
+                    tgtConn.rollback();
+                    rolledBack = true;
+                } catch (SQLException ignored) {
+                }
+                try {
+                    tgtConn.setAutoCommit(origAutoCommit);
+                } catch (SQLException ignored) {
+                }
+                try {
+                    tgtConn.close();
+                } catch (SQLException ignored) {
+                }
+            }
+            result.setSandboxRolledBack(rolledBack);
+        }
+    }
+
+    private static void bindSandboxRow(PreparedStatement ps, TargetRow row, List<ColumnMeta> cols) throws SQLException {
+        Object[] vals = row.getValues();
+        for (int i = 0; i < vals.length; i++) {
+            Object v = vals[i];
+            if (v == null) {
+                ColumnMeta cm = (cols != null && i < cols.size()) ? cols.get(i) : null;
+                ps.setNull(i + 1, resolveSandboxJdbcNullType(cm));
+            } else if (v instanceof LocalDateTime) {
+                ps.setTimestamp(i + 1, Timestamp.valueOf((LocalDateTime) v));
+            } else if (v instanceof LocalDate) {
+                ps.setDate(i + 1, Date.valueOf((LocalDate) v));
+            } else if (v instanceof LocalTime) {
+                ps.setTime(i + 1, Time.valueOf((LocalTime) v));
+            } else {
+                ps.setObject(i + 1, v);
+            }
+        }
+    }
+
+    private static int resolveSandboxJdbcNullType(ColumnMeta cm) {
+        if (cm == null) return Types.VARCHAR;
+        if (cm.getJdbcType() != 0) return cm.getJdbcType();
+        CanonicalType ct = cm.getCanonicalType();
+        if (ct == null) return Types.VARCHAR;
+        switch (ct) {
+            case BOOLEAN: return Types.BOOLEAN;
+            case TINYINT:
+            case SMALLINT:
+            case INT: return Types.INTEGER;
+            case BIGINT: return Types.BIGINT;
+            case DECIMAL: return Types.NUMERIC;
+            case FLOAT:
+            case DOUBLE: return Types.DOUBLE;
+            case DATE: return Types.DATE;
+            case TIME: return Types.TIME;
+            case TIMESTAMP:
+            case TIMESTAMPTZ: return Types.TIMESTAMP;
+            case BYTES:
+            case BLOB: return Types.BINARY;
+            default: return Types.VARCHAR;
+        }
+    }
+
+    private static String inferColumnFromTransformError(String msg, List<MappingJobDsl.FieldMappingSpec> fms) {
+        if (msg == null || msg.isEmpty()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([A-Za-z0-9_]+)\\]").matcher(msg);
+        if (m.find()) {
+            return m.group(1);
+        }
+        return inferColumnFromDbError(msg, fms);
+    }
+
+    private static String inferColumnFromDbError(String msg, List<MappingJobDsl.FieldMappingSpec> fms) {
+        if (msg == null || msg.isEmpty() || fms == null) return null;
+        String upper = msg.toUpperCase();
+        String best = null;
+        for (MappingJobDsl.FieldMappingSpec fm : fms) {
+            String c = fm.getTargetCol();
+            if (c != null && c.length() >= 2 && upper.contains(c.toUpperCase())) {
+                if (best == null || c.length() > best.length()) {
+                    best = c;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static String sanitizeDbMsg(String msg) {
+        if (msg == null) return "未知数据库约束异常";
+        String oneLine = msg.replaceAll("[\\r\\n]+", " ").trim();
+        return oneLine.length() > 260 ? oneLine.substring(0, 260) + "…" : oneLine;
+    }
+
+    private static class SandboxRowEnvelope {
+        final int rowNum;
+        final TargetRow row;
+        SandboxRowEnvelope(int rowNum, TargetRow row) {
+            this.rowNum = rowNum;
+            this.row = row;
+        }
+    }
+
+    private MetadataInspector buildCachedSourceInspector(final Long sourceDsId,
+                                                         final String defaultSchema,
+                                                         final MappingJobDsl.SourceSpec sourceSpec,
+                                                         final MetadataInspector delegate) {
+        final Map<String, TableMeta> preloaded = new HashMap<String, TableMeta>();
+        if (sourceSpec != null && sourceDsId != null) {
+            Map<String, Set<String>> bySchema = new LinkedHashMap<String, Set<String>>();
+            String mode = sourceSpec.getMode() != null ? sourceSpec.getMode().toUpperCase() : "SINGLE";
+            if ("JOIN".equals(mode)) {
+                if (sourceSpec.getBaseTable() != null && sourceSpec.getBaseTable().getTable() != null) {
+                    String sc = resolveSchema(sourceSpec.getBaseTable().getSchema(), defaultSchema);
+                    bySchema.computeIfAbsent(sc != null ? sc : "", k -> new LinkedHashSet<String>())
+                            .add(sourceSpec.getBaseTable().getTable());
+                }
+                if (sourceSpec.getJoins() != null) {
+                    for (MappingJobDsl.JoinSpec j : sourceSpec.getJoins()) {
+                        if (j != null && j.getTable() != null) {
+                            String sc = resolveSchema(j.getSchema(), defaultSchema);
+                            bySchema.computeIfAbsent(sc != null ? sc : "", k -> new LinkedHashSet<String>())
+                                    .add(j.getTable());
+                        }
+                    }
+                }
+            } else if ("UNION".equals(mode) && sourceSpec.getUnionSources() != null) {
+                for (MappingJobDsl.UnionSourceSpec u : sourceSpec.getUnionSources()) {
+                    if (u != null && u.getTable() != null) {
+                        String sc = resolveSchema(u.getSchema(), defaultSchema);
+                        bySchema.computeIfAbsent(sc != null ? sc : "", k -> new LinkedHashSet<String>())
+                                .add(u.getTable());
+                    }
+                }
+            }
+            for (Map.Entry<String, Set<String>> entry : bySchema.entrySet()) {
+                if (entry.getValue().size() > 1) {
+                    String sc = entry.getKey().isEmpty() ? null : entry.getKey();
+                    Map<String, TableMeta> batch = metadataService.inspectTablesBatch(sourceDsId, sc, entry.getValue());
+                    for (Map.Entry<String, TableMeta> me : batch.entrySet()) {
+                        preloaded.put(metaCacheKey(sc, me.getKey()), me.getValue());
+                    }
+                }
+            }
+        }
+
+        return new MetadataInspector() {
+            @Override
+            public List<String> listSchemas(Connection conn) throws SQLException {
+                return delegate.listSchemas(conn);
+            }
+
+            @Override
+            public List<TableSummary> listTables(Connection conn, String schema) throws SQLException {
+                return delegate.listTables(conn, schema);
+            }
+
+            @Override
+            public TableMeta inspectTable(Connection conn, String schema, String table) throws SQLException {
+                if (sourceDsId != null && table != null) {
+                    TableMeta hit = preloaded.get(metaCacheKey(schema, table));
+                    if (hit != null) {
+                        return hit;
+                    }
+                    try {
+                        return metadataService.inspectTable(sourceDsId, schema, table);
+                    } catch (Exception ignored) {
+                        // Fall back to direct dialect inspector if cached lookup fails
+                    }
+                }
+                return delegate.inspectTable(conn, schema, table);
+            }
+
+            @Override
+            public SequenceMeta inspectAutoIncrement(Connection conn, String schema, String table, String pkCol) throws SQLException {
+                return delegate.inspectAutoIncrement(conn, schema, table, pkCol);
+            }
+        };
+    }
+
+    private static String resolveSchema(String schema, String defaultSchema) {
+        return (schema != null && !schema.trim().isEmpty()) ? schema.trim() : defaultSchema;
+    }
+
+    private static String metaCacheKey(String schema, String table) {
+        String s = schema != null ? schema.trim().toUpperCase() : "";
+        String t = table != null ? table.trim().toUpperCase() : "";
+        return s + "|" + t;
+    }
+
+    private void validateIncrementalWatermarkInDryRun(Connection srcConn,
+                                                      DbDialect srcDialect,
+                                                      MigProject project,
+                                                      MappingJobDsl.SourceSpec source,
+                                                      DryRunResult result) {
+        if (source == null || source.getIncremental() == null || !source.getIncremental().isEnabled()) {
+            return;
+        }
+        MappingJobDsl.IncrementalSpec inc = source.getIncremental();
+        String mode = source.getMode() != null ? source.getMode().trim().toUpperCase() : "SINGLE";
+        if ("UNION".equals(mode) || "CUSTOM_SQL".equals(mode)) {
+            return;
+        }
+        if (inc.getWatermarkColumn() == null || inc.getWatermarkColumn().trim().isEmpty()) {
+            RowError err = new RowError();
+            err.setRowIndex(-1);
+            err.setSource("WATERMARK");
+            err.setMessage("[增量水位线校验失败] 已启用增量同步，但未配置水位线列名");
+            result.getErrors().add(err);
+            return;
+        }
+        if (source.getBaseTable() == null || source.getBaseTable().getTable() == null) {
+            return;
+        }
+        MappingJobDsl.TableRef base = source.getBaseTable();
+        String baseSchema = resolveSchema(base.getSchema(), project.getSourceSchema());
+        String baseAlias = (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0";
+        String wmColRaw = inc.getWatermarkColumn().trim();
+        String qualifiedCol;
+        int dot = wmColRaw.indexOf('.');
+        if (dot > 0 && dot < wmColRaw.length() - 1) {
+            qualifiedCol = wmColRaw.substring(0, dot).trim() + "."
+                    + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw.substring(dot + 1).trim());
+        } else {
+            qualifiedCol = baseAlias + "." + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw);
+        }
+        StringBuilder probeSql = new StringBuilder();
+        probeSql.append("SELECT MAX(").append(qualifiedCol).append(") FROM ")
+                .append(srcDialect.sqlQuoter().qualifyTable(baseSchema, base.getTable()))
+                .append(" ").append(baseAlias);
+        if (source.getJoins() != null && !source.getJoins().isEmpty()) {
+            int jIdx = 1;
+            for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                if (j == null || j.getTable() == null || j.getTable().trim().isEmpty()) {
+                    jIdx++;
+                    continue;
+                }
+                String jSchema = resolveSchema(j.getSchema(), project.getSourceSchema());
+                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx);
+                String jType = j.getType() != null ? j.getType().trim().toUpperCase() : "LEFT_JOIN";
+                String joinKw = ("INNER_JOIN".equals(jType) || "INNER JOIN".equals(jType)) ? " INNER JOIN "
+                        : (("RIGHT_JOIN".equals(jType) || "RIGHT JOIN".equals(jType)) ? " RIGHT JOIN " : " LEFT JOIN ");
+                probeSql.append(joinKw)
+                        .append(srcDialect.sqlQuoter().qualifyTable(jSchema, j.getTable().trim()))
+                        .append(" ").append(jAlias);
+                if (j.getOn() != null && !j.getOn().trim().isEmpty()) {
+                    probeSql.append(" ON ").append(j.getOn().trim());
+                }
+                jIdx++;
+            }
+        }
+        if (source.getWhereClause() != null && !source.getWhereClause().trim().isEmpty()) {
+            probeSql.append(" WHERE (").append(source.getWhereClause().trim()).append(") AND 1=0");
+        } else {
+            probeSql.append(" WHERE 1=0");
+        }
+        try (Statement st = srcConn.createStatement()) {
+            try { st.setQueryTimeout(5); } catch (Throwable ignored) {}
+            try (ResultSet rs = st.executeQuery(probeSql.toString())) {
+                // Schema/SQL validation succeeded
+            }
+        } catch (Exception ex) {
+            RowError err = new RowError();
+            err.setRowIndex(-1);
+            err.setSource("WATERMARK");
+            err.setColumnName(wmColRaw);
+            err.setMessage("[增量水位线校验失败] 水位线列或过滤 SQL 无效 (" + wmColRaw + "): " + sanitizeDbMsg(ex.getMessage()));
+            result.getErrors().add(err);
+        }
+    }
+
+    private static boolean needsSequenceAllocator(MappingJobDsl dsl, MappingJobDsl.TargetTableSpec ts) {
+        if (ts != null && ts.getFieldMappings() != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                if (fm != null && fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
+                    return true;
+                }
+            }
+        }
+        if (dsl != null && dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null && cv.getExpr() != null && cv.getExpr().contains("seqNext")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String resolveTargetPkCol(MappingJobDsl.TargetTableSpec ts, TableMeta tm) {
+        if (ts != null && ts.getPkStrategy() != null && ts.getPkStrategy().getPkColumn() != null
+                && !ts.getPkStrategy().getPkColumn().trim().isEmpty()) {
+            return ts.getPkStrategy().getPkColumn().trim();
+        }
+        if (tm != null && tm.getPrimaryKeys() != null && !tm.getPrimaryKeys().isEmpty()) {
+            return tm.getPrimaryKeys().get(0);
+        }
+        if (tm != null && tm.getColumns() != null) {
+            for (ColumnMeta c : tm.getColumns()) {
+                if (c != null && c.isAutoIncrement()) {
+                    return c.getName();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsFunctionCall(String expr, String fnName) {
+        return expr != null && expr.contains(fnName);
+    }
+
+    private static boolean contextVarsContain(List<MappingJobDsl.ContextVarSpec> contextVars, String fnName) {
+        if (contextVars == null) return false;
+        for (MappingJobDsl.ContextVarSpec cv : contextVars) {
+            if (cv != null && cv.getExpr() != null && cv.getExpr().contains(fnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean dslUsesIdLookup(MappingJobDsl dsl) {
+        if (dsl == null) return false;
+        if (contextVarsContain(dsl.getContextVars(), "idLookup")) {
+            return true;
+        }
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                if (ts == null) continue;
+                if (containsFunctionCall(ts.getRouteCondition(), "idLookup")) {
+                    return true;
+                }
+                if (ts.getFieldMappings() != null) {
+                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                        if (fm != null && containsFunctionCall(fm.getExpr(), "idLookup")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private DryRunIdMapStore openDryRunIdMapStore(Long projectId) {
+        IdMapStore realStore = null;
+        boolean ownsRealStore = false;
+        if (projectId != null && batchOrchestrator != null) {
+            realStore = batchOrchestrator.getActiveProjectIdMapStore(projectId);
+            if (realStore == null) {
+                try {
+                    Path projectDir = batchOrchestrator.getProjectIdMapDir(projectId);
+                    if (projectDir != null && Files.exists(projectDir.resolve("idmap.db"))) {
+                        realStore = new IdMapStore(projectDir);
+                        ownsRealStore = true;
+                    }
+                } catch (Exception ignored) {
+                    // Fall back to synthetic IDs cleanly if file is locked or unreadable
+                }
+            }
+        }
+        try {
+            Path tempDir = Files.createTempDirectory("mig-dryrun-idmap-");
+            return new DryRunIdMapStore(tempDir, realStore, ownsRealStore);
+        } catch (Exception e) {
+            if (ownsRealStore && realStore != null) {
+                realStore.close();
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Dry-run IdMapStore adapter: queries the real project IdMapStore when present,
+     * and falls back to deterministic synthetic preview IDs (900001+) so dry-run never triggers false NOT_NULL errors.
+     */
+    private static final class DryRunIdMapStore extends IdMapStore {
+        private final Path tempDir;
+        private final IdMapStore delegate;
+        private final boolean closeDelegate;
+        private final Map<String, Object> syntheticCache = new ConcurrentHashMap<String, Object>();
+        private final AtomicLong syntheticSeq = new AtomicLong(900001L);
+
+        DryRunIdMapStore(Path tempDir, IdMapStore delegate, boolean closeDelegate) {
+            super(tempDir);
+            this.tempDir = tempDir;
+            this.delegate = delegate;
+            this.closeDelegate = closeDelegate;
+        }
+
+        @Override
+        public void put(String domain, String oldKey, Long newId) {
+            if (domain == null || oldKey == null || newId == null) return;
+            syntheticCache.put(domain.trim().toUpperCase() + "|" + oldKey, newId);
+        }
+
+        public void putValue(String domain, String oldKey, Object newVal) {
+            if (domain == null || oldKey == null || newVal == null) return;
+            syntheticCache.put(domain.trim().toUpperCase() + "|" + oldKey, newVal);
+        }
+
+        @Override
+        public Long get(String domain, String oldKey) {
+            if (domain == null || oldKey == null) return null;
+            String k = domain.trim().toUpperCase() + "|" + oldKey;
+            Object cached = syntheticCache.get(k);
+            if (cached instanceof Long) {
+                return (Long) cached;
+            }
+            if (delegate != null) {
+                try {
+                    Long real = delegate.get(domain, oldKey);
+                    if (real != null) {
+                        return real;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            Object synth = syntheticCache.computeIfAbsent(k, x -> Long.valueOf(syntheticSeq.getAndIncrement()));
+            return synth instanceof Long ? (Long) synth : Long.valueOf(syntheticSeq.getAndIncrement());
+        }
+
+        public Object getValue(String domain, String oldKey) {
+            if (domain == null || oldKey == null) return null;
+            String k = domain.trim().toUpperCase() + "|" + oldKey;
+            Object cached = syntheticCache.get(k);
+            if (cached != null) {
+                return cached;
+            }
+            if (delegate != null) {
+                try {
+                    Method m = delegate.getClass().getMethod("getValue", String.class, String.class);
+                    Object real = m.invoke(delegate, domain, oldKey);
+                    if (real != null) {
+                        return real;
+                    }
+                } catch (NoSuchMethodException nsme) {
+                    try {
+                        Long real = delegate.get(domain, oldKey);
+                        if (real != null) {
+                            return real;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return syntheticCache.computeIfAbsent(k, x -> Long.valueOf(syntheticSeq.getAndIncrement()));
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            if (closeDelegate && delegate != null) {
+                try {
+                    delegate.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (tempDir != null) {
+                try {
+                    java.util.stream.Stream<Path> walk = Files.walk(tempDir);
+                    try {
+                        List<Path> paths = new ArrayList<Path>();
+                        walk.forEach(paths::add);
+                        Collections.reverse(paths);
+                        for (Path p : paths) {
+                            Files.deleteIfExists(p);
+                        }
+                    } finally {
+                        walk.close();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void validateNullability(int rowNum, String targetId, Map<String, Object> rowMap,
+                                     List<ColumnMeta> targetCols, DryRunResult result) {
+        if (targetCols == null) return;
+        for (ColumnMeta cm : targetCols) {
+            if (!cm.isNullable() && !cm.isAutoIncrement() && cm.getDefaultValue() == null) {
+                Object v = rowMap.get(cm.getName());
+                if (v == null) {
+                    RowError err = new RowError();
+                    err.setRowIndex(rowNum);
+                    err.setTargetId(targetId);
+                    err.setColumnName(cm.getName());
+                    err.setMessage("目标列 [" + cm.getName() + "] 不可为空 (NOT NULL)");
+                    result.getErrors().add(err);
+                }
+            }
+        }
+    }
+
+    @Data
+    public static class DryRunResult {
+        private String sampleSql;
+        private List<String> sourceColumns = new ArrayList<String>();
+        private List<Map<String, Object>> sourceRows = new ArrayList<Map<String, Object>>();
+        private Map<String, TargetPreview> targets = new LinkedHashMap<String, TargetPreview>();
+        private List<RowError> errors = new ArrayList<RowError>();
+        private boolean sandboxWriteExecuted;
+        private boolean sandboxRolledBack;
+        private int sandboxWriteOkCount;
+        private int sandboxWriteFailCount;
+        private int sandboxSkippedDuplicateCount;
+        private List<RowError> sandboxErrors = new ArrayList<RowError>();
+    }
+
+    @Data
+    public static class TargetPreview {
+        private String targetId;
+        private String tableName;
+        private List<String> columns = new ArrayList<String>();
+        private List<Map<String, Object>> previewRows = new ArrayList<Map<String, Object>>();
+        private Map<Integer, List<Map<String, Object>>> previewRowsBySourceRow =
+                new LinkedHashMap<Integer, List<Map<String, Object>>>();
+        private List<Integer> skippedSourceRows = new ArrayList<Integer>();
+        private int skippedCount;
+    }
+
+    @Data
+    public static class RowError {
+        private int rowIndex;
+        private String targetId;
+        private String columnName;
+        private String source;
+        private String message;
+    }
+}

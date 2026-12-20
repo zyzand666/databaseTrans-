@@ -1,0 +1,3434 @@
+package com.company.migrator.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.toolkit.IdWorker;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import org.apache.ibatis.session.ExecutorType;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
+import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.dto.MappingJobSummaryDto;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.engine.BatchOrchestrator;
+import com.company.migrator.engine.DryRunExecutor;
+import com.company.migrator.engine.SmartMetadataMatcher;
+import com.company.migrator.engine.SourceDataProfiler;
+import com.company.migrator.engine.TransformEngine;
+import com.company.migrator.engine.UnionColumnAligner;
+import com.company.migrator.entity.MigDatasource;
+import com.company.migrator.entity.MigDictItem;
+import com.company.migrator.entity.MigDirtyRecord;
+import com.company.migrator.entity.MigExecJobRun;
+import com.company.migrator.entity.MigMappingJob;
+import com.company.migrator.entity.MigMappingSnapshot;
+import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigDirtyRecordMapper;
+import com.company.migrator.mapper.MigExecJobRunMapper;
+import com.company.migrator.mapper.MigMappingJobMapper;
+import com.company.migrator.mapper.MigMappingSnapshotMapper;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.TableMeta;
+import com.company.migrator.spi.model.TableSummary;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class MappingJobService {
+    private final MigMappingJobMapper jobMapper;
+    private final MigMappingSnapshotMapper snapshotMapper;
+    private final ProjectService projectService;
+    private final DatasourceService datasourceService;
+    private final MetadataService metadataService;
+    private final DictService dictService;
+    private final BatchOrchestrator orchestrator;
+    private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+    private static final Pattern FORBIDDEN_SQL_PATTERN = Pattern.compile(
+            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
+    private static final Pattern SELECT_OR_WITH_PATTERN = Pattern.compile("(?is)^\\s*(?:--[^\\n]*\\n|/\\*.*?\\*/\\s*)*(SELECT|WITH)\\b");
+    private static final Pattern FUZZY_SEP_PATTERN = Pattern.compile("[\\s_\\-./\\\\:,;()\\[\\]{}<>→|]+");
+    private static final Pattern DICT_CALL_PATTERN =
+            Pattern.compile("\\bdict(?:OrDefault)?\\s*\\(\\s*['\"]([^'\"]+)['\"]");
+
+    private final DryRunExecutor dryRunExecutor;
+    private final SourceDataProfiler sourceDataProfiler;
+    private final MigExecJobRunMapper jobRunMapper;
+    private final MigDirtyRecordMapper dirtyRecordMapper;
+    private final ObjectMapper objectMapper;
+    private final SqlSessionFactory sqlSessionFactory;
+    private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(2L));
+    private final UnionColumnAligner unionColumnAligner = new UnionColumnAligner();
+    private final Map<Long, CachedProjectDsls> parsedProjectDslCache = new ConcurrentHashMap<Long, CachedProjectDsls>();
+    private final Map<String, CachedProjectMemory> projectMemoryCache = new ConcurrentHashMap<String, CachedProjectMemory>();
+
+    @Autowired(required = false)
+    @Qualifier("controlPlaneIoExecutor")
+    private ExecutorService sharedIoExecutor;
+
+    private static class ParsedJobLite {
+        final Long id;
+        final String jobName;
+        final Integer enabled;
+        final MappingJobDsl dsl;
+
+        ParsedJobLite(Long id, String jobName, Integer enabled, MappingJobDsl dsl) {
+            this.id = id;
+            this.jobName = jobName;
+            this.enabled = enabled;
+            this.dsl = dsl;
+        }
+    }
+
+    private static class CachedProjectDsls {
+        final String fingerprint;
+        final List<ParsedJobLite> jobs;
+
+        CachedProjectDsls(String fingerprint, List<ParsedJobLite> jobs) {
+            this.fingerprint = fingerprint;
+            this.jobs = jobs;
+        }
+    }
+
+    private static class CachedProjectMemory {
+        final String fingerprint;
+        final ProjectMemoryIndex index;
+
+        CachedProjectMemory(String fingerprint, ProjectMemoryIndex index) {
+            this.fingerprint = fingerprint;
+            this.index = index;
+        }
+    }
+
+    private String computeProjectJobsFingerprint(Long projectId) {
+        List<Map<String, Object>> rows = jobMapper.selectMaps(
+                new QueryWrapper<MigMappingJob>()
+                        .select("COUNT(*) AS cnt, MAX(updated_at) AS max_upd, SUM(version) AS sum_ver, SUM(enabled) AS sum_en")
+                        .eq("project_id", projectId)
+                        .eq("deleted", 0));
+        if (rows == null || rows.isEmpty() || rows.get(0) == null) {
+            return "0|0|0|0";
+        }
+        Map<String, Object> r = rows.get(0);
+        Object cnt = r.get("cnt") != null ? r.get("cnt") : r.get("CNT");
+        Object maxUpd = r.get("max_upd") != null ? r.get("max_upd") : r.get("MAX_UPD");
+        Object sumVer = r.get("sum_ver") != null ? r.get("sum_ver") : r.get("SUM_VER");
+        Object sumEn = r.get("sum_en") != null ? r.get("sum_en") : r.get("SUM_EN");
+        return String.valueOf(cnt) + "|" + String.valueOf(maxUpd) + "|" + String.valueOf(sumVer) + "|" + String.valueOf(sumEn);
+    }
+
+    private CachedProjectDsls getCachedParsedProjectDsls(Long projectId) {
+        String fp = computeProjectJobsFingerprint(projectId);
+        CachedProjectDsls cached = parsedProjectDslCache.get(projectId);
+        if (cached != null && fp.equals(cached.fingerprint)) {
+            return cached;
+        }
+        List<MigMappingJob> rows = jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getId, MigMappingJob::getJobName, MigMappingJob::getEnabled, MigMappingJob::getDslJson)
+                        .eq(MigMappingJob::getProjectId, projectId));
+        List<ParsedJobLite> parsed = new ArrayList<ParsedJobLite>(rows.size());
+        for (MigMappingJob row : rows) {
+            if (row == null || isBlank(row.getDslJson())) continue;
+            try {
+                MappingJobDsl dsl = objectMapper.readValue(row.getDslJson(), MappingJobDsl.class);
+                if (dsl != null) {
+                    parsed.add(new ParsedJobLite(row.getId(), row.getJobName(), row.getEnabled(), dsl));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        CachedProjectDsls fresh = new CachedProjectDsls(fp, Collections.unmodifiableList(parsed));
+        if (parsedProjectDslCache.size() > 128) {
+            parsedProjectDslCache.clear();
+            projectMemoryCache.clear();
+        }
+        parsedProjectDslCache.put(projectId, fresh);
+        return fresh;
+    }
+
+    @Value("${migrator.max-snapshots-per-job:10}")
+    private int maxSnapshotsPerJob = 10;
+
+    public MappingJobService(MigMappingJobMapper jobMapper, MigMappingSnapshotMapper snapshotMapper,
+                             ProjectService projectService, DatasourceService datasourceService,
+                             MetadataService metadataService,
+                             DictService dictService, BatchOrchestrator orchestrator,
+                             DryRunExecutor dryRunExecutor, SourceDataProfiler sourceDataProfiler,
+                             MigExecJobRunMapper jobRunMapper, MigDirtyRecordMapper dirtyRecordMapper,
+                             ObjectMapper objectMapper,
+                             SqlSessionFactory sqlSessionFactory) {
+        this.jobMapper = jobMapper;
+        this.snapshotMapper = snapshotMapper;
+        this.projectService = projectService;
+        this.datasourceService = datasourceService;
+        this.metadataService = metadataService;
+        this.dictService = dictService;
+        this.orchestrator = orchestrator;
+        this.dryRunExecutor = dryRunExecutor;
+        this.sourceDataProfiler = sourceDataProfiler;
+        this.jobRunMapper = jobRunMapper;
+        this.dirtyRecordMapper = dirtyRecordMapper;
+        this.objectMapper = objectMapper;
+        this.sqlSessionFactory = sqlSessionFactory;
+    }
+
+    /** Full job rows including dsl_json (for internal execution / template export / batch preview). */
+    public List<MigMappingJob> listByProject(Long projectId) {
+        return jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .eq(MigMappingJob::getProjectId, projectId)
+                        .orderByAsc(MigMappingJob::getId));
+    }
+
+    /** Lightweight projection excluding heavy dsl_json CLOB/TEXT column, enriched with cached DSL & latest-run summaries. */
+    public List<MigMappingJob> listSummaryByProject(Long projectId) {
+        List<MigMappingJob> raw = jobMapper.selectList(
+                lightweightJobQuery(projectId).orderByAsc(MigMappingJob::getId));
+        return enrichJobSummaries(projectId, raw);
+    }
+
+    /** Enriches lightweight MigMappingJob rows into MappingJobSummaryDto using cached parsed DSLs + single grouped latest-run query. */
+    private List<MigMappingJob> enrichJobSummaries(Long projectId, List<MigMappingJob> rawJobs) {
+        if (rawJobs == null || rawJobs.isEmpty()) {
+            return rawJobs != null ? rawJobs : new ArrayList<MigMappingJob>();
+        }
+        Map<Long, MappingJobDsl> dslByJobId = new HashMap<Long, MappingJobDsl>();
+        if (projectId != null) {
+            try {
+                CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+                for (ParsedJobLite pj : cached.jobs) {
+                    if (pj.id != null && pj.dsl != null) {
+                        dslByJobId.put(pj.id, pj.dsl);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        List<Long> jobIds = new ArrayList<Long>(rawJobs.size());
+        for (MigMappingJob j : rawJobs) {
+            if (j != null && j.getId() != null) {
+                jobIds.add(j.getId());
+            }
+        }
+        Map<Long, MigExecJobRun> latestRuns = loadLatestJobRunSummaries(jobIds);
+
+        List<MigMappingJob> enriched = new ArrayList<MigMappingJob>(rawJobs.size());
+        for (MigMappingJob j : rawJobs) {
+            if (j == null) continue;
+            MappingJobSummaryDto dto = MappingJobSummaryDto.from(j);
+            MappingJobDsl dsl = dslByJobId.get(j.getId());
+            if (dsl != null) {
+                populateDslSummaryFields(dto, dsl);
+            }
+            MigExecJobRun lr = latestRuns.get(j.getId());
+            if (lr != null) {
+                dto.setLastRunStatus(lr.getStatus());
+                dto.setLastWriteRows(lr.getWriteRows());
+            }
+            enriched.add(dto);
+        }
+        return enriched;
+    }
+
+    private void populateDslSummaryFields(MappingJobSummaryDto dto, MappingJobDsl dsl) {
+        if (dsl.getSource() != null) {
+            MappingJobDsl.SourceSpec src = dsl.getSource();
+            String mode = !isBlank(src.getMode()) ? src.getMode().trim().toUpperCase() : "SINGLE";
+            if ("CUSTOM_SQL".equals(mode)) {
+                dto.setSourceSummary("自定义 SQL");
+            } else if ("UNION".equals(mode)) {
+                List<MappingJobDsl.UnionSourceSpec> us = src.getUnionSources();
+                int cnt = us != null ? us.size() : 0;
+                if (cnt == 1 && !isBlank(us.get(0).getTable())) {
+                    dto.setSourceSummary(us.get(0).getTable().trim());
+                } else if (cnt == 2 && !isBlank(us.get(0).getTable()) && !isBlank(us.get(1).getTable())) {
+                    dto.setSourceSummary(us.get(0).getTable().trim() + " ∪ " + us.get(1).getTable().trim());
+                } else {
+                    dto.setSourceSummary("UNION (" + cnt + " 表)");
+                }
+            } else if ("JOIN".equals(mode)) {
+                String baseTbl = (src.getBaseTable() != null && !isBlank(src.getBaseTable().getTable()))
+                        ? src.getBaseTable().getTable().trim() : "";
+                int joinCnt = src.getJoins() != null ? src.getJoins().size() : 0;
+                if (joinCnt == 1 && !isBlank(src.getJoins().get(0).getTable())) {
+                    dto.setSourceSummary(baseTbl + " ⋈ " + src.getJoins().get(0).getTable().trim());
+                } else {
+                    dto.setSourceSummary(baseTbl + (joinCnt > 0 ? (" JOIN +" + joinCnt) : ""));
+                }
+            } else {
+                String baseTbl = (src.getBaseTable() != null && !isBlank(src.getBaseTable().getTable()))
+                        ? src.getBaseTable().getTable().trim() : "";
+                dto.setSourceSummary(baseTbl);
+            }
+            boolean incOn = src.getIncremental() != null && src.getIncremental().isEnabled()
+                    && !isBlank(src.getIncremental().getWatermarkColumn());
+            dto.setIncrementalEnabled(Boolean.valueOf(incOn));
+        } else {
+            dto.setIncrementalEnabled(Boolean.FALSE);
+        }
+
+        List<String> targetTables = new ArrayList<String>();
+        Set<String> targetSeen = new LinkedHashSet<String>();
+        Set<String> writeModes = new LinkedHashSet<String>();
+        boolean anyTruncate = false;
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                if (ts == null) continue;
+                if (!isBlank(ts.getTable()) && targetSeen.add(ts.getTable().trim())) {
+                    targetTables.add(ts.getTable().trim());
+                }
+                if (ts.getWriteStrategy() != null) {
+                    if (!isBlank(ts.getWriteStrategy().getWriteMode())) {
+                        writeModes.add(ts.getWriteStrategy().getWriteMode().trim().toUpperCase());
+                    }
+                    if ("TRUNCATE".equalsIgnoreCase(ts.getWriteStrategy().getPreCleanMode())) {
+                        anyTruncate = true;
+                    }
+                }
+            }
+        }
+        dto.setTargetTables(targetTables);
+        if (writeModes.size() == 1) {
+            dto.setWriteModeSummary(writeModes.iterator().next());
+        } else if (writeModes.size() > 1) {
+            dto.setWriteModeSummary("MIXED");
+        } else {
+            dto.setWriteModeSummary("AUTO");
+        }
+        dto.setPreCleanModeSummary(anyTruncate ? "TRUNCATE" : "NONE");
+    }
+
+    private Map<Long, MigExecJobRun> loadLatestJobRunSummaries(List<Long> jobIds) {
+        Map<Long, MigExecJobRun> latest = new HashMap<Long, MigExecJobRun>();
+        if (jobIds == null || jobIds.isEmpty()) {
+            return latest;
+        }
+        try {
+            List<Long> latestRunIds = new ArrayList<Long>();
+            for (int start = 0; start < jobIds.size(); start += 500) {
+                List<Long> chunk = jobIds.subList(start, Math.min(start + 500, jobIds.size()));
+                List<MigExecJobRun> maxRows = jobRunMapper.selectList(
+                        new QueryWrapper<MigExecJobRun>()
+                                .select("MAX(id) AS id")
+                                .in("job_id", chunk)
+                                .groupBy("job_id"));
+                if (maxRows != null) {
+                    for (MigExecJobRun row : maxRows) {
+                        if (row != null && row.getId() != null) {
+                            latestRunIds.add(row.getId());
+                        }
+                    }
+                }
+            }
+            for (int start = 0; start < latestRunIds.size(); start += 500) {
+                List<Long> chunk = latestRunIds.subList(start, Math.min(start + 500, latestRunIds.size()));
+                List<MigExecJobRun> runs = jobRunMapper.selectList(
+                        new LambdaQueryWrapper<MigExecJobRun>()
+                                .select(MigExecJobRun::getId, MigExecJobRun::getJobId,
+                                        MigExecJobRun::getStatus, MigExecJobRun::getWriteRows)
+                                .in(MigExecJobRun::getId, chunk));
+                if (runs != null) {
+                    for (MigExecJobRun r : runs) {
+                        if (r != null && r.getJobId() != null) {
+                            latest.put(r.getJobId(), r);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return latest;
+    }
+
+    /** Lightweight pagination excluding heavy dsl_json CLOB/TEXT column, with case- and separator-insensitive fuzzy search. */
+    public JobPageResult pageByProject(Long projectId, String keyword, String mappingType,
+                                       Integer enabled, int page, int pageSize) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.min(100, Math.max(1, pageSize));
+        String kw = keyword != null ? keyword.trim() : "";
+
+        LambdaQueryWrapper<MigMappingJob> qw = lightweightJobQuery(projectId);
+        if (mappingType != null && !mappingType.trim().isEmpty()) {
+            qw.eq(MigMappingJob::getMappingType, mappingType.trim().toUpperCase());
+        }
+        if (enabled != null) {
+            qw.eq(MigMappingJob::getEnabled, enabled);
+        }
+        qw.orderByDesc(MigMappingJob::getCreatedAt).orderByDesc(MigMappingJob::getId);
+
+        List<MigMappingJob> records;
+        long total;
+        if (kw.isEmpty()) {
+            Page<MigMappingJob> p = jobMapper.selectPage(new Page<MigMappingJob>(safePage, safeSize), qw);
+            records = p.getRecords();
+            total = p.getTotal();
+        } else {
+            // Lightweight projection for fuzzy keyword matching (avoids transferring ui_layout_json / depends_on_json CLOBs for all rows)
+            LambdaQueryWrapper<MigMappingJob> scanQw = new LambdaQueryWrapper<MigMappingJob>()
+                    .select(MigMappingJob::getId, MigMappingJob::getJobCode, MigMappingJob::getJobName,
+                            MigMappingJob::getMappingType, MigMappingJob::getEnabled, MigMappingJob::getCreatedAt)
+                    .eq(MigMappingJob::getProjectId, projectId);
+            if (mappingType != null && !mappingType.trim().isEmpty()) {
+                scanQw.eq(MigMappingJob::getMappingType, mappingType.trim().toUpperCase());
+            }
+            if (enabled != null) {
+                scanQw.eq(MigMappingJob::getEnabled, enabled);
+            }
+            scanQw.orderByDesc(MigMappingJob::getCreatedAt).orderByDesc(MigMappingJob::getId);
+            List<MigMappingJob> candidates = jobMapper.selectList(scanQw);
+            List<Long> matchedIds = new ArrayList<Long>();
+            for (MigMappingJob j : candidates) {
+                if (matchesFuzzyKeyword(j, kw)) {
+                    matchedIds.add(j.getId());
+                }
+            }
+            total = matchedIds.size();
+            int fromIdx = (safePage - 1) * safeSize;
+            if (fromIdx >= matchedIds.size()) {
+                records = new ArrayList<MigMappingJob>();
+            } else {
+                int toIdx = Math.min(matchedIds.size(), fromIdx + safeSize);
+                List<Long> pageIds = matchedIds.subList(fromIdx, toIdx);
+                List<MigMappingJob> fetched = jobMapper.selectList(
+                        lightweightJobQuery(projectId).in(MigMappingJob::getId, pageIds));
+                Map<Long, MigMappingJob> byId = new HashMap<Long, MigMappingJob>(fetched.size() * 2);
+                for (MigMappingJob f : fetched) {
+                    byId.put(f.getId(), f);
+                }
+                records = new ArrayList<MigMappingJob>(pageIds.size());
+                for (Long pid : pageIds) {
+                    MigMappingJob hit = byId.get(pid);
+                    if (hit != null) {
+                        records.add(hit);
+                    }
+                }
+            }
+        }
+
+        boolean hasFilter = !kw.isEmpty()
+                || (mappingType != null && !mappingType.trim().isEmpty())
+                || enabled != null;
+        long totalAll = 0L;
+        long enabledAll = 0L;
+        if (hasFilter || total > 0) {
+            // Single GROUP BY query replaces 2 separate COUNT(*) round-trips
+            List<Map<String, Object>> statRows = jobMapper.selectMaps(
+                    new QueryWrapper<MigMappingJob>()
+                            .select("enabled, COUNT(*) AS cnt")
+                            .eq("project_id", projectId)
+                            .groupBy("enabled"));
+            if (statRows != null) {
+                for (Map<String, Object> row : statRows) {
+                    if (row == null) continue;
+                    Object enObj = getMapValueIgnoreCase(row, "enabled");
+                    Object cntObj = getMapValueIgnoreCase(row, "cnt");
+                    long cnt = cntObj instanceof Number ? ((Number) cntObj).longValue() : 0L;
+                    totalAll += cnt;
+                    if ((enObj instanceof Number && ((Number) enObj).intValue() == 1)
+                            || Boolean.TRUE.equals(enObj)) {
+                        enabledAll += cnt;
+                    }
+                }
+            }
+        }
+
+        JobPageResult res = new JobPageResult();
+        res.setRecords(enrichJobSummaries(projectId, records));
+        res.setTotal(total);
+        res.setPage(safePage);
+        res.setPageSize(safeSize);
+        res.setTotalAll(totalAll);
+        res.setEnabledAll(enabledAll);
+        return res;
+    }
+
+    private static boolean matchesFuzzyKeyword(MigMappingJob job, String rawQuery) {
+        if (rawQuery == null || rawQuery.trim().isEmpty()) {
+            return true;
+        }
+        String q = rawQuery.trim().toLowerCase();
+        String nameLower = job.getJobName() != null ? job.getJobName().toLowerCase() : "";
+        String codeLower = job.getJobCode() != null ? job.getJobCode().toLowerCase() : "";
+        String nameCompact = FUZZY_SEP_PATTERN.matcher(nameLower).replaceAll("");
+        String codeCompact = FUZZY_SEP_PATTERN.matcher(codeLower).replaceAll("");
+
+        if (matchFuzzyToken(nameLower, nameCompact, codeLower, codeCompact, q)) {
+            return true;
+        }
+        String[] tokens = q.split("\\s+");
+        if (tokens.length > 1) {
+            for (String tok : tokens) {
+                if (!tok.isEmpty() && !matchFuzzyToken(nameLower, nameCompact, codeLower, codeCompact, tok)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean matchFuzzyToken(String nameLower, String nameCompact,
+                                           String codeLower, String codeCompact, String token) {
+        if (nameLower.contains(token) || codeLower.contains(token)) {
+            return true;
+        }
+        String compactTok = FUZZY_SEP_PATTERN.matcher(token).replaceAll("");
+        return !compactTok.isEmpty()
+                && (nameCompact.contains(compactTok) || codeCompact.contains(compactTok));
+    }
+
+    private static Object getMapValueIgnoreCase(Map<String, Object> row, String key) {
+        if (row.containsKey(key)) {
+            return row.get(key);
+        }
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** Cached lookup for enabled idMappingOutput domains (uses fingerprint-validated parsed DSL cache instead of CLOB LIKE scan). */
+    public List<String> listIdMappingDomains(Long projectId) {
+        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        Set<String> domains = new LinkedHashSet<String>();
+        for (ParsedJobLite row : cached.jobs) {
+            MappingJobDsl dsl = row.dsl;
+            if (dsl != null && dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()
+                    && !isBlank(dsl.getIdMappingOutput().getDomain())) {
+                domains.add(dsl.getIdMappingOutput().getDomain().trim());
+            }
+        }
+        return new ArrayList<String>(domains);
+    }
+
+    /** Cached pre-run check for TRUNCATE targets (uses fingerprint-validated parsed DSL cache instead of CLOB LIKE scan). */
+    public List<TruncateTargetHit> checkTruncateTargets(Long projectId, List<Long> jobIds) {
+        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        Set<Long> filterIds = (jobIds != null && !jobIds.isEmpty()) ? new HashSet<Long>(jobIds) : null;
+        List<TruncateTargetHit> hits = new ArrayList<TruncateTargetHit>();
+        for (ParsedJobLite row : cached.jobs) {
+            if (row.enabled == null || row.enabled != 1) continue;
+            if (filterIds != null && !filterIds.contains(row.id)) continue;
+            MappingJobDsl dsl = row.dsl;
+            if (dsl != null && dsl.getTargets() != null) {
+                for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+                    if (t.getWriteStrategy() != null
+                            && "TRUNCATE".equalsIgnoreCase(t.getWriteStrategy().getPreCleanMode())
+                            && !isBlank(t.getTable())) {
+                        TruncateTargetHit hit = new TruncateTargetHit();
+                        hit.setJobName(row.jobName);
+                        hit.setTableName(t.getTable());
+                        hits.add(hit);
+                    }
+                }
+            }
+        }
+        return hits;
+    }
+
+    private LambdaQueryWrapper<MigMappingJob> lightweightJobQuery(Long projectId) {
+        return new LambdaQueryWrapper<MigMappingJob>()
+                .select(MigMappingJob.class, info -> !"dsl_json".equalsIgnoreCase(info.getColumn()))
+                .eq(MigMappingJob::getProjectId, projectId);
+    }
+
+    public MigMappingJob getById(Long id) {
+        MigMappingJob job = jobMapper.selectById(id);
+        if (job == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "映射任务不存在: " + id);
+        }
+        return job;
+    }
+
+    /** Lightweight single-row projection excluding heavy dsl_json CLOB column. */
+    public MigMappingJob getSummaryById(Long id) {
+        MigMappingJob job = jobMapper.selectOne(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob.class, info -> !"dsl_json".equalsIgnoreCase(info.getColumn()))
+                        .eq(MigMappingJob::getId, id));
+        if (job == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "映射任务不存在: " + id);
+        }
+        return job;
+    }
+
+    @Transactional
+    public MigMappingJob save(MigMappingJob req, String changeNote) {
+        return save(req, changeNote, false);
+    }
+
+    @Transactional
+    public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave) {
+        return save(req, changeNote, autoSave, false);
+    }
+
+    @Transactional
+    public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave, boolean forceSave) {
+        boolean strictValidate = !autoSave && !forceSave && req.getId() != null;
+        return saveInternal(req, changeNote, autoSave, strictValidate);
+    }
+
+    @Transactional
+    protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave, boolean strictValidate) {
+        // Fast-path for pure metadata-only updates (uiLayoutJson / enabled only):
+        // zero dsl_json CLOB read/write, zero DSL parse, zero duplicate-name check, zero topo sort
+        if (req.getId() != null && isBlank(req.getDslJson())) {
+            MigMappingJob summary = getSummaryById(req.getId());
+            String existingName = summary.getJobName() != null ? summary.getJobName().trim() : "";
+            String existingCode = summary.getJobCode() != null ? summary.getJobCode().trim() : "";
+            boolean nameChanged = !isBlank(req.getJobName()) && !req.getJobName().trim().equals(existingName);
+            boolean codeChanged = !isBlank(req.getJobCode()) && !req.getJobCode().trim().equals(existingCode);
+            boolean depsChanged = req.getDependsOnJson() != null
+                    && !normalizeDepsJson(req.getDependsOnJson()).equals(normalizeDepsJson(summary.getDependsOnJson()));
+            if (!nameChanged && !codeChanged && !depsChanged) {
+                LocalDateTime now = LocalDateTime.now();
+                LambdaUpdateWrapper<MigMappingJob> uw = new LambdaUpdateWrapper<MigMappingJob>()
+                        .eq(MigMappingJob::getId, summary.getId())
+                        .set(MigMappingJob::getUpdatedAt, now);
+                if (req.getEnabled() != null) {
+                    uw.set(MigMappingJob::getEnabled, req.getEnabled());
+                    summary.setEnabled(req.getEnabled());
+                }
+                if (req.getUiLayoutJson() != null) {
+                    uw.set(MigMappingJob::getUiLayoutJson, req.getUiLayoutJson());
+                    summary.setUiLayoutJson(req.getUiLayoutJson());
+                }
+                jobMapper.update(null, uw);
+                summary.setUpdatedAt(now);
+                return summary;
+            }
+        }
+
+        MigMappingJob existing = req.getId() != null ? getById(req.getId()) : null;
+        String prevDependsOn = existing != null ? existing.getDependsOnJson() : null;
+        String prevJobCode = existing != null ? existing.getJobCode() : null;
+        String prevJobName = existing != null ? existing.getJobName() : null;
+
+        boolean lightweightMetaUpdate = existing != null && isBlank(req.getDslJson());
+        if (lightweightMetaUpdate) {
+            // Preserve stored dsl_json when client performs lightweight metadata updates (dependsOn / jobName)
+            req.setDslJson(existing.getDslJson());
+            if (isBlank(req.getJobName())) {
+                req.setJobName(existing.getJobName());
+            }
+            if (req.getUiLayoutJson() == null) {
+                req.setUiLayoutJson(existing.getUiLayoutJson());
+            }
+            if (req.getDependsOnJson() == null) {
+                req.setDependsOnJson(existing.getDependsOnJson());
+            }
+        }
+
+        Long projectId = req.getProjectId();
+        if (projectId == null && existing != null) {
+            projectId = existing.getProjectId();
+        }
+        MappingJobDsl dsl = validateDsl(req.getDslJson(), strictValidate && !lightweightMetaUpdate, projectId);
+
+        // If client updated dependsOnJson without passing full dslJson, keep dsl.dependsOn synchronized
+        if (lightweightMetaUpdate && req.getDependsOnJson() != null) {
+            try {
+                List<String> nextDeps = objectMapper.readValue(req.getDependsOnJson(), new TypeReference<List<String>>() {});
+                dsl.setDependsOn(nextDeps != null ? nextDeps : new ArrayList<String>());
+            } catch (Exception ignored) {
+            }
+        }
+
+        String trimmedName = req.getJobName() != null ? req.getJobName().trim() : "";
+        if (trimmedName.isEmpty() && dsl.getJobName() != null) {
+            trimmedName = dsl.getJobName().trim();
+        }
+        if (trimmedName.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "迁移任务名称不能为空");
+        }
+
+        boolean nameUnchanged = existing != null && prevJobName != null
+                && prevJobName.trim().equalsIgnoreCase(trimmedName);
+        if (!nameUnchanged) {
+            checkDuplicateJobName(projectId, trimmedName, req.getId());
+        }
+
+        String resolvedCode = req.getJobCode() != null ? req.getJobCode().trim() : "";
+        if (resolvedCode.isEmpty()) {
+            if (existing != null && existing.getJobCode() != null && !existing.getJobCode().trim().isEmpty()) {
+                resolvedCode = existing.getJobCode().trim();
+            } else {
+                resolvedCode = "JOB_" + System.currentTimeMillis() + "_"
+                        + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+            }
+        }
+        req.setJobCode(resolvedCode);
+        req.setJobName(trimmedName);
+
+        // Keep DSL jobCode/jobName in sync using compact JSON (~40% smaller CLOB payload)
+        dsl.setJobCode(resolvedCode);
+        dsl.setJobName(trimmedName);
+        try {
+            req.setDslJson(objectMapper.writeValueAsString(dsl));
+        } catch (Exception ignored) {
+        }
+
+        if (req.getDependsOnJson() == null && dsl.getDependsOn() != null) {
+            try {
+                req.setDependsOnJson(objectMapper.writeValueAsString(dsl.getDependsOn()));
+            } catch (Exception ignored) {
+            }
+        }
+        req.setMappingType(inferMappingType(dsl));
+
+        MigMappingJob saved;
+        boolean createSnapshot = !autoSave || existing == null;
+        if (existing != null) {
+            existing.setJobCode(resolvedCode);
+            existing.setJobName(trimmedName);
+            existing.setMappingType(req.getMappingType());
+            existing.setEnabled(req.getEnabled() != null ? req.getEnabled() : 1);
+            existing.setDslJson(req.getDslJson());
+            existing.setDependsOnJson(req.getDependsOnJson());
+            existing.setUiLayoutJson(req.getUiLayoutJson());
+            if (createSnapshot) {
+                existing.setVersion((existing.getVersion() != null ? existing.getVersion() : 1) + 1);
+            }
+            existing.setUpdatedAt(LocalDateTime.now());
+            jobMapper.updateById(existing);
+            saved = existing;
+        } else {
+            req.setEnabled(req.getEnabled() != null ? req.getEnabled() : 1);
+            req.setVersion(1);
+            req.setCreatedAt(LocalDateTime.now());
+            req.setUpdatedAt(LocalDateTime.now());
+            jobMapper.insert(req);
+            saved = req;
+        }
+
+        // Validate DAG has no cycle only when dependencies or jobCode actually changed (or new job has deps)
+        String nextDepsNorm = normalizeDepsJson(saved.getDependsOnJson());
+        boolean needTopoCheck = (existing == null && !"[]".equals(nextDepsNorm))
+                || (existing != null && (!normalizeDepsJson(prevDependsOn).equals(nextDepsNorm)
+                        || !equalsNullSafe(prevJobCode, saved.getJobCode())));
+        if (needTopoCheck) {
+            List<MigMappingJob> allInProject = listSummaryByProject(saved.getProjectId());
+            orchestrator.topologicalSort(allInProject);
+        }
+
+        if (createSnapshot) {
+            MigMappingSnapshot snap = new MigMappingSnapshot();
+            snap.setJobId(saved.getId());
+            snap.setVersion(saved.getVersion());
+            snap.setDslJson(saved.getDslJson());
+            snap.setChangeNote(changeNote != null ? changeNote : "保存映射配置");
+            snap.setCreatedBy("admin");
+            snap.setCreatedAt(LocalDateTime.now());
+            snapshotMapper.insert(snap);
+            pruneOldSnapshots(saved.getId());
+        }
+        return saved;
+    }
+
+    private static String normalizeDepsJson(String raw) {
+        if (raw == null) {
+            return "[]";
+        }
+        String t = raw.trim();
+        return t.isEmpty() ? "[]" : t;
+    }
+
+    private static boolean equalsNullSafe(String a, String b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    private void pruneOldSnapshots(Long jobId) {
+        if (maxSnapshotsPerJob <= 0 || jobId == null) {
+            return;
+        }
+        List<MigMappingSnapshot> all = snapshotMapper.selectList(
+                new LambdaQueryWrapper<MigMappingSnapshot>()
+                        .select(MigMappingSnapshot::getId, MigMappingSnapshot::getVersion)
+                        .eq(MigMappingSnapshot::getJobId, jobId)
+                        .orderByDesc(MigMappingSnapshot::getVersion)
+                        .orderByDesc(MigMappingSnapshot::getId));
+        if (all.size() <= maxSnapshotsPerJob) {
+            return;
+        }
+        List<Long> staleIds = new ArrayList<Long>(all.size() - maxSnapshotsPerJob);
+        for (int i = maxSnapshotsPerJob; i < all.size(); i++) {
+            staleIds.add(all.get(i).getId());
+        }
+        snapshotMapper.deleteBatchIds(staleIds);
+    }
+
+    private void checkDuplicateJobName(Long projectId, String jobName, Long excludeId) {
+        if (projectId == null) {
+            return;
+        }
+        LambdaQueryWrapper<MigMappingJob> qw = new LambdaQueryWrapper<MigMappingJob>()
+                .eq(MigMappingJob::getProjectId, projectId)
+                .apply("LOWER(job_name) = {0}", jobName.toLowerCase());
+        if (excludeId != null) {
+            qw.ne(MigMappingJob::getId, excludeId);
+        }
+        Long dupCount = jobMapper.selectCount(qw);
+        if (dupCount != null && dupCount > 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "当前项目下已存在名为「" + jobName + "」的迁移任务，请更换其他名称");
+        }
+    }
+
+    @Transactional
+    public void delete(Long id) {
+        MigMappingJob existing = jobMapper.selectOne(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getId, MigMappingJob::getJobCode)
+                        .eq(MigMappingJob::getId, id));
+        if (existing == null) {
+            return;
+        }
+        // Suffix jobCode with #id without reading or rewriting heavy dsl_json CLOB
+        String archivedCode = buildArchivedJobCode(existing.getJobCode(), id);
+        jobMapper.update(null,
+                new LambdaUpdateWrapper<MigMappingJob>()
+                        .eq(MigMappingJob::getId, id)
+                        .set(MigMappingJob::getJobCode, archivedCode)
+                        .set(MigMappingJob::getUpdatedAt, LocalDateTime.now()));
+        jobMapper.deleteById(id);
+    }
+
+    /**
+     * High-speed batch soft delete: avoids reading/rewriting dsl_json CLOBs and executes in a single JDBC batch transaction.
+     */
+    public int batchDelete(Long projectId, List<Long> jobIds) {
+        if (projectId == null || jobIds == null || jobIds.isEmpty()) {
+            return 0;
+        }
+        List<Long> uniqueIds = new ArrayList<Long>(new LinkedHashSet<Long>(jobIds));
+        List<MigMappingJob> targets = new ArrayList<MigMappingJob>();
+        for (int start = 0; start < uniqueIds.size(); start += 500) {
+            List<Long> chunk = uniqueIds.subList(start, Math.min(uniqueIds.size(), start + 500));
+            targets.addAll(jobMapper.selectList(
+                    new LambdaQueryWrapper<MigMappingJob>()
+                            .select(MigMappingJob::getId, MigMappingJob::getJobCode)
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .in(MigMappingJob::getId, chunk)));
+        }
+        if (targets.isEmpty()) {
+            return 0;
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        try (SqlSession batchSession = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+            try {
+                MigMappingJobMapper batchJobMapper = batchSession.getMapper(MigMappingJobMapper.class);
+                int ops = 0;
+                for (MigMappingJob j : targets) {
+                    String archivedCode = buildArchivedJobCode(j.getJobCode(), j.getId());
+                    batchJobMapper.update(null,
+                            new LambdaUpdateWrapper<MigMappingJob>()
+                                    .eq(MigMappingJob::getId, j.getId())
+                                    .set(MigMappingJob::getJobCode, archivedCode)
+                                    .set(MigMappingJob::getUpdatedAt, now));
+                    if (++ops % 100 == 0) {
+                        batchSession.flushStatements();
+                    }
+                }
+                batchSession.flushStatements();
+
+                List<Long> foundIds = new ArrayList<Long>(targets.size());
+                for (MigMappingJob j : targets) {
+                    foundIds.add(j.getId());
+                }
+                for (int start = 0; start < foundIds.size(); start += 500) {
+                    List<Long> chunk = foundIds.subList(start, Math.min(foundIds.size(), start + 500));
+                    batchJobMapper.delete(
+                            new LambdaQueryWrapper<MigMappingJob>()
+                                    .eq(MigMappingJob::getProjectId, projectId)
+                                    .in(MigMappingJob::getId, chunk));
+                }
+                batchSession.flushStatements();
+                batchSession.commit();
+            } catch (Exception e) {
+                batchSession.rollback();
+                throw new BizException(ErrorCode.ENGINE_ERR, "批量删除映射任务失败: " + e.getMessage(), e);
+            }
+        }
+        return targets.size();
+    }
+
+    /**
+     * High-speed batch enable/disable using a single bulk UPDATE (zero CLOB reads/writes, zero snapshot churn).
+     */
+    @Transactional
+    public int batchSetEnabled(Long projectId, List<Long> jobIds, int enabled) {
+        if (projectId == null || jobIds == null || jobIds.isEmpty()) {
+            return 0;
+        }
+        int flag = enabled == 1 ? 1 : 0;
+        List<Long> uniqueIds = new ArrayList<Long>(new LinkedHashSet<Long>(jobIds));
+        LocalDateTime now = LocalDateTime.now();
+        int updated = 0;
+        for (int start = 0; start < uniqueIds.size(); start += 500) {
+            List<Long> chunk = uniqueIds.subList(start, Math.min(uniqueIds.size(), start + 500));
+            updated += jobMapper.update(null,
+                    new LambdaUpdateWrapper<MigMappingJob>()
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .in(MigMappingJob::getId, chunk)
+                            .set(MigMappingJob::getEnabled, flag)
+                            .set(MigMappingJob::getUpdatedAt, now));
+        }
+        return updated;
+    }
+
+    /**
+     * High-speed batch DAG layout save: updates ONLY ui_layout_json and updated_at in a single
+     * JDBC batch transaction (ZERO dsl_json CLOB read/write, ZERO topo sort).
+     */
+    public int batchUpdateLayout(Long projectId, List<BatchLayoutItem> items) {
+        if (projectId == null || items == null || items.isEmpty()) {
+            return 0;
+        }
+        Map<Long, String> dedup = new LinkedHashMap<Long, String>();
+        for (BatchLayoutItem item : items) {
+            if (item != null && item.getId() != null) {
+                dedup.put(item.getId(), item.getUiLayoutJson());
+            }
+        }
+        if (dedup.isEmpty()) {
+            return 0;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        int ops = 0;
+        try (SqlSession batchSession = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+            try {
+                MigMappingJobMapper batchJobMapper = batchSession.getMapper(MigMappingJobMapper.class);
+                for (Map.Entry<Long, String> entry : dedup.entrySet()) {
+                    batchJobMapper.update(null,
+                            new LambdaUpdateWrapper<MigMappingJob>()
+                                    .eq(MigMappingJob::getProjectId, projectId)
+                                    .eq(MigMappingJob::getId, entry.getKey())
+                                    .set(MigMappingJob::getUiLayoutJson, entry.getValue())
+                                    .set(MigMappingJob::getUpdatedAt, now));
+                    if (++ops % 100 == 0) {
+                        batchSession.flushStatements();
+                    }
+                }
+                batchSession.flushStatements();
+                batchSession.commit();
+            } catch (Exception e) {
+                batchSession.rollback();
+                throw new BizException(ErrorCode.ENGINE_ERR, "批量保存画布布局失败: " + e.getMessage(), e);
+            }
+        }
+        return ops;
+    }
+
+    private String buildArchivedJobCode(String rawCode, Long id) {
+        String raw = rawCode != null ? rawCode : "JOB";
+        String suffix = "#" + id;
+        int maxPrefix = Math.max(1, 64 - suffix.length());
+        return (raw.length() > maxPrefix ? raw.substring(0, maxPrefix) : raw) + suffix;
+    }
+
+    private String stripArchivedJobCode(String rawCode, Long id) {
+        if (rawCode == null) return "";
+        String suffix = "#" + id;
+        if (rawCode.endsWith(suffix)) {
+            return rawCode.substring(0, rawCode.length() - suffix.length());
+        }
+        return rawCode;
+    }
+
+    /** Lists soft-deleted mapping jobs in the recycle bin for a specific migration batch. */
+    public List<MigMappingJob> listDeletedByProject(Long projectId) {
+        List<MigMappingJob> list = jobMapper.selectDeletedSummaryByProject(projectId);
+        if (list == null) {
+            return new ArrayList<MigMappingJob>();
+        }
+        for (MigMappingJob j : list) {
+            j.setJobCode(stripArchivedJobCode(j.getJobCode(), j.getId()));
+        }
+        return list;
+    }
+
+    /** Restores a single soft-deleted mapping job from the recycle bin. */
+    @Transactional
+    public MigMappingJob restore(Long id) {
+        MigMappingJob deleted = jobMapper.selectDeletedById(id);
+        if (deleted == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "回收站中未找到该映射任务: " + id);
+        }
+        Long projectId = deleted.getProjectId();
+        MigProject parent = projectId != null ? projectService.getById(projectId) : null;
+        if (parent == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "所属迁移批次已移入回收站，请先恢复该迁移批次");
+        }
+        String baseCode = stripArchivedJobCode(deleted.getJobCode(), id);
+        if (baseCode.isEmpty()) {
+            baseCode = "JOB_" + id;
+        }
+        String finalCode = resolveAvailableJobCode(projectId, baseCode, id);
+        String baseName = deleted.getJobName() != null && !deleted.getJobName().trim().isEmpty()
+                ? deleted.getJobName().trim() : ("映射任务_" + id);
+        String finalName = resolveAvailableJobName(projectId, baseName, id);
+
+        int updated = jobMapper.restoreById(id, finalCode, finalName, LocalDateTime.now());
+        if (updated <= 0) {
+            throw new BizException(ErrorCode.NOT_FOUND, "映射任务恢复失败，可能已被恢复或不存在");
+        }
+        return getSummaryById(id);
+    }
+
+    /** Batch-restores soft-deleted mapping jobs inside a migration batch (zero N+1: single active-name prefetch + batch SQL). */
+    @Transactional
+    public int batchRestore(Long projectId, List<Long> jobIds) {
+        if (projectId == null || jobIds == null || jobIds.isEmpty()) {
+            return 0;
+        }
+        projectService.getById(projectId);
+        List<Long> uniqueIds = new ArrayList<Long>(new LinkedHashSet<Long>(jobIds));
+
+        List<MigMappingJob> deletedAll = jobMapper.selectDeletedSummaryByProject(projectId);
+        Map<Long, MigMappingJob> deletedById = new HashMap<Long, MigMappingJob>(deletedAll.size() * 2);
+        for (MigMappingJob d : deletedAll) {
+            if (d != null && d.getId() != null) {
+                deletedById.put(d.getId(), d);
+            }
+        }
+
+        List<MigMappingJob> activeLite = jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getJobCode, MigMappingJob::getJobName)
+                        .eq(MigMappingJob::getProjectId, projectId));
+        Set<String> usedCodesLower = new HashSet<String>(activeLite.size() * 2);
+        Set<String> usedNamesLower = new HashSet<String>(activeLite.size() * 2);
+        for (MigMappingJob a : activeLite) {
+            if (a.getJobCode() != null) usedCodesLower.add(a.getJobCode().trim().toLowerCase());
+            if (a.getJobName() != null) usedNamesLower.add(a.getJobName().trim().toLowerCase());
+        }
+
+        List<Object[]> plans = new ArrayList<Object[]>(uniqueIds.size());
+        LocalDateTime now = LocalDateTime.now();
+        for (Long jid : uniqueIds) {
+            MigMappingJob deleted = deletedById.get(jid);
+            if (deleted == null || !projectId.equals(deleted.getProjectId())) {
+                continue;
+            }
+            String baseCode = stripArchivedJobCode(deleted.getJobCode(), jid);
+            if (baseCode.isEmpty()) baseCode = "JOB_" + jid;
+            String finalCode = allocUniqueCodeInMem(baseCode, jid, usedCodesLower);
+            String baseName = deleted.getJobName() != null && !deleted.getJobName().trim().isEmpty()
+                    ? deleted.getJobName().trim() : ("映射任务_" + jid);
+            String finalName = allocUniqueNameInMem(baseName, jid, usedNamesLower);
+            plans.add(new Object[]{jid, finalCode, finalName});
+        }
+        if (plans.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        if (sqlSessionFactory != null && plans.size() > 1) {
+            try (SqlSession batchSession = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+                MigMappingJobMapper batchJobMapper = batchSession.getMapper(MigMappingJobMapper.class);
+                for (int i = 0; i < plans.size(); i++) {
+                    Object[] p = plans.get(i);
+                    batchJobMapper.restoreById((Long) p[0], (String) p[1], (String) p[2], now);
+                    if ((i + 1) % 200 == 0) {
+                        batchSession.flushStatements();
+                    }
+                }
+                batchSession.flushStatements();
+                batchSession.commit();
+                return plans.size();
+            } catch (Exception ignored) {
+                // fallback to single-statement execution inside outer transaction
+            }
+        }
+        for (Object[] p : plans) {
+            if (jobMapper.restoreById((Long) p[0], (String) p[1], (String) p[2], now) > 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private String allocUniqueCodeInMem(String baseCode, Long selfId, Set<String> usedCodesLower) {
+        String candidate = baseCode.length() > 64 ? baseCode.substring(0, 64) : baseCode;
+        for (int i = 0; i < 50; i++) {
+            if (usedCodesLower.add(candidate.toLowerCase())) {
+                return candidate;
+            }
+            String suf = "_R" + (i + 1);
+            int maxLen = Math.max(1, 64 - suf.length());
+            candidate = (baseCode.length() > maxLen ? baseCode.substring(0, maxLen) : baseCode) + suf;
+        }
+        String fallback = "JOB_" + selfId;
+        usedCodesLower.add(fallback.toLowerCase());
+        return fallback;
+    }
+
+    private String allocUniqueNameInMem(String baseName, Long selfId, Set<String> usedNamesLower) {
+        String candidate = baseName;
+        for (int i = 0; i < 50; i++) {
+            if (usedNamesLower.add(candidate.toLowerCase())) {
+                return candidate;
+            }
+            String suf = i == 0 ? " (已恢复)" : (" (已恢复" + (i + 1) + ")");
+            int maxLen = Math.max(1, 128 - suf.length());
+            candidate = (baseName.length() > maxLen ? baseName.substring(0, maxLen) : baseName) + suf;
+        }
+        String fallback = baseName + "_" + selfId;
+        usedNamesLower.add(fallback.toLowerCase());
+        return fallback;
+    }
+
+    private String resolveAvailableJobCode(Long projectId, String baseCode, Long selfId) {
+        String candidate = baseCode.length() > 64 ? baseCode.substring(0, 64) : baseCode;
+        for (int i = 0; i < 50; i++) {
+            Long cnt = jobMapper.selectCount(
+                    new LambdaQueryWrapper<MigMappingJob>()
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .apply("LOWER(job_code) = {0}", candidate.toLowerCase())
+                            .ne(MigMappingJob::getId, selfId));
+            if (cnt == null || cnt == 0L) {
+                return candidate;
+            }
+            String suf = "_R" + (i + 1);
+            int maxLen = Math.max(1, 64 - suf.length());
+            candidate = (baseCode.length() > maxLen ? baseCode.substring(0, maxLen) : baseCode) + suf;
+        }
+        return "JOB_" + selfId;
+    }
+
+    private String resolveAvailableJobName(Long projectId, String baseName, Long selfId) {
+        String candidate = baseName;
+        for (int i = 0; i < 50; i++) {
+            Long cnt = jobMapper.selectCount(
+                    new LambdaQueryWrapper<MigMappingJob>()
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .apply("LOWER(job_name) = {0}", candidate.toLowerCase())
+                            .ne(MigMappingJob::getId, selfId));
+            if (cnt == null || cnt == 0L) {
+                return candidate;
+            }
+            String suf = i == 0 ? " (已恢复)" : (" (已恢复" + (i + 1) + ")");
+            int maxLen = Math.max(1, 128 - suf.length());
+            candidate = (baseName.length() > maxLen ? baseName.substring(0, maxLen) : baseName) + suf;
+        }
+        return baseName + "_" + selfId;
+    }
+
+    public List<MigMappingSnapshot> listSnapshots(Long jobId) {
+        return snapshotMapper.selectList(
+                new LambdaQueryWrapper<MigMappingSnapshot>()
+                        .eq(MigMappingSnapshot::getJobId, jobId)
+                        .orderByDesc(MigMappingSnapshot::getVersion));
+    }
+
+    /**
+     * Lightweight snapshot metadata query (excludes heavy dsl_json CLOB) for fast list/hint rendering.
+     */
+    public List<MigMappingSnapshot> listSnapshotSummaries(Long jobId) {
+        return snapshotMapper.selectList(
+                new LambdaQueryWrapper<MigMappingSnapshot>()
+                        .select(MigMappingSnapshot.class, info -> !"dsl_json".equalsIgnoreCase(info.getColumn()))
+                        .eq(MigMappingSnapshot::getJobId, jobId)
+                        .orderByDesc(MigMappingSnapshot::getVersion));
+    }
+
+    /**
+     * Single-row indexed snapshot lookup by snapshotId or (jobId, version), avoiding loading all historical CLOBs.
+     */
+    public MigMappingSnapshot findSnapshot(Long jobId, Long snapshotId, Integer version) {
+        if (jobId == null) {
+            return null;
+        }
+        if (snapshotId != null) {
+            MigMappingSnapshot snap = snapshotMapper.selectById(snapshotId);
+            return (snap != null && jobId.equals(snap.getJobId())) ? snap : null;
+        }
+        if (version != null) {
+            List<MigMappingSnapshot> rows = snapshotMapper.selectPage(
+                    new Page<MigMappingSnapshot>(1, 1, false),
+                    new LambdaQueryWrapper<MigMappingSnapshot>()
+                            .eq(MigMappingSnapshot::getJobId, jobId)
+                            .eq(MigMappingSnapshot::getVersion, version)
+                            .orderByDesc(MigMappingSnapshot::getId)).getRecords();
+            return (rows != null && !rows.isEmpty()) ? rows.get(0) : null;
+        }
+        return null;
+    }
+
+    @Transactional
+    public MigMappingJob rollbackSnapshot(Long jobId, Long snapshotId) {
+        MigMappingJob job = getById(jobId);
+        MigMappingSnapshot snap = snapshotMapper.selectById(snapshotId);
+        if (snap == null || !jobId.equals(snap.getJobId())) {
+            throw new BizException(ErrorCode.NOT_FOUND, "快照不存在: " + snapshotId);
+        }
+        job.setDslJson(snap.getDslJson());
+        return saveInternal(job, "回滚至版本 v" + snap.getVersion(), false, false);
+    }
+
+    public DryRunExecutor.DryRunResult dryRun(Long jobId, String overrideDslJson, int sampleSize) {
+        return dryRun(jobId, overrideDslJson, sampleSize, false);
+    }
+
+    public DryRunExecutor.DryRunResult dryRun(Long jobId, String overrideDslJson, int sampleSize, boolean sandboxWrite) {
+        return dryRun(jobId, overrideDslJson, sampleSize, sandboxWrite, null, null);
+    }
+
+    public DryRunExecutor.DryRunResult dryRun(Long jobId, String overrideDslJson, int sampleSize, boolean sandboxWrite,
+                                              String sampleWhere, List<Map<String, Object>> customSourceRows) {
+        MigMappingJob job = getById(jobId);
+        MigProject project = projectService.getById(job.getProjectId());
+        MigDatasource srcDs = datasourceService.getEntityRaw(project.getSourceDsId());
+        MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+        MappingJobDsl dsl = parseDsl(overrideDslJson != null && !overrideDslJson.trim().isEmpty()
+                ? overrideDslJson : job.getDslJson());
+        try {
+            return dryRunExecutor.execute(project, srcDs, tgtDs, dsl,
+                    dictService.loadProjectDicts(project.getId()), sampleSize, sandboxWrite,
+                    sampleWhere, customSourceRows);
+        } catch (Exception e) {
+            throw new BizException(ErrorCode.ENGINE_ERR, "抽样试跑失败: " + e.getMessage(), e);
+        }
+    }
+
+    public SourceDataProfiler.SourceProfileResult profileSource(Long projectId,
+                                                                MappingJobDsl.SourceSpec source,
+                                                                int sampleSize) {
+        MigProject project = projectService.getById(projectId);
+        MigDatasource srcDs = datasourceService.getEntityRaw(project.getSourceDsId());
+        try {
+            return sourceDataProfiler.profile(project, srcDs, source, sampleSize);
+        } catch (BizException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BizException(ErrorCode.ENGINE_ERR, "源表采样画像失败: " + e.getMessage(), e);
+        }
+    }
+
+    public List<TransformEngine.ExprEvalItem> evalExprSandbox(Long projectId,
+                                                              String expr,
+                                                              String mode,
+                                                              List<Map<String, Object>> rows) {
+        return evalExprSandbox(projectId, expr, mode, rows, null);
+    }
+
+    public List<TransformEngine.ExprEvalItem> evalExprSandbox(Long projectId,
+                                                              String expr,
+                                                              String mode,
+                                                              List<Map<String, Object>> rows,
+                                                              List<MappingJobDsl.ContextVarSpec> contextVars) {
+        Map<String, Map<String, String>> dicts = projectId != null
+                ? dictService.loadProjectDicts(projectId)
+                : Collections.<String, Map<String, String>>emptyMap();
+        if (projectId != null && dryRunExecutor != null) {
+            try {
+                MigProject project = projectService.getById(projectId);
+                MigDatasource tgtDs = project.getTargetDsId() != null
+                        ? datasourceService.getEntityRaw(project.getTargetDsId()) : null;
+                return dryRunExecutor.evalExpressionSandbox(project, tgtDs, expr, mode, rows, dicts, contextVars);
+            } catch (Exception ignored) {
+                // Fall back to pure in-memory sandbox if project/target DS lookup fails
+            }
+        }
+        return exprValidator.evalExpressionSandbox(expr, mode, rows, dicts, contextVars);
+    }
+
+    /**
+     * Fetches recent dirty record samples from the latest execution run of this mapping job
+     * so the editor can load authentic failing rows into inline live sample debugging.
+     */
+    public RecentDirtySamplesVo getRecentDirtySamples(Long jobId, int limit) {
+        int safeLimit = Math.min(Math.max(1, limit), 20);
+        RecentDirtySamplesVo out = new RecentDirtySamplesVo();
+        List<MigExecJobRun> runs = jobRunMapper.selectPage(
+                new Page<MigExecJobRun>(1, 1, false),
+                new LambdaQueryWrapper<MigExecJobRun>()
+                        .select(MigExecJobRun::getId, MigExecJobRun::getBatchId, MigExecJobRun::getDirtyRows)
+                        .eq(MigExecJobRun::getJobId, jobId)
+                        .gt(MigExecJobRun::getDirtyRows, 0L)
+                        .orderByDesc(MigExecJobRun::getId)).getRecords();
+        if (runs == null || runs.isEmpty()) {
+            return out;
+        }
+        MigExecJobRun latest = runs.get(0);
+        out.setBatchId(latest.getBatchId());
+        out.setJobRunId(latest.getId());
+        out.setTotalDirtyRows(latest.getDirtyRows() != null ? latest.getDirtyRows() : 0L);
+
+        List<MigDirtyRecord> recs = dirtyRecordMapper.selectPage(
+                new Page<MigDirtyRecord>(1, safeLimit, false),
+                new LambdaQueryWrapper<MigDirtyRecord>()
+                        .select(MigDirtyRecord::getId, MigDirtyRecord::getTargetTable,
+                                MigDirtyRecord::getErrorType, MigDirtyRecord::getErrorMsg,
+                                MigDirtyRecord::getStage, MigDirtyRecord::getSourceRowJson)
+                        .eq(MigDirtyRecord::getJobRunId, latest.getId())
+                        .orderByDesc(MigDirtyRecord::getId)).getRecords();
+        Map<String, Integer> errCounts = new LinkedHashMap<String, Integer>();
+        for (MigDirtyRecord r : recs) {
+            DirtySampleItem item = new DirtySampleItem();
+            item.setId(r.getId());
+            item.setTargetTable(r.getTargetTable());
+            item.setErrorType(r.getErrorType());
+            item.setErrorMsg(r.getErrorMsg());
+            item.setStage(r.getStage());
+            if (!isBlank(r.getSourceRowJson())) {
+                try {
+                    Map<String, Object> parsed = objectMapper.readValue(
+                            r.getSourceRowJson(), new TypeReference<Map<String, Object>>() {});
+                    item.setSourceRow(parsed);
+                } catch (Exception ignored) {
+                }
+            }
+            out.getSamples().add(item);
+            String et = !isBlank(r.getErrorType()) ? r.getErrorType() : "OTHER";
+            errCounts.put(et, errCounts.getOrDefault(et, 0) + 1);
+        }
+        out.setErrorTypeCounts(errCounts);
+        return out;
+    }
+
+    /**
+     * Smart vertical merge (UNION ALL) multi-table column alignment.
+     */
+    public UnionColumnAligner.UnionAlignResult unionAlign(UnionColumnAligner.UnionAlignRequest req) {
+        return unionColumnAligner.align(req);
+    }
+
+    /**
+     * Smart auto-matching of source columns -> target columns via unified multi-signal matcher +
+     * optional project-wide mapping memory (reusing frequent column pairs, dicts, transforms, and rules).
+     */
+    public List<AutoMatchPair> autoMatch(List<ColBrief> sourceCols, List<ColBrief> targetCols) {
+        return autoMatch(sourceCols, targetCols, null, null, null, null);
+    }
+
+    public List<AutoMatchPair> autoMatch(List<ColBrief> sourceCols,
+                                         List<ColBrief> targetCols,
+                                         String sourceTable,
+                                         String targetTable) {
+        return autoMatch(sourceCols, targetCols, sourceTable, targetTable, null, null);
+    }
+
+    public List<AutoMatchPair> autoMatch(List<ColBrief> sourceCols,
+                                         List<ColBrief> targetCols,
+                                         String sourceTable,
+                                         String targetTable,
+                                         Long projectId,
+                                         Long excludeJobId) {
+        List<AutoMatchPair> pairs = new ArrayList<AutoMatchPair>();
+        if (sourceCols == null || sourceCols.isEmpty() || targetCols == null || targetCols.isEmpty()) {
+            return pairs;
+        }
+        ProjectMemoryIndex memory = projectId != null
+                ? buildProjectMemoryIndex(projectId, excludeJobId)
+                : null;
+
+        List<SmartMetadataMatcher.MatchItem> srcItems = new ArrayList<SmartMetadataMatcher.MatchItem>(sourceCols.size());
+        Map<String, Integer> srcBareToIdx = new HashMap<String, Integer>();
+        for (int i = 0; i < sourceCols.size(); i++) {
+            ColBrief sc = sourceCols.get(i);
+            String raw = sc != null && sc.getName() != null ? sc.getName().trim() : "";
+            String bare = stripAlias(raw);
+            srcItems.add(new SmartMetadataMatcher.MatchItem(
+                    raw, bare, sc != null ? sc.getComment() : null, sc != null ? sc.getCanonicalType() : null));
+            if (!bare.isEmpty() && !srcBareToIdx.containsKey(bare.toLowerCase())) {
+                srcBareToIdx.put(bare.toLowerCase(), i);
+            }
+        }
+        List<SmartMetadataMatcher.MatchItem> tgtItems = new ArrayList<SmartMetadataMatcher.MatchItem>(targetCols.size());
+        for (ColBrief tc : targetCols) {
+            String raw = tc != null && tc.getName() != null ? tc.getName().trim() : "";
+            tgtItems.add(new SmartMetadataMatcher.MatchItem(
+                    raw, stripAlias(raw), tc != null ? tc.getComment() : null, tc != null ? tc.getCanonicalType() : null));
+        }
+
+        SmartMetadataMatcher.BatchMatchOutcome outcome = SmartMetadataMatcher.matchAll(
+                srcItems, tgtItems, SmartMetadataMatcher.Mode.COLUMN,
+                SmartMetadataMatcher.COLUMN_AUTO_THRESHOLD,
+                SmartMetadataMatcher.COLUMN_AUTO_THRESHOLD,
+                1,
+                sourceTable,
+                targetTable);
+
+        Map<Integer, SmartMetadataMatcher.CandidateMatch> byTargetIdx = new HashMap<Integer, SmartMetadataMatcher.CandidateMatch>();
+        Set<Integer> usedSrcIdx = new HashSet<Integer>();
+        for (SmartMetadataMatcher.CandidateMatch cm : outcome.getBestBySource().values()) {
+            byTargetIdx.put(cm.getTargetIndex(), cm);
+            usedSrcIdx.add(cm.getSourceIndex());
+        }
+
+        // Emit matched pairs ordered by target column index, enriched with Project Mapping Memory
+        for (int j = 0; j < targetCols.size(); j++) {
+            String tgtName = targetCols.get(j).getName();
+            String tgtLow = tgtName != null ? tgtName.trim().toLowerCase() : "";
+            SmartMetadataMatcher.CandidateMatch cm = byTargetIdx.get(j);
+            if (cm != null) {
+                AutoMatchPair p = new AutoMatchPair();
+                String matchedSrcName = sourceCols.get(cm.getSourceIndex()).getName();
+                p.setSourceCol(matchedSrcName);
+                p.setTargetCol(tgtName);
+                p.setReason(cm.getReason());
+                p.setScore(cm.getScore());
+                p.setDetail(cm.getDetail());
+                if (memory != null) {
+                    String srcBareLow = stripAlias(matchedSrcName).toLowerCase();
+                    MemoryRecipe rec = memory.pairRecipes.get(srcBareLow + "->" + tgtLow);
+                    if (rec != null && rec.hits > 0) {
+                        applyMemoryToPair(p, rec);
+                    }
+                }
+                pairs.add(p);
+            } else if (memory != null && !tgtLow.isEmpty()) {
+                // Memory rescue: check if project memory has a high-confidence historical pair for this unmatched target col
+                List<MemoryRecipe> cands = memory.byTargetCol.get(tgtLow);
+                if (cands != null) {
+                    for (MemoryRecipe rec : cands) {
+                        if (rec.sourceColBare != null && !rec.sourceColBare.isEmpty()) {
+                            Integer sIdx = srcBareToIdx.get(rec.sourceColBare.toLowerCase());
+                            if (sIdx != null && !usedSrcIdx.contains(sIdx)) {
+                                usedSrcIdx.add(sIdx);
+                                AutoMatchPair p = new AutoMatchPair();
+                                p.setSourceCol(sourceCols.get(sIdx).getName());
+                                p.setTargetCol(tgtName);
+                                p.setReason("MEMORY");
+                                p.setScore(Math.min(98, 82 + rec.hits * 3));
+                                p.setDetail("项目记忆复用（参考 " + rec.hits + " 张表）");
+                                applyMemoryToPair(p, rec);
+                                pairs.add(p);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return pairs;
+    }
+
+    /**
+     * Returns reusable project-wide mapping memory templates (audit fields, frequent EXPR/CONST/DICT/transform rules).
+     */
+    public ProjectMappingMemoryVo getProjectMappingMemory(Long projectId, Long excludeJobId) {
+        ProjectMemoryIndex idx = buildProjectMemoryIndex(projectId, excludeJobId);
+        ProjectMappingMemoryVo vo = new ProjectMappingMemoryVo();
+        vo.setAnalyzedJobs(idx.analyzedJobs);
+        List<MemoryRecipeVo> templates = new ArrayList<MemoryRecipeVo>();
+        for (List<MemoryRecipe> list : idx.byTargetCol.values()) {
+            if (list == null || list.isEmpty()) continue;
+            MemoryRecipe best = list.get(0);
+            boolean hasRichRule = !"DIRECT".equalsIgnoreCase(best.mode)
+                    || (best.transforms != null && !best.transforms.isEmpty())
+                    || !isBlank(best.dictCode)
+                    || !isBlank(best.expr)
+                    || !isBlank(best.constVal);
+            if (!hasRichRule && best.hits < 2) {
+                continue;
+            }
+            MemoryRecipeVo r = new MemoryRecipeVo();
+            r.setTargetCol(best.targetColDisplay);
+            r.setSourceCol(best.sourceColDisplay);
+            r.setMode(best.mode);
+            r.setDictCode(best.dictCode);
+            r.setExpr(best.expr);
+            r.setConstVal(best.constVal);
+            r.setDefaultVal(best.defaultVal);
+            r.setTransforms(best.transforms != null ? new ArrayList<String>(best.transforms) : new ArrayList<String>());
+            r.setOnExceedLen(best.onExceedLen);
+            r.setHits(best.hits);
+            templates.add(r);
+        }
+        Collections.sort(templates, new java.util.Comparator<MemoryRecipeVo>() {
+            @Override
+            public int compare(MemoryRecipeVo a, MemoryRecipeVo b) {
+                int c = Integer.compare(b.getHits(), a.getHits());
+                return c != 0 ? c : String.valueOf(a.getTargetCol()).compareToIgnoreCase(String.valueOf(b.getTargetCol()));
+            }
+        });
+        if (templates.size() > 60) {
+            templates = new ArrayList<MemoryRecipeVo>(templates.subList(0, 60));
+        }
+        vo.setTemplates(templates);
+        return vo;
+    }
+
+    private void applyMemoryToPair(AutoMatchPair p, MemoryRecipe rec) {
+        p.setMemoryHits(rec.hits);
+        if (!isBlank(rec.mode)) {
+            p.setSuggestedMode(rec.mode);
+        }
+        if (!isBlank(rec.dictCode)) {
+            p.setSuggestedDictCode(rec.dictCode);
+        }
+        if (!isBlank(rec.expr)) {
+            p.setSuggestedExpr(rec.expr);
+        }
+        if (rec.constVal != null) {
+            p.setSuggestedConstVal(rec.constVal);
+        }
+        if (rec.defaultVal != null) {
+            p.setSuggestedDefaultVal(rec.defaultVal);
+        }
+        if (rec.transforms != null && !rec.transforms.isEmpty()) {
+            p.setSuggestedTransforms(new ArrayList<String>(rec.transforms));
+        }
+        if (!isBlank(rec.onExceedLen)) {
+            p.setSuggestedOnExceedLen(rec.onExceedLen);
+        }
+    }
+
+    private ProjectMemoryIndex buildProjectMemoryIndex(Long projectId, Long excludeJobId) {
+        CachedProjectDsls cachedDsls = getCachedParsedProjectDsls(projectId);
+        String memKey = projectId + "|" + (excludeJobId != null ? excludeJobId : "ALL");
+        CachedProjectMemory memHit = projectMemoryCache.get(memKey);
+        if (memHit != null && cachedDsls.fingerprint.equals(memHit.fingerprint)) {
+            return memHit.index;
+        }
+        ProjectMemoryIndex index = new ProjectMemoryIndex();
+        Map<String, Map<String, MemoryRecipe>> pairSigMap = new HashMap<String, Map<String, MemoryRecipe>>();
+        Map<String, Map<String, MemoryRecipe>> tgtSigMap = new HashMap<String, Map<String, MemoryRecipe>>();
+
+        for (ParsedJobLite j : cachedDsls.jobs) {
+            if (excludeJobId != null && excludeJobId.equals(j.id)) continue;
+            MappingJobDsl dsl = j.dsl;
+            if (dsl == null || dsl.getTargets() == null) continue;
+            index.analyzedJobs++;
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                if (ts == null || ts.getFieldMappings() == null) continue;
+                for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                    if (fm == null || isBlank(fm.getTargetCol())) continue;
+                    String tgtDisp = fm.getTargetCol().trim();
+                    String tgtLow = tgtDisp.toLowerCase();
+                    String rawMode = isBlank(fm.getMode()) ? "DIRECT" : fm.getMode().trim().toUpperCase();
+                    if ("TRANSFORM".equals(rawMode)) rawMode = "DIRECT";
+                    String srcDisp = !isBlank(fm.getSourceCol()) ? stripAlias(fm.getSourceCol().trim()) : "";
+                    String srcLow = srcDisp.toLowerCase();
+                    List<String> trs = fm.getTransforms() != null ? fm.getTransforms() : Collections.<String>emptyList();
+                    String sig = rawMode + "|" + srcLow + "|" + safeStr(fm.getDictCode()) + "|"
+                            + safeStr(fm.getExpr()) + "|" + safeStr(fm.getConstVal()) + "|"
+                            + String.join(",", trs) + "|" + safeStr(fm.getOnExceedLen());
+
+                    Map<String, MemoryRecipe> tgtBuckets = tgtSigMap.computeIfAbsent(tgtLow, k -> new HashMap<String, MemoryRecipe>());
+                    MemoryRecipe rec = tgtBuckets.get(sig);
+                    if (rec == null) {
+                        rec = new MemoryRecipe();
+                        rec.targetColDisplay = tgtDisp;
+                        rec.sourceColDisplay = srcDisp;
+                        rec.sourceColBare = srcLow;
+                        rec.mode = rawMode;
+                        rec.dictCode = fm.getDictCode();
+                        rec.expr = fm.getExpr();
+                        rec.constVal = fm.getConstVal();
+                        rec.defaultVal = fm.getDefaultVal();
+                        rec.transforms = new ArrayList<String>(trs);
+                        rec.onExceedLen = fm.getOnExceedLen();
+                        tgtBuckets.put(sig, rec);
+                    }
+                    rec.hits++;
+
+                    if (!srcLow.isEmpty() && ("DIRECT".equals(rawMode) || "DICT".equals(rawMode))) {
+                        String pairKey = srcLow + "->" + tgtLow;
+                        Map<String, MemoryRecipe> pBuckets = pairSigMap.computeIfAbsent(pairKey, k -> new HashMap<String, MemoryRecipe>());
+                        MemoryRecipe pRec = pBuckets.get(sig);
+                        if (pRec == null) {
+                            pRec = new MemoryRecipe();
+                            pRec.targetColDisplay = tgtDisp;
+                            pRec.sourceColDisplay = srcDisp;
+                            pRec.sourceColBare = srcLow;
+                            pRec.mode = rawMode;
+                            pRec.dictCode = fm.getDictCode();
+                            pRec.defaultVal = fm.getDefaultVal();
+                            pRec.transforms = new ArrayList<String>(trs);
+                            pRec.onExceedLen = fm.getOnExceedLen();
+                            pBuckets.put(sig, pRec);
+                        }
+                        pRec.hits++;
+                    }
+                }
+            }
+        }
+
+        for (Map.Entry<String, Map<String, MemoryRecipe>> e : pairSigMap.entrySet()) {
+            MemoryRecipe best = null;
+            for (MemoryRecipe r : e.getValue().values()) {
+                if (best == null || r.hits > best.hits) best = r;
+            }
+            if (best != null) {
+                index.pairRecipes.put(e.getKey(), best);
+            }
+        }
+        for (Map.Entry<String, Map<String, MemoryRecipe>> e : tgtSigMap.entrySet()) {
+            List<MemoryRecipe> list = new ArrayList<MemoryRecipe>(e.getValue().values());
+            Collections.sort(list, new java.util.Comparator<MemoryRecipe>() {
+                @Override
+                public int compare(MemoryRecipe a, MemoryRecipe b) {
+                    return Integer.compare(b.hits, a.hits);
+                }
+            });
+            index.byTargetCol.put(e.getKey(), list);
+        }
+        if (projectMemoryCache.size() > 256) {
+            projectMemoryCache.clear();
+        }
+        projectMemoryCache.put(memKey, new CachedProjectMemory(cachedDsls.fingerprint, index));
+        return index;
+    }
+
+    private static String safeStr(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static class ProjectMemoryIndex {
+        int analyzedJobs = 0;
+        final Map<String, MemoryRecipe> pairRecipes = new HashMap<String, MemoryRecipe>();
+        final Map<String, List<MemoryRecipe>> byTargetCol = new HashMap<String, List<MemoryRecipe>>();
+    }
+
+    private static class MemoryRecipe {
+        String targetColDisplay;
+        String sourceColDisplay;
+        String sourceColBare;
+        String mode;
+        String dictCode;
+        String expr;
+        String constVal;
+        String defaultVal;
+        List<String> transforms;
+        String onExceedLen;
+        int hits;
+    }
+
+    private String stripAlias(String col) {
+        int dot = col.lastIndexOf('.');
+        return dot > 0 ? col.substring(dot + 1) : col;
+    }
+
+    private String inferMappingType(MappingJobDsl dsl) {
+        int srcCount = 1;
+        if ("JOIN".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getJoins() != null) {
+            srcCount += dsl.getSource().getJoins().size();
+        } else if ("UNION".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getUnionSources() != null) {
+            srcCount = Math.max(1, dsl.getSource().getUnionSources().size());
+        } else if ("CUSTOM_SQL".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getCustomSql() != null) {
+            String upperSql = dsl.getSource().getCustomSql().toUpperCase();
+            if (upperSql.contains(" JOIN ") || upperSql.contains(" UNION ")) {
+                srcCount = 2;
+            }
+        }
+        int tgtCount = dsl.getTargets() != null ? dsl.getTargets().size() : 1;
+        if (srcCount == 1 && tgtCount == 1) return "ONE_TO_ONE";
+        if (srcCount > 1 && tgtCount == 1) return "N_TO_ONE";
+        if (srcCount == 1 && tgtCount > 1) return "ONE_TO_N";
+        return "M_TO_N";
+    }
+
+    public MappingJobDsl validateDsl(String dslJson, boolean strict) {
+        return validateDsl(dslJson, strict, null);
+    }
+
+    public MappingJobDsl validateDsl(String dslJson, boolean strict, Long projectId) {
+        MappingJobDsl dsl = parseDsl(dslJson);
+        if (dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "映射任务至少需要配置 1 张目标表");
+        }
+        if (strict) {
+            Set<String> availableDictCodesUpper = null;
+            Map<String, TableMeta> targetMetaByTableLower = null;
+            if (projectId != null) {
+                try {
+                    availableDictCodesUpper = new HashSet<String>(dictService.listDictCodesUpper(projectId));
+                    // Also allow dictName references matching runtime DictService.putDict behavior
+                    for (DictService.DictGroupVo dg : dictService.listGroups(projectId)) {
+                        if (dg != null && !isBlank(dg.getDictName())) {
+                            availableDictCodesUpper.add(dg.getDictName().trim().toUpperCase());
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                boolean needsPkMeta = false;
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    if (ts != null && ts.getWriteStrategy() != null) {
+                        String wm = ts.getWriteStrategy().getWriteMode();
+                        if ("UPSERT".equalsIgnoreCase(wm) || "SKIP_DUPLICATE".equalsIgnoreCase(wm)) {
+                            needsPkMeta = true;
+                            break;
+                        }
+                    }
+                }
+                if (needsPkMeta) {
+                    try {
+                        MigProject proj = projectService.getById(projectId);
+                        if (proj != null && proj.getTargetDsId() != null) {
+                            Map<String, TableMeta> metaMap = new HashMap<String, TableMeta>();
+                            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                                if (ts == null || isBlank(ts.getTable())) continue;
+                                String sc = !isBlank(ts.getSchema()) ? ts.getSchema().trim() : proj.getTargetSchema();
+                                try {
+                                    TableMeta tm = metadataService.inspectTable(proj.getTargetDsId(), sc, ts.getTable().trim());
+                                    if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
+                                        metaMap.put(ts.getTable().trim().toLowerCase(), tm);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            if (!metaMap.isEmpty()) {
+                                targetMetaByTableLower = metaMap;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            validateDslStrict(dsl, exprValidator, availableDictCodesUpper, targetMetaByTableLower);
+        }
+        return dsl;
+    }
+
+    public static void validateDslStrict(MappingJobDsl dsl, TransformEngine validator) {
+        validateDslStrict(dsl, validator, null, null);
+    }
+
+    public static void validateDslStrict(MappingJobDsl dsl,
+                                         TransformEngine validator,
+                                         Set<String> availableDictCodesUpper,
+                                         Map<String, TableMeta> targetMetaByTableLower) {
+        if (dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "映射任务至少需要配置 1 张目标表");
+        }
+        TransformEngine exprValidator = validator;
+
+        // 1. Source validation
+        MappingJobDsl.SourceSpec src = dsl.getSource();
+        if (src == null) {
+            throw new BizException(ErrorCode.DSL_INVALID, "老表数据来源配置不能为空");
+        }
+        String srcMode = src.getMode() != null ? src.getMode().toUpperCase() : "SINGLE";
+        Set<String> sourceAliases = new HashSet<String>();
+        if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
+            if (src.getBaseTable() == null || isBlank(src.getBaseTable().getTable())) {
+                throw new BizException(ErrorCode.DSL_INVALID, "请先选择老表主源表");
+            }
+            String baseAlias = !isBlank(src.getBaseTable().getAlias()) ? src.getBaseTable().getAlias().trim() : "t0";
+            if ("JOIN".equals(srcMode)) {
+                if (!IDENTIFIER_PATTERN.matcher(baseAlias).matches()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "主源表别名「" + baseAlias + "」格式不合法（仅支持字母/数字/下划线且不能以数字开头）");
+                }
+                sourceAliases.add(baseAlias.toLowerCase());
+                if (src.getJoins() != null) {
+                    for (int i = 0; i < src.getJoins().size(); i++) {
+                        MappingJobDsl.JoinSpec j = src.getJoins().get(i);
+                        int idx = i + 1;
+                        if (isBlank(j.getTable())) {
+                            throw new BizException(ErrorCode.DSL_INVALID, "第 " + idx + " 张关联表未选择表名");
+                        }
+                        String jAlias = j.getAlias() != null ? j.getAlias().trim() : "";
+                        if (jAlias.isEmpty() || !IDENTIFIER_PATTERN.matcher(jAlias).matches()) {
+                            throw new BizException(ErrorCode.DSL_INVALID, "第 " + idx + " 张关联表别名「" + jAlias + "」不合法");
+                        }
+                        if (!sourceAliases.add(jAlias.toLowerCase())) {
+                            throw new BizException(ErrorCode.DSL_INVALID, "关联表别名「" + jAlias + "」存在重复，请修改为唯一别名");
+                        }
+                        if (isBlank(j.getOn())) {
+                            throw new BizException(ErrorCode.DSL_INVALID, "第 " + idx + " 张关联表（" + j.getTable() + "）缺少 ON 关联条件");
+                        }
+                    }
+                }
+            }
+        } else if ("UNION".equals(srcMode)) {
+            List<MappingJobDsl.UnionSourceSpec> unions = src.getUnionSources();
+            if (unions == null || unions.size() < 2) {
+                throw new BizException(ErrorCode.DSL_INVALID, "纵向合并 (UNION) 模式至少需要配置 2 张源表");
+            }
+            for (int i = 0; i < unions.size(); i++) {
+                MappingJobDsl.UnionSourceSpec u = unions.get(i);
+                if (isBlank(u.getTable())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "纵向合并第 " + (i + 1) + " 张源表未选择表名");
+                }
+            }
+            List<MappingJobDsl.UnionColumnSpec> unionCols = src.getUnionColumns();
+            if (unionCols != null && !unionCols.isEmpty()) {
+                Set<String> seenOutAliases = new HashSet<String>();
+                for (int c = 0; c < unionCols.size(); c++) {
+                    MappingJobDsl.UnionColumnSpec uc = unionCols.get(c);
+                    String alias = uc.getOutputAlias() != null ? uc.getOutputAlias().trim() : "";
+                    if (alias.isEmpty() || !IDENTIFIER_PATTERN.matcher(alias).matches()) {
+                        throw new BizException(ErrorCode.DSL_INVALID, "纵向合并第 " + (c + 1) + " 个输出列名「" + alias + "」不合法");
+                    }
+                    if (!seenOutAliases.add(alias.toLowerCase())) {
+                        throw new BizException(ErrorCode.DSL_INVALID, "纵向合并输出列名「" + alias + "」重复");
+                    }
+                    if (uc.getCells() == null || uc.getCells().size() != unions.size()) {
+                        throw new BizException(ErrorCode.DSL_INVALID, "纵向合并输出列「" + alias + "」的源表绑定数量与源表数不一致，请重新打开字段对齐工作台确认");
+                    }
+                }
+            } else {
+                Integer expectedCols = null;
+                for (int i = 0; i < unions.size(); i++) {
+                    MappingJobDsl.UnionSourceSpec u = unions.get(i);
+                    if (u.getSelectColumns() != null && !u.getSelectColumns().isEmpty()) {
+                        if (expectedCols == null) {
+                            expectedCols = u.getSelectColumns().size();
+                        } else if (!expectedCols.equals(u.getSelectColumns().size())) {
+                            throw new BizException(ErrorCode.DSL_INVALID, "纵向合并各源表勾选的对齐列数量不一致（" + expectedCols + " vs " + u.getSelectColumns().size() + "）");
+                        }
+                    }
+                }
+            }
+        } else if ("CUSTOM_SQL".equals(srcMode)) {
+            String sql = src.getCustomSql();
+            if (isBlank(sql)) {
+                throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 不能为空");
+            }
+            if (sql.contains(";") || FORBIDDEN_SQL_PATTERN.matcher(sql).find()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 必须为单条只读 SELECT 查询，禁止包含分号或写操作关键字");
+            }
+            if (!SELECT_OR_WITH_PATTERN.matcher(sql).find()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 必须以 SELECT 或 WITH 开头");
+            }
+        }
+
+        // 2. Context variables
+        if (dsl.getContextVars() != null) {
+            Set<String> seenVars = new HashSet<String>();
+            for (int i = 0; i < dsl.getContextVars().size(); i++) {
+                MappingJobDsl.ContextVarSpec cv = dsl.getContextVars().get(i);
+                String name = cv.getName() != null ? cv.getName().trim() : "";
+                if (name.isEmpty() || !IDENTIFIER_PATTERN.matcher(name).matches()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "第 " + (i + 1) + " 个公共临时变量名「" + name + "」不合法");
+                }
+                if (!seenVars.add(name.toLowerCase())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量名「$ctx." + name + "」重复");
+                }
+                if (isBlank(cv.getExpr())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量「$ctx." + name + "」公式不能为空");
+                }
+                TransformEngine.ExprValidationResult vr = exprValidator.validateExpression(cv.getExpr(), "expr");
+                if (!vr.isValid()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量「$ctx." + name + "」" + vr.getMessage());
+                }
+            }
+        }
+
+        // 3. ID mapping output
+        MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
+        if (idOut != null && idOut.isEnabled()) {
+            if (isBlank(idOut.getDomain()) || isBlank(idOut.getOldKeyExpr()) || isBlank(idOut.getNewKeyExpr())) {
+                throw new BizException(ErrorCode.DSL_INVALID, "启用「记录新旧主键对照」时，分组名、老主键和新主键均不能为空");
+            }
+            TransformEngine.ExprValidationResult oldRes = exprValidator.validateExpression(idOut.getOldKeyExpr(), "expr");
+            if (!oldRes.isValid()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + oldRes.getMessage());
+            }
+            TransformEngine.ExprValidationResult newRes = exprValidator.validateExpression(idOut.getNewKeyExpr(), "expr");
+            if (!newRes.isValid()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + newRes.getMessage());
+            }
+        }
+
+        // 4. Target tables & field mappings
+        Set<String> seenTables = new HashSet<String>();
+        for (int tIdx = 0; tIdx < dsl.getTargets().size(); tIdx++) {
+            MappingJobDsl.TargetTableSpec t = dsl.getTargets().get(tIdx);
+            String tLabel = !isBlank(t.getTable()) ? t.getTable().trim() : ("目标表 #" + (tIdx + 1));
+            if (isBlank(t.getTable())) {
+                throw new BizException(ErrorCode.DSL_INVALID, "第 " + (tIdx + 1) + " 张目标表未选择表名");
+            }
+            String tblKey = t.getTable().trim().toLowerCase();
+            if (!seenTables.add(tblKey) && t.getWriteStrategy() != null
+                    && "TRUNCATE".equalsIgnoreCase(t.getWriteStrategy().getPreCleanMode())) {
+                throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」被重复配置且后续分表勾选了「先清空目标表」，会清空前序写入数据");
+            }
+
+            if (!isBlank(t.getRouteCondition())) {
+                TransformEngine.ExprValidationResult rcRes = exprValidator.validateExpression(t.getRouteCondition(), "condition");
+                if (!rcRes.isValid()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」条件写入" + rcRes.getMessage());
+                }
+            }
+
+            if (t.getRowExplode() != null && t.getRowExplode().isEnabled()) {
+                MappingJobDsl.RowExplodeSpec exp = t.getRowExplode();
+                if (exp.getSourceCols() == null || exp.getSourceCols().isEmpty() || isBlank(exp.getSourceCols().get(0))) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」启用拆行时必须选择要拆分的列");
+                }
+                if ("SPLIT_STR".equalsIgnoreCase(exp.getMode()) && (exp.getDelimiter() == null || exp.getDelimiter().isEmpty())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」启用拆行时分隔符不能为空");
+                }
+                String alias = exp.getItemAlias() != null ? exp.getItemAlias().trim() : "";
+                if (alias.isEmpty() || !IDENTIFIER_PATTERN.matcher(alias).matches()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」拆行别名「" + alias + "」不合法");
+                }
+                if (sourceAliases.contains(alias.toLowerCase())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」拆行别名「" + alias + "」与源表别名冲突");
+                }
+            }
+
+            List<MappingJobDsl.FieldMappingSpec> fms = t.getFieldMappings();
+            if (fms == null || fms.isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」至少需要配置 1 条字段映射");
+            }
+            Map<String, Integer> seenTargetCols = new HashMap<String, Integer>();
+            for (int rIdx = 0; rIdx < fms.size(); rIdx++) {
+                MappingJobDsl.FieldMappingSpec fm = fms.get(rIdx);
+                int rowNum = rIdx + 1;
+                if (isBlank(fm.getTargetCol())) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」第 " + rowNum + " 行未选择目标列");
+                }
+                String colKey = fm.getTargetCol().trim().toLowerCase();
+                Integer prevRow = seenTargetCols.put(colKey, rowNum);
+                if (prevRow != null) {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            "目标表「" + tLabel + "」的目标列「" + fm.getTargetCol() + "」重复映射（第 " + prevRow + " 行与第 " + rowNum + " 行）");
+                }
+                String mode = fm.getMode() != null ? fm.getMode().toUpperCase() : "DIRECT";
+                if ("DIRECT".equals(mode) || "TRANSFORM".equals(mode)) {
+                    if (isBlank(fm.getSourceCol())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）未选择老表来源列");
+                    }
+                } else if ("DICT".equals(mode)) {
+                    if (isBlank(fm.getSourceCol())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）字典翻译缺少来源列");
+                    }
+                    if (isBlank(fm.getDictCode())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）未选择字典码表");
+                    }
+                    if (availableDictCodesUpper != null
+                            && !availableDictCodesUpper.contains(fm.getDictCode().trim().toUpperCase())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）引用的字典码表「"
+                                        + fm.getDictCode().trim() + "」不存在，请先在码表管理中创建");
+                    }
+                } else if ("EXPR".equals(mode)) {
+                    if (isBlank(fm.getExpr())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）自定义公式不能为空");
+                    }
+                    TransformEngine.ExprValidationResult exRes = exprValidator.validateExpression(fm.getExpr(), "expr");
+                    if (!exRes.isValid()) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）" + exRes.getMessage());
+                    }
+                    if (availableDictCodesUpper != null) {
+                        Set<String> exprDicts = new LinkedHashSet<String>();
+                        collectDictCallsFromExpr(fm.getExpr(), exprDicts);
+                        for (String dc : exprDicts) {
+                            if (!availableDictCodesUpper.contains(dc)) {
+                                throw new BizException(ErrorCode.DSL_INVALID,
+                                        "目标表「" + tLabel + "」第 " + rowNum + " 行（" + fm.getTargetCol() + "）表达式中引用的字典码表「"
+                                                + dc + "」不存在");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Validate UPSERT / SKIP_DUPLICATE targets have PK columns available
+            if (t.getWriteStrategy() != null) {
+                String wm = t.getWriteStrategy().getWriteMode() != null
+                        ? t.getWriteStrategy().getWriteMode().trim().toUpperCase() : "";
+                if ("UPSERT".equals(wm) || "SKIP_DUPLICATE".equals(wm)) {
+                    boolean hasExplicitPk = t.getPkStrategy() != null && !isBlank(t.getPkStrategy().getPkColumn());
+                    TableMeta tm = targetMetaByTableLower != null ? targetMetaByTableLower.get(tblKey) : null;
+                    boolean hasMetaPk = tm != null && tm.getPrimaryKeys() != null && !tm.getPrimaryKeys().isEmpty();
+                    if (tm != null && !hasMetaPk && !hasExplicitPk) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」配置了 " + wm
+                                        + " 模式，但目标表无主键且未配置主键策略列，请先指定主键或切换为 AUTO / JDBC_BATCH 模式");
+                    }
+                    if (hasExplicitPk && !seenTargetCols.containsKey(t.getPkStrategy().getPkColumn().trim().toLowerCase())) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」配置了 " + wm + " 模式，但主键列「"
+                                        + t.getPkStrategy().getPkColumn().trim() + "」未包含在字段映射中");
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    public MappingJobDsl parseDsl(String dslJson) {
+        try {
+            return objectMapper.readValue(dslJson, MappingJobDsl.class);
+        } catch (Exception e) {
+            throw new BizException(ErrorCode.DSL_INVALID, "映射 DSL JSON 格式无效: " + e.getMessage(), e);
+        }
+    }
+
+    public BatchPreviewResult batchPreview(Long projectId) {
+        MigProject project = projectService.getById(projectId);
+        List<TableSummary> srcTables;
+        List<TableSummary> tgtTables;
+        if (sharedIoExecutor != null) {
+            try {
+                Future<List<TableSummary>> fSrc = sharedIoExecutor.submit(
+                        () -> metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false));
+                Future<List<TableSummary>> fTgt = sharedIoExecutor.submit(
+                        () -> metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false));
+                srcTables = fSrc.get();
+                tgtTables = fTgt.get();
+            } catch (Exception e) {
+                srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false);
+                tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false);
+            }
+        } else {
+            srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false);
+            tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false);
+        }
+        CachedProjectDsls cachedDsls = getCachedParsedProjectDsls(projectId);
+
+        Set<String> allSourceNamesLower = new HashSet<String>();
+        for (TableSummary s : srcTables) {
+            if (s.getTableName() != null) {
+                allSourceNamesLower.add(s.getTableName().trim().toLowerCase());
+            }
+        }
+
+        // Unified with CoverageAuditService: detect SINGLE, JOIN, UNION, and CUSTOM_SQL source tables (using cached parsed DSLs)
+        Set<String> existingSourceTables = new HashSet<String>();
+        for (ParsedJobLite job : cachedDsls.jobs) {
+            try {
+                existingSourceTables.addAll(CoverageAuditService.extractSourceTableRoles(job.dsl, allSourceNamesLower).keySet());
+            } catch (Exception ignored) {
+            }
+        }
+        Set<String> ignoredTables = CoverageAuditService.extractIgnoredTableKeys(project.getGlobalConfigJson(), objectMapper);
+
+        List<TableSummary> validSrc = new ArrayList<TableSummary>();
+        List<SmartMetadataMatcher.MatchItem> srcItems = new ArrayList<SmartMetadataMatcher.MatchItem>();
+        for (TableSummary s : srcTables) {
+            if (s.getTableName() == null) continue;
+            validSrc.add(s);
+            srcItems.add(new SmartMetadataMatcher.MatchItem(s.getTableName(), s.getTableName(), s.getComment(), null));
+        }
+
+        List<SmartMetadataMatcher.MatchItem> tgtItems = new ArrayList<SmartMetadataMatcher.MatchItem>();
+        for (TableSummary t : tgtTables) {
+            if (t.getTableName() == null) continue;
+            tgtItems.add(new SmartMetadataMatcher.MatchItem(t.getTableName(), t.getTableName(), t.getComment(), null));
+        }
+
+        SmartMetadataMatcher.BatchMatchOutcome outcome = SmartMetadataMatcher.matchAll(
+                srcItems, tgtItems, SmartMetadataMatcher.Mode.TABLE,
+                SmartMetadataMatcher.TABLE_AUTO_THRESHOLD,
+                SmartMetadataMatcher.TABLE_CANDIDATE_THRESHOLD,
+                3);
+
+        List<BatchPreviewItem> items = new ArrayList<BatchPreviewItem>();
+        for (int i = 0; i < validSrc.size(); i++) {
+            TableSummary s = validSrc.get(i);
+            String tblLower = s.getTableName().trim().toLowerCase();
+            boolean mapped = existingSourceTables.contains(tblLower);
+            BatchPreviewItem item = new BatchPreviewItem();
+            item.setSourceTable(s.getTableName());
+            item.setSourceComment(s.getComment());
+            item.setEstimatedRows(s.getEstimatedRows());
+            item.setAlreadyMapped(mapped);
+            item.setIgnored(!mapped && ignoredTables.contains(tblLower));
+
+            SmartMetadataMatcher.CandidateMatch best = outcome.getBestBySource().get(i);
+            if (best != null) {
+                item.setMatchedTargetTable(best.getTargetName());
+                item.setMatchReason(best.getReason());
+                item.setMatchScore(best.getScore());
+                item.setMatchDetail(best.getDetail());
+            } else {
+                item.setMatchReason("UNMATCHED");
+                item.setMatchScore(0);
+            }
+
+            List<SmartMetadataMatcher.CandidateMatch> cands = outcome.getTopCandidatesBySource().get(i);
+            if (cands != null && !cands.isEmpty()) {
+                List<TableCandidateVo> voList = new ArrayList<TableCandidateVo>(cands.size());
+                for (SmartMetadataMatcher.CandidateMatch c : cands) {
+                    TableCandidateVo vo = new TableCandidateVo();
+                    vo.setTableName(c.getTargetName());
+                    vo.setComment(c.getTargetComment());
+                    vo.setScore(c.getScore());
+                    vo.setReason(c.getReason());
+                    vo.setDetail(c.getDetail());
+                    voList.add(vo);
+                }
+                item.setCandidates(voList);
+            }
+            items.add(item);
+        }
+
+        BatchPreviewResult res = new BatchPreviewResult();
+        res.setItems(items);
+        res.setTargetTables(tgtTables);
+        return res;
+    }
+
+    public BatchGenerateResult batchGenerate(Long projectId, BatchGenerateReq req) {
+        if (req == null || req.getItems() == null || req.getItems().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "请至少选择一张需要生成任务的表");
+        }
+        MigProject project = projectService.getById(projectId);
+        String writeMode = !isBlank(req.getWriteMode()) ? req.getWriteMode().trim().toUpperCase() : "AUTO";
+        String preCleanMode = !isBlank(req.getPreCleanMode()) ? req.getPreCleanMode().trim().toUpperCase() : "NONE";
+        int batchSize = req.getBatchSize() != null && req.getBatchSize() > 0 ? req.getBatchSize() : 5000;
+
+        BatchGenerateResult result = new BatchGenerateResult();
+        Set<String> usedNames = new HashSet<String>();
+        for (MigMappingJob existing : listSummaryByProject(projectId)) {
+            if (existing.getJobName() != null) {
+                usedNames.add(existing.getJobName().trim().toLowerCase());
+            }
+        }
+
+        // Batch catalog metadata prefetch (1-2 SQL queries per datasource instead of N*6 sequential queries)
+        Map<String, TableMeta> prefetchedSrc = new ConcurrentHashMap<String, TableMeta>();
+        Map<String, TableMeta> prefetchedTgt = new ConcurrentHashMap<String, TableMeta>();
+        prefetchTableMetas(project, req.getItems(), prefetchedSrc, prefetchedTgt);
+
+        List<MigMappingJob> jobsToInsert = new ArrayList<MigMappingJob>(req.getItems().size());
+        List<MigMappingSnapshot> snapsToInsert = new ArrayList<MigMappingSnapshot>(req.getItems().size());
+        LocalDateTime batchNow = LocalDateTime.now();
+
+        for (BatchGenerateItem item : req.getItems()) {
+            if (isBlank(item.getSourceTable()) || isBlank(item.getTargetTable())) {
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                continue;
+            }
+            try {
+                TableMeta srcMeta = prefetchedSrc.get(item.getSourceTable());
+                if (srcMeta == null) {
+                    srcMeta = metadataService.inspectTable(project.getSourceDsId(), project.getSourceSchema(), item.getSourceTable());
+                }
+                TableMeta tgtMeta = prefetchedTgt.get(item.getTargetTable());
+                if (tgtMeta == null) {
+                    tgtMeta = metadataService.inspectTable(project.getTargetDsId(), project.getTargetSchema(), item.getTargetTable());
+                }
+
+                if (srcMeta == null || srcMeta.getColumns() == null || srcMeta.getColumns().isEmpty()) {
+                    result.setFailedCount(result.getFailedCount() + 1);
+                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
+                            + ": 源表不存在或未读取到任何字段");
+                    continue;
+                }
+                if (tgtMeta == null || tgtMeta.getColumns() == null || tgtMeta.getColumns().isEmpty()) {
+                    result.setFailedCount(result.getFailedCount() + 1);
+                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
+                            + ": 目标表在目标库中不存在或无可用字段，请先执行结构迁移(DDL)建表");
+                    continue;
+                }
+
+                List<ColBrief> srcBriefs = new ArrayList<ColBrief>();
+                for (ColumnMeta c : srcMeta.getColumns()) {
+                    ColBrief b = new ColBrief();
+                    b.setName("t0." + c.getName());
+                    b.setComment(c.getComment());
+                    b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
+                    srcBriefs.add(b);
+                }
+                List<ColBrief> tgtBriefs = new ArrayList<ColBrief>();
+                for (ColumnMeta c : tgtMeta.getColumns()) {
+                    ColBrief b = new ColBrief();
+                    b.setName(c.getName());
+                    b.setComment(c.getComment());
+                    b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
+                    tgtBriefs.add(b);
+                }
+                List<AutoMatchPair> matched = autoMatch(srcBriefs, tgtBriefs, item.getSourceTable(), item.getTargetTable());
+                if (matched.isEmpty()) {
+                    result.setFailedCount(result.getFailedCount() + 1);
+                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
+                            + ": 源表与目标表未自动匹配到任何同名或同义字段，请通过可视化编辑器手动配置");
+                    continue;
+                }
+
+                int fuzzyColCount = 0;
+                for (AutoMatchPair pair : matched) {
+                    if (pair.getScore() != null && pair.getScore() < SmartMetadataMatcher.TABLE_HIGH_CONFIDENCE) {
+                        fuzzyColCount++;
+                    }
+                }
+
+                MappingJobDsl dsl = new MappingJobDsl();
+                MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+                base.setAlias("t0");
+                base.setSchema(project.getSourceSchema());
+                base.setTable(item.getSourceTable());
+                base.setPkColumns(srcMeta.getPrimaryKeys() != null ? srcMeta.getPrimaryKeys() : new ArrayList<String>());
+
+                MappingJobDsl.SourceSpec srcSpec = new MappingJobDsl.SourceSpec();
+                srcSpec.setMode("SINGLE");
+                srcSpec.setBaseTable(base);
+                dsl.setSource(srcSpec);
+
+                MappingJobDsl.TargetTableSpec tgtSpec = new MappingJobDsl.TargetTableSpec();
+                tgtSpec.setTargetId("tgt_1");
+                tgtSpec.setSchema(project.getTargetSchema());
+                tgtSpec.setTable(item.getTargetTable());
+                MappingJobDsl.PkStrategySpec pkSpec = new MappingJobDsl.PkStrategySpec();
+                pkSpec.setMode("KEEP_SOURCE");
+                if (tgtMeta.getPrimaryKeys() != null && !tgtMeta.getPrimaryKeys().isEmpty()) {
+                    pkSpec.setPkColumn(tgtMeta.getPrimaryKeys().get(0));
+                }
+                tgtSpec.setPkStrategy(pkSpec);
+
+                MappingJobDsl.WriteStrategySpec ws = new MappingJobDsl.WriteStrategySpec();
+                ws.setWriteMode(writeMode);
+                ws.setPreCleanMode(preCleanMode);
+                ws.setBatchSize(batchSize);
+                tgtSpec.setWriteStrategy(ws);
+
+                Map<String, ColumnMeta> tgtColByName = new HashMap<String, ColumnMeta>();
+                for (ColumnMeta c : tgtMeta.getColumns()) {
+                    tgtColByName.put(c.getName().toLowerCase(), c);
+                }
+                boolean enableNullFallback = req.getDefaultNullFallback() == null || req.getDefaultNullFallback().booleanValue();
+
+                List<MappingJobDsl.FieldMappingSpec> fieldMappings = new ArrayList<MappingJobDsl.FieldMappingSpec>();
+                for (AutoMatchPair pair : matched) {
+                    MappingJobDsl.FieldMappingSpec fm = new MappingJobDsl.FieldMappingSpec();
+                    fm.setTargetCol(pair.getTargetCol());
+                    fm.setMode("DIRECT");
+                    fm.setSourceCol(pair.getSourceCol());
+                    fm.setOnExceedLen("ERROR");
+                    if (enableNullFallback) {
+                        ColumnMeta tCol = tgtColByName.get(pair.getTargetCol().toLowerCase());
+                        if (tCol != null && !tCol.isNullable() && !tCol.isPrimaryKey()
+                                && isBlank(tCol.getDefaultValue()) && !tCol.isAutoIncrement()) {
+                            fm.getTransforms().add("NULL_TO_DEFAULT");
+                        }
+                    }
+                    fieldMappings.add(fm);
+                }
+                tgtSpec.setFieldMappings(fieldMappings);
+                dsl.getTargets().add(tgtSpec);
+
+                String baseJobName = !isBlank(item.getJobName())
+                        ? item.getJobName().trim()
+                        : (item.getSourceTable() + " → " + item.getTargetTable());
+                String finalJobName = baseJobName;
+                int suffix = 2;
+                while (usedNames.contains(finalJobName.toLowerCase())) {
+                    finalJobName = baseJobName + " (" + suffix++ + ")";
+                }
+                usedNames.add(finalJobName.toLowerCase());
+
+                String jobCode = "JOB_" + System.currentTimeMillis() + "_"
+                        + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+                dsl.setJobCode(jobCode);
+                dsl.setJobName(finalJobName);
+                // Compact JSON cuts CLOB payload size by ~40% on remote control-plane DBs
+                String dslJson = objectMapper.writeValueAsString(dsl);
+
+                long jobId = IdWorker.getId();
+                MigMappingJob job = new MigMappingJob();
+                job.setId(jobId);
+                job.setProjectId(projectId);
+                job.setJobCode(jobCode);
+                job.setJobName(finalJobName);
+                job.setMappingType("ONE_TO_ONE");
+                job.setEnabled(1);
+                job.setVersion(1);
+                job.setDependsOnJson("[]");
+                job.setDslJson(dslJson);
+                job.setCreatedAt(batchNow);
+                job.setUpdatedAt(batchNow);
+                job.setDeleted(0);
+                jobsToInsert.add(job);
+
+                MigMappingSnapshot snap = new MigMappingSnapshot();
+                snap.setId(IdWorker.getId());
+                snap.setJobId(jobId);
+                snap.setVersion(1);
+                snap.setDslJson(dslJson);
+                snap.setChangeNote("整库批量生成 1:1 映射（匹配字段 " + fieldMappings.size() + " 个"
+                        + (fuzzyColCount > 0 ? "，含模糊推荐 " + fuzzyColCount + " 个" : "") + "）");
+                snap.setCreatedBy("admin");
+                snap.setCreatedAt(batchNow);
+                snapsToInsert.add(snap);
+
+                if (fuzzyColCount > 0) {
+                    result.getWarnings().add(finalJobName + ": 包含 " + fuzzyColCount + " 个模糊/注释推荐字段，建议执行前抽检确认");
+                }
+            } catch (Exception ex) {
+                result.setFailedCount(result.getFailedCount() + 1);
+                result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable() + ": " + ex.getMessage());
+            }
+        }
+
+        // Persist all generated jobs + initial snapshots in a single JDBC batch transaction
+        if (!jobsToInsert.isEmpty()) {
+            try (SqlSession batchSession = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+                try {
+                    MigMappingJobMapper batchJobMapper = batchSession.getMapper(MigMappingJobMapper.class);
+                    MigMappingSnapshotMapper batchSnapMapper = batchSession.getMapper(MigMappingSnapshotMapper.class);
+                    for (int i = 0; i < jobsToInsert.size(); i++) {
+                        batchJobMapper.insert(jobsToInsert.get(i));
+                        if ((i + 1) % 100 == 0) {
+                            batchSession.flushStatements();
+                        }
+                    }
+                    batchSession.flushStatements();
+                    for (int i = 0; i < snapsToInsert.size(); i++) {
+                        batchSnapMapper.insert(snapsToInsert.get(i));
+                        if ((i + 1) % 100 == 0) {
+                            batchSession.flushStatements();
+                        }
+                    }
+                    batchSession.flushStatements();
+                    batchSession.commit();
+                    result.setCreatedCount(jobsToInsert.size());
+                    for (MigMappingJob j : jobsToInsert) {
+                        result.getCreatedJobCodes().add(j.getJobCode());
+                    }
+                } catch (Exception batchEx) {
+                    batchSession.rollback();
+                    // Fallback per-row persistence so one bad row does not abort valid rows
+                    for (int i = 0; i < jobsToInsert.size(); i++) {
+                        MigMappingJob j = jobsToInsert.get(i);
+                        MigMappingSnapshot s = snapsToInsert.get(i);
+                        try {
+                            jobMapper.insert(j);
+                            snapshotMapper.insert(s);
+                            result.setCreatedCount(result.getCreatedCount() + 1);
+                            result.getCreatedJobCodes().add(j.getJobCode());
+                        } catch (Exception rowEx) {
+                            result.setFailedCount(result.getFailedCount() + 1);
+                            result.getErrors().add(j.getJobName() + ": " + rowEx.getMessage());
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private void prefetchTableMetas(MigProject project,
+                                    List<BatchGenerateItem> items,
+                                    Map<String, TableMeta> srcOut,
+                                    Map<String, TableMeta> tgtOut) {
+        final Set<String> srcNames = new LinkedHashSet<String>();
+        final Set<String> tgtNames = new LinkedHashSet<String>();
+        for (BatchGenerateItem item : items) {
+            if (!isBlank(item.getSourceTable())) srcNames.add(item.getSourceTable());
+            if (!isBlank(item.getTargetTable())) tgtNames.add(item.getTargetTable());
+        }
+        if (srcNames.isEmpty() && tgtNames.isEmpty()) {
+            return;
+        }
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> fSrc = exec.submit(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        srcOut.putAll(metadataService.inspectTablesBatch(
+                                project.getSourceDsId(), project.getSourceSchema(), srcNames));
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            Future<?> fTgt = exec.submit(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        tgtOut.putAll(metadataService.inspectTablesBatch(
+                                project.getTargetDsId(), project.getTargetSchema(), tgtNames));
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            try {
+                fSrc.get();
+            } catch (Exception ignored) {
+            }
+            try {
+                fTgt.get();
+            } catch (Exception ignored) {
+            }
+        } finally {
+            exec.shutdownNow();
+        }
+    }
+
+    @Data
+    public static class ColBrief {
+        private String name;
+        private String comment;
+        private String canonicalType;
+    }
+
+    @Data
+    public static class AutoMatchPair {
+        private String sourceCol;
+        private String targetCol;
+        private String reason;
+        private Integer score;
+        private String detail;
+        private Integer memoryHits;
+        private String suggestedMode;
+        private String suggestedDictCode;
+        private List<String> suggestedTransforms;
+        private String suggestedExpr;
+        private String suggestedConstVal;
+        private String suggestedDefaultVal;
+        private String suggestedOnExceedLen;
+    }
+
+    @Data
+    public static class ProjectMappingMemoryVo {
+        private int analyzedJobs;
+        private List<MemoryRecipeVo> templates = new ArrayList<MemoryRecipeVo>();
+    }
+
+    @Data
+    public static class MemoryRecipeVo {
+        private String targetCol;
+        private String sourceCol;
+        private String mode;
+        private String dictCode;
+        private String expr;
+        private String constVal;
+        private String defaultVal;
+        private List<String> transforms = new ArrayList<String>();
+        private String onExceedLen;
+        private int hits;
+    }
+
+    @Data
+    public static class RecentDirtySamplesVo {
+        private Long batchId;
+        private Long jobRunId;
+        private long totalDirtyRows;
+        private Map<String, Integer> errorTypeCounts = new LinkedHashMap<String, Integer>();
+        private List<DirtySampleItem> samples = new ArrayList<DirtySampleItem>();
+    }
+
+    @Data
+    public static class DirtySampleItem {
+        private Long id;
+        private String targetTable;
+        private String stage;
+        private String errorType;
+        private String errorMsg;
+        private Map<String, Object> sourceRow;
+    }
+
+    @Data
+    public static class TableCandidateVo {
+        private String tableName;
+        private String comment;
+        private Integer score;
+        private String reason;
+        private String detail;
+    }
+
+    @Data
+    public static class BatchPreviewItem {
+        private String sourceTable;
+        private String sourceComment;
+        private Long estimatedRows;
+        private String matchedTargetTable;
+        private String matchReason; // EXACT / PREFIX_NORM / COMMENT_EXACT / COMBINED / COMMENT_FUZZY / NAME_FUZZY / UNMATCHED
+        private Integer matchScore;
+        private String matchDetail;
+        private List<TableCandidateVo> candidates = new ArrayList<TableCandidateVo>();
+        private boolean alreadyMapped;
+        private boolean ignored;
+    }
+
+    @Data
+    public static class BatchPreviewResult {
+        private List<BatchPreviewItem> items = new ArrayList<BatchPreviewItem>();
+        private List<TableSummary> targetTables = new ArrayList<TableSummary>();
+    }
+
+    @Data
+    public static class BatchGenerateItem {
+        private String sourceTable;
+        private String targetTable;
+        private String jobName;
+    }
+
+    @Data
+    public static class BatchGenerateReq {
+        private List<BatchGenerateItem> items = new ArrayList<BatchGenerateItem>();
+        private String writeMode = "AUTO";
+        private String preCleanMode = "NONE";
+        private Integer batchSize = 5000;
+        private Boolean defaultNullFallback = Boolean.TRUE;
+    }
+
+    @Data
+    public static class BatchGenerateResult {
+        private int createdCount;
+        private int skippedCount;
+        private int failedCount;
+        private List<String> createdJobCodes = new ArrayList<String>();
+        private List<String> errors = new ArrayList<String>();
+        private List<String> warnings = new ArrayList<String>();
+    }
+
+    @Data
+    public static class JobPageResult {
+        private List<MigMappingJob> records = new ArrayList<MigMappingJob>();
+        private long total;
+        private int page;
+        private int pageSize;
+        private long totalAll;
+        private long enabledAll;
+    }
+
+    @Data
+    public static class TruncateTargetHit {
+        private String jobName;
+        private String tableName;
+    }
+
+    @Data
+    public static class BatchLayoutItem {
+        private Long id;
+        private String uiLayoutJson;
+    }
+
+    /**
+     * Exports a single mapping job along with only the code dictionaries referenced by its DSL.
+     */
+    public Map<String, Object> exportJob(Long jobId) {
+        MigMappingJob job = getById(jobId);
+        MigProject project = projectService.getById(job.getProjectId());
+        return buildJobExportBundle(project, Collections.singletonList(job), true, "SINGLE_JOB");
+    }
+
+    /**
+     * Exports one or more selected mapping jobs in a project along with their referenced code dictionaries.
+     */
+    public Map<String, Object> exportJobs(Long projectId, List<Long> jobIds, boolean includeDicts) {
+        MigProject project = projectService.getById(projectId);
+        if (jobIds == null || jobIds.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "请至少选择 1 个要导出的映射任务");
+        }
+        List<Long> uniqueIds = new ArrayList<Long>(new LinkedHashSet<Long>(jobIds));
+        Map<Long, MigMappingJob> foundMap = new HashMap<Long, MigMappingJob>();
+        for (int start = 0; start < uniqueIds.size(); start += 500) {
+            List<Long> chunk = uniqueIds.subList(start, Math.min(uniqueIds.size(), start + 500));
+            List<MigMappingJob> rows = jobMapper.selectList(
+                    new LambdaQueryWrapper<MigMappingJob>()
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .in(MigMappingJob::getId, chunk));
+            if (rows != null) {
+                for (MigMappingJob row : rows) {
+                    foundMap.put(row.getId(), row);
+                }
+            }
+        }
+        List<MigMappingJob> ordered = new ArrayList<MigMappingJob>();
+        for (Long jid : uniqueIds) {
+            MigMappingJob j = foundMap.get(jid);
+            if (j != null) {
+                ordered.add(j);
+            }
+        }
+        if (ordered.isEmpty()) {
+            throw new BizException(ErrorCode.NOT_FOUND, "未找到可导出的映射任务");
+        }
+        String scope = ordered.size() == 1 ? "SINGLE_JOB" : "SELECTED_JOBS";
+        return buildJobExportBundle(project, ordered, includeDicts, scope);
+    }
+
+    private Map<String, Object> buildJobExportBundle(MigProject project,
+                                                     List<MigMappingJob> jobs,
+                                                     boolean includeDicts,
+                                                     String exportScope) {
+        Set<String> referencedDictKeysUpper = new LinkedHashSet<String>();
+        List<Map<String, Object>> portableJobs = new ArrayList<Map<String, Object>>(jobs.size());
+        for (MigMappingJob j : jobs) {
+            if (!isBlank(j.getDslJson())) {
+                try {
+                    MappingJobDsl dsl = objectMapper.readValue(j.getDslJson(), MappingJobDsl.class);
+                    collectReferencedDictKeys(dsl, referencedDictKeysUpper);
+                } catch (Exception ignored) {
+                }
+            }
+            Map<String, Object> jm = new LinkedHashMap<String, Object>();
+            jm.put("jobCode", j.getJobCode());
+            jm.put("jobName", j.getJobName());
+            jm.put("mappingType", j.getMappingType());
+            jm.put("enabled", j.getEnabled() != null ? j.getEnabled() : 1);
+            jm.put("dslJson", j.getDslJson());
+            jm.put("dependsOnJson", j.getDependsOnJson());
+            jm.put("uiLayoutJson", j.getUiLayoutJson());
+            jm.put("version", j.getVersion() != null ? j.getVersion() : 1);
+            portableJobs.add(jm);
+        }
+
+        List<DictService.DictGroupVo> portableDicts = new ArrayList<DictService.DictGroupVo>();
+        if (includeDicts && !referencedDictKeysUpper.isEmpty()) {
+            List<DictService.DictGroupVo> allDicts = dictService.listGroups(project.getId());
+            for (DictService.DictGroupVo g : allDicts) {
+                if (g == null) continue;
+                String codeUp = g.getDictCode() != null ? g.getDictCode().trim().toUpperCase() : "";
+                String nameUp = g.getDictName() != null ? g.getDictName().trim().toUpperCase() : "";
+                if ((!codeUp.isEmpty() && referencedDictKeysUpper.contains(codeUp))
+                        || (!nameUp.isEmpty() && referencedDictKeysUpper.contains(nameUp))) {
+                    DictService.DictGroupVo clean = new DictService.DictGroupVo();
+                    clean.setDictCode(g.getDictCode());
+                    clean.setDictName(g.getDictName());
+                    clean.setRemark(g.getRemark());
+                    List<MigDictItem> cleanItems = new ArrayList<MigDictItem>();
+                    if (g.getItems() != null) {
+                        int order = 0;
+                        for (MigDictItem it : g.getItems()) {
+                            if (it == null) continue;
+                            MigDictItem ci = new MigDictItem();
+                            ci.setSourceVal(it.getSourceVal());
+                            ci.setTargetVal(it.getTargetVal());
+                            ci.setSortOrder(order++);
+                            ci.setRemark(it.getRemark());
+                            cleanItems.add(ci);
+                        }
+                    }
+                    clean.setItems(cleanItems);
+                    portableDicts.add(clean);
+                }
+            }
+        }
+
+        Map<String, Object> bundle = new LinkedHashMap<String, Object>();
+        bundle.put("templateVersion", "1.1");
+        bundle.put("exportScope", exportScope);
+        bundle.put("exportedAt", LocalDateTime.now().toString());
+        bundle.put("projectName", project.getName());
+        bundle.put("projectCode", project.getProjectCode());
+        bundle.put("sourceSchema", project.getSourceSchema());
+        bundle.put("targetSchema", project.getTargetSchema());
+        bundle.put("jobs", portableJobs);
+        bundle.put("dicts", portableDicts);
+        return bundle;
+    }
+
+    private static void collectReferencedDictKeys(MappingJobDsl dsl, Set<String> outUpper) {
+        if (dsl == null) return;
+        if (dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null) collectDictCallsFromExpr(cv.getExpr(), outUpper);
+            }
+        }
+        if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
+            collectDictCallsFromExpr(dsl.getIdMappingOutput().getOldKeyExpr(), outUpper);
+            collectDictCallsFromExpr(dsl.getIdMappingOutput().getNewKeyExpr(), outUpper);
+        }
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+                if (t == null) continue;
+                collectDictCallsFromExpr(t.getRouteCondition(), outUpper);
+                if (t.getFieldMappings() != null) {
+                    for (MappingJobDsl.FieldMappingSpec fm : t.getFieldMappings()) {
+                        if (fm == null) continue;
+                        if (!isBlank(fm.getDictCode())) {
+                            outUpper.add(fm.getDictCode().trim().toUpperCase());
+                        }
+                        collectDictCallsFromExpr(fm.getExpr(), outUpper);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void collectDictCallsFromExpr(String expr, Set<String> outUpper) {
+        if (isBlank(expr)) return;
+        Matcher m = DICT_CALL_PATTERN.matcher(expr);
+        while (m.find()) {
+            String key = m.group(1);
+            if (!isBlank(key)) {
+                outUpper.add(key.trim().toUpperCase());
+            }
+        }
+    }
+
+    /**
+     * Imports one or more mapping jobs into a project from a single-job export, selected-jobs export,
+     * full project template, bare job JSON, or bare DSL JSON.
+     * Supports conflict strategies (RENAME / OVERWRITE / SKIP), selective job indices,
+     * schema auto-adaptation, intra-batch dependsOn remapping, snapshot creation, and dict bundling.
+     */
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public ImportJobsResult importJobs(Long projectId, ImportJobsReq req) {
+        if (req == null || req.getPayload() == null || req.getPayload().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "导入文件内容不能为空");
+        }
+        MigProject targetProject = projectService.getById(projectId);
+        String targetSrcSchema = targetProject.getSourceSchema() != null
+                ? targetProject.getSourceSchema().trim() : null;
+        String targetTgtSchema = targetProject.getTargetSchema() != null
+                ? targetProject.getTargetSchema().trim() : null;
+
+        Map<String, Object> payload = req.getPayload();
+        List<Map<String, Object>> allRawJobs = extractRawJobsFromPayload(payload);
+        if (allRawJobs.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "导入文件中不包含任何映射任务");
+        }
+
+        List<Map<String, Object>> selectedRawJobs;
+        boolean isPartialSelection = false;
+        if (req.getSelectedIndices() != null && !req.getSelectedIndices().isEmpty()) {
+            selectedRawJobs = new ArrayList<Map<String, Object>>();
+            Set<Integer> seenIdx = new LinkedHashSet<Integer>(req.getSelectedIndices());
+            for (Integer idx : seenIdx) {
+                if (idx != null && idx >= 0 && idx < allRawJobs.size()) {
+                    selectedRawJobs.add(allRawJobs.get(idx));
+                }
+            }
+            if (selectedRawJobs.isEmpty()) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "未选中有效的待导入映射任务");
+            }
+            isPartialSelection = selectedRawJobs.size() < allRawJobs.size();
+        } else {
+            selectedRawJobs = allRawJobs;
+        }
+
+        String rawStrategy = req.getConflictStrategy() != null
+                ? req.getConflictStrategy().trim().toUpperCase() : "RENAME";
+        final String strategy = ("OVERWRITE".equals(rawStrategy) || "SKIP".equals(rawStrategy))
+                ? rawStrategy : "RENAME";
+        final boolean rewriteSchema = req.getRewriteSchema() == null || req.getRewriteSchema().booleanValue();
+        final boolean importDicts = req.getImportDicts() == null || req.getImportDicts().booleanValue();
+
+        // Parse & validate all selected raw jobs upfront
+        List<ParsedImportJob> parsedList = new ArrayList<ParsedImportJob>(selectedRawJobs.size());
+        for (int i = 0; i < selectedRawJobs.size(); i++) {
+            parsedList.add(parseRawImportJob(selectedRawJobs.get(i), i + 1));
+        }
+
+        // Load existing active jobs in target project
+        List<MigMappingJob> existingJobs = listSummaryByProject(projectId);
+        Map<String, MigMappingJob> existingByCodeUpper = new HashMap<String, MigMappingJob>();
+        Map<String, MigMappingJob> existingByNameLower = new HashMap<String, MigMappingJob>();
+        Set<String> usedCodesUpper = new HashSet<String>();
+        Set<String> usedNamesLower = new HashSet<String>();
+        for (MigMappingJob ej : existingJobs) {
+            if (!isBlank(ej.getJobCode())) {
+                String cu = ej.getJobCode().trim().toUpperCase();
+                existingByCodeUpper.put(cu, ej);
+                usedCodesUpper.add(cu);
+            }
+            if (!isBlank(ej.getJobName())) {
+                String nl = ej.getJobName().trim().toLowerCase();
+                existingByNameLower.put(nl, ej);
+                usedNamesLower.add(nl);
+            }
+        }
+
+        // Pass 1: Plan action, target code/name, and build intra-batch codeRemap table
+        List<PlannedImportJob> plannedList = new ArrayList<PlannedImportJob>(parsedList.size());
+        Map<String, String> codeRemap = new LinkedHashMap<String, String>();
+        Set<Long> claimedOverwriteIds = new HashSet<Long>();
+
+        for (ParsedImportJob pj : parsedList) {
+            PlannedImportJob plan = new PlannedImportJob();
+            plan.parsed = pj;
+
+            MigMappingJob matchByCode = !isBlank(pj.sourceJobCode)
+                    ? existingByCodeUpper.get(pj.sourceJobCode.toUpperCase()) : null;
+            MigMappingJob matchByName = !isBlank(pj.sourceJobName)
+                    ? existingByNameLower.get(pj.sourceJobName.toLowerCase()) : null;
+            MigMappingJob matchedExisting = matchByCode != null ? matchByCode : matchByName;
+
+            if (matchedExisting != null && "SKIP".equals(strategy)) {
+                plan.action = "SKIPPED";
+                plan.existingTarget = matchedExisting;
+                plan.finalCode = matchedExisting.getJobCode();
+                plan.finalName = matchedExisting.getJobName();
+                plan.message = "已存在同名或同编码任务「" + matchedExisting.getJobName() + "」，已跳过";
+                if (!isBlank(pj.sourceJobCode) && !pj.sourceJobCode.equals(matchedExisting.getJobCode())) {
+                    codeRemap.put(pj.sourceJobCode, matchedExisting.getJobCode());
+                }
+            } else if (matchedExisting != null && "OVERWRITE".equals(strategy)
+                    && !claimedOverwriteIds.contains(matchedExisting.getId())) {
+                claimedOverwriteIds.add(matchedExisting.getId());
+                plan.action = "OVERWRITTEN";
+                plan.existingTarget = matchedExisting;
+                plan.finalCode = matchedExisting.getJobCode();
+
+                String desiredName = !isBlank(pj.sourceJobName) ? pj.sourceJobName : matchedExisting.getJobName();
+                String oldNameLower = matchedExisting.getJobName() != null
+                        ? matchedExisting.getJobName().trim().toLowerCase() : "";
+                if (!oldNameLower.isEmpty()) {
+                    usedNamesLower.remove(oldNameLower);
+                }
+                String resolvedName = pickUniqueJobName(desiredName, usedNamesLower);
+                usedNamesLower.add(resolvedName.toLowerCase());
+                plan.finalName = resolvedName;
+                plan.message = "已覆盖已有任务「" + matchedExisting.getJobName() + "」并生成新版本快照";
+                if (!isBlank(pj.sourceJobCode) && !pj.sourceJobCode.equals(plan.finalCode)) {
+                    codeRemap.put(pj.sourceJobCode, plan.finalCode);
+                }
+            } else {
+                plan.action = "CREATED";
+                String baseCode = !isBlank(pj.sourceJobCode)
+                        ? pj.sourceJobCode
+                        : ("JOB_IMP_" + System.currentTimeMillis() + "_"
+                                + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
+                String resolvedCode = pickUniqueJobCode(baseCode, usedCodesUpper);
+                usedCodesUpper.add(resolvedCode.toUpperCase());
+
+                String baseName = !isBlank(pj.sourceJobName) ? pj.sourceJobName : resolvedCode;
+                String resolvedName = pickUniqueJobName(baseName, usedNamesLower);
+                usedNamesLower.add(resolvedName.toLowerCase());
+
+                plan.finalCode = resolvedCode;
+                plan.finalName = resolvedName;
+                boolean renamed = (!isBlank(pj.sourceJobCode) && !resolvedCode.equalsIgnoreCase(pj.sourceJobCode))
+                        || (!isBlank(pj.sourceJobName) && !resolvedName.equalsIgnoreCase(pj.sourceJobName));
+                plan.message = renamed ? "检测到重名/重码，已自动重命名并新建" : "已作为新任务导入";
+                if (!isBlank(pj.sourceJobCode) && !pj.sourceJobCode.equals(resolvedCode)) {
+                    codeRemap.put(pj.sourceJobCode, resolvedCode);
+                }
+            }
+            plannedList.add(plan);
+        }
+
+        // Pass 2: Persist jobs & snapshots, collect referenced dict keys
+        LocalDateTime now = LocalDateTime.now();
+        ImportJobsResult result = new ImportJobsResult();
+        result.setTotalInFile(allRawJobs.size());
+        Set<String> referencedDictKeysUpper = new LinkedHashSet<String>();
+        boolean hasAnyDeps = false;
+
+        for (PlannedImportJob plan : plannedList) {
+            ImportJobItemResult itemRes = new ImportJobItemResult();
+            itemRes.setSourceJobCode(plan.parsed.sourceJobCode);
+            itemRes.setSourceJobName(plan.parsed.sourceJobName);
+            itemRes.setAction(plan.action);
+            itemRes.setMessage(plan.message);
+
+            if ("SKIPPED".equals(plan.action)) {
+                if (plan.existingTarget != null) {
+                    itemRes.setFinalJobId(plan.existingTarget.getId());
+                    itemRes.setFinalJobCode(plan.existingTarget.getJobCode());
+                    itemRes.setFinalJobName(plan.existingTarget.getJobName());
+                }
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                result.getItems().add(itemRes);
+                continue;
+            }
+
+            String workingDslJson = plan.parsed.dslJson;
+            if (rewriteSchema && (!isBlank(targetSrcSchema) || !isBlank(targetTgtSchema))) {
+                String rewritten = ProjectService.rewriteDslSchemas(
+                        workingDslJson,
+                        null, targetSrcSchema,
+                        null, targetTgtSchema,
+                        true, objectMapper);
+                if (rewritten != null) {
+                    workingDslJson = rewritten;
+                }
+            }
+
+            MappingJobDsl dsl = validateDsl(workingDslJson, false);
+            List<String> remappedDeps = new ArrayList<String>();
+            Set<String> depSeen = new LinkedHashSet<String>();
+            List<String> rawDeps = plan.parsed.dependsOn != null ? plan.parsed.dependsOn : dsl.getDependsOn();
+            if (rawDeps != null) {
+                for (String dep : rawDeps) {
+                    if (isBlank(dep)) continue;
+                    String trimmedDep = dep.trim();
+                    String mapped = codeRemap.containsKey(trimmedDep) ? codeRemap.get(trimmedDep) : trimmedDep;
+                    if (!mapped.equals(plan.finalCode) && depSeen.add(mapped)) {
+                        remappedDeps.add(mapped);
+                    }
+                }
+            }
+            if (!remappedDeps.isEmpty()) {
+                hasAnyDeps = true;
+            }
+
+            dsl.setJobCode(plan.finalCode);
+            dsl.setJobName(plan.finalName);
+            dsl.setDependsOn(remappedDeps);
+            collectReferencedDictKeys(dsl, referencedDictKeysUpper);
+
+            String compactDslJson;
+            String depsJson;
+            try {
+                compactDslJson = objectMapper.writeValueAsString(dsl);
+                depsJson = objectMapper.writeValueAsString(remappedDeps);
+            } catch (Exception e) {
+                throw new BizException(ErrorCode.DSL_INVALID,
+                        "序列化映射任务「" + plan.finalName + "」DSL 失败: " + e.getMessage(), e);
+            }
+            String mappingType = inferMappingType(dsl);
+
+            MigMappingJob saved;
+            String snapNote;
+            boolean shouldPrune = false;
+            if ("OVERWRITTEN".equals(plan.action) && plan.existingTarget != null) {
+                MigMappingJob upd = new MigMappingJob();
+                upd.setId(plan.existingTarget.getId());
+                int nextVer = (plan.existingTarget.getVersion() != null ? plan.existingTarget.getVersion() : 1) + 1;
+                upd.setJobCode(plan.finalCode);
+                upd.setJobName(plan.finalName);
+                upd.setMappingType(mappingType);
+                upd.setEnabled(plan.parsed.enabled != null ? plan.parsed.enabled : plan.existingTarget.getEnabled());
+                upd.setDslJson(compactDslJson);
+                upd.setDependsOnJson(depsJson);
+                if (plan.parsed.uiLayoutJson != null) {
+                    upd.setUiLayoutJson(plan.parsed.uiLayoutJson);
+                }
+                upd.setVersion(nextVer);
+                upd.setUpdatedAt(now);
+                jobMapper.updateById(upd);
+                saved = upd;
+                snapNote = "导入映射任务覆盖 (v" + nextVer + ")";
+                shouldPrune = nextVer > Math.max(1, maxSnapshotsPerJob);
+                result.setOverwrittenCount(result.getOverwrittenCount() + 1);
+            } else {
+                MigMappingJob created = new MigMappingJob();
+                created.setId(IdWorker.getId());
+                created.setProjectId(projectId);
+                created.setJobCode(plan.finalCode);
+                created.setJobName(plan.finalName);
+                created.setMappingType(mappingType);
+                created.setEnabled(plan.parsed.enabled != null ? plan.parsed.enabled : 1);
+                created.setDslJson(compactDslJson);
+                created.setDependsOnJson(depsJson);
+                created.setUiLayoutJson(plan.parsed.uiLayoutJson);
+                created.setVersion(1);
+                created.setCreatedAt(now);
+                created.setUpdatedAt(now);
+                created.setDeleted(0);
+                jobMapper.insert(created);
+                saved = created;
+                snapNote = "导入映射任务";
+                result.setCreatedCount(result.getCreatedCount() + 1);
+            }
+
+            MigMappingSnapshot snap = new MigMappingSnapshot();
+            snap.setJobId(saved.getId());
+            snap.setVersion(saved.getVersion());
+            snap.setDslJson(saved.getDslJson());
+            snap.setChangeNote(snapNote);
+            snap.setCreatedBy("admin");
+            snap.setCreatedAt(now);
+            snapshotMapper.insert(snap);
+            if (shouldPrune) {
+                pruneOldSnapshots(saved.getId());
+            }
+
+            itemRes.setFinalJobId(saved.getId());
+            itemRes.setFinalJobCode(saved.getJobCode());
+            itemRes.setFinalJobName(saved.getJobName());
+            result.getItems().add(itemRes);
+        }
+
+        // Validate DAG acyclicity after persisting all imported jobs
+        if (hasAnyDeps && (result.getCreatedCount() > 0 || result.getOverwrittenCount() > 0)) {
+            orchestrator.topologicalSort(listSummaryByProject(projectId));
+        }
+
+        // Import missing bundled dictionaries referenced by the imported jobs
+        int dictsImported = 0;
+        if (importDicts && (result.getCreatedCount() > 0 || result.getOverwrittenCount() > 0)) {
+            Object rawDictsObj = payload.get("dicts");
+            if (rawDictsObj instanceof List) {
+                List<?> rawDicts = (List<?>) rawDictsObj;
+                if (!rawDicts.isEmpty()) {
+                    Set<String> existingDictCodesUpper = dictService.listDictCodesUpper(projectId);
+                    Set<String> existingDictNamesLower = dictService.listAllDictNamesLower();
+                    for (Object dObj : rawDicts) {
+                        try {
+                            DictService.DictGroupVo vo = objectMapper.convertValue(dObj, DictService.DictGroupVo.class);
+                            if (vo == null || isBlank(vo.getDictCode()) || isBlank(vo.getDictName())) {
+                                continue;
+                            }
+                            String dCode = vo.getDictCode().trim();
+                            String dName = vo.getDictName().trim();
+                            if (isPartialSelection
+                                    && !referencedDictKeysUpper.contains(dCode.toUpperCase())
+                                    && !referencedDictKeysUpper.contains(dName.toUpperCase())) {
+                                continue;
+                            }
+                            if (existingDictCodesUpper.contains(dCode.toUpperCase())
+                                    || existingDictNamesLower.contains(dName.toLowerCase())) {
+                                continue;
+                            }
+                            DictService.DictGroupVo createReq = new DictService.DictGroupVo();
+                            createReq.setProjectId(projectId);
+                            createReq.setDictCode(dCode);
+                            createReq.setDictName(dName);
+                            createReq.setRemark(vo.getRemark());
+                            createReq.setItems(vo.getItems() != null ? vo.getItems() : new ArrayList<MigDictItem>());
+                            dictService.saveGroup(createReq);
+                            existingDictCodesUpper.add(dCode.toUpperCase());
+                            existingDictNamesLower.add(dName.toLowerCase());
+                            dictsImported++;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        result.setImportedDictsCount(dictsImported);
+        return result;
+    }
+
+    /**
+     * Batch-updates strategy/runtime/where/onExceedLen configuration across selected mapping jobs in a project.
+     */
+    @Transactional
+    public BatchUpdateConfigResult batchUpdateConfig(Long projectId, BatchUpdateConfigReq req) {
+        if (projectId == null || req == null || req.getJobIds() == null || req.getJobIds().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "请至少选择 1 个要批量修改配置的映射任务");
+        }
+        List<Long> uniqueIds = new ArrayList<Long>(new LinkedHashSet<Long>(req.getJobIds()));
+        List<MigMappingJob> jobs = new ArrayList<MigMappingJob>();
+        for (int start = 0; start < uniqueIds.size(); start += 500) {
+            List<Long> chunk = uniqueIds.subList(start, Math.min(uniqueIds.size(), start + 500));
+            jobs.addAll(jobMapper.selectList(
+                    new LambdaQueryWrapper<MigMappingJob>()
+                            .eq(MigMappingJob::getProjectId, projectId)
+                            .in(MigMappingJob::getId, chunk)));
+        }
+        BatchUpdateConfigResult result = new BatchUpdateConfigResult();
+        LocalDateTime now = LocalDateTime.now();
+
+        String writeMode = !isBlank(req.getWriteMode()) ? req.getWriteMode().trim().toUpperCase() : null;
+        String preCleanMode = !isBlank(req.getPreCleanMode()) ? req.getPreCleanMode().trim().toUpperCase() : null;
+        String onExceedLen = !isBlank(req.getOnExceedLen()) ? req.getOnExceedLen().trim().toUpperCase() : null;
+
+        for (MigMappingJob job : jobs) {
+            if (job == null || isBlank(job.getDslJson())) {
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                continue;
+            }
+            try {
+                MappingJobDsl dsl = objectMapper.readValue(job.getDslJson(), MappingJobDsl.class);
+                boolean modified = false;
+                if (dsl.getTargets() != null) {
+                    for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                        if (ts == null) continue;
+                        if (ts.getWriteStrategy() == null) {
+                            ts.setWriteStrategy(new MappingJobDsl.WriteStrategySpec());
+                        }
+                        if (writeMode != null) {
+                            ts.getWriteStrategy().setWriteMode(writeMode);
+                            modified = true;
+                        }
+                        if (preCleanMode != null) {
+                            ts.getWriteStrategy().setPreCleanMode(preCleanMode);
+                            modified = true;
+                        }
+                        if (req.getBatchSize() != null && req.getBatchSize() > 0) {
+                            ts.getWriteStrategy().setBatchSize(req.getBatchSize());
+                            modified = true;
+                        }
+                        if (onExceedLen != null && ts.getFieldMappings() != null) {
+                            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                                if (fm != null) {
+                                    fm.setOnExceedLen(onExceedLen);
+                                    modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (req.getFetchSize() != null || req.getParallelShards() != null
+                        || req.getMaxDirtyRows() != null || req.getMaxDirtyRatio() != null) {
+                    if (dsl.getRuntimePolicy() == null) {
+                        dsl.setRuntimePolicy(new MappingJobDsl.RuntimePolicySpec());
+                    }
+                    if (req.getFetchSize() != null && req.getFetchSize() > 0) {
+                        dsl.getRuntimePolicy().setFetchSize(req.getFetchSize());
+                        modified = true;
+                    }
+                    if (req.getParallelShards() != null && req.getParallelShards() > 0) {
+                        dsl.getRuntimePolicy().setParallelShards(req.getParallelShards());
+                        modified = true;
+                    }
+                    if (req.getMaxDirtyRows() != null && req.getMaxDirtyRows() > 0) {
+                        dsl.getRuntimePolicy().setMaxDirtyRows(req.getMaxDirtyRows());
+                        modified = true;
+                    }
+                    if (req.getMaxDirtyRatio() != null && req.getMaxDirtyRatio() > 0.0 && req.getMaxDirtyRatio() <= 1.0) {
+                        dsl.getRuntimePolicy().setMaxDirtyRatio(req.getMaxDirtyRatio());
+                        modified = true;
+                    }
+                }
+                if (dsl.getSource() != null) {
+                    String sMode = dsl.getSource().getMode() != null ? dsl.getSource().getMode().trim().toUpperCase() : "SINGLE";
+                    if (Boolean.TRUE.equals(req.getClearWhereClause())) {
+                        dsl.getSource().setWhereClause(null);
+                        modified = true;
+                    } else if (req.getWhereClause() != null && ("SINGLE".equals(sMode) || "JOIN".equals(sMode))) {
+                        dsl.getSource().setWhereClause(req.getWhereClause().trim());
+                        modified = true;
+                    }
+                }
+                if (!modified) {
+                    result.setSkippedCount(result.getSkippedCount() + 1);
+                    continue;
+                }
+                String updatedDslJson = objectMapper.writeValueAsString(dsl);
+                int nextVer = (job.getVersion() != null ? job.getVersion() : 1) + 1;
+                job.setDslJson(updatedDslJson);
+                job.setVersion(nextVer);
+                job.setUpdatedAt(now);
+                jobMapper.updateById(job);
+
+                MigMappingSnapshot snap = new MigMappingSnapshot();
+                snap.setJobId(job.getId());
+                snap.setVersion(nextVer);
+                snap.setDslJson(updatedDslJson);
+                snap.setChangeNote("批量修改任务配置");
+                snap.setCreatedBy("admin");
+                snap.setCreatedAt(now);
+                snapshotMapper.insert(snap);
+                pruneOldSnapshots(job.getId());
+                result.setUpdatedCount(result.getUpdatedCount() + 1);
+            } catch (Exception ex) {
+                result.setSkippedCount(result.getSkippedCount() + 1);
+                result.getErrors().add(job.getJobName() + ": " + ex.getMessage());
+            }
+        }
+        parsedProjectDslCache.remove(projectId);
+        return result;
+    }
+
+    /**
+     * Clones an existing mapping job inside the same project with unique jobCode/jobName and an initial snapshot.
+     */
+    @Transactional
+    public MigMappingJob cloneJob(Long jobId, CloneJobReq req) {
+        MigMappingJob orig = getById(jobId);
+        Long projectId = orig.getProjectId();
+        List<MigMappingJob> existing = jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getJobCode, MigMappingJob::getJobName)
+                        .eq(MigMappingJob::getProjectId, projectId));
+        Set<String> usedCodesUpper = new HashSet<String>();
+        Set<String> usedNamesLower = new HashSet<String>();
+        for (MigMappingJob ej : existing) {
+            if (!isBlank(ej.getJobCode())) usedCodesUpper.add(ej.getJobCode().trim().toUpperCase());
+            if (!isBlank(ej.getJobName())) usedNamesLower.add(ej.getJobName().trim().toLowerCase());
+        }
+
+        String requestedCode = req != null && !isBlank(req.getJobCode()) ? req.getJobCode().trim() : null;
+        String requestedName = req != null && !isBlank(req.getJobName()) ? req.getJobName().trim() : null;
+        String finalCode;
+        if (requestedCode != null) {
+            if (usedCodesUpper.contains(requestedCode.toUpperCase())) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "任务编码「" + requestedCode + "」已存在，请更换其他编码");
+            }
+            finalCode = requestedCode;
+        } else {
+            finalCode = pickUniqueJobCode(orig.getJobCode() + "_COPY", usedCodesUpper);
+        }
+        String finalName;
+        if (requestedName != null) {
+            if (usedNamesLower.contains(requestedName.toLowerCase())) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "任务名称「" + requestedName + "」已存在，请更换其他名称");
+            }
+            finalName = requestedName;
+        } else {
+            finalName = pickUniqueJobName(orig.getJobName() + " (副本)", usedNamesLower);
+        }
+
+        String clonedDslJson = orig.getDslJson();
+        if (!isBlank(clonedDslJson)) {
+            try {
+                MappingJobDsl dsl = objectMapper.readValue(clonedDslJson, MappingJobDsl.class);
+                dsl.setJobCode(finalCode);
+                dsl.setJobName(finalName);
+                clonedDslJson = objectMapper.writeValueAsString(dsl);
+            } catch (Exception ignored) {
+            }
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        MigMappingJob cloned = new MigMappingJob();
+        cloned.setId(IdWorker.getId());
+        cloned.setProjectId(projectId);
+        cloned.setJobCode(finalCode);
+        cloned.setJobName(finalName);
+        cloned.setMappingType(orig.getMappingType());
+        cloned.setEnabled(orig.getEnabled() != null ? orig.getEnabled() : 1);
+        cloned.setDslJson(clonedDslJson);
+        cloned.setDependsOnJson(orig.getDependsOnJson() != null ? orig.getDependsOnJson() : "[]");
+        cloned.setUiLayoutJson(null); // Let DAG layout auto-place cloned node cleanly
+        cloned.setVersion(1);
+        cloned.setCreatedAt(now);
+        cloned.setUpdatedAt(now);
+        cloned.setDeleted(0);
+        jobMapper.insert(cloned);
+
+        MigMappingSnapshot snap = new MigMappingSnapshot();
+        snap.setJobId(cloned.getId());
+        snap.setVersion(1);
+        snap.setDslJson(clonedDslJson);
+        snap.setChangeNote("克隆自任务「" + orig.getJobName() + "」");
+        snap.setCreatedBy("admin");
+        snap.setCreatedAt(now);
+        snapshotMapper.insert(snap);
+
+        parsedProjectDslCache.remove(projectId);
+        return cloned;
+    }
+
+    @Data
+    public static class BatchUpdateConfigReq {
+        private List<Long> jobIds = new ArrayList<Long>();
+        private String writeMode;
+        private String preCleanMode;
+        private Integer batchSize;
+        private Integer fetchSize;
+        private Integer parallelShards;
+        private Integer maxDirtyRows;
+        private Double maxDirtyRatio;
+        private String whereClause;
+        private Boolean clearWhereClause;
+        private String onExceedLen;
+    }
+
+    @Data
+    public static class BatchUpdateConfigResult {
+        private int updatedCount;
+        private int skippedCount;
+        private List<String> errors = new ArrayList<String>();
+    }
+
+    @Data
+    public static class CloneJobReq {
+        private String jobCode;
+        private String jobName;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> extractRawJobsFromPayload(Map<String, Object> payload) {
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>();
+        Object jobsObj = payload.get("jobs");
+        if (jobsObj instanceof List) {
+            for (Object item : (List<?>) jobsObj) {
+                if (item instanceof Map) {
+                    out.add((Map<String, Object>) item);
+                }
+            }
+            return out;
+        }
+        Object singleJobObj = payload.get("job");
+        if (singleJobObj instanceof Map) {
+            out.add((Map<String, Object>) singleJobObj);
+            return out;
+        }
+        if (payload.containsKey("dslJson") || payload.containsKey("dsl")) {
+            out.add(payload);
+            return out;
+        }
+        if (payload.containsKey("source") && payload.containsKey("targets")) {
+            Map<String, Object> wrapped = new LinkedHashMap<String, Object>();
+            wrapped.put("jobCode", payload.get("jobCode"));
+            wrapped.put("jobName", payload.get("jobName"));
+            wrapped.put("enabled", 1);
+            wrapped.put("dsl", payload);
+            if (payload.get("dependsOn") instanceof List) {
+                try {
+                    wrapped.put("dependsOnJson", objectMapper.writeValueAsString(payload.get("dependsOn")));
+                } catch (Exception ignored) {
+                }
+            }
+            out.add(wrapped);
+            return out;
+        }
+        throw new BizException(ErrorCode.INVALID_PARAM,
+                "无法识别的映射任务 JSON 格式，请上传由本平台导出的任务 JSON 或批次模板 JSON");
+    }
+
+    private ParsedImportJob parseRawImportJob(Map<String, Object> raw, int index) {
+        ParsedImportJob pj = new ParsedImportJob();
+        String dslJson = null;
+        Object rawDslJson = raw.get("dslJson");
+        if (rawDslJson instanceof String && !isBlank((String) rawDslJson)) {
+            dslJson = ((String) rawDslJson).trim();
+        } else if (rawDslJson instanceof Map) {
+            try {
+                dslJson = objectMapper.writeValueAsString(rawDslJson);
+            } catch (Exception e) {
+                throw new BizException(ErrorCode.DSL_INVALID, "第 " + index + " 条任务 dslJson 格式无效");
+            }
+        } else if (raw.get("dsl") instanceof Map) {
+            try {
+                dslJson = objectMapper.writeValueAsString(raw.get("dsl"));
+            } catch (Exception e) {
+                throw new BizException(ErrorCode.DSL_INVALID, "第 " + index + " 条任务 dsl 格式无效");
+            }
+        } else if (raw.get("dsl") instanceof String && !isBlank((String) raw.get("dsl"))) {
+            dslJson = ((String) raw.get("dsl")).trim();
+        }
+        if (isBlank(dslJson)) {
+            throw new BizException(ErrorCode.DSL_INVALID, "第 " + index + " 条映射任务缺少 dslJson 映射规则定义");
+        }
+        MappingJobDsl dsl = validateDsl(dslJson, false);
+        pj.dslJson = dslJson;
+
+        String code = asTrimmedString(raw.get("jobCode"));
+        if (isBlank(code)) {
+            code = !isBlank(dsl.getJobCode()) ? dsl.getJobCode().trim() : "";
+        }
+        String name = asTrimmedString(raw.get("jobName"));
+        if (isBlank(name)) {
+            name = !isBlank(dsl.getJobName()) ? dsl.getJobName().trim() : code;
+        }
+        pj.sourceJobCode = code;
+        pj.sourceJobName = name;
+
+        Object enabledObj = raw.get("enabled");
+        if (enabledObj instanceof Number) {
+            pj.enabled = ((Number) enabledObj).intValue() == 0 ? 0 : 1;
+        } else if (enabledObj instanceof Boolean) {
+            pj.enabled = ((Boolean) enabledObj).booleanValue() ? 1 : 0;
+        } else {
+            pj.enabled = 1;
+        }
+
+        Object layoutObj = raw.get("uiLayoutJson");
+        if (layoutObj instanceof String && !isBlank((String) layoutObj)) {
+            pj.uiLayoutJson = (String) layoutObj;
+        }
+
+        List<String> deps = null;
+        Object depsJsonObj = raw.get("dependsOnJson");
+        if (depsJsonObj instanceof String && !isBlank((String) depsJsonObj)) {
+            try {
+                deps = objectMapper.readValue((String) depsJsonObj, new TypeReference<List<String>>() {});
+            } catch (Exception ignored) {
+            }
+        } else if (raw.get("dependsOn") instanceof List) {
+            deps = new ArrayList<String>();
+            for (Object d : (List<?>) raw.get("dependsOn")) {
+                if (d != null && !String.valueOf(d).trim().isEmpty()) {
+                    deps.add(String.valueOf(d).trim());
+                }
+            }
+        }
+        pj.dependsOn = deps != null ? deps : dsl.getDependsOn();
+        return pj;
+    }
+
+    private static String asTrimmedString(Object obj) {
+        if (obj == null) return "";
+        return String.valueOf(obj).trim();
+    }
+
+    private static String pickUniqueJobCode(String baseCode, Set<String> usedCodesUpper) {
+        String cleanBase = baseCode != null ? baseCode.trim() : "";
+        if (cleanBase.isEmpty()) {
+            cleanBase = "JOB_IMP_" + System.currentTimeMillis();
+        }
+        if (cleanBase.length() > 64) {
+            cleanBase = cleanBase.substring(0, 64);
+        }
+        String candidate = cleanBase;
+        int idx = 2;
+        while (usedCodesUpper.contains(candidate.toUpperCase())) {
+            String suf = "_" + (idx++);
+            int maxLen = Math.max(1, 64 - suf.length());
+            candidate = (cleanBase.length() > maxLen ? cleanBase.substring(0, maxLen) : cleanBase) + suf;
+        }
+        return candidate;
+    }
+
+    private static String pickUniqueJobName(String baseName, Set<String> usedNamesLower) {
+        String cleanBase = baseName != null ? baseName.trim() : "";
+        if (cleanBase.isEmpty()) {
+            cleanBase = "导入映射任务";
+        }
+        if (cleanBase.length() > 128) {
+            cleanBase = cleanBase.substring(0, 128);
+        }
+        String candidate = cleanBase;
+        int idx = 2;
+        while (usedNamesLower.contains(candidate.toLowerCase())) {
+            String suf = " (" + (idx++) + ")";
+            int maxLen = Math.max(1, 128 - suf.length());
+            candidate = (cleanBase.length() > maxLen ? cleanBase.substring(0, maxLen) : cleanBase) + suf;
+        }
+        return candidate;
+    }
+
+    private static class ParsedImportJob {
+        String sourceJobCode;
+        String sourceJobName;
+        Integer enabled;
+        String dslJson;
+        String uiLayoutJson;
+        List<String> dependsOn;
+    }
+
+    private static class PlannedImportJob {
+        ParsedImportJob parsed;
+        String action; // CREATED / OVERWRITTEN / SKIPPED
+        MigMappingJob existingTarget;
+        String finalCode;
+        String finalName;
+        String message;
+    }
+
+    @Data
+    public static class ImportJobsReq {
+        private Map<String, Object> payload;
+        /** RENAME (default) | OVERWRITE | SKIP */
+        private String conflictStrategy = "RENAME";
+        private Boolean rewriteSchema = Boolean.TRUE;
+        private Boolean importDicts = Boolean.TRUE;
+        private List<Integer> selectedIndices;
+    }
+
+    @Data
+    public static class ImportJobItemResult {
+        private String sourceJobCode;
+        private String sourceJobName;
+        private Long finalJobId;
+        private String finalJobCode;
+        private String finalJobName;
+        private String action; // CREATED / OVERWRITTEN / SKIPPED
+        private String message;
+    }
+
+    @Data
+    public static class ImportJobsResult {
+        private int totalInFile;
+        private int createdCount;
+        private int overwrittenCount;
+        private int skippedCount;
+        private int importedDictsCount;
+        private List<ImportJobItemResult> items = new ArrayList<ImportJobItemResult>();
+    }
+}

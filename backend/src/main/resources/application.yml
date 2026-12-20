@@ -1,0 +1,68 @@
+server:
+  port: 8899
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: application/json,application/xml,text/html,text/xml,text/plain,text/css,application/javascript,text/javascript,application/sql,image/svg+xml,text/csv
+
+spring:
+  application:
+    name: db-migrator-app
+  datasource:
+    url: jdbc:h2:file:${migrator.work-dir:./data}/mig_meta;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;AUTO_SERVER=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+    hikari:
+      pool-name: ControlPlaneHikariPool
+      maximum-pool-size: 24
+      minimum-idle: 4
+      connection-timeout: 15000
+  flyway:
+    enabled: false
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: GMT+8
+    serialization:
+      write-dates-as-timestamps: false
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: assign_id
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+migrator:
+  work-dir: ./data
+  drivers-dir: ./drivers
+  max-concurrent-jobs: 4
+  max-concurrent-shards: 16
+  ssh-max-concurrent-shards: 8
+  max-auto-shards: 6
+  default-parallel-shards: 4
+  default-fetch-size: 2000
+  default-batch-size: 5000
+  default-commit-batch-count: 4
+  default-queue-capacity: 16
+  default-max-dirty-rows: 10000
+  default-max-dirty-ratio: 0.05
+  max-snapshots-per-job: 10
+  enable-column-pruning: true
+  enable-async-writer: true
+  opengauss-async-commit: true
+  enable-staging-upsert: true
+  enable-client-not-null-precheck: true
+  max-pool-size: 40
+  connection-timeout-ms: 15000
+  ssh-connection-timeout-ms: 45000
+  ssh-minimum-idle: 4
+  oracle-read-timeout-ms: 300000
+
+logging:
+  level:
+    root: INFO
+    com.company.migrator: INFO

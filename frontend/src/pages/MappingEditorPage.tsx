@@ -1,0 +1,10323 @@
+import React, { Suspense, lazy, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import type { InputRef } from 'antd';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Divider,
+  Dropdown,
+  Empty,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Popover,
+  Row,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd';
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpDown,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  Eye,
+  Filter,
+  GitMerge,
+  GripVertical,
+  HelpCircle,
+  Loader2,
+  Pin,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Undo2,
+  Upload as UploadIcon,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  ColumnMeta,
+  DictGroupVo,
+  DryRunResult,
+  FieldMappingSpec,
+  MappingJobDsl,
+  MigJobWatermark,
+  MigMappingJob,
+  MigMappingSnapshot,
+  MigProject,
+  ProjectMappingMemoryVo,
+  RecentDirtySamplesVo,
+  ServerLintResult,
+  SourceColumnProfile,
+  SourceProfileResult,
+  TableSummary,
+  TargetTableSpec,
+  TruncateTargetHit,
+  UnionColumnSpec,
+  WidenDdlResult,
+} from '../types/migrator';
+import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
+import EditorTopBar from '../components/editor/EditorTopBar';
+import ExpressionEditor, {
+  getCachedExprValidation,
+  primeExprValidationCache,
+  type ExpressionValidationReport,
+} from '../components/editor/ExpressionEditor';
+import FieldMappingGrid, { type FieldMappingGridHandle } from '../components/editor/FieldMappingGrid';
+import {
+  findUnknownVariables,
+  type ExpressionCompletionContextData,
+} from '../components/editor/expressionCompletions';
+import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
+import InlineDictControl from '../components/editor/InlineDictControl';
+import InlineSampleCell from '../components/editor/InlineSampleCell';
+import type { QuickDictSeedItem } from '../components/editor/QuickDictCreateModal';
+import RouteConditionInput from '../components/editor/RouteConditionInput';
+import SourceProfileBadge from '../components/editor/SourceProfileBadge';
+
+const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
+const JsonCodeEditor = lazy(() => import('../components/editor/JsonCodeEditor'));
+const QuickDictCreateModal = lazy(() => import('../components/editor/QuickDictCreateModal'));
+const SnapshotHistoryDrawer = lazy(() => import('../components/editor/SnapshotHistoryDrawer'));
+const SqlCodeEditor = lazy(() => import('../components/editor/SqlCodeEditor'));
+const UnionAlignModal = lazy(() => import('../components/editor/UnionAlignModal'));
+const UnmappedSourceDrawer = lazy(() => import('../components/editor/UnmappedSourceDrawer'));
+const VisualFieldMapper = lazy(() => import('../components/editor/VisualFieldMapper'));
+
+const DRY_RUN_SAMPLE_OPTIONS = [20, 50, 100, 200] as const;
+const DRY_RUN_SAMPLE_SIZE_STORAGE_KEY = 'db_migrator_dryrun_sample_size';
+
+function buildSourceMetaSig(src?: MappingJobDsl['source']): string {
+  if (!src) return '';
+  return JSON.stringify({
+    mode: src.mode || 'SINGLE',
+    base: src.baseTable ? [src.baseTable.schema || '', src.baseTable.table || '', src.baseTable.alias || ''] : null,
+    joins: (src.joins || []).map((j) => [j.schema || '', j.table || '', j.alias || '']),
+    unions: (src.unionSources || []).map((u) => [u.schema || '', u.table || '']),
+    unionCols: (src.unionColumns || []).map((c) => [c.outputAlias || '', c.canonicalType || '']),
+    sql: src.mode === 'CUSTOM_SQL' ? src.customSql || '' : '',
+  });
+}
+
+function buildTargetsMetaSig(targets?: TargetTableSpec[]): string {
+  if (!targets) return '';
+  return JSON.stringify(targets.map((t) => [t.schema || '', t.table || '']));
+}
+import { buildDictLookupMap } from '../components/editor/inlineSampleEval';
+import { applyAllSafeQuickFixes, getQuickFixForIssue } from '../components/editor/quickFixEngine';
+import {
+  validateMappingDsl,
+  type IssueLocation,
+  type MappingValidationIssue,
+  type MappingValidationSummary,
+} from '../components/editor/mappingValidator';
+import { StatusPill, type PillTone } from '../components/ui/GeistUI';
+import { ModeSelectionGuideModalTrigger } from '../components/ui/ModeSelectionGuide';
+import { ContextVarGuideModalTrigger } from '../components/ui/ContextVarGuide';
+import {
+  buildColumnSelectOptions,
+  buildGroupedTargetColumnOptions,
+  buildTableSelectOptions,
+  createTableLabelRender,
+  filterDualOption,
+  formatColumnType,
+  renderDualOption,
+  type DualSelectOption,
+} from '../components/ui/MetaSelectOptions';
+import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  downloadJsonFile,
+  parseImportedJobPayload,
+  sanitizeDownloadFileName,
+  type ParsedJobBundle,
+} from '../utils/jobPortability';
+
+interface SourceColItem {
+  name: string;
+  comment?: string;
+  nativeType?: string;
+  canonicalType?: string;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  nullable?: boolean;
+  primaryKey?: boolean;
+}
+
+interface LocalDraftRecord {
+  dslText: string;
+  savedAt: number;
+  baseVersion?: number;
+}
+
+const AUTOSAVE_PREF_KEY = 'db_migrator_autosave_enabled';
+const AUTOSAVE_DEBOUNCE_MS = 3000;
+const AUTOSAVE_MAX_WAIT_MS = 30000;
+const MAX_UNDO_HISTORY = 30;
+const ROW_UID_SYM = Symbol('fieldMappingRowUid');
+
+let globalRowUidSeq = 1;
+
+function getRowUid(fm: FieldMappingSpec): string {
+  const rec = fm as unknown as Record<symbol, string | undefined>;
+  if (!rec[ROW_UID_SYM]) {
+    rec[ROW_UID_SYM] = `fm_${globalRowUidSeq++}`;
+  }
+  return rec[ROW_UID_SYM]!;
+}
+
+function attachRowUid<T extends object>(obj: T, uid: string): T {
+  (obj as unknown as Record<symbol, string>)[ROW_UID_SYM] = uid;
+  return obj;
+}
+
+/** Deep-clone plain DSL objects/arrays while preserving non-enumerable Symbol row UIDs (invisible to JSON.stringify). */
+function clonePreservingUids<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => clonePreservingUids(item)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  const src = val as Record<string, unknown>;
+  for (const key of Object.keys(src)) {
+    out[key] = clonePreservingUids(src[key]);
+  }
+  const symUid = (val as unknown as Record<symbol, string | undefined>)[ROW_UID_SYM];
+  if (symUid) {
+    (out as unknown as Record<symbol, string>)[ROW_UID_SYM] = symUid;
+  }
+  return out as T;
+}
+
+function computeLiveMappingTopology(dsl: MappingJobDsl | null): { label: string; tone: PillTone } {
+  if (!dsl) return { label: '单表迁移', tone: 'neutral' };
+  const mode = dsl.source?.mode || 'SINGLE';
+  const multiSource =
+    (mode === 'JOIN' && (dsl.source.joins?.length || 0) > 0) ||
+    (mode === 'UNION' && (dsl.source.unionSources?.length || 0) > 1);
+  const multiTarget = (dsl.targets?.length || 0) > 1;
+  if (multiSource && multiTarget) return { label: '合表并拆分 (M:N)', tone: 'amber' };
+  if (multiSource) return { label: '多表合并 (N:1)', tone: 'violet' };
+  if (multiTarget) return { label: '一表拆分 (1:N)', tone: 'blue' };
+  return { label: '单表迁移 (1:1)', tone: 'neutral' };
+}
+
+function buildAutoChangeNote(dsl: MappingJobDsl): string {
+  const tgtCount = dsl.targets?.length || 0;
+  const fieldCount = (dsl.targets || []).reduce((acc, t) => acc + (t.fieldMappings?.length || 0), 0);
+  const mode = dsl.source?.mode || 'SINGLE';
+  return `更新映射配置（${mode} · ${tgtCount} 目标表 / ${fieldCount} 字段）`;
+}
+
+interface ExprValidationEntry {
+  severity: 'error' | 'warning';
+  message: string;
+  scopeLabel: string;
+  title: string;
+  location: IssueLocation;
+}
+
+type FieldFilterStatus = 'all' | 'issues' | 'unmapped' | 'formula_dict';
+type FieldSortMode = 'default' | 'issues_first' | 'unmapped_first' | 'target_asc';
+
+function normalizeJsonForCompare(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text));
+  } catch {
+    return text.trim();
+  }
+}
+
+const DRAFT_STORAGE_PREFIX = 'db_migrator_mapping_draft_';
+const MAX_LOCAL_DRAFTS = 10;
+
+function draftStorageKey(id: string) {
+  return `${DRAFT_STORAGE_PREFIX}${id}`;
+}
+
+function pruneOldLocalDrafts(keepKey: string) {
+  try {
+    const entries: Array<{ key: string; savedAt: number }> = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith(DRAFT_STORAGE_PREFIX)) continue;
+      if (k === keepKey) continue;
+      let ts = 0;
+      try {
+        const parsed = JSON.parse(window.localStorage.getItem(k) || '{}') as Partial<LocalDraftRecord>;
+        ts = typeof parsed.savedAt === 'number' ? parsed.savedAt : 0;
+      } catch {
+        ts = 0;
+      }
+      entries.push({ key: k, savedAt: ts });
+    }
+    if (entries.length >= MAX_LOCAL_DRAFTS) {
+      entries.sort((a, b) => a.savedAt - b.savedAt);
+      const dropCount = entries.length - MAX_LOCAL_DRAFTS + 1;
+      for (let i = 0; i < dropCount; i++) {
+        window.localStorage.removeItem(entries[i].key);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function readLocalDraft(id: string): LocalDraftRecord | null {
+  try {
+    const raw = window.localStorage.getItem(draftStorageKey(id));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LocalDraftRecord;
+    return parsed && typeof parsed.dslText === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(id: string, dslText: string, baseVersion?: number) {
+  try {
+    const key = draftStorageKey(id);
+    // Compact JSON string for storage efficiency (~45% smaller than indent=2)
+    let compactText = dslText;
+    try {
+      compactText = JSON.stringify(JSON.parse(dslText));
+    } catch {
+      // keep raw text if invalid JSON while user is typing in JSON tab
+    }
+    const rec: LocalDraftRecord = { dslText: compactText, savedAt: Date.now(), baseVersion };
+    try {
+      window.localStorage.setItem(key, JSON.stringify(rec));
+    } catch {
+      pruneOldLocalDrafts(key);
+      window.localStorage.setItem(key, JSON.stringify(rec));
+    }
+    pruneOldLocalDrafts(key);
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function clearLocalDraft(id: string) {
+  try {
+    window.localStorage.removeItem(draftStorageKey(id));
+  } catch {
+    // ignore
+  }
+}
+
+function formatClockTime(ts?: number): string {
+  const d = ts ? new Date(ts) : new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
+ * Safely cascade-renames a source table alias (`oldAlias.COL` -> `newAlias.COL`) across all DSL references.
+ * Returns number of updated references.
+ */
+function cascadeRenameSourceAlias(dsl: MappingJobDsl, oldAliasRaw: string, newAliasRaw: string): number {
+  const oldAlias = oldAliasRaw.trim();
+  const newAlias = newAliasRaw.trim();
+  if (!oldAlias || !newAlias || oldAlias === newAlias || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(newAlias)) {
+    return 0;
+  }
+  const escapedOld = oldAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const dotPrefixRe = new RegExp(`(?<![A-Za-z0-9_$])${escapedOld}\\.`, 'g');
+  let hits = 0;
+
+  const rewriteText = (s?: string): string | undefined => {
+    if (!s || !s.includes('.')) return s;
+    let count = 0;
+    const next = s.replace(dotPrefixRe, () => {
+      count += 1;
+      return `${newAlias}.`;
+    });
+    hits += count;
+    return next;
+  };
+
+  if (dsl.source.whereClause) {
+    dsl.source.whereClause = rewriteText(dsl.source.whereClause);
+  }
+  (dsl.source.joins || []).forEach((j) => {
+    if (j.on) j.on = rewriteText(j.on) || j.on;
+  });
+  (dsl.contextVars || []).forEach((cv) => {
+    if (cv.expr) cv.expr = rewriteText(cv.expr) || cv.expr;
+  });
+  if (dsl.idMappingOutput?.enabled) {
+    dsl.idMappingOutput.oldKeyExpr = rewriteText(dsl.idMappingOutput.oldKeyExpr) || '';
+    dsl.idMappingOutput.newKeyExpr = rewriteText(dsl.idMappingOutput.newKeyExpr) || '';
+  }
+  (dsl.targets || []).forEach((t) => {
+    if (t.routeCondition) t.routeCondition = rewriteText(t.routeCondition);
+    if (t.rowExplode?.sourceCols?.length) {
+      t.rowExplode.sourceCols = t.rowExplode.sourceCols.map((sc) => rewriteText(sc) || sc);
+    }
+    (t.fieldMappings || []).forEach((fm) => {
+      if (fm.sourceCol) fm.sourceCol = rewriteText(fm.sourceCol);
+      if (fm.expr) fm.expr = rewriteText(fm.expr);
+    });
+  });
+  return hits;
+}
+
+/** Suggests 1-3 likely JOIN ON conditions between earlier aliases and the target join alias */
+function suggestJoinOnConditions(
+  dsl: MappingJobDsl,
+  joinIdx: number,
+  srcColumns: SourceColItem[]
+): string[] {
+  const joinSpec = dsl.source.joins?.[joinIdx];
+  const joinAlias = (joinSpec?.alias || '').trim();
+  if (!joinAlias || !joinSpec?.table) return [];
+
+  const leftAliases = [
+    (dsl.source.baseTable?.alias || 't0').trim(),
+    ...(dsl.source.joins || [])
+      .slice(0, joinIdx)
+      .map((j) => (j.alias || '').trim()),
+  ].filter(Boolean);
+
+  const rightCols = srcColumns
+    .filter((c) => c.name.toLowerCase().startsWith(`${joinAlias.toLowerCase()}.`))
+    .map((c) => ({ ...c, bare: c.name.slice(joinAlias.length + 1) }));
+  if (rightCols.length === 0) return [];
+
+  const leftCols = srcColumns
+    .filter((c) => leftAliases.some((a) => c.name.toLowerCase().startsWith(`${a.toLowerCase()}.`)))
+    .map((c) => {
+      const dot = c.name.indexOf('.');
+      return { ...c, alias: c.name.slice(0, dot), bare: c.name.slice(dot + 1) };
+    });
+  if (leftCols.length === 0) return [];
+
+  const rightByBare = new Map<string, typeof rightCols[number]>();
+  rightCols.forEach((rc) => rightByBare.set(rc.bare.toLowerCase(), rc));
+  const rightPk = rightCols.find((rc) => rc.primaryKey) || rightByBare.get('id');
+
+  const scored: Array<{ expr: string; score: number }> = [];
+  const seen = new Set<string>();
+  const addCandidate = (expr: string, score: number) => {
+    const k = expr.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    scored.push({ expr, score });
+  };
+
+  const joinTableStem = joinSpec.table
+    .replace(/^(t_|tb_|tbl_|sys_|biz_|ods_|dwd_)/i, '')
+    .toLowerCase();
+
+  for (const lc of leftCols) {
+    const lBare = lc.bare.toLowerCase();
+    // 1. Exact same ID / CODE / NO / KEY column name
+    const exactRight = rightByBare.get(lBare);
+    if (exactRight && (/(^|_)id$|code$|_no$|_key$|uuid$/i.test(lBare) || exactRight.primaryKey || lc.primaryKey)) {
+      addCandidate(
+        `${lc.alias}.${lc.bare} = ${joinAlias}.${exactRight.bare}`,
+        (exactRight.primaryKey ? 95 : 85) + (lBare === 'id' ? -15 : 5)
+      );
+    }
+    // 2. FK pattern: left.<table>_id = right.id
+    if (rightPk && joinTableStem && (lBare === `${joinTableStem}_id` || lBare === `${joinTableStem}id`)) {
+      addCandidate(`${lc.alias}.${lc.bare} = ${joinAlias}.${rightPk.bare}`, 100);
+    }
+    // 3. Reverse FK: left.id = right.<baseTable>_id
+    if (lc.primaryKey && dsl.source.baseTable?.table) {
+      const baseStem = dsl.source.baseTable.table
+        .replace(/^(t_|tb_|tbl_|sys_|biz_|ods_|dwd_)/i, '')
+        .toLowerCase();
+      const fkRight = rightByBare.get(`${baseStem}_id`) || rightByBare.get(`${baseStem}id`);
+      if (fkRight) {
+        addCandidate(`${lc.alias}.${lc.bare} = ${joinAlias}.${fkRight.bare}`, 98);
+      }
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((s) => s.expr);
+}
+
+function normalizeJobDsl(raw: MappingJobDsl): MappingJobDsl {
+  const next = { ...raw };
+  if (!next.contextVars) next.contextVars = [];
+  if (!next.dependsOn) next.dependsOn = [];
+  if (!next.source.splitConfig) next.source.splitConfig = { strategy: 'AUTO', shardCount: 0 };
+  if (!next.runtimePolicy) {
+    next.runtimePolicy = { maxDirtyRows: 10000, maxDirtyRatio: 0.05, stripNul: true, parallelShards: 4, fetchSize: 2000 };
+  }
+  return next;
+}
+
+function stripAliasPrefix(col?: string): string | undefined {
+  if (!col) return col;
+  const trimmed = col.trim();
+  const dot = trimmed.indexOf('.');
+  if (dot > 0 && dot < trimmed.length - 1) {
+    return trimmed.slice(dot + 1);
+  }
+  return trimmed;
+}
+
+function stripAliasesFromExpr(expr: string, aliases: string[]): string {
+  if (!expr || aliases.length === 0) return expr;
+  const uniqueAliases = Array.from(
+    new Set(aliases.map((a) => a.trim()).filter((a) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(a)))
+  );
+  if (uniqueAliases.length === 0) return expr;
+  const escaped = uniqueAliases.map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`(?<![A-Za-z0-9_$.])(?:${escaped})\\.`, 'gi');
+
+  // Preserve single- and double-quoted string literals untouched
+  let out = '';
+  let i = 0;
+  let chunkStart = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === "'" || ch === '"') {
+      if (i > chunkStart) {
+        out += expr.slice(chunkStart, i).replace(re, '');
+      }
+      const quote = ch;
+      let j = i + 1;
+      while (j < expr.length) {
+        if (expr[j] === '\\' && j + 1 < expr.length) {
+          j += 2;
+          continue;
+        }
+        if (expr[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += expr.slice(i, j);
+      i = j;
+      chunkStart = j;
+    } else {
+      i += 1;
+    }
+  }
+  if (chunkStart < expr.length) {
+    out += expr.slice(chunkStart).replace(re, '');
+  }
+  return out;
+}
+
+function collectSourceAliases(source?: MappingJobDsl['source']): string[] {
+  const list: string[] = ['t0', 's'];
+  if (source?.baseTable?.alias?.trim()) {
+    list.push(source.baseTable.alias.trim());
+  }
+  (source?.joins || []).forEach((j) => {
+    if (j.alias?.trim()) list.push(j.alias.trim());
+  });
+  return list;
+}
+
+/**
+ * Strip table alias prefixes (e.g. t0.COL -> COL) for flat-output modes (UNION / CUSTOM_SQL).
+ * Returns the number of rewritten source column / expression references.
+ */
+function normalizeFlatSourceRefs(d: MappingJobDsl, prevAliases: string[]): number {
+  let count = 0;
+  (d.targets || []).forEach((tgt) => {
+    (tgt.fieldMappings || []).forEach((fm) => {
+      if (fm.sourceCol && fm.sourceCol.includes('.')) {
+        const stripped = stripAliasPrefix(fm.sourceCol);
+        if (stripped && stripped !== fm.sourceCol) {
+          fm.sourceCol = stripped;
+          count += 1;
+        }
+      }
+      if (fm.mode === 'EXPR' && fm.expr) {
+        const nextExpr = stripAliasesFromExpr(fm.expr, prevAliases);
+        if (nextExpr !== fm.expr) {
+          fm.expr = nextExpr;
+          count += 1;
+        }
+      }
+    });
+    if (tgt.rowExplode?.sourceCols?.length) {
+      tgt.rowExplode.sourceCols = tgt.rowExplode.sourceCols.map((sc) => {
+        if (sc && sc.includes('.')) {
+          const stripped = stripAliasPrefix(sc);
+          if (stripped && stripped !== sc) {
+            count += 1;
+            return stripped;
+          }
+        }
+        return sc;
+      });
+    }
+    if (tgt.routeCondition) {
+      const nextRc = stripAliasesFromExpr(tgt.routeCondition, prevAliases);
+      if (nextRc !== tgt.routeCondition) {
+        tgt.routeCondition = nextRc;
+        count += 1;
+      }
+    }
+  });
+  (d.contextVars || []).forEach((cv) => {
+    if (cv.expr) {
+      const nextExpr = stripAliasesFromExpr(cv.expr, prevAliases);
+      if (nextExpr !== cv.expr) {
+        cv.expr = nextExpr;
+        count += 1;
+      }
+    }
+  });
+  return count;
+}
+
+/**
+ * Prefix bare source column names (e.g. COL -> t0.COL) when switching from UNION / CUSTOM_SQL back to SINGLE / JOIN.
+ */
+function prefixAliasedSourceRefs(d: MappingJobDsl, baseAlias: string): number {
+  const safeAlias = baseAlias.trim() || 't0';
+  let count = 0;
+  (d.targets || []).forEach((tgt) => {
+    (tgt.fieldMappings || []).forEach((fm) => {
+      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+      if ((mode === 'DIRECT' || mode === 'DICT') && fm.sourceCol?.trim() && !fm.sourceCol.includes('.')) {
+        fm.sourceCol = `${safeAlias}.${fm.sourceCol.trim()}`;
+        count += 1;
+      }
+    });
+    if (tgt.rowExplode?.sourceCols?.length) {
+      tgt.rowExplode.sourceCols = tgt.rowExplode.sourceCols.map((sc) => {
+        if (sc?.trim() && !sc.includes('.')) {
+          count += 1;
+          return `${safeAlias}.${sc.trim()}`;
+        }
+        return sc;
+      });
+    }
+  });
+  return count;
+}
+
+const { Text } = Typography;
+
+const TRANSFORM_OPTIONS: Array<{ value: string; label: string; shortLabel: string }> = [
+  { value: 'NULL_TO_DEFAULT', label: '空值按类型兜底 (空格/0/日期)', shortLabel: '空值兜底' },
+  { value: 'NULL_TO_SPACE', label: '空值/空串转空格 (适配Oracle/达梦)', shortLabel: '空值转空格' },
+  { value: 'NULL_TO_ZERO', label: '空值/空串转数字 0', shortLabel: '空值转0' },
+  { value: 'NULL_TO_EMPTY', label: 'NULL 转空串', shortLabel: 'NULL转空串' },
+  { value: 'EMPTY_TO_NULL', label: '空串转 NULL', shortLabel: '空串转NULL' },
+  { value: 'FORMAT_DATE(yyyy-MM-dd)', label: '日期转 yyyy-MM-dd (10位)', shortLabel: 'yyyy-MM-dd' },
+  { value: 'FORMAT_DATE(yyyyMMdd)', label: '日期转 yyyyMMdd (8位)', shortLabel: 'yyyyMMdd' },
+  { value: 'FORMAT_DATE(yyyy-MM-dd HH:mm:ss)', label: '日期转 yyyy-MM-dd HH:mm:ss (19位)', shortLabel: 'yyyy-MM-dd HH:mm:ss' },
+  { value: 'FORMAT_DATE(yyyyMMddHHmmss)', label: '日期转 yyyyMMddHHmmss (14位)', shortLabel: 'yyyyMMddHHmmss' },
+  { value: 'FORMAT_DATE(yyyy/MM/dd)', label: '日期转 yyyy/MM/dd (10位)', shortLabel: 'yyyy/MM/dd' },
+  { value: 'FORMAT_DATE(HH:mm:ss)', label: '时间转 HH:mm:ss (8位)', shortLabel: 'HH:mm:ss' },
+  { value: 'TRIM', label: '去首尾空格 (TRIM)', shortLabel: 'TRIM' },
+  { value: 'UPPER', label: '转大写 (UPPER)', shortLabel: 'UPPER' },
+  { value: 'LOWER', label: '转小写 (LOWER)', shortLabel: 'LOWER' },
+  { value: 'STRIP_NUL', label: '去空字符 (STRIP_NUL)', shortLabel: '去NUL' },
+  { value: 'REMOVE_NEWLINE', label: '去除换行符 (REMOVE_NEWLINE)', shortLabel: '去换行' },
+  { value: 'TO_INT', label: '转为整数 (TO_INT)', shortLabel: '转整数' },
+  { value: 'TO_LONG', label: '转为长整数 (TO_LONG)', shortLabel: '转长整' },
+  { value: 'TO_DECIMAL(2)', label: '保留 2 位小数 (TO_DECIMAL(2))', shortLabel: '2位小数' },
+  { value: 'TO_DECIMAL(4)', label: '保留 4 位小数 (TO_DECIMAL(4))', shortLabel: '4位小数' },
+  { value: 'STRIP_TRAILING_ZERO', label: '去除数值尾零 (100.00→100)', shortLabel: '去尾零' },
+  { value: 'ZERO_TO_NULL', label: '数字 0 转 NULL', shortLabel: '0转NULL' },
+  { value: 'YUAN_TO_FEN', label: '金额元转分', shortLabel: '元转分' },
+  { value: 'FEN_TO_YUAN', label: '金额分转元', shortLabel: '分转元' },
+  { value: 'MASK_PHONE', label: '手机号脱敏', shortLabel: '手机脱敏' },
+  { value: 'MASK_IDCARD', label: '身份证脱敏', shortLabel: '身份证脱敏' },
+];
+
+const NULL_FALLBACK_TRANSFORMS = new Set([
+  'NULL_TO_DEFAULT',
+  'NULL_TO_SPACE',
+  'NULL_TO_ZERO',
+  'NULL_TO_EMPTY',
+]);
+
+function defaultTransformsForTargetCol(col?: ColumnMeta): string[] {
+  if (col && col.nullable === false && !col.primaryKey) {
+    return ['NULL_TO_DEFAULT'];
+  }
+  return [];
+}
+
+const TRANSFORM_LABEL_MAP = new Map(TRANSFORM_OPTIONS.map((t) => [t.value, t.label]));
+const TRANSFORM_SHORT_LABEL_MAP = new Map(TRANSFORM_OPTIONS.map((t) => [t.value, t.shortLabel]));
+
+const FIELD_MODE_LABELS: Record<string, string> = {
+  DIRECT: '字段映射',
+  TRANSFORM: '字段映射',
+  DICT: '字典翻译',
+  EXPR: '公式计算',
+  CONST: '固定常量',
+};
+
+const FIELD_MODE_OPTIONS: DualSelectOption[] = [
+  {
+    value: 'DIRECT',
+    label: '字段映射',
+    comment: '直接取老表某列的值；右侧留空即原样写入，选了清洗规则自动清洗',
+    plainFont: true,
+    searchText: 'direct 字段映射 源字段 清洗 原样写入 原样复制',
+  },
+  {
+    value: 'DICT',
+    label: '字典翻译',
+    comment: '取老表某列的值，按「字典码表」翻译成新编码（如 0/1 转 Y/N）',
+    plainFont: true,
+    searchText: 'dict 字典翻译 码表 编码映射',
+  },
+  {
+    value: 'EXPR',
+    label: '公式计算',
+    comment: '用公式拼接字段、计算或取当前时间（如 concat()、now()）',
+    plainFont: true,
+    searchText: 'expr 公式计算 自定义公式 表达式 拼接 计算',
+  },
+  {
+    value: 'CONST',
+    label: '固定常量',
+    comment: '不读老表，所有迁入记录统一写入指定的固定值',
+    plainFont: true,
+    searchText: 'const 固定常量 默认值',
+  },
+];
+
+const PK_STRATEGY_OPTIONS: DualSelectOption[] = [
+  {
+    value: 'KEEP_SOURCE',
+    label: '沿用老表 ID',
+    comment: '直接保留老表主键值，迁完后自动同步新库自增序号',
+    plainFont: true,
+    searchText: 'keep_source 沿用老表 id 同步自增',
+  },
+  {
+    value: 'ALLOC_AUTO_INC',
+    label: '重新生成自增 ID',
+    comment: '由系统为每条记录分配全新递增主键，避免主键冲突',
+    plainFont: true,
+    searchText: 'alloc_auto_inc 重新生成 自增',
+  },
+  {
+    value: 'EXPR',
+    label: '按公式自定义',
+    comment: '由下方主键列的自定义公式或临时变量决定新主键值',
+    plainFont: true,
+    searchText: 'expr 公式 自定义 主键',
+  },
+];
+
+const PRE_CLEAN_OPTIONS: DualSelectOption[] = [
+  {
+    value: 'NONE',
+    label: '保留原数据并追加',
+    comment: '不删除新表已有记录，直接将本次数据追加写入',
+    plainFont: true,
+    searchText: 'none 保留原数据 追加',
+  },
+  {
+    value: 'TRUNCATE',
+    label: '先清空目标表',
+    comment: '每次执行前先清空（TRUNCATE）新表，执行前需二次强确认',
+    plainFont: true,
+    searchText: 'truncate 先清空 目标表 重跑',
+  },
+];
+
+const WRITE_MODE_OPTIONS: DualSelectOption[] = [
+  {
+    value: 'AUTO',
+    label: '自动最优写入',
+    comment: 'openGauss 走原生 COPY 通道，达梦/其他走批量 JDBC INSERT',
+    plainFont: true,
+    searchText: 'auto 自动最优 copy jdbc',
+  },
+  {
+    value: 'UPSERT',
+    label: '主键冲突覆盖 (UPSERT)',
+    comment: '达梦 MERGE INTO / openGauss ON CONFLICT DO UPDATE，适合增量追平与幂等重跑',
+    plainFont: true,
+    searchText: 'upsert merge on conflict 主键冲突 覆盖 更新 增量',
+  },
+  {
+    value: 'SKIP_DUPLICATE',
+    label: '主键冲突跳过 (SKIP)',
+    comment: '主键已存在时静默跳过且不计入脏数据，仅插入新记录',
+    plainFont: true,
+    searchText: 'skip_duplicate 跳过 重复 去重 幂等',
+  },
+  {
+    value: 'COPY',
+    label: '原生高速通道 (COPY)',
+    comment: '强制使用 openGauss COPY FROM STDIN（含二分脏数据隔离）',
+    plainFont: true,
+    searchText: 'copy 高速 原生 通道 opengauss',
+  },
+  {
+    value: 'JDBC_BATCH',
+    label: '标准 JDBC 批量写入',
+    comment: '使用 PreparedStatement 批量 INSERT + SAVEPOINT 单行隔离',
+    plainFont: true,
+    searchText: 'jdbc_batch 批量 insert',
+  },
+];
+
+const EXCEED_LEN_OPTIONS: DualSelectOption[] = [
+  {
+    value: 'ERROR',
+    label: '报错留存',
+    comment: '值超出新表列长度时单条归入异常区，可在线修改后重传',
+    plainFont: true,
+    searchText: 'error 报错留存 异常',
+  },
+  {
+    value: 'TRUNCATE',
+    label: '自动截断',
+    comment: '自动裁去超出新表最大长度的部分，保证记录顺利写入',
+    plainFont: true,
+    searchText: 'truncate 自动截断 裁剪',
+  },
+];
+
+export default function MappingEditorPage() {
+  const { projectId, jobId } = useParams<{ projectId: string; jobId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const deepLinkConsumedRef = useRef(false);
+  const navigate = useNavigate();
+
+  const [project, setProject] = useState<MigProject | null>(null);
+  const [job, setJob] = useState<MigMappingJob | null>(null);
+  const [allJobs, setAllJobs] = useState<MigMappingJob[]>([]);
+  const [projectIdDomains, setProjectIdDomains] = useState<string[]>([]);
+  const [dsl, setDsl] = useState<MappingJobDsl | null>(null);
+  const [rawDslText, setRawDslText] = useState('');
+  const [dicts, setDicts] = useState<DictGroupVo[]>([]);
+
+  const [srcTables, setSrcTables] = useState<TableSummary[]>([]);
+  const [tgtTables, setTgtTables] = useState<TableSummary[]>([]);
+  const [srcTablesLoading, setSrcTablesLoading] = useState(false);
+  const [tgtTablesLoading, setTgtTablesLoading] = useState(false);
+  const [metaRefreshing, setMetaRefreshing] = useState(false);
+  const lastSrcFetchRef = useRef(0);
+  const lastTgtFetchRef = useRef(0);
+  const [srcColumns, setSrcColumns] = useState<SourceColItem[]>([]);
+  const [unionTableColsMap, setUnionTableColsMap] = useState<Record<string, ColumnMeta[]>>({});
+  const [targetColsMap, setTargetColsMap] = useState<Record<string, ColumnMeta[]>>({});
+  const [activeTargetIdx, setActiveTargetIdx] = useState(0);
+  const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
+  const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth < 1440
+  );
+  const [showSourceAdvanced, setShowSourceAdvanced] = useState(false);
+  const [targetAdvancedOpenMap, setTargetAdvancedOpenMap] = useState<Record<string, boolean>>({});
+  const [openStrategyPopover, setOpenStrategyPopover] = useState<'target' | 'pk' | 'write' | 'clean' | null>(null);
+  const [deleteTargetPopOpen, setDeleteTargetPopOpen] = useState(false);
+
+  useEffect(() => {
+    if (!openStrategyPopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenStrategyPopover(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openStrategyPopover]);
+  const projectRef = useRef<MigProject | null>(null);
+  projectRef.current = project;
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [validationOpen, setValidationOpen] = useState(false);
+  const [flashingRowKey, setFlashingRowKey] = useState<string | null>(null);
+  const [flashingSection, setFlashingSection] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const sectionFlashTimerRef = useRef<number | null>(null);
+
+  // Field mapping virtualized grid search & filter
+  const [fieldSearch, setFieldSearch] = useState('');
+  const deferredFieldSearch = useDeferredValue(fieldSearch);
+  const [fieldFilterStatus, setFieldFilterStatus] = useState<FieldFilterStatus>('all');
+  const [fieldSortMode, setFieldSortMode] = useState<FieldSortMode>('default');
+  const [, setFieldTablePage] = useState(1);
+  const fieldGridRef = useRef<FieldMappingGridHandle | null>(null);
+  const fieldSearchInputRef = useRef<InputRef | null>(null);
+  const batchValidateSeqRef = useRef(0);
+  const [newlyMatchedUids, setNewlyMatchedUids] = useState<Set<string>>(() => new Set());
+  const [autoMatchNotice, setAutoMatchNotice] = useState<{
+    total: number;
+    exact: number;
+    fuzzy: number;
+    memory?: number;
+  } | null>(null);
+  const newlyMatchedTimerRef = useRef<number | null>(null);
+
+  // Source Data Profiler (Black Tech #2)
+  const [sourceProfile, setSourceProfile] = useState<SourceProfileResult | null>(null);
+  const [profilingSource, setProfilingSource] = useState(false);
+
+  // Project Mapping Memory (Black Tech #4)
+  const [projectMemory, setProjectMemory] = useState<ProjectMappingMemoryVo | null>(null);
+  const [loadingMemory, setLoadingMemory] = useState(false);
+
+  // Recent Dirty Samples Feedback Loop
+  const [recentDirty, setRecentDirty] = useState<RecentDirtySamplesVo | null>(null);
+  const [dirtySampleMode, setDirtySampleMode] = useState(false);
+  const [dirtySampleIdx, setDirtySampleIdx] = useState(0);
+
+  // Quick Dict Create Modal (shared by InlineDictControl & SourceProfileBadge)
+  const [quickDictModal, setQuickDictModal] = useState<{
+    open: boolean;
+    rowUid?: string;
+    targetIdx?: number;
+    defaultName: string;
+    defaultRemark: string;
+    seedItems: QuickDictSeedItem[];
+  }>({ open: false, defaultName: '', defaultRemark: '', seedItems: [] });
+
+  // Confirmation modal when switching base source table or target table while mappings exist
+  const [tableSwitchConfirm, setTableSwitchConfirm] = useState<{
+    kind: 'source_base' | 'target';
+    nextTable: string;
+    prevTable: string;
+    mappingCount: number;
+  } | null>(null);
+  const [tableSwitchBusy, setTableSwitchBusy] = useState(false);
+  const pendingAutoMatchAfterSwitchRef = useRef(false);
+
+  // Pending navigation destination when leaving / switching jobs with unsaved changes
+  const pendingNavDestRef = useRef<string | null>(null);
+
+  // Save with optional custom change note
+  const [saveNotePopoverOpen, setSaveNotePopoverOpen] = useState(false);
+  const [customChangeNote, setCustomChangeNote] = useState('');
+
+  // Single-job JSON export / import inside editor
+  const editorImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [exportingCurrentJob, setExportingCurrentJob] = useState(false);
+  const [editorImportBundle, setEditorImportBundle] = useState<ParsedJobBundle | null>(null);
+  const [editorImportFileName, setEditorImportFileName] = useState('');
+  const [editorImportJobIndex, setEditorImportJobIndex] = useState(0);
+  const [editorImportRewriteSchema, setEditorImportRewriteSchema] = useState(true);
+  const [editorImportDicts, setEditorImportDicts] = useState(true);
+  const [applyingEditorImport, setApplyingEditorImport] = useState(false);
+  const [detectingSqlCols, setDetectingSqlCols] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  // Inline live sample preview (auto-fetched on editor entry, default ON)
+  const [inlineSampleEnabled, setInlineSampleEnabled] = useState(true);
+  const [inlineSampleLoading, setInlineSampleLoading] = useState(false);
+  const [inlineSampleError, setInlineSampleError] = useState<string | null>(null);
+  const [inlineSampleResult, setInlineSampleResult] = useState<DryRunResult | null>(null);
+  const [inlineSampleIdx, setInlineSampleIdx] = useState(0);
+  const inlineSampleSeqRef = useRef(0);
+  const inlineSampleInitRef = useRef(false);
+
+  // Phase 2 UX states: Unmapped source drawer, Server semantic lint, Inline enable toggle, Batch power tools
+  const [unmappedSourceOpen, setUnmappedSourceOpen] = useState(false);
+  const [serverLintResult, setServerLintResult] = useState<ServerLintResult | null>(null);
+  const [serverLintLoading, setServerLintLoading] = useState(false);
+  const [togglingJobEnabled, setTogglingJobEnabled] = useState(false);
+  const [batchWrapExprOpen, setBatchWrapExprOpen] = useState(false);
+  const [batchWrapExprTemplate, setBatchWrapExprTemplate] = useState('trim({{src}})');
+  const [batchReplaceOpen, setBatchReplaceOpen] = useState(false);
+  const [batchFindText, setBatchFindText] = useState('');
+  const [batchReplaceText, setBatchReplaceText] = useState('');
+  const [batchDictOpen, setBatchDictOpen] = useState(false);
+  const [batchDictCodeDraft, setBatchDictCodeDraft] = useState<string | undefined>(undefined);
+  const [batchMoveTargetOpen, setBatchMoveTargetOpen] = useState(false);
+  const [batchMoveTargetIdx, setBatchMoveTargetIdx] = useState<number>(0);
+  const [batchMoveCopyOnly, setBatchMoveCopyOnly] = useState(true);
+  const editingAliasPrevRef = useRef<string>('');
+
+  // Phase 3 Black-Tech states: Sample Sniper (WHERE + Pin), Dirty-Row Real Eval, Safe Widen DDL Modal
+  const [sampleSniperOpen, setSampleSniperOpen] = useState(false);
+  const [sampleSniperDraft, setSampleSniperDraft] = useState('');
+  const [sampleSniperWhere, setSampleSniperWhere] = useState('');
+  const [pinnedSampleRows, setPinnedSampleRows] = useState<Array<{ id: string; label: string; row: Record<string, unknown> }>>([]);
+  const [dirtyEvalResult, setDirtyEvalResult] = useState<DryRunResult | null>(null);
+  const dirtyEvalSeqRef = useRef(0);
+  const [widenDdlModal, setWidenDdlModal] = useState<{
+    open: boolean;
+    loading: boolean;
+    result: WidenDdlResult | null;
+  }>({ open: false, loading: false, result: null });
+  const [schemaDriftDismissed, setSchemaDriftDismissed] = useState(false);
+
+  // Multi-select batch editing & drag-and-drop row reordering
+  const [selectedFieldUids, setSelectedFieldUids] = useState<string[]>([]);
+  const [batchTransformOpen, setBatchTransformOpen] = useState(false);
+  const [batchTransformsDraft, setBatchTransformsDraft] = useState<string[]>([]);
+  const [batchDefaultValOpen, setBatchDefaultValOpen] = useState(false);
+  const [batchDefaultValDraft, setBatchDefaultValDraft] = useState('');
+  const dragHandleUidRef = useRef<string | null>(null);
+  const [draggingUid, setDraggingUid] = useState<string | null>(null);
+  const [dragOverInfo, setDragOverInfo] = useState<{ uid: string; pos: 'top' | 'bottom' } | null>(null);
+
+  // Safe exit confirmation modal state
+  const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
+  const [leaveConfirmMode, setLeaveConfirmMode] = useState<'unsaved' | 'autosave_failed'>('unsaved');
+  const [leaveSaving, setLeaveSaving] = useState(false);
+
+  // Undo / Redo history stack (max 30 steps)
+  const undoStackRef = useRef<MappingJobDsl[]>([]);
+  const redoStackRef = useRef<MappingJobDsl[]>([]);
+  const lastEditGroupRef = useRef<{ key: string; ts: number } | null>(null);
+  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false, undoCount: 0, redoCount: 0 });
+
+  // Backend Aviator expression validation sync + live JSON syntax error
+  const [exprValidations, setExprValidations] = useState<Record<string, ExprValidationEntry>>({});
+  const [jsonSyntaxError, setJsonSyntaxError] = useState<string | null>(null);
+
+  // Debounced DSL for heavy validation & serialization
+  const [debouncedDsl, setDebouncedDsl] = useState<MappingJobDsl | null>(null);
+  const [serializedPayload, setSerializedPayload] = useState<string>('');
+  const [dslVersionSeq, setDslVersionSeq] = useState(0);
+
+  // Auto-save & Local Draft state
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTOSAVE_PREF_KEY);
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'saved' | 'dirty' | 'saving' | 'draft_only'>('saved');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [lastSaveKind, setLastSaveKind] = useState<'auto' | 'manual' | null>(null);
+  const [autoSaveReason, setAutoSaveReason] = useState<string>('');
+  const [pendingDraft, setPendingDraft] = useState<LocalDraftRecord | null>(null);
+  const [schemaMismatchDismissed, setSchemaMismatchDismissed] = useState(false);
+
+  const lastSavedPayloadRef = useRef<string>('');
+  const currentPayloadRef = useRef<string>('');
+  const dslRef = useRef<MappingJobDsl | null>(null);
+  const jobRef = useRef<MigMappingJob | null>(null);
+  const viewModeRef = useRef<'table' | 'visual' | 'json'>('table');
+  const rawDslTextRef = useRef<string>('');
+  const autoSaveEnabledRef = useRef<boolean>(autoSaveEnabled);
+  const firstDirtyAtRef = useRef<number | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const localDraftTimerRef = useRef<number | null>(null);
+  const inFlightSaveRef = useRef<boolean>(false);
+  const pendingAutoSaveRef = useRef<boolean>(false);
+  const pendingManualSaveRef = useRef<boolean>(false);
+  const userTouchedRef = useRef<boolean>(false);
+  const anyOverlayOpenRef = useRef<boolean>(false);
+
+  // Dry-Run Drawer (with Black Tech #6 Zero-Commit Sandbox Write option, default ON)
+  const [dryRunOpen, setDryRunOpen] = useState(false);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<DryRunResult | null>(null);
+  const [dryRunSandboxWrite, setDryRunSandboxWrite] = useState(true);
+  const [dryRunSampleSize, setDryRunSampleSize] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(DRY_RUN_SAMPLE_SIZE_STORAGE_KEY));
+      if (saved === 20 || saved === 50 || saved === 100 || saved === 200) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 20;
+  });
+  const handleChangeDryRunSampleSize = useCallback((nextSize: number) => {
+    setDryRunSampleSize(nextSize);
+    try {
+      window.localStorage.setItem(DRY_RUN_SAMPLE_SIZE_STORAGE_KEY, String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  const [samplePickerOpen, setSamplePickerOpen] = useState(false);
+
+  // Source SQL Preview Modal
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewData, setPreviewData] = useState<{ sql: string; columns: string[]; rows: Record<string, unknown>[] } | null>(null);
+
+  // Snapshots Drawer
+  const [snapOpen, setSnapOpen] = useState(false);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshots, setSnapshots] = useState<MigMappingSnapshot[]>([]);
+
+  // Vertical Merge (UNION) Smart Field Alignment Modal
+  const [unionAlignOpen, setUnionAlignOpen] = useState(false);
+  const [sourceDbType, setSourceDbType] = useState<string>('');
+  const [targetDsName, setTargetDsName] = useState<string | undefined>(undefined);
+  const [metaLoading, setMetaLoading] = useState(false);
+  const [metaError, setMetaError] = useState<{ source?: string; target?: string }>({});
+  const [jobWatermark, setJobWatermark] = useState<MigJobWatermark | null>(null);
+  const loadSeqRef = useRef(0);
+
+  // Direct Run Current Job state
+  const [runningCurrentJob, setRunningCurrentJob] = useState(false);
+  const [runDepConfirm, setRunDepConfirm] = useState<{
+    currentJob: MigMappingJob;
+    missingEnabled: MigMappingJob[];
+    missingDisabled: MigMappingJob[];
+  } | null>(null);
+  const [truncateGuard, setTruncateGuard] = useState<{
+    jobIds: string[];
+    hits: TruncateTargetHit[];
+  } | null>(null);
+
+  anyOverlayOpenRef.current = Boolean(
+    unionAlignOpen ||
+      dryRunOpen ||
+      snapOpen ||
+      previewOpen ||
+      leaveConfirmOpen ||
+      runDepConfirm ||
+      truncateGuard ||
+      quickDictModal.open ||
+      editorImportBundle ||
+      widenDdlModal.open ||
+      unmappedSourceOpen ||
+      tableSwitchConfirm
+  );
+
+  const inspectTablesGrouped = async (
+    dsId: string,
+    items: Array<{ schema: string; table: string }>,
+    forceRefresh: boolean,
+    errFallback: string
+  ): Promise<{ colsByKey: Map<string, ColumnMeta[]>; firstErr: string | null }> => {
+    const colsByKey = new Map<string, ColumnMeta[]>();
+    let firstErr: string | null = null;
+    const bySchema = new Map<string, string[]>();
+    const seenBySchema = new Map<string, Set<string>>();
+
+    for (const item of items) {
+      if (!item.table) continue;
+      const sc = item.schema || '';
+      let seen = seenBySchema.get(sc);
+      if (!seen) {
+        seen = new Set<string>();
+        seenBySchema.set(sc, seen);
+      }
+      const low = item.table.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const list = bySchema.get(sc) || [];
+      list.push(item.table);
+      bySchema.set(sc, list);
+    }
+
+    await Promise.all(
+      Array.from(bySchema.entries()).map(async ([schema, tables]) => {
+        if (tables.length >= 2) {
+          try {
+            const batchMap = await api.inspectTablesBatch(dsId, {
+              schema: schema || undefined,
+              tables,
+              refresh: forceRefresh,
+            });
+            const lowerEntries = new Map<string, ColumnMeta[]>();
+            Object.entries(batchMap || {}).forEach(([tblName, meta]) => {
+              if (meta?.columns) {
+                lowerEntries.set(tblName.toLowerCase(), meta.columns);
+              }
+            });
+            tables.forEach((tbl) => {
+              colsByKey.set(`${schema}::${tbl.toLowerCase()}`, lowerEntries.get(tbl.toLowerCase()) || []);
+            });
+          } catch (e: unknown) {
+            if (!firstErr) firstErr = e instanceof Error ? e.message : errFallback;
+            tables.forEach((tbl) => {
+              colsByKey.set(`${schema}::${tbl.toLowerCase()}`, []);
+            });
+          }
+        } else if (tables.length === 1) {
+          const tbl = tables[0];
+          try {
+            const meta = await api.inspectTable(dsId, tbl, schema || undefined, forceRefresh);
+            colsByKey.set(`${schema}::${tbl.toLowerCase()}`, meta.columns || []);
+          } catch (e: unknown) {
+            if (!firstErr) firstErr = e instanceof Error ? e.message : errFallback;
+            colsByKey.set(`${schema}::${tbl.toLowerCase()}`, []);
+          }
+        }
+      })
+    );
+
+    return { colsByKey, firstErr };
+  };
+
+  const refreshSourceColumns = async (
+    p: MigProject,
+    currentDsl: MappingJobDsl,
+    forceRefresh = false
+  ): Promise<string | null> => {
+    const cols: SourceColItem[] = [];
+    const mode = currentDsl.source.mode || 'SINGLE';
+    let firstErr: string | null = null;
+
+    const pushColMeta = (fullName: string, c?: ColumnMeta) => {
+      cols.push({
+        name: fullName,
+        comment: c?.comment,
+        nativeType: c?.nativeType,
+        canonicalType: c?.canonicalType,
+        length: c?.length,
+        precision: c?.precision,
+        scale: c?.scale,
+        nullable: c?.nullable,
+        primaryKey: c?.primaryKey,
+      });
+    };
+
+    if (mode === 'UNION') {
+      const unions = currentDsl.source.unionSources || [];
+      const nextUnionMap: Record<string, ColumnMeta[]> = {};
+      const unionItems = unions
+        .filter((u) => !!u.table)
+        .map((u) => ({ schema: u.schema || p.sourceSchema, table: u.table }));
+      const { colsByKey, firstErr: err } = await inspectTablesGrouped(
+        p.sourceDsId,
+        unionItems,
+        forceRefresh,
+        '读取源表结构失败'
+      );
+      firstErr = err;
+      unions.forEach((u) => {
+        if (!u.table) return;
+        const sc = u.schema || p.sourceSchema;
+        nextUnionMap[u.table] = colsByKey.get(`${sc}::${u.table.toLowerCase()}`) || [];
+      });
+      setUnionTableColsMap(nextUnionMap);
+      const unionCols = currentDsl.source.unionColumns || [];
+      if (unionCols.length > 0) {
+        unionCols.forEach((uc) => {
+          let foundMeta: ColumnMeta | undefined;
+          let allConst = true;
+          (uc.cells || []).forEach((cell, cIdx) => {
+            if (cell?.kind !== 'CONST') allConst = false;
+            if (!foundMeta && cell?.kind === 'COLUMN' && cell.value) {
+              const tblName = unions[cIdx]?.table;
+              if (tblName) {
+                foundMeta = (nextUnionMap[tblName] || []).find(
+                  (x) => x.name.toLowerCase() === cell.value!.toLowerCase()
+                );
+              }
+            }
+          });
+          if (uc.autoCast) {
+            cols.push({
+              name: uc.outputAlias,
+              comment: foundMeta?.comment,
+              nativeType: uc.canonicalType || 'STRING',
+              canonicalType: uc.canonicalType || 'STRING',
+              nullable: true,
+            });
+          } else if (foundMeta) {
+            pushColMeta(uc.outputAlias, foundMeta);
+          } else if (allConst) {
+            cols.push({
+              name: uc.outputAlias,
+              comment: '来源标识 / 常量列',
+              nativeType: 'VARCHAR',
+              canonicalType: 'STRING',
+              nullable: false,
+            });
+          } else {
+            cols.push({
+              name: uc.outputAlias,
+              nativeType: uc.canonicalType || 'STRING',
+              canonicalType: uc.canonicalType || 'STRING',
+              nullable: true,
+            });
+          }
+        });
+      } else {
+        const first = unions[0];
+        if (first?.table) {
+          const firstMetas = nextUnionMap[first.table] || [];
+          if (first.selectColumns && first.selectColumns.length > 0) {
+            first.selectColumns.forEach((cn) => {
+              const m = firstMetas.find((x) => x.name.toLowerCase() === cn.toLowerCase());
+              pushColMeta(cn, m);
+            });
+          } else {
+            firstMetas.forEach((c) => pushColMeta(c.name, c));
+          }
+        }
+      }
+      setSrcColumns(cols);
+      return firstErr;
+    }
+
+    if (mode === 'CUSTOM_SQL') {
+      if (currentDsl.source.customSql?.trim()) {
+        try {
+          const metas = await api.probeSqlColumns(p.id, currentDsl.source);
+          if (metas && metas.length > 0) {
+            metas.forEach((m) => pushColMeta(m.name, m));
+          } else {
+            const res = await api.previewSource(p.id, currentDsl.source, 1);
+            res.columns.forEach((cn) => cols.push({ name: cn }));
+          }
+        } catch (e: unknown) {
+          try {
+            const res = await api.previewSource(p.id, currentDsl.source, 1);
+            res.columns.forEach((cn) => cols.push({ name: cn }));
+          } catch (e2: unknown) {
+            firstErr = e2 instanceof Error ? e2.message : e instanceof Error ? e.message : '预览自定义 SQL 失败';
+          }
+        }
+      }
+      setSrcColumns(cols);
+      return firstErr;
+    }
+
+    const tableTasks: Array<{ alias: string; schema: string; table: string }> = [];
+    if (currentDsl.source.baseTable?.table) {
+      tableTasks.push({
+        alias: currentDsl.source.baseTable.alias || 't0',
+        schema: currentDsl.source.baseTable.schema || p.sourceSchema,
+        table: currentDsl.source.baseTable.table,
+      });
+    }
+    if (mode === 'JOIN' && currentDsl.source.joins) {
+      for (const j of currentDsl.source.joins) {
+        if (!j.table) continue;
+        tableTasks.push({
+          alias: j.alias || 'j',
+          schema: j.schema || p.sourceSchema,
+          table: j.table,
+        });
+      }
+    }
+    const { colsByKey, firstErr: err } = await inspectTablesGrouped(
+      p.sourceDsId,
+      tableTasks.map((t) => ({ schema: t.schema, table: t.table })),
+      forceRefresh,
+      '读取源表结构失败'
+    );
+    firstErr = err;
+    tableTasks.forEach((t) => {
+      const columns = colsByKey.get(`${t.schema}::${t.table.toLowerCase()}`) || [];
+      columns.forEach((c) => pushColMeta(`${t.alias}.${c.name}`, c));
+    });
+    setSrcColumns(cols);
+    return firstErr;
+  };
+
+  const refreshTargetColumns = async (
+    p: MigProject,
+    targets: TargetTableSpec[],
+    forceRefresh = false
+  ): Promise<string | null> => {
+    const nextMap: Record<string, ColumnMeta[]> = {};
+    const validTargets = targets.filter((t) => !!t.table);
+    const { colsByKey, firstErr } = await inspectTablesGrouped(
+      p.targetDsId,
+      validTargets.map((t) => ({ schema: t.schema || p.targetSchema, table: t.table })),
+      forceRefresh,
+      '读取目标表结构失败'
+    );
+    validTargets.forEach((t) => {
+      const sc = t.schema || p.targetSchema;
+      nextMap[t.table] = colsByKey.get(`${sc}::${t.table.toLowerCase()}`) || [];
+    });
+    setTargetColsMap(nextMap);
+    return firstErr;
+  };
+
+  const loadAllMetadata = async (
+    p: MigProject,
+    currentDsl: MappingJobDsl,
+    forceRefresh = false
+  ) => {
+    const seq = ++loadSeqRef.current;
+    setMetaLoading(true);
+    setMetaError({});
+    let srcErr: string | undefined;
+    let tgtErr: string | undefined;
+
+    await Promise.all([
+      api
+        .listTables(p.sourceDsId, p.sourceSchema, forceRefresh)
+        .then((list) => {
+          if (loadSeqRef.current === seq) setSrcTables(list);
+        })
+        .catch((e: unknown) => {
+          srcErr = e instanceof Error ? e.message : '来源库连接超时或失败';
+        }),
+      api
+        .listTables(p.targetDsId, p.targetSchema, forceRefresh)
+        .then((list) => {
+          if (loadSeqRef.current === seq) setTgtTables(list);
+        })
+        .catch((e: unknown) => {
+          tgtErr = e instanceof Error ? e.message : '目标库连接超时或失败';
+        }),
+      refreshSourceColumns(p, currentDsl, forceRefresh).then((err) => {
+        if (err && !srcErr) srcErr = err;
+      }),
+      refreshTargetColumns(p, currentDsl.targets, forceRefresh).then((err) => {
+        if (err && !tgtErr) tgtErr = err;
+      }),
+    ]);
+
+    if (loadSeqRef.current === seq) {
+      setMetaError({ source: srcErr, target: tgtErr });
+      setMetaLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!projectId || !jobId) return;
+    api
+      .listWatermarks(projectId)
+      .then((list) => {
+        const hit = list.find((w) => w.jobId === jobId);
+        setJobWatermark(hit || null);
+      })
+      .catch(() => {});
+    setSourceProfile(null);
+    setProjectMemory(null);
+    setDirtySampleMode(false);
+    setDirtySampleIdx(0);
+    setRecentDirty(null);
+    api
+      .getRecentDirtySamples(jobId, 10)
+      .then((res) => {
+        if (res && res.totalDirtyRows > 0 && res.samples && res.samples.length > 0) {
+          setRecentDirty(res);
+        }
+      })
+      .catch(() => {});
+  }, [projectId, jobId]);
+
+  useEffect(() => {
+    if (!projectId || !jobId) return;
+    setLoading(true);
+    Promise.all([
+      api.getProject(projectId),
+      api.getJob(jobId),
+      api.listJobs(projectId),
+      api.listIdMappingDomains(projectId).catch(() => []),
+      api.listDicts(projectId),
+      api.listDatasources().catch(() => []),
+    ])
+      .then(([p, j, jobsList, domainList, dList, dsList]) => {
+        setProject(p);
+        setJob(j);
+        setAllJobs(jobsList);
+        setProjectIdDomains(domainList);
+        setDicts(dList);
+        const srcDs = dsList.find((ds) => ds.id === p.sourceDsId);
+        if (srcDs?.dbType) setSourceDbType(srcDs.dbType);
+        const tgtDs = dsList.find((ds) => ds.id === p.targetDsId);
+        setTargetDsName(tgtDs?.name);
+        const parsed = normalizeJobDsl(JSON.parse(j.dslJson || '{}'));
+        const originalCanonicalJson = JSON.stringify(parsed, null, 2);
+        let healedUnionAliases = 0;
+        if (parsed.source.mode === 'UNION') {
+          healedUnionAliases = normalizeFlatSourceRefs(parsed, collectSourceAliases(parsed.source));
+        }
+        const canonicalJson = JSON.stringify(parsed, null, 2);
+        setDsl(parsed);
+        setDebouncedDsl(parsed);
+        setRawDslText(canonicalJson);
+        setSerializedPayload(canonicalJson);
+        dslRef.current = parsed;
+        lastSavedPayloadRef.current = originalCanonicalJson;
+        currentPayloadRef.current = canonicalJson;
+        if (healedUnionAliases > 0) {
+          userTouchedRef.current = true;
+          message.info(
+            `已自动清理纵向 UNION 模式下残留的 ${healedUnionAliases} 处原表别名（如 t0.），可直接保存或继续配置`
+          );
+        } else {
+          userTouchedRef.current = false;
+        }
+        firstDirtyAtRef.current = null;
+        undoStackRef.current = [];
+        redoStackRef.current = [];
+        lastEditGroupRef.current = null;
+        setHistoryMeta({ canUndo: false, canRedo: false, undoCount: 0, redoCount: 0 });
+        setExprValidations({});
+        setJsonSyntaxError(null);
+        setFieldSearch('');
+        setFieldFilterStatus('all');
+        setFieldSortMode('default');
+        setFieldTablePage(1);
+        setAutoMatchNotice(null);
+        setNewlyMatchedUids(new Set());
+        setAutoSaveStatus('saved');
+        setLastSavedAt(null);
+        setLastSaveKind(null);
+        setAutoSaveReason('');
+
+        const existingDraft = readLocalDraft(j.id);
+        const canonicalCompact = JSON.stringify(parsed);
+        if (
+          existingDraft &&
+          existingDraft.dslText &&
+          normalizeJsonForCompare(existingDraft.dslText) !== canonicalCompact
+        ) {
+          setPendingDraft(existingDraft);
+        } else {
+          if (existingDraft) clearLocalDraft(j.id);
+          setPendingDraft(null);
+        }
+
+        // Render editor immediately (< 100ms), then load external DB metadata asynchronously in parallel
+        setSchemaMismatchDismissed(false);
+        setLoading(false);
+        loadAllMetadata(p, parsed, false);
+      })
+      .catch((e) => {
+        message.error(e instanceof Error ? e.message : '加载映射任务失败');
+        setLoading(false);
+      });
+  }, [projectId, jobId]);
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+      undoCount: undoStackRef.current.length,
+      redoCount: redoStackRef.current.length,
+    });
+  }, []);
+
+  const updateDsl = useCallback(
+    (
+      updater: (prev: MappingJobDsl) => MappingJobDsl,
+      options?: { groupKey?: string; recordHistory?: boolean }
+    ): MappingJobDsl | null => {
+      const prev = dslRef.current;
+      if (!prev) return null;
+      userTouchedRef.current = true;
+      const shouldRecord = options?.recordHistory !== false;
+      if (shouldRecord) {
+        const now = Date.now();
+        const groupKey = options?.groupKey;
+        const canCoalesce =
+          Boolean(groupKey) &&
+          lastEditGroupRef.current !== null &&
+          lastEditGroupRef.current.key === groupKey &&
+          now - lastEditGroupRef.current.ts < 800;
+        if (!canCoalesce) {
+          // Structural-sharing snapshot: prev is immutable after update, no redundant deep clone needed
+          undoStackRef.current.push(prev);
+          if (undoStackRef.current.length > MAX_UNDO_HISTORY) {
+            undoStackRef.current.shift();
+          }
+          redoStackRef.current = [];
+        }
+        lastEditGroupRef.current = groupKey ? { key: groupKey, ts: now } : null;
+        syncHistoryMeta();
+      }
+      const next = updater(clonePreservingUids(prev));
+      dslRef.current = next;
+      setDsl(next);
+      setDslVersionSeq((v) => v + 1);
+      if (shouldRecord) {
+        setAutoMatchNotice(null);
+      }
+      return next;
+    },
+    [syncHistoryMeta]
+  );
+
+  /**
+   * Path-level structural sharing updater for a single field mapping row by stable UID.
+   * Only clones the mutated target & single row object — all other targets and N-1 rows keep
+   * identical object references so React.memo skips re-rendering them (O(1) row update).
+   */
+  const updateFieldByUid = useCallback(
+    (
+      targetIdx: number,
+      rowUid: string,
+      mutator: (row: FieldMappingSpec, rowIdx: number, target: TargetTableSpec) => FieldMappingSpec | null,
+      options?: { groupKey?: string; recordHistory?: boolean }
+    ): MappingJobDsl | null => {
+      const prev = dslRef.current;
+      if (!prev) return null;
+      const tgt = prev.targets[targetIdx];
+      if (!tgt) return null;
+      const rowIdx = (tgt.fieldMappings || []).findIndex((fm) => getRowUid(fm) === rowUid);
+      if (rowIdx < 0) return null;
+
+      userTouchedRef.current = true;
+      const shouldRecord = options?.recordHistory !== false;
+      if (shouldRecord) {
+        const now = Date.now();
+        const groupKey = options?.groupKey;
+        const canCoalesce =
+          Boolean(groupKey) &&
+          lastEditGroupRef.current !== null &&
+          lastEditGroupRef.current.key === groupKey &&
+          now - lastEditGroupRef.current.ts < 800;
+        if (!canCoalesce) {
+          undoStackRef.current.push(prev);
+          if (undoStackRef.current.length > MAX_UNDO_HISTORY) {
+            undoStackRef.current.shift();
+          }
+          redoStackRef.current = [];
+        }
+        lastEditGroupRef.current = groupKey ? { key: groupKey, ts: now } : null;
+        syncHistoryMeta();
+      }
+
+      const oldRow = tgt.fieldMappings[rowIdx];
+      const nextRowDraft = attachRowUid({ ...oldRow }, rowUid);
+      const resultRow = mutator(nextRowDraft, rowIdx, tgt);
+      const nextMappings =
+        resultRow === null
+          ? [...tgt.fieldMappings.slice(0, rowIdx), ...tgt.fieldMappings.slice(rowIdx + 1)]
+          : [
+              ...tgt.fieldMappings.slice(0, rowIdx),
+              attachRowUid(resultRow, rowUid),
+              ...tgt.fieldMappings.slice(rowIdx + 1),
+            ];
+      const nextTargets = [...prev.targets];
+      nextTargets[targetIdx] = { ...tgt, fieldMappings: nextMappings };
+      const next: MappingJobDsl = { ...prev, targets: nextTargets };
+
+      dslRef.current = next;
+      setDsl(next);
+      setDslVersionSeq((v) => v + 1);
+      if (shouldRecord) {
+        setAutoMatchNotice(null);
+      }
+      return next;
+    },
+    [syncHistoryMeta]
+  );
+
+  const refreshSourceColumnsRef = useRef(refreshSourceColumns);
+  refreshSourceColumnsRef.current = refreshSourceColumns;
+  const refreshTargetColumnsRef = useRef(refreshTargetColumns);
+  refreshTargetColumnsRef.current = refreshTargetColumns;
+
+  const handleUndo = useCallback(() => {
+    const cur = dslRef.current;
+    if (!cur || undoStackRef.current.length === 0) return;
+    const prevSnapshot = undoStackRef.current.pop()!;
+    redoStackRef.current.push(clonePreservingUids(cur));
+    if (redoStackRef.current.length > MAX_UNDO_HISTORY) {
+      redoStackRef.current.shift();
+    }
+    lastEditGroupRef.current = null;
+    userTouchedRef.current = true;
+    dslRef.current = prevSnapshot;
+    setDsl(prevSnapshot);
+    setDslVersionSeq((v) => v + 1);
+    setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, prevSnapshot.targets.length - 1)));
+    setAutoMatchNotice(null);
+    setNewlyMatchedUids(new Set());
+    if (viewModeRef.current === 'json') {
+      setRawDslText(JSON.stringify(prevSnapshot, null, 2));
+    }
+    const curProj = projectRef.current;
+    if (curProj) {
+      if (buildSourceMetaSig(cur.source) !== buildSourceMetaSig(prevSnapshot.source)) {
+        void refreshSourceColumnsRef.current(curProj, prevSnapshot);
+      }
+      if (buildTargetsMetaSig(cur.targets) !== buildTargetsMetaSig(prevSnapshot.targets)) {
+        void refreshTargetColumnsRef.current(curProj, prevSnapshot.targets);
+      }
+    }
+    syncHistoryMeta();
+    message.info('已撤销上一步映射修改');
+  }, [syncHistoryMeta]);
+
+  const handleRedo = useCallback(() => {
+    const cur = dslRef.current;
+    if (!cur || redoStackRef.current.length === 0) return;
+    const nextSnapshot = redoStackRef.current.pop()!;
+    undoStackRef.current.push(clonePreservingUids(cur));
+    if (undoStackRef.current.length > MAX_UNDO_HISTORY) {
+      undoStackRef.current.shift();
+    }
+    lastEditGroupRef.current = null;
+    userTouchedRef.current = true;
+    dslRef.current = nextSnapshot;
+    setDsl(nextSnapshot);
+    setDslVersionSeq((v) => v + 1);
+    setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, nextSnapshot.targets.length - 1)));
+    if (viewModeRef.current === 'json') {
+      setRawDslText(JSON.stringify(nextSnapshot, null, 2));
+    }
+    const curProj = projectRef.current;
+    if (curProj) {
+      if (buildSourceMetaSig(cur.source) !== buildSourceMetaSig(nextSnapshot.source)) {
+        void refreshSourceColumnsRef.current(curProj, nextSnapshot);
+      }
+      if (buildTargetsMetaSig(cur.targets) !== buildTargetsMetaSig(nextSnapshot.targets)) {
+        void refreshTargetColumnsRef.current(curProj, nextSnapshot.targets);
+      }
+    }
+    syncHistoryMeta();
+    message.info('已重做映射修改');
+  }, [syncHistoryMeta]);
+
+  const handleReportExprValidation = useCallback(
+    (
+      key: string,
+      meta: { scopeLabel: string; title: string; location: IssueLocation },
+      report: ExpressionValidationReport | null
+    ) => {
+      // Do NOT clear cached validation when ExpressionEditor unmounts on cell blur / panel collapse
+      // while the underlying DSL expression is still active and non-empty.
+      if (report === null) {
+        const liveDsl = dslRef.current;
+        if (liveDsl) {
+          if (key.startsWith('fm:')) {
+            const [, tIdxStr, rowUid] = key.split(':');
+            const tgt = liveDsl.targets?.[Number(tIdxStr)];
+            const liveRow = tgt?.fieldMappings?.find((f) => getRowUid(f) === rowUid);
+            if (liveRow && (liveRow.mode || '').toUpperCase() === 'EXPR' && Boolean(liveRow.expr?.trim())) {
+              return;
+            }
+          } else if (key.startsWith('rc:')) {
+            const tgt = liveDsl.targets?.[Number(key.slice(3))];
+            const rc = (tgt?.routeCondition || '').trim();
+            if (rc && rc.toLowerCase() !== 'true') {
+              return;
+            }
+          } else if (key.startsWith('ctx:')) {
+            const cv = liveDsl.contextVars?.[Number(key.slice(4))];
+            if (cv && Boolean(cv.expr?.trim())) {
+              return;
+            }
+          } else if (key === 'idmap:old') {
+            if (liveDsl.idMappingOutput?.enabled && Boolean(liveDsl.idMappingOutput.oldKeyExpr?.trim())) {
+              return;
+            }
+          } else if (key === 'idmap:new') {
+            if (liveDsl.idMappingOutput?.enabled && Boolean(liveDsl.idMappingOutput.newKeyExpr?.trim())) {
+              return;
+            }
+          }
+        }
+      }
+
+      setExprValidations((prev) => {
+        if (!report || report.severity === 'ok') {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        }
+        const existing = prev[key];
+        if (
+          existing &&
+          existing.severity === report.severity &&
+          existing.message === report.message &&
+          existing.scopeLabel === meta.scopeLabel &&
+          existing.title === meta.title
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [key]: {
+            severity: report.severity,
+            message: report.message,
+            scopeLabel: meta.scopeLabel,
+            title: meta.title,
+            location: meta.location,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Debounce heavy DSL validation & JSON serialization so typing stays snappy
+  useEffect(() => {
+    if (!dsl) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedDsl(dsl);
+      const nextJson = JSON.stringify(dsl, null, 2);
+      setSerializedPayload(nextJson);
+      if (viewModeRef.current !== 'json') {
+        currentPayloadRef.current = nextJson;
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [dsl, dslVersionSeq]);
+
+  // Live debounced JSON syntax validation when editing in JSON mode
+  useEffect(() => {
+    if (mappingViewMode !== 'json') {
+      setJsonSyntaxError(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      try {
+        JSON.parse(rawDslText);
+        setJsonSyntaxError(null);
+      } catch (e: unknown) {
+        setJsonSyntaxError(e instanceof Error ? e.message : 'JSON 语法格式不正确');
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [mappingViewMode, rawDslText]);
+
+  const handleViewModeChange = (nextMode: 'table' | 'visual' | 'json') => {
+    if (nextMode === 'json' && dslRef.current) {
+      const formatted = JSON.stringify(dslRef.current, null, 2);
+      setRawDslText(formatted);
+      rawDslTextRef.current = formatted;
+    } else if (mappingViewMode === 'json' && nextMode !== 'json') {
+      try {
+        const parsed = normalizeJobDsl(JSON.parse(rawDslTextRef.current));
+        dslRef.current = parsed;
+        setDsl(parsed);
+        setDebouncedDsl(parsed);
+        setJsonSyntaxError(null);
+      } catch {
+        message.error('当前 JSON 源码存在语法错误，请修正后再切换回可视化视图');
+        return;
+      }
+    }
+    setMappingViewMode(nextMode);
+  };
+
+  const currentTarget = dsl?.targets[activeTargetIdx] || dsl?.targets[0];
+  const currentTargetTable = currentTarget?.table;
+  const currentTargetColMetas = useMemo(
+    () => (currentTargetTable ? targetColsMap[currentTargetTable] || [] : []),
+    [currentTargetTable, targetColsMap]
+  );
+
+  const currentTargetColMetaMap = useMemo(() => {
+    const m = new Map<string, ColumnMeta>();
+    currentTargetColMetas.forEach((c) => m.set(c.name.toLowerCase(), c));
+    return m;
+  }, [currentTargetColMetas]);
+
+  const dictSelectOptions = useMemo(
+    () =>
+      dicts.map((d) => ({
+        value: d.dictCode || d.dictName,
+        label: d.dictName,
+      })),
+    [dicts]
+  );
+
+  const liveMappingTopology = useMemo(() => computeLiveMappingTopology(dsl), [dsl]);
+
+  const srcTableOptions = useMemo(() => buildTableSelectOptions(srcTables), [srcTables]);
+
+  const tgtTableOptions = useMemo(() => buildTableSelectOptions(tgtTables), [tgtTables]);
+
+  const srcTableCommentMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    srcTables.forEach((t) => {
+      if (t.comment) m[t.tableName.toLowerCase()] = t.comment;
+    });
+    return m;
+  }, [srcTables]);
+
+  const tgtTableCommentMap = useMemo(() => {
+    const m: Record<string, string> = {};
+    tgtTables.forEach((t) => {
+      if (t.comment) m[t.tableName.toLowerCase()] = t.comment;
+    });
+    return m;
+  }, [tgtTables]);
+
+  const renderSrcTableLabel = useMemo(
+    () => createTableLabelRender(srcTableCommentMap),
+    [srcTableCommentMap]
+  );
+
+  const renderTgtTableLabel = useMemo(
+    () => createTableLabelRender(tgtTableCommentMap),
+    [tgtTableCommentMap]
+  );
+
+  const dictLookupMap = useMemo(() => buildDictLookupMap(dicts), [dicts]);
+
+  const canFetchInlineSample = useCallback((d: MappingJobDsl | null): boolean => {
+    if (!d || !d.source || !Array.isArray(d.targets) || d.targets.length === 0) return false;
+    const mode = (d.source.mode || 'SINGLE').toUpperCase();
+    if (mode === 'SINGLE' || mode === 'JOIN') {
+      return Boolean(d.source.baseTable?.table?.trim());
+    }
+    if (mode === 'UNION') {
+      return (d.source.unionSources || []).filter((u) => Boolean(u.table?.trim())).length >= 2;
+    }
+    if (mode === 'CUSTOM_SQL') {
+      return Boolean(d.source.customSql?.trim());
+    }
+    return false;
+  }, []);
+
+  const fetchInlineSample = useCallback(
+    async (
+      targetJobId: string,
+      dslSnap: MappingJobDsl,
+      notify = false,
+      overrideWhere?: string
+    ) => {
+      if (!canFetchInlineSample(dslSnap)) return;
+      const effectiveWhere = overrideWhere !== undefined ? overrideWhere : sampleSniperWhere;
+      const reqSeq = ++inlineSampleSeqRef.current;
+      setInlineSampleLoading(true);
+      setInlineSampleError(null);
+      try {
+        const res = await api.dryRunJob(
+          targetJobId,
+          JSON.stringify(dslSnap),
+          5,
+          false,
+          effectiveWhere.trim() ? { sampleWhere: effectiveWhere.trim() } : undefined
+        );
+        if (reqSeq !== inlineSampleSeqRef.current) return;
+        setInlineSampleResult(res);
+        // Automatically pick the most complete row (most non-null, non-empty columns)
+        let bestIdx = 0;
+        let bestScore = -1;
+        res.sourceRows.forEach((row, idx) => {
+          const score = Object.values(row || {}).reduce<number>((acc, val) => {
+            if (val === null || val === undefined) return acc;
+            if (typeof val === 'string' && val.trim() === '') return acc;
+            return acc + 1;
+          }, 0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = idx;
+          }
+        });
+        setInlineSampleIdx(bestIdx);
+        if (notify) {
+          message.success(
+            res.sourceRows.length > 0
+              ? effectiveWhere.trim()
+                ? `已按定向条件抓回 ${res.sourceRows.length} 条真实样本`
+                : '已刷新实时样例'
+              : effectiveWhere.trim()
+                ? '当前定向 WHERE 条件未命中源表记录，请放宽条件'
+                : '源表当前无样例数据'
+          );
+        }
+      } catch (e: unknown) {
+        if (reqSeq !== inlineSampleSeqRef.current) return;
+        const msg = e instanceof Error ? e.message : '拉取实时样例失败';
+        setInlineSampleError(msg);
+        if (notify) {
+          message.warning(`拉取样例失败：${msg}`);
+        }
+      } finally {
+        if (reqSeq === inlineSampleSeqRef.current) {
+          setInlineSampleLoading(false);
+        }
+      }
+    },
+    [canFetchInlineSample, sampleSniperWhere]
+  );
+
+  // Batch-validate all uncached EXPR formulas across targets in 1 HTTP call (eliminates N-request mount storm)
+  // Also runs findUnknownVariables against live source columns / contextVars / rowExplode alias so typoed column names surface immediately.
+  useEffect(() => {
+    if (!debouncedDsl) return;
+    const evaluateBatchResult = (
+      res: { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables?: string[] },
+      ctx: ExpressionCompletionContextData
+    ): { severity: 'error' | 'warning'; message: string } | null => {
+      if (!res.valid || res.severity === 'error') {
+        return { severity: 'error', message: res.message || '表达式语法错误' };
+      }
+      const unknown = findUnknownVariables(res.variables || [], ctx);
+      if (unknown.length > 0) {
+        return {
+          severity: 'warning',
+          message: `未在当前源表找到字段或别名：${unknown.slice(0, 3).join('、')}${unknown.length > 3 ? ' 等' : ''}`,
+        };
+      }
+      if (res.severity === 'warning') {
+        return { severity: 'warning', message: res.message };
+      }
+      return null;
+    };
+
+    const baseCtx: ExpressionCompletionContextData = {
+      mode: 'expr',
+      sourceMode: debouncedDsl.source?.mode || 'SINGLE',
+      sourceColumns: srcColumns,
+      contextVars: debouncedDsl.contextVars || [],
+    };
+
+    const activeFmKeys = new Set<string>();
+    const toBatch: Array<{
+      key: string;
+      expr: string;
+      mode: 'expr' | 'condition';
+      ctx: ExpressionCompletionContextData;
+      meta: { scopeLabel: string; title: string; location: IssueLocation };
+    }> = [];
+    const immediateUpdates: Record<string, ExprValidationEntry | null> = {};
+
+    (debouncedDsl.targets || []).forEach((tgt, tIdx) => {
+      const tScope = tgt.table?.trim() ? `目标表 ${tgt.table.trim()}` : `目标表 #${tIdx + 1}`;
+      const tgtCtx: ExpressionCompletionContextData = {
+        ...baseCtx,
+        explodeItemAlias: tgt.rowExplode?.enabled ? tgt.rowExplode.itemAlias || 'item' : undefined,
+      };
+      (tgt.fieldMappings || []).forEach((fm, rIdx) => {
+        if ((fm.mode || '').toUpperCase() !== 'EXPR' || !fm.expr?.trim()) return;
+        const uid = getRowUid(fm);
+        const key = `fm:${tIdx}:${uid}`;
+        activeFmKeys.add(key);
+        const expr = fm.expr.trim();
+        const meta = {
+          scopeLabel: `${tScope} · 第 ${rIdx + 1} 行`,
+          title: `目标列「${fm.targetCol || rIdx + 1}」Aviator 表达式校验`,
+          location: { area: 'field_mapping' as const, targetIdx: tIdx, rowIdx: rIdx, colField: 'source' as const },
+        };
+        const cached = getCachedExprValidation('expr', expr);
+        if (cached) {
+          const evaluated = evaluateBatchResult(cached, tgtCtx);
+          immediateUpdates[key] = evaluated ? { ...evaluated, ...meta } : null;
+        } else {
+          toBatch.push({ key, expr, mode: 'expr', ctx: tgtCtx, meta });
+        }
+      });
+    });
+
+    setExprValidations((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      // Prune fm: validation entries whose row is no longer EXPR or has empty expr
+      Object.keys(next).forEach((k) => {
+        if (k.startsWith('fm:') && !activeFmKeys.has(k)) {
+          delete next[k];
+          changed = true;
+        }
+      });
+      Object.entries(immediateUpdates).forEach(([k, val]) => {
+        if (val === null) {
+          if (k in next) {
+            delete next[k];
+            changed = true;
+          }
+        } else {
+          const old = next[k];
+          if (!old || old.severity !== val.severity || old.message !== val.message) {
+            next[k] = val;
+            changed = true;
+          }
+        }
+      });
+      return changed ? next : prev;
+    });
+
+    if (toBatch.length === 0) return;
+    const seq = ++batchValidateSeqRef.current;
+    api
+      .validateExprBatch(toBatch.map((b) => ({ key: b.key, expr: b.expr, mode: b.mode })))
+      .then((resMap) => {
+        if (seq !== batchValidateSeqRef.current || !resMap) return;
+        const cacheEntries: Array<{ expr: string; result: { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] } }> = [];
+        setExprValidations((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          toBatch.forEach((item) => {
+            const r = resMap[item.key];
+            if (!r) return;
+            cacheEntries.push({ expr: item.expr, result: r });
+            const evaluated = evaluateBatchResult(r, item.ctx);
+            if (!evaluated) {
+              if (item.key in next) {
+                delete next[item.key];
+                changed = true;
+              }
+            } else {
+              const old = next[item.key];
+              if (!old || old.severity !== evaluated.severity || old.message !== evaluated.message) {
+                next[item.key] = {
+                  severity: evaluated.severity,
+                  message: evaluated.message,
+                  scopeLabel: item.meta.scopeLabel,
+                  title: item.meta.title,
+                  location: item.meta.location,
+                };
+                changed = true;
+              }
+            }
+          });
+          return changed ? next : prev;
+        });
+        if (cacheEntries.length > 0) {
+          primeExprValidationCache('expr', cacheEntries);
+        }
+      })
+      .catch(() => {
+        // non-blocking
+      });
+  }, [debouncedDsl, srcColumns]);
+
+  // Signature for server-side DryRun refresh: only depends on server-evaluated fields (avoids JSON.stringify on every DIRECT/CONST keystroke)
+  const inlineSampleServerSig = useMemo(() => {
+    if (!debouncedDsl) return '';
+    return JSON.stringify({
+      source: debouncedDsl.source,
+      contextVars: debouncedDsl.contextVars,
+      idMappingOutput: debouncedDsl.idMappingOutput,
+      targets: (debouncedDsl.targets || []).map((t) => ({
+        targetId: t.targetId,
+        table: t.table,
+        routeCondition: t.routeCondition,
+        rowExplode: t.rowExplode,
+        exprs: (t.fieldMappings || [])
+          .filter((fm) => (fm.mode || '').toUpperCase() === 'EXPR')
+          .map((fm) => `${fm.targetCol}:${fm.expr || ''}`),
+      })),
+    });
+  }, [debouncedDsl]);
+
+  useEffect(() => {
+    inlineSampleInitRef.current = false;
+    setInlineSampleResult(null);
+    setInlineSampleError(null);
+    setInlineSampleIdx(0);
+    setSampleSniperWhere('');
+    setSampleSniperDraft('');
+    setPinnedSampleRows([]);
+    setDirtyEvalResult(null);
+    setSchemaDriftDismissed(false);
+  }, [job?.id]);
+
+  // Black-Tech 1: Real backend TransformEngine evaluation loop on failing Dirty Samples
+  useEffect(() => {
+    if (!dirtySampleMode || !job?.id || !debouncedDsl || !recentDirty?.samples?.length) {
+      return;
+    }
+    const dirtySourceRows = recentDirty.samples
+      .map((s) => s.sourceRow)
+      .filter((r): r is Record<string, unknown> => Boolean(r));
+    if (dirtySourceRows.length === 0) return;
+    const seq = ++dirtyEvalSeqRef.current;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.dryRunJob(
+          job.id,
+          JSON.stringify(debouncedDsl),
+          dirtySourceRows.length,
+          false,
+          { customSourceRows: dirtySourceRows }
+        );
+        if (seq === dirtyEvalSeqRef.current) {
+          setDirtyEvalResult(res);
+        }
+      } catch {
+        // non-blocking fallback to instant client eval
+      }
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [dirtySampleMode, job?.id, debouncedDsl, recentDirty]);
+
+  useEffect(() => {
+    if (!inlineSampleEnabled || !job?.id || !dsl || !inlineSampleServerSig) return;
+    if (!canFetchInlineSample(dsl)) return;
+    if (!inlineSampleInitRef.current) {
+      inlineSampleInitRef.current = true;
+      void fetchInlineSample(job.id, dsl, false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (dslRef.current) {
+        void fetchInlineSample(job.id, dslRef.current, false);
+      }
+    }, 1100);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inlineSampleEnabled, job?.id, inlineSampleServerSig, canFetchInlineSample, fetchInlineSample]);
+
+  const activeSampleSourceRow = dirtySampleMode
+    ? recentDirty?.samples?.[dirtySampleIdx]?.sourceRow
+    : inlineSampleResult?.sourceRows?.[inlineSampleIdx];
+
+  const activeDirtySampleItem = dirtySampleMode
+    ? recentDirty?.samples?.[dirtySampleIdx]
+    : undefined;
+
+  const {
+    activeSampleTargetRow,
+    activeSampleExplodedRows,
+    activeSampleSkippedByRoute,
+    activeSampleMatchedTarget,
+    activeSampleColErrorMap,
+  } = useMemo(() => {
+    const errMap = new Map<string, string>();
+    const activeResult = dirtySampleMode ? dirtyEvalResult : inlineSampleResult;
+    const activeRowIdx = dirtySampleMode ? dirtySampleIdx : inlineSampleIdx;
+    if (!activeResult || !currentTarget) {
+      return {
+        activeSampleTargetRow: undefined,
+        activeSampleExplodedRows: undefined,
+        activeSampleSkippedByRoute: false,
+        activeSampleMatchedTarget: undefined,
+        activeSampleColErrorMap: errMap,
+      };
+    }
+    const targetEntries = Object.values(activeResult.targets || {});
+    const matchedTarget =
+      (currentTarget.targetId && activeResult.targets?.[currentTarget.targetId]) ||
+      targetEntries.find(
+        (t) =>
+          (t.tableName || '').toLowerCase() === (currentTarget.table || '').toLowerCase()
+      );
+    const matchedId = matchedTarget?.targetId || currentTarget.targetId;
+    const targetOneBasedRow = activeRowIdx + 1;
+    (activeResult.errors || []).forEach((err) => {
+      if (err.rowIndex !== targetOneBasedRow) return;
+      if (matchedId && err.targetId && err.targetId !== matchedId) return;
+      if (err.columnName) {
+        const key = err.columnName.toLowerCase();
+        if (!errMap.has(key)) {
+          errMap.set(key, err.message);
+        }
+      }
+    });
+
+    const bySource = matchedTarget?.previewRowsBySourceRow;
+    const skippedList = matchedTarget?.skippedSourceRows || [];
+    const explicitlySkipped = skippedList.includes(activeRowIdx);
+    if (explicitlySkipped) {
+      return {
+        activeSampleTargetRow: undefined,
+        activeSampleExplodedRows: undefined,
+        activeSampleSkippedByRoute: true,
+        activeSampleMatchedTarget: matchedTarget,
+        activeSampleColErrorMap: errMap,
+      };
+    }
+    if (bySource && typeof bySource === 'object') {
+      const bucket = bySource[String(activeRowIdx)];
+      if (bucket && bucket.length > 0) {
+        return {
+          activeSampleTargetRow: bucket[0],
+          activeSampleExplodedRows: bucket.length > 1 ? bucket : undefined,
+          activeSampleSkippedByRoute: false,
+          activeSampleMatchedTarget: matchedTarget,
+          activeSampleColErrorMap: errMap,
+        };
+      }
+      return {
+        activeSampleTargetRow: undefined,
+        activeSampleExplodedRows: undefined,
+        activeSampleSkippedByRoute: false,
+        activeSampleMatchedTarget: matchedTarget,
+        activeSampleColErrorMap: errMap,
+      };
+    }
+
+    return {
+      activeSampleTargetRow: matchedTarget?.previewRows?.[activeRowIdx],
+      activeSampleExplodedRows: undefined,
+      activeSampleSkippedByRoute: false,
+      activeSampleMatchedTarget: matchedTarget,
+      activeSampleColErrorMap: errMap,
+    };
+  }, [inlineSampleResult, currentTarget, inlineSampleIdx, dirtySampleMode, dirtyEvalResult, dirtySampleIdx]);
+
+  const sourceProfileByCol = useMemo(() => {
+    const map = new Map<string, SourceColumnProfile>();
+    if (!sourceProfile?.columns) return map;
+    Object.entries(sourceProfile.columns).forEach(([k, v]) => {
+      map.set(k.toLowerCase(), v);
+      const dot = k.indexOf('.');
+      if (dot > 0) {
+        const bare = k.slice(dot + 1).toLowerCase();
+        if (!map.has(bare)) map.set(bare, v);
+      }
+    });
+    return map;
+  }, [sourceProfile]);
+
+  const handleProfileSource = async () => {
+    if (!project || !dsl) return;
+    if (!canFetchInlineSample(dsl)) {
+      message.warning('请先配置老表来源后再执行采样画像');
+      return;
+    }
+    setProfilingSource(true);
+    try {
+      const res = await api.profileSource(project.id, dsl.source, 500);
+      setSourceProfile(res);
+      const dictCands = res.columnList.filter((c) => c.dictCandidate).length;
+      const dirtyCols = res.columnList.filter(
+        (c) => c.hasNulChar || c.hasLeadingOrTrailingSpace || c.hasNewline || c.hasMixedDateFormats
+      ).length;
+      message.success(
+        `源表采样画像完成：共分析 ${res.sampledRows} 行（${res.elapsedMs}ms），发现 ${dictCands} 个字典候选列、${dirtyCols} 个异常字符列`
+      );
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '源表采样画像失败');
+    } finally {
+      setProfilingSource(false);
+    }
+  };
+
+  const handleLoadProjectMemory = useCallback(async () => {
+    if (!projectId || loadingMemory) return;
+    if (projectMemory) return;
+    setLoadingMemory(true);
+    try {
+      const res = await api.getProjectMappingMemory(projectId, jobId);
+      setProjectMemory(res);
+    } catch {
+      // ignore quietly
+    } finally {
+      setLoadingMemory(false);
+    }
+  }, [projectId, jobId, loadingMemory, projectMemory]);
+
+  const handleApplyRuleTemplates = useCallback(
+    (specs: FieldMappingSpec[], label: string) => {
+      if (!specs.length) return;
+      updateDsl((draft) => {
+        const tgt = draft.targets[activeTargetIdx];
+        if (!tgt) return draft;
+        const byCol = new Map(tgt.fieldMappings.map((f, i) => [f.targetCol.toLowerCase(), i]));
+        specs.forEach((spec) => {
+          const idx = byCol.get(spec.targetCol.toLowerCase());
+          if (idx !== undefined) {
+            const existing = tgt.fieldMappings[idx];
+            tgt.fieldMappings[idx] = attachRowUid({ ...existing, ...spec }, getRowUid(existing));
+          } else {
+            tgt.fieldMappings.push({ ...spec });
+          }
+        });
+        return draft;
+      });
+      message.success(`${label}（可按 Ctrl+Z 撤销）`);
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  const handleDictUpdated = useCallback((updated: DictGroupVo) => {
+    setDicts((prev) => {
+      const idx = prev.findIndex((d) => d.id === updated.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = updated;
+        return next;
+      }
+      return [updated, ...prev];
+    });
+  }, []);
+
+  // Reset / prune multi-selected field UIDs on target switch or row deletions
+  useEffect(() => {
+    setSelectedFieldUids([]);
+  }, [activeTargetIdx, job?.id]);
+
+  useEffect(() => {
+    if (!currentTarget || selectedFieldUids.length === 0) return;
+    const validSet = new Set((currentTarget.fieldMappings || []).map((fm) => getRowUid(fm)));
+    setSelectedFieldUids((prev) => {
+      const next = prev.filter((id) => validSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [currentTarget?.fieldMappings, selectedFieldUids.length]);
+
+  const canDragReorder = !fieldSearch.trim() && fieldFilterStatus === 'all' && fieldSortMode === 'default';
+
+  const handleReorderFieldRow = useCallback(
+    (fromUid: string, toUid: string, position: 'top' | 'bottom') => {
+      if (!fromUid || !toUid || fromUid === toUid) return;
+      updateDsl((d) => {
+        const list = d.targets[activeTargetIdx]?.fieldMappings;
+        if (!list) return d;
+        const fromIdx = list.findIndex((fm) => getRowUid(fm) === fromUid);
+        const toIdx = list.findIndex((fm) => getRowUid(fm) === toUid);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return d;
+        const [moved] = list.splice(fromIdx, 1);
+        let insertIdx = toIdx > fromIdx ? toIdx - 1 : toIdx;
+        if (position === 'bottom') insertIdx += 1;
+        list.splice(insertIdx, 0, moved);
+        return d;
+      });
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  const handleSortByPhysicalOrder = useCallback(() => {
+    if (!currentTarget || currentTarget.fieldMappings.length <= 1) {
+      message.info('当前映射行数量不足，无需重排');
+      return;
+    }
+    if (currentTargetColMetas.length === 0) {
+      message.warning('尚未加载目标表物理列元数据，请先点击「刷新表结构」');
+      return;
+    }
+    const orderMap = new Map<string, number>();
+    currentTargetColMetas.forEach((c, idx) => {
+      orderMap.set(c.name.toLowerCase(), idx);
+    });
+    const currentOrder = currentTarget.fieldMappings.map((fm) => getRowUid(fm));
+    let movedCount = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings;
+      if (!list) return d;
+      const indexed = list.map((fm, origIdx) => ({
+        fm,
+        origIdx,
+        rank: fm.targetCol ? (orderMap.get(fm.targetCol.toLowerCase()) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER,
+      }));
+      indexed.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx));
+      const nextList = indexed.map((x) => x.fm);
+      nextList.forEach((fm, i) => {
+        if (getRowUid(fm) !== currentOrder[i]) movedCount += 1;
+      });
+      d.targets[activeTargetIdx].fieldMappings = nextList;
+      return d;
+    });
+    if (movedCount === 0) {
+      message.info('当前字段映射已与目标表物理列顺序一致');
+    } else {
+      message.success(`已按目标表物理列顺序重排（可按 Ctrl+Z 撤销）`);
+    }
+  }, [activeTargetIdx, currentTarget, currentTargetColMetas, updateDsl]);
+
+  const handleBatchAddTransforms = (rules: string[]) => {
+    const cleanRules = rules.map((r) => r.trim()).filter(Boolean);
+    if (cleanRules.length === 0 || selectedFieldUids.length === 0) {
+      message.warning('请先选择至少 1 条清洗规则');
+      return;
+    }
+    const selSet = new Set(selectedFieldUids);
+    let updated = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        const mode = (row.mode || 'DIRECT').toUpperCase();
+        if (mode === 'CONST' || mode === 'DICT') return;
+        const existing = Array.isArray(row.transforms) ? [...row.transforms] : [];
+        const existingUpper = new Set(existing.map((x) => x.toUpperCase()));
+        let rowChanged = false;
+        cleanRules.forEach((r) => {
+          if (!existingUpper.has(r.toUpperCase())) {
+            existing.push(r);
+            existingUpper.add(r.toUpperCase());
+            rowChanged = true;
+          }
+        });
+        if (rowChanged) {
+          row.transforms = existing;
+          updated += 1;
+        }
+      });
+      return d;
+    });
+    setBatchTransformOpen(false);
+    setBatchTransformsDraft([]);
+    message.success(
+      updated > 0
+        ? `已为 ${updated} 个所选字段追加清洗规则（可按 Ctrl+Z 撤销）`
+        : '所选字段均已包含这些规则（或为常量/字典行已跳过）'
+    );
+  };
+
+  const handleBatchClearTransforms = () => {
+    if (selectedFieldUids.length === 0) return;
+    const selSet = new Set(selectedFieldUids);
+    let cleared = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        if (row.transforms && row.transforms.length > 0) {
+          row.transforms = [];
+          cleared += 1;
+        }
+      });
+      return d;
+    });
+    message.info(
+      cleared > 0
+        ? `已清空 ${cleared} 个所选字段的清洗规则（可按 Ctrl+Z 撤销）`
+        : '所选字段当前均无清洗规则'
+    );
+  };
+
+  const handleBatchSetDefaultVal = () => {
+    if (selectedFieldUids.length === 0) return;
+    const selSet = new Set(selectedFieldUids);
+    let updated = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        const mode = (row.mode || 'DIRECT').toUpperCase();
+        if (mode === 'CONST') {
+          row.constVal = batchDefaultValDraft;
+          updated += 1;
+        } else {
+          row.defaultVal = batchDefaultValDraft;
+          updated += 1;
+        }
+      });
+      return d;
+    });
+    setBatchDefaultValOpen(false);
+    setBatchDefaultValDraft('');
+    message.success(`已为 ${updated} 个所选字段设置默认值（可按 Ctrl+Z 撤销）`);
+  };
+
+  const handleBatchSetExceedLen = (policy: 'TRUNCATE' | 'ERROR') => {
+    if (selectedFieldUids.length === 0) return;
+    const selSet = new Set(selectedFieldUids);
+    let changed = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        if ((row.onExceedLen || 'ERROR') !== policy) {
+          row.onExceedLen = policy;
+          changed += 1;
+        }
+      });
+      return d;
+    });
+    message.success(
+      changed > 0
+        ? `已将 ${changed} 个所选字段设为「${policy === 'TRUNCATE' ? '超长自动截断' : '超长按报错拦截'}」`
+        : '所选字段均已处于该超长策略'
+    );
+  };
+
+  const handleBatchDeleteSelected = () => {
+    if (selectedFieldUids.length === 0) return;
+    const selSet = new Set(selectedFieldUids);
+    let removed = 0;
+    updateDsl((d) => {
+      const before = d.targets[activeTargetIdx]?.fieldMappings || [];
+      const kept = before.filter((row) => {
+        if (selSet.has(getRowUid(row))) {
+          removed += 1;
+          return false;
+        }
+        return true;
+      });
+      d.targets[activeTargetIdx].fieldMappings = kept;
+      return d;
+    });
+    setSelectedFieldUids([]);
+    if (removed > 0) {
+      message.success(`已删除 ${removed} 行字段映射（可按 Ctrl+Z 立即撤销）`);
+    }
+  };
+
+  const srcColMetaMap = useMemo(() => {
+    const m = new Map<string, SourceColItem>();
+    srcColumns.forEach((c) => {
+      m.set(c.name.toLowerCase(), c);
+      const dotIdx = c.name.indexOf('.');
+      if (dotIdx >= 0) {
+        const bare = c.name.slice(dotIdx + 1).toLowerCase();
+        if (!m.has(bare)) m.set(bare, c);
+      }
+    });
+    return m;
+  }, [srcColumns]);
+
+  const sourceColCommentsRecord = useMemo(() => {
+    const rec: Record<string, string> = {};
+    srcColumns.forEach((c) => {
+      if (!c.comment) return;
+      rec[c.name.toLowerCase()] = c.comment;
+      const dotIdx = c.name.indexOf('.');
+      if (dotIdx >= 0) {
+        const bare = c.name.slice(dotIdx + 1).toLowerCase();
+        if (!rec[bare]) rec[bare] = c.comment;
+      }
+    });
+    return rec;
+  }, [srcColumns]);
+
+  const targetColCommentsRecord = useMemo(() => {
+    const rec: Record<string, Record<string, string>> = {};
+    Object.entries(targetColsMap).forEach(([tbl, cols]) => {
+      const inner: Record<string, string> = {};
+      cols.forEach((c) => {
+        if (c.comment) inner[c.name.toLowerCase()] = c.comment;
+      });
+      rec[tbl.toLowerCase()] = inner;
+    });
+    return rec;
+  }, [targetColsMap]);
+
+  // Stabilize column-usage sets by signature string so editing expr/constVal/defaultVal/transforms never rebuilds 300+ Select options
+  const usedSourceColSig = useMemo(() => {
+    const parts: string[] = [];
+    const isSingle = dsl?.source.mode === 'SINGLE';
+    (currentTarget?.fieldMappings || []).forEach((fm) => {
+      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+      if ((mode === 'DIRECT' || mode === 'DICT') && fm.sourceCol?.trim()) {
+        const low = fm.sourceCol.trim().toLowerCase();
+        parts.push(low);
+        if (isSingle && low.includes('.')) {
+          parts.push(low.slice(low.indexOf('.') + 1));
+        }
+      }
+    });
+    return parts.join('\u0001');
+  }, [currentTarget?.fieldMappings, dsl?.source.mode]);
+
+  const usedSourceColSet = useMemo(
+    () => new Set(usedSourceColSig ? usedSourceColSig.split('\u0001') : []),
+    [usedSourceColSig]
+  );
+
+  const srcColumnOptions = useMemo(() => {
+    const isSingle = dsl?.source.mode === 'SINGLE';
+    return buildColumnSelectOptions(
+      srcColumns.map((c) => {
+        const bare = c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name;
+        const isUsed =
+          usedSourceColSet.has(c.name.toLowerCase()) ||
+          (isSingle && usedSourceColSet.has(bare.toLowerCase()));
+        return {
+          value: c.name,
+          displayName: isSingle ? bare : c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: isUsed ? (c.comment ? `[已使用] ${c.comment}` : '已使用') : c.comment,
+        };
+      })
+    );
+  }, [srcColumns, dsl?.source.mode, usedSourceColSet]);
+
+  const mappedTargetColSig = useMemo(() => {
+    const parts: string[] = [];
+    (currentTarget?.fieldMappings || []).forEach((fm) => {
+      if (fm.targetCol?.trim()) parts.push(fm.targetCol.trim().toLowerCase());
+    });
+    return parts.join('\u0001');
+  }, [currentTarget?.fieldMappings]);
+
+  const mappedTargetColSet = useMemo(
+    () => new Set(mappedTargetColSig ? mappedTargetColSig.split('\u0001') : []),
+    [mappedTargetColSig]
+  );
+
+  const targetColumnOptions = useMemo(
+    () =>
+      buildGroupedTargetColumnOptions(
+        currentTargetColMetas.map((c) => ({
+          value: c.name,
+          displayName: c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: c.comment,
+        })),
+        mappedTargetColSet
+      ),
+    [currentTargetColMetas, mappedTargetColSet]
+  );
+
+  const mappingProgress = useMemo(() => {
+    const total = currentTargetColMetas.length;
+    if (total === 0) {
+      return { mapped: 0, total: 0, missingRequired: 0, percent: 0 };
+    }
+    const pkMode = currentTarget?.pkStrategy?.mode || 'KEEP_SOURCE';
+    let mapped = 0;
+    let missingReq = 0;
+    currentTargetColMetas.forEach((c) => {
+      if (mappedTargetColSet.has(c.name.toLowerCase())) {
+        mapped += 1;
+      } else if (c.nullable === false && !(c.primaryKey && pkMode === 'ALLOC_AUTO_INC')) {
+        missingReq += 1;
+      }
+    });
+    return {
+      mapped,
+      total,
+      missingRequired: missingReq,
+      percent: Math.round((mapped / total) * 100),
+    };
+  }, [currentTargetColMetas, mappedTargetColSet, currentTarget?.pkStrategy?.mode]);
+
+  const validationSummary: MappingValidationSummary = useMemo(() => {
+    const baseDsl = debouncedDsl;
+    if (!baseDsl) {
+      return {
+        issues: [],
+        errors: [],
+        warnings: [],
+        fieldIssuesByKey: new Map(),
+        targetIssuesByIdx: new Map(),
+        missingNotNullByTarget: new Map(),
+      };
+    }
+    const base = validateMappingDsl({
+      dsl: baseDsl,
+      srcColumns,
+      targetColsMap,
+      unionTableColsMap,
+      tgtTables,
+      dicts,
+    });
+
+    // Clone maps so we can safely merge backend Aviator validation + live JSON syntax errors
+    const issues = [...base.issues];
+    const errors = [...base.errors];
+    const warnings = [...base.warnings];
+    const fieldIssuesByKey = new Map<string, MappingValidationIssue[]>();
+    base.fieldIssuesByKey.forEach((v, k) => fieldIssuesByKey.set(k, [...v]));
+    const targetIssuesByIdx = new Map<number, MappingValidationIssue[]>();
+    base.targetIssuesByIdx.forEach((v, k) => targetIssuesByIdx.set(k, [...v]));
+
+    const pushMerged = (iss: MappingValidationIssue) => {
+      issues.push(iss);
+      if (iss.severity === 'error') errors.push(iss);
+      else warnings.push(iss);
+      if (iss.location.area === 'field_mapping') {
+        const k = `${iss.location.targetIdx}:${iss.location.rowIdx}`;
+        const arr = fieldIssuesByKey.get(k) || [];
+        arr.push(iss);
+        fieldIssuesByKey.set(k, arr);
+      }
+      if ('targetIdx' in iss.location) {
+        const arr = targetIssuesByIdx.get(iss.location.targetIdx) || [];
+        arr.push(iss);
+        targetIssuesByIdx.set(iss.location.targetIdx, arr);
+      }
+    };
+
+    // Merge live JSON syntax error when in JSON view mode
+    if (mappingViewMode === 'json' && jsonSyntaxError) {
+      pushMerged({
+        id: 'JSON_SYNTAX_ERROR',
+        severity: 'error',
+        code: 'JSON_SYNTAX_ERROR',
+        scopeLabel: 'JSON 源码',
+        title: 'JSON DSL 语法错误',
+        detail: jsonSyntaxError,
+        location: { area: 'source', field: 'json' },
+      });
+    }
+
+    // Build active keys set to prevent stale expression reports from deleted rows/targets
+    const liveTargets = baseDsl.targets || [];
+    Object.entries(exprValidations).forEach(([key, entry]) => {
+      let resolvedLoc: IssueLocation | null = null;
+      let scopeLabel = entry.scopeLabel;
+      let title = entry.title;
+
+      if (key.startsWith('fm:')) {
+        const [, tIdxStr, rowUid] = key.split(':');
+        const tIdx = Number(tIdxStr);
+        const tgt = liveTargets[tIdx];
+        if (!tgt) return;
+        const rIdx = (tgt.fieldMappings || []).findIndex((fm) => getRowUid(fm) === rowUid);
+        if (rIdx < 0) return;
+        const fm = tgt.fieldMappings[rIdx];
+        if (fm.mode !== 'EXPR' || !fm.expr?.trim()) return;
+        const tScope = tgt.table?.trim() ? `目标表 ${tgt.table.trim()}` : `目标表 #${tIdx + 1}`;
+        scopeLabel = `${tScope} · 第 ${rIdx + 1} 行`;
+        title = `目标列「${fm.targetCol || rIdx + 1}」Aviator 表达式${entry.severity === 'error' ? '语法错误' : '风险提醒'}`;
+        resolvedLoc = { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' };
+        // Deduplicate if static checker already raised FIELD_EXPR_SYNTAX error on this row
+        const existingRowIssues = fieldIssuesByKey.get(`${tIdx}:${rIdx}`) || [];
+        if (
+          entry.severity === 'error' &&
+          existingRowIssues.some((x) => x.code === 'FIELD_EXPR_SYNTAX' && x.severity === 'error')
+        ) {
+          return;
+        }
+      } else if (key.startsWith('rc:')) {
+        const tIdx = Number(key.slice(3));
+        const tgt = liveTargets[tIdx];
+        if (!tgt || !tgt.routeCondition?.trim() || tgt.routeCondition.trim().toLowerCase() === 'true') return;
+        const existingTgtIssues = targetIssuesByIdx.get(tIdx) || [];
+        if (
+          entry.severity === 'error' &&
+          existingTgtIssues.some((x) => x.code === 'ROUTE_COND_SYNTAX' && x.severity === 'error')
+        ) {
+          return;
+        }
+        resolvedLoc = { area: 'target', targetIdx: tIdx, field: 'routeCondition' };
+      } else if (key.startsWith('ctx:')) {
+        const cIdx = Number(key.slice(4));
+        const cv = (baseDsl.contextVars || [])[cIdx];
+        if (!cv || !cv.expr?.trim()) return;
+        if (
+          entry.severity === 'error' &&
+          base.errors.some(
+            (x) =>
+              x.code === 'CTX_VAR_EXPR_SYNTAX' &&
+              x.location.area === 'source_advanced' &&
+              x.location.index === cIdx
+          )
+        ) {
+          return;
+        }
+        resolvedLoc = { area: 'source_advanced', field: 'contextVars', index: cIdx };
+      } else if (key === 'idmap:old' || key === 'idmap:new') {
+        if (!baseDsl.idMappingOutput?.enabled) return;
+        const val = key === 'idmap:old' ? baseDsl.idMappingOutput.oldKeyExpr : baseDsl.idMappingOutput.newKeyExpr;
+        if (!val?.trim()) return;
+        resolvedLoc = { area: 'source_advanced', field: 'idMappingOutput' };
+      }
+
+      if (resolvedLoc) {
+        pushMerged({
+          id: `EXPR_LIVE_${key}`,
+          severity: entry.severity,
+          code: 'EXPR_LIVE_VALIDATION',
+          scopeLabel,
+          title,
+          detail: entry.message,
+          location: resolvedLoc,
+        });
+      }
+    });
+
+    return {
+      issues,
+      errors,
+      warnings,
+      fieldIssuesByKey,
+      targetIssuesByIdx,
+      missingNotNullByTarget: base.missingNotNullByTarget,
+    };
+  }, [
+    debouncedDsl,
+    srcColumns,
+    targetColsMap,
+    unionTableColsMap,
+    tgtTables,
+    dicts,
+    exprValidations,
+    mappingViewMode,
+    jsonSyntaxError,
+  ]);
+
+  const validationSummaryRef = useRef<MappingValidationSummary>(validationSummary);
+  validationSummaryRef.current = validationSummary;
+
+  // Map field issues by stable row UID (`${targetIdx}:${uid}`) to eliminate 220ms index drift after delete/reorder
+  const fieldIssuesByUid = useMemo(() => {
+    const out = new Map<string, MappingValidationIssue[]>();
+    const baseDsl = debouncedDsl;
+    if (!baseDsl) return out;
+    validationSummary.fieldIssuesByKey.forEach((arr, key) => {
+      const [tIdxStr, rIdxStr] = key.split(':');
+      const tIdx = Number(tIdxStr);
+      const rIdx = Number(rIdxStr);
+      const fm = baseDsl.targets?.[tIdx]?.fieldMappings?.[rIdx];
+      if (!fm) return;
+      const uidKey = `${tIdx}:${getRowUid(fm)}`;
+      const existing = out.get(uidKey);
+      if (existing) {
+        out.set(uidKey, [...existing, ...arr]);
+      } else {
+        out.set(uidKey, arr);
+      }
+    });
+    return out;
+  }, [validationSummary.fieldIssuesByKey, debouncedDsl]);
+
+  const currentMissingNotNullCols = useMemo(
+    () => validationSummary.missingNotNullByTarget.get(activeTargetIdx) || [],
+    [validationSummary, activeTargetIdx]
+  );
+
+  const flashSectionById = (sectionId: string) => {
+    setFlashingSection(sectionId);
+    if (sectionFlashTimerRef.current) window.clearTimeout(sectionFlashTimerRef.current);
+    sectionFlashTimerRef.current = window.setTimeout(() => setFlashingSection(null), 2000);
+    window.setTimeout(() => {
+      const el = document.getElementById(sectionId);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 90);
+  };
+
+  const scrollAndFlashFieldRow = (targetIdx: number, rowIdx: number) => {
+    const tgt = dslRef.current?.targets[targetIdx];
+    const fm = tgt?.fieldMappings[rowIdx];
+    const rowUid = fm ? getRowUid(fm) : String(rowIdx);
+    setActiveTargetIdx(targetIdx);
+    setFieldSearch('');
+    setFieldFilterStatus('all');
+    const rowKey = `${targetIdx}:${rowUid}`;
+    setFlashingRowKey(rowKey);
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setFlashingRowKey(null), 2200);
+    window.setTimeout(() => {
+      fieldGridRef.current?.scrollToRowByUid(rowUid);
+    }, 90);
+  };
+
+  const handleLocateIssue = (issue: MappingValidationIssue) => {
+    const loc = issue.location;
+    if (loc.area === 'source' && loc.field === 'json') {
+      setMappingViewMode('json');
+      return;
+    }
+    if (mappingViewMode !== 'table') {
+      handleViewModeChange('table');
+    }
+    if (loc.area === 'source') {
+      setSourcePanelCollapsed(false);
+      if (loc.field === 'unionColumns') {
+        setUnionAlignOpen(true);
+      } else {
+        flashSectionById('editor-panel-source');
+      }
+    } else if (loc.area === 'source_advanced') {
+      setSourcePanelCollapsed(false);
+      setShowSourceAdvanced(true);
+      flashSectionById('editor-panel-source-adv');
+    } else if (loc.area === 'target') {
+      setActiveTargetIdx(loc.targetIdx);
+      const targetKey = dslRef.current?.targets?.[loc.targetIdx]?.targetId || String(loc.targetIdx);
+      if (loc.field === 'routeCondition') {
+        setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
+        flashSectionById('editor-target-route-cond');
+      } else if (loc.field === 'rowExplode') {
+        setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
+        flashSectionById('editor-target-explode');
+      } else {
+        flashSectionById('editor-target-strategy-bar');
+      }
+    } else if (loc.area === 'target_missing_not_null') {
+      setActiveTargetIdx(loc.targetIdx);
+      flashSectionById('editor-target-strategy-bar');
+    } else if (loc.area === 'field_mapping') {
+      scrollAndFlashFieldRow(loc.targetIdx, loc.rowIdx);
+    }
+  };
+
+  const handleJumpToDryRunColumn = (targetTable: string, targetCol: string) => {
+    const curDsl = dslRef.current;
+    if (!curDsl) return;
+    let targetIdx = curDsl.targets.findIndex(
+      (t) =>
+        t.table?.toLowerCase() === targetTable.toLowerCase() ||
+        t.targetId?.toLowerCase() === targetTable.toLowerCase()
+    );
+    if (targetIdx < 0) targetIdx = activeTargetIdx;
+    if (mappingViewMode !== 'table') {
+      handleViewModeChange('table');
+    }
+    const tgt = curDsl.targets[targetIdx];
+    if (!tgt) return;
+    if (targetCol) {
+      const rowIdx = tgt.fieldMappings.findIndex(
+        (fm) => fm.targetCol?.toLowerCase() === targetCol.toLowerCase()
+      );
+      if (rowIdx >= 0) {
+        scrollAndFlashFieldRow(targetIdx, rowIdx);
+        return;
+      }
+    }
+    setActiveTargetIdx(targetIdx);
+    flashSectionById('editor-target-strategy-bar');
+  };
+
+  // Support deep links from Project Lineage X-Ray (?targetTable=...&targetCol=...&view=visual)
+  useEffect(() => {
+    if (deepLinkConsumedRef.current || !dsl || loading) return;
+    const targetTable = searchParams.get('targetTable');
+    const targetCol = searchParams.get('targetCol');
+    const viewParam = searchParams.get('view');
+    if (!targetTable && !targetCol && !viewParam) return;
+
+    deepLinkConsumedRef.current = true;
+    if (viewParam === 'visual' || viewParam === 'table' || viewParam === 'json') {
+      handleViewModeChange(viewParam);
+    }
+    if (targetTable || targetCol) {
+      window.setTimeout(() => {
+        handleJumpToDryRunColumn(targetTable || '', targetCol || '');
+      }, 120);
+    }
+    setSearchParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dsl, loading]);
+
+  const handleVisualConnectField = useCallback(
+    (sourceCol: string, targetIdx: number, targetCol: string) => {
+      updateDsl((draft) => {
+        const tgt = draft.targets[targetIdx];
+        if (!tgt) return draft;
+        const existIdx = tgt.fieldMappings.findIndex(
+          (f) => (f.targetCol || '').toLowerCase() === targetCol.toLowerCase()
+        );
+        const colMeta = (targetColsMap[tgt.table] || []).find(
+          (c) => c.name.toLowerCase() === targetCol.toLowerCase()
+        );
+        if (existIdx >= 0) {
+          const cur = tgt.fieldMappings[existIdx];
+          tgt.fieldMappings[existIdx] = {
+            ...cur,
+            mode: cur.mode === 'DICT' ? 'DICT' : 'DIRECT',
+            sourceCol,
+          };
+        } else {
+          tgt.fieldMappings.push({
+            targetCol,
+            mode: 'DIRECT',
+            sourceCol,
+            transforms: defaultTransformsForTargetCol(colMeta),
+            onExceedLen: 'ERROR',
+          });
+        }
+        return draft;
+      });
+      setActiveTargetIdx(targetIdx);
+      message.success(`已连线：${sourceCol} → ${targetCol}`);
+    },
+    [updateDsl, targetColsMap]
+  );
+
+  const handleVisualUpdateField = useCallback(
+    (targetIdx: number, rowIdx: number, patch: Partial<FieldMappingSpec>) => {
+      updateDsl((draft) => {
+        const tgt = draft.targets[targetIdx];
+        if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
+        tgt.fieldMappings[rowIdx] = { ...tgt.fieldMappings[rowIdx], ...patch };
+        return draft;
+      });
+    },
+    [updateDsl]
+  );
+
+  const handleVisualDeleteField = useCallback(
+    (targetIdx: number, rowIdx: number) => {
+      updateDsl((draft) => {
+        const tgt = draft.targets[targetIdx];
+        if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
+        tgt.fieldMappings.splice(rowIdx, 1);
+        return draft;
+      });
+      message.info('已断开该字段连线（可按 Ctrl+Z 撤销）');
+    },
+    [updateDsl]
+  );
+
+  const handleFillMissingNotNull = (targetIdx: number) => {
+    const missing = validationSummary.missingNotNullByTarget.get(targetIdx) || [];
+    if (missing.length === 0) return;
+    setActiveTargetIdx(targetIdx);
+    const norm = (s: string) => s.replace(/[_\-\s]/g, '').toLowerCase();
+    const srcByNorm = new Map<string, string>();
+    srcColumns.forEach((sc) => {
+      const bare = sc.name.includes('.') ? sc.name.slice(sc.name.indexOf('.') + 1) : sc.name;
+      if (!srcByNorm.has(norm(bare))) srcByNorm.set(norm(bare), sc.name);
+    });
+    updateDsl((draft) => {
+      const tgt = draft.targets[targetIdx];
+      if (!tgt) return draft;
+      const existing = new Set(tgt.fieldMappings.map((f) => (f.targetCol || '').toLowerCase()));
+      missing.forEach((col) => {
+        if (existing.has(col.name.toLowerCase())) return;
+        const matchedSrc = srcByNorm.get(norm(col.name));
+        tgt.fieldMappings.push({
+          targetCol: col.name,
+          mode: 'DIRECT',
+          sourceCol: matchedSrc || undefined,
+          transforms: defaultTransformsForTargetCol(col),
+          onExceedLen: 'ERROR',
+        });
+      });
+      return draft;
+    });
+    message.success(`已补齐 ${missing.length} 个目标表必填列，请核对来源列配置`);
+  };
+
+  const getCellIssues = (rowIdx: number, colField: 'targetCol' | 'source' | 'clean' | 'exceed') => {
+    const all = validationSummary.fieldIssuesByKey.get(`${activeTargetIdx}:${rowIdx}`) || [];
+    return all.filter((i) => i.location.area === 'field_mapping' && i.location.colField === colField);
+  };
+
+  const renderCellMessages = (issues: MappingValidationIssue[]) => {
+    if (issues.length === 0) return null;
+    return issues.map((iss) => {
+      const fix = getQuickFixForIssue(iss, dsl, targetColsMap);
+      return (
+        <div key={iss.id} className={`fm-cell-msg is-${iss.severity}`}>
+          {iss.severity === 'error' ? (
+            <AlertCircle size={12} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+          ) : (
+            <AlertTriangle size={12} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+          )}
+          <span>
+            {iss.title}
+            {fix && (
+              <Tooltip title={fix.description}>
+                <button
+                  type="button"
+                  className="fm-inline-fix-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleQuickFixIssue(iss);
+                  }}
+                >
+                  修复：{fix.label}
+                </button>
+              </Tooltip>
+            )}
+          </span>
+        </div>
+      );
+    });
+  };
+
+  const sourceAdvancedCount = useMemo(() => {
+    if (!dsl) return 0;
+    let cnt = 0;
+    if (dsl.source.whereClause?.trim()) cnt += 1;
+    if (dsl.source.incremental?.enabled) cnt += 1;
+    if (dsl.dependsOn && dsl.dependsOn.length > 0) cnt += 1;
+    if (dsl.contextVars && dsl.contextVars.length > 0) cnt += 1;
+    if (dsl.idMappingOutput?.enabled) cnt += 1;
+    return cnt;
+  }, [dsl]);
+
+  const currentTargetAdvancedCount = useMemo(() => {
+    if (!currentTarget) return 0;
+    let cnt = 0;
+    const rc = (currentTarget.routeCondition || '').trim();
+    if (rc && rc.toLowerCase() !== 'true') cnt += 1;
+    if (currentTarget.rowExplode?.enabled) cnt += 1;
+    if (currentTarget.pkStrategy?.sequenceName?.trim() || currentTarget.pkStrategy?.autoSyncSeq === false) {
+      cnt += 1;
+    }
+    return cnt;
+  }, [currentTarget]);
+
+  const hasCurrentTargetAdvanced = currentTargetAdvancedCount > 0;
+
+  const hasExprMapping = useMemo(
+    () => Boolean(currentTarget?.fieldMappings.some((fm) => fm.mode === 'EXPR')),
+    [currentTarget]
+  );
+
+  const idMappingDomains = useMemo(() => {
+    const set = new Set<string>(projectIdDomains);
+    if (dsl?.idMappingOutput?.enabled && dsl.idMappingOutput.domain?.trim()) {
+      set.add(dsl.idMappingOutput.domain.trim());
+    }
+    return Array.from(set);
+  }, [projectIdDomains, dsl?.idMappingOutput]);
+
+  const dictOptionsForExpr = useMemo(
+    () => dicts.map((d) => ({ dictCode: d.dictCode || d.dictName, dictName: d.dictName })),
+    [dicts]
+  );
+
+  const targetTableOptionsForExpr = useMemo(
+    () => tgtTables.map((t) => ({ tableName: t.tableName, comment: t.comment })),
+    [tgtTables]
+  );
+
+  const sourceExprContextData: ExpressionCompletionContextData = useMemo(
+    () => ({
+      mode: 'expr',
+      sourceMode: dsl?.source.mode || 'SINGLE',
+      sourceColumns: srcColumns,
+      contextVars: dsl?.contextVars || [],
+      dicts: dictOptionsForExpr,
+      targetTables: targetTableOptionsForExpr,
+      idDomains: idMappingDomains,
+    }),
+    [dsl?.source.mode, dsl?.contextVars, srcColumns, dictOptionsForExpr, targetTableOptionsForExpr, idMappingDomains]
+  );
+
+  const targetExprContextData: ExpressionCompletionContextData = useMemo(
+    () => ({
+      ...sourceExprContextData,
+      explodeItemAlias: currentTarget?.rowExplode?.enabled
+        ? currentTarget.rowExplode.itemAlias || 'item'
+        : undefined,
+    }),
+    [sourceExprContextData, currentTarget?.rowExplode?.enabled, currentTarget?.rowExplode?.itemAlias]
+  );
+
+  const currentPayload = useMemo(() => {
+    if (!dsl) return '';
+    return mappingViewMode === 'json' ? rawDslText : serializedPayload;
+  }, [dsl, mappingViewMode, rawDslText, serializedPayload]);
+
+  const isDirty = Boolean(dsl && lastSavedPayloadRef.current && currentPayload !== lastSavedPayloadRef.current);
+
+  const getLatestPayloadText = (): string => {
+    if (viewModeRef.current === 'json') return rawDslTextRef.current;
+    return dslRef.current ? JSON.stringify(dslRef.current, null, 2) : currentPayloadRef.current;
+  };
+
+  dslRef.current = dsl;
+  jobRef.current = job;
+  viewModeRef.current = mappingViewMode;
+  rawDslTextRef.current = rawDslText;
+  currentPayloadRef.current = currentPayload;
+  autoSaveEnabledRef.current = autoSaveEnabled;
+
+  const performSave = async (
+    isAuto: boolean,
+    options?: { force?: boolean; changeNote?: string }
+  ): Promise<boolean> => {
+    const curJob = jobRef.current;
+    const curDsl = dslRef.current;
+    if (!curJob || !curDsl) return false;
+
+    if (inFlightSaveRef.current) {
+      if (isAuto) {
+        pendingAutoSaveRef.current = true;
+      } else {
+        pendingManualSaveRef.current = true;
+      }
+      return false;
+    }
+
+    let finalDsl = curDsl;
+    if (viewModeRef.current === 'json') {
+      try {
+        finalDsl = normalizeJobDsl(JSON.parse(rawDslTextRef.current));
+        dslRef.current = finalDsl;
+        setDsl(finalDsl);
+        setDebouncedDsl(finalDsl);
+        setJsonSyntaxError(null);
+      } catch {
+        writeLocalDraft(curJob.id, rawDslTextRef.current, curJob.version);
+        if (isAuto) {
+          setAutoSaveStatus('draft_only');
+          setAutoSaveReason('JSON 源码语法尚未完整，已自动暂存本地草稿');
+        } else {
+          message.error('JSON DSL 语法错误，请先修正');
+        }
+        return false;
+      }
+    }
+
+    if (!isAuto && !options?.force && viewModeRef.current !== 'json') {
+      const blockingErrors = validationSummaryRef.current.errors;
+      if (blockingErrors.length > 0) {
+        const previewItems = blockingErrors.slice(0, 3);
+        return new Promise<boolean>((resolve) => {
+          Modal.confirm({
+            title: `检测到 ${blockingErrors.length} 项校验错误，确认仍要保存版本吗？`,
+            width: 520,
+            content: (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                  建议先定位并修正以下错误，避免执行或试跑失败：
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)' }}>
+                  {previewItems.map((err) => (
+                    <li key={err.id} style={{ marginBottom: 4 }}>
+                      <span className="mono">[{err.scopeLabel}]</span> {err.title}
+                    </li>
+                  ))}
+                  {blockingErrors.length > 3 && (
+                    <li style={{ color: 'var(--text-muted)' }}>另有 {blockingErrors.length - 3} 项错误…</li>
+                  )}
+                </ul>
+              </div>
+            ),
+            okText: '仍然强制保存',
+            okButtonProps: { danger: true },
+            cancelText: '去定位修正',
+            onOk: async () => {
+              const ok = await performSave(false, { force: true, changeNote: options?.changeNote });
+              resolve(ok);
+            },
+            onCancel: () => {
+              setValidationOpen(true);
+              handleLocateIssue(blockingErrors[0]);
+              resolve(false);
+            },
+          });
+        });
+      }
+    }
+
+    const payloadText = JSON.stringify(finalDsl, null, 2);
+    if (isAuto && payloadText === lastSavedPayloadRef.current) {
+      firstDirtyAtRef.current = null;
+      clearLocalDraft(curJob.id);
+      setAutoSaveStatus('saved');
+      setAutoSaveReason('');
+      return true;
+    }
+
+    inFlightSaveRef.current = true;
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (isAuto) {
+      setAutoSaveStatus('saving');
+    } else {
+      setSaving(true);
+    }
+
+    const finalChangeNote = isAuto
+      ? undefined
+      : (options?.changeNote ?? customChangeNote).trim() || buildAutoChangeNote(finalDsl);
+
+    let backendRejectMsgForForcePrompt: string | null = null;
+    try {
+      const updated = await api.updateJob(
+        curJob.id,
+        {
+          ...curJob,
+          jobName: finalDsl.jobName || curJob.jobName,
+          dslJson: payloadText,
+          dependsOnJson: JSON.stringify(finalDsl.dependsOn || []),
+        },
+        finalChangeNote,
+        isAuto,
+        Boolean(options?.force)
+      );
+      jobRef.current = updated;
+      setJob(updated);
+      lastSavedPayloadRef.current = payloadText;
+      setSerializedPayload(payloadText);
+      currentPayloadRef.current = payloadText;
+      firstDirtyAtRef.current = null;
+      setLastSavedAt(formatClockTime());
+      setLastSaveKind(isAuto ? 'auto' : 'manual');
+      setAutoSaveReason('');
+      if (!isAuto) {
+        setCustomChangeNote('');
+        setSaveNotePopoverOpen(false);
+      }
+
+      if (getLatestPayloadText() === payloadText) {
+        clearLocalDraft(curJob.id);
+        setPendingDraft(null);
+        setAutoSaveStatus('saved');
+      } else {
+        firstDirtyAtRef.current = Date.now();
+        setAutoSaveStatus('dirty');
+        if (autoSaveEnabledRef.current) {
+          pendingAutoSaveRef.current = true;
+        }
+      }
+
+      if (!isAuto) {
+        const warnCount = validationSummaryRef.current.warnings.length;
+        const errCount = validationSummaryRef.current.errors.length;
+        if (errCount > 0) {
+          message.warning(`已强制保存版本快照 v${updated.version}（仍存在 ${errCount} 项错误，执行前请修正）`);
+        } else if (options?.force) {
+          message.warning(`已强制保存版本快照 v${updated.version}（跳过服务端严格校验，执行前请修正）`);
+        } else if (warnCount > 0) {
+          message.warning(`已保存版本快照 v${updated.version}（另有 ${warnCount} 条风险提醒，可点顶栏查看）`);
+        } else {
+          message.success(`映射配置已保存（生成快照 v${updated.version}）`);
+        }
+      }
+      return true;
+    } catch (e: unknown) {
+      const errMsg = e instanceof Error ? e.message : '保存失败';
+      writeLocalDraft(curJob.id, getLatestPayloadText() || payloadText, curJob.version);
+      if (isAuto) {
+        setAutoSaveStatus('draft_only');
+        setAutoSaveReason(`自动保存暂未成功（${errMsg}），已暂存本地草稿`);
+      } else if (!options?.force && !/网络|超时|timeout|Network Error|500|502|503|504/i.test(errMsg)) {
+        backendRejectMsgForForcePrompt = errMsg;
+      } else {
+        message.error(errMsg);
+      }
+    } finally {
+      inFlightSaveRef.current = false;
+      if (!isAuto) {
+        setSaving(false);
+      }
+      if (!backendRejectMsgForForcePrompt) {
+        if (pendingManualSaveRef.current) {
+          pendingManualSaveRef.current = false;
+          window.setTimeout(() => void performSave(false), 0);
+        } else if (pendingAutoSaveRef.current && autoSaveEnabledRef.current) {
+          pendingAutoSaveRef.current = false;
+          debounceTimerRef.current = window.setTimeout(() => void performSave(true), AUTOSAVE_DEBOUNCE_MS);
+        }
+      }
+    }
+
+    if (backendRejectMsgForForcePrompt) {
+      const rejectReason = backendRejectMsgForForcePrompt;
+      return new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '服务端校验未通过，确认仍要强制保存版本吗？',
+          width: 520,
+          content: (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)', marginBottom: 8 }}>
+                {rejectReason}
+              </div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                你可以先强制保存当前配置快照（暂不丢改动），但在正式启动迁移批次前仍需修正上述问题。
+              </div>
+            </div>
+          ),
+          okText: '仍然强制保存',
+          okButtonProps: { danger: true },
+          cancelText: '留在此页修正',
+          onOk: async () => {
+            const ok = await performSave(false, { force: true, changeNote: options?.changeNote });
+            resolve(ok);
+          },
+          onCancel: () => {
+            resolve(false);
+          },
+        });
+      });
+    }
+    return false;
+  };
+
+  const handleSwitchSourceMode = (
+    nextMode: MappingJobDsl['source']['mode'],
+    tipMessage?: string
+  ) => {
+    if (!project || !dslRef.current) return;
+    const prevMode = dslRef.current.source.mode || 'SINGLE';
+    if (prevMode === nextMode) {
+      if (tipMessage) message.info(tipMessage);
+      return;
+    }
+
+    let rewrittenCount = 0;
+    let appliedAlias = 't0';
+    const next = updateDsl((d) => {
+      const prevAliases = collectSourceAliases(d.source);
+      d.source.mode = nextMode;
+      if (nextMode === 'UNION') {
+        if (!d.source.unionSources || d.source.unionSources.length === 0) {
+          const seedTable = d.source.baseTable?.table || srcTables[0]?.tableName || '';
+          d.source.unionSources = [
+            { schema: project.sourceSchema, table: seedTable, selectColumns: [], whereClause: '' },
+          ];
+        }
+        d.source.splitConfig = { strategy: 'SINGLE_STREAM', shardCount: 1 };
+        rewrittenCount = normalizeFlatSourceRefs(d, prevAliases);
+      } else if (nextMode === 'CUSTOM_SQL') {
+        d.source.splitConfig = { strategy: 'SINGLE_STREAM', shardCount: 1 };
+        rewrittenCount = normalizeFlatSourceRefs(d, prevAliases);
+      } else {
+        d.source.splitConfig = { strategy: 'AUTO', shardCount: 0 };
+        if (!d.source.baseTable?.table) {
+          const fallbackTbl =
+            d.source.unionSources?.[0]?.table || srcTables[0]?.tableName || '';
+          d.source.baseTable = {
+            alias: d.source.baseTable?.alias || 't0',
+            schema: project.sourceSchema,
+            table: fallbackTbl,
+          };
+        } else if (!d.source.baseTable.alias?.trim()) {
+          d.source.baseTable.alias = 't0';
+        }
+        appliedAlias = d.source.baseTable.alias || 't0';
+        if (nextMode === 'JOIN' && !d.source.joins) {
+          d.source.joins = [];
+        }
+        if (prevMode === 'UNION' || prevMode === 'CUSTOM_SQL') {
+          rewrittenCount = prefixAliasedSourceRefs(d, appliedAlias);
+        }
+      }
+      return d;
+    });
+
+    if (next) void refreshSourceColumns(project, next);
+
+    if (rewrittenCount > 0) {
+      if (nextMode === 'UNION' || nextMode === 'CUSTOM_SQL') {
+        message.info(
+          `已自动移除 ${rewrittenCount} 处原表别名前缀（${nextMode === 'UNION' ? '纵向 UNION 合并结果为统一列名，无需 t0. 别名' : '自定义 SQL 直接按输出列名引用'}）`
+        );
+      } else {
+        message.info(`已自动为 ${rewrittenCount} 个来源列补充主表别名 ${appliedAlias}. 前缀`);
+      }
+    } else if (tipMessage) {
+      message.info(tipMessage);
+    }
+  };
+
+  const handleSave = (noteOverride?: string) => {
+    void performSave(false, { changeNote: noteOverride });
+  };
+
+  const runCurrentBatchConfirmed = async (jobIds: string[]) => {
+    if (!project) return;
+    setRunningCurrentJob(true);
+    try {
+      const batch = await api.startBatch(project.id, jobIds);
+      message.success(
+        jobIds.length > 1
+          ? `已发起自选执行 ${batch.batchNo}（含前置依赖共 ${jobIds.length} 个任务），正在跳转监控页...`
+          : `已发起当前任务执行 ${batch.batchNo}，正在跳转监控页...`
+      );
+      setRunDepConfirm(null);
+      setTruncateGuard(null);
+      navigate(`/projects/${project.id}/workspace?tab=monitor&batchId=${batch.id}`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '启动当前任务失败');
+    } finally {
+      setRunningCurrentJob(false);
+    }
+  };
+
+  const executeCurrentBatch = async (jobIds: string[]) => {
+    if (!project) return;
+    setRunningCurrentJob(true);
+    try {
+      const hits = await api.checkTruncateTargets(project.id, jobIds);
+      if (hits.length > 0) {
+        setRunDepConfirm(null);
+        setTruncateGuard({ jobIds, hits });
+        setRunningCurrentJob(false);
+        return;
+      }
+    } catch {
+      // fallback: proceed to batch start if truncate check fails
+    }
+    await runCurrentBatchConfirmed(jobIds);
+  };
+
+  const collectMissingDependenciesForCurrent = (
+    curJob: MigMappingJob,
+    curDependsOn: string[],
+    jobsList: MigMappingJob[]
+  ): { missingEnabled: MigMappingJob[]; missingDisabled: MigMappingJob[] } => {
+    const byCode = new Map(jobsList.map((j) => [j.jobCode, j]));
+    const visited = new Set<string>([curJob.jobCode]);
+    const queue = [...curDependsOn];
+    const missingEnabled: MigMappingJob[] = [];
+    const missingDisabled: MigMappingJob[] = [];
+
+    const parseDeps = (item: MigMappingJob): string[] => {
+      if (!item.dependsOnJson) return [];
+      try {
+        const parsed = JSON.parse(item.dependsOnJson);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+        }
+      } catch {
+        // ignore invalid dependsOnJson
+      }
+      return [];
+    };
+
+    while (queue.length > 0) {
+      const depCode = queue.shift()!;
+      if (!depCode || visited.has(depCode)) continue;
+      visited.add(depCode);
+      const depJob = byCode.get(depCode);
+      if (!depJob) continue;
+      if (depJob.enabled === 1) missingEnabled.push(depJob);
+      else missingDisabled.push(depJob);
+      for (const nextDep of parseDeps(depJob)) {
+        if (!visited.has(nextDep)) queue.push(nextDep);
+      }
+    }
+    return { missingEnabled, missingDisabled };
+  };
+
+  const handleRunCurrentJob = async () => {
+    if (!project || !jobRef.current || !dslRef.current || runningCurrentJob) return;
+
+    // Wait briefly if a background auto-save is currently in flight
+    if (inFlightSaveRef.current) {
+      const deadline = Date.now() + 4000;
+      while (inFlightSaveRef.current && Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 80));
+      }
+      if (inFlightSaveRef.current) {
+        message.info('当前正在保存配置，请稍后再点击执行');
+        return;
+      }
+    }
+
+    if (viewModeRef.current === 'json') {
+      try {
+        JSON.parse(rawDslTextRef.current);
+      } catch {
+        message.error('JSON 源码存在语法错误，请先修正后再执行');
+        return;
+      }
+    } else {
+      const blockingErrors = validationSummaryRef.current.errors;
+      if (blockingErrors.length > 0) {
+        message.error(`当前配置存在 ${blockingErrors.length} 项校验错误，请先修正后再执行`);
+        setValidationOpen(true);
+        handleLocateIssue(blockingErrors[0]);
+        return;
+      }
+    }
+
+    // Save automatically if there are unsaved changes before running
+    const latestPayload = getLatestPayloadText();
+    const reallyDirty = Boolean(
+      dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
+    );
+    if (reallyDirty) {
+      const savedOk = await performSave(false);
+      if (!savedOk) return;
+    }
+
+    const curJob = jobRef.current;
+    if (!curJob) return;
+
+    // If current task is disabled, ask to enable and run in one click
+    if (curJob.enabled !== 1) {
+      const enableConfirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '当前任务处于停用状态',
+          content: '停用状态的任务无法直接执行，是否立即启用本任务并开始迁移？',
+          okText: '启用并执行',
+          cancelText: '取消',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!enableConfirmed) return;
+      setRunningCurrentJob(true);
+      try {
+        await api.batchSetJobsEnabled(project.id, [curJob.id], 1);
+        const enabledJob = { ...curJob, enabled: 1 };
+        jobRef.current = enabledJob;
+        setJob(enabledJob);
+        setAllJobs((prev) => prev.map((x) => (x.id === curJob.id ? { ...x, enabled: 1 } : x)));
+      } catch (e: unknown) {
+        setRunningCurrentJob(false);
+        message.error(e instanceof Error ? e.message : '启用任务失败');
+        return;
+      }
+      setRunningCurrentJob(false);
+    }
+
+    const latestJob = jobRef.current || curJob;
+    const { missingEnabled, missingDisabled } = collectMissingDependenciesForCurrent(
+      latestJob,
+      dslRef.current?.dependsOn || [],
+      allJobs
+    );
+    if (missingEnabled.length > 0 || missingDisabled.length > 0) {
+      setRunDepConfirm({ currentJob: latestJob, missingEnabled, missingDisabled });
+      return;
+    }
+
+    await executeCurrentBatch([latestJob.id]);
+  };
+
+  const handleToggleAutoSave = (checked: boolean) => {
+    setAutoSaveEnabled(checked);
+    try {
+      window.localStorage.setItem(AUTOSAVE_PREF_KEY, String(checked));
+    } catch {
+      // ignore
+    }
+    if (!checked && debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  };
+
+  const handleRestoreDraft = () => {
+    if (!pendingDraft || !project) return;
+    try {
+      const parsed = normalizeJobDsl(JSON.parse(pendingDraft.dslText));
+      const canonical = JSON.stringify(parsed, null, 2);
+      userTouchedRef.current = true;
+      dslRef.current = parsed;
+      setDsl(parsed);
+      setDebouncedDsl(parsed);
+      setRawDslText(canonical);
+      setSerializedPayload(canonical);
+      setPendingDraft(null);
+      refreshSourceColumns(project, parsed);
+      refreshTargetColumns(project, parsed.targets);
+      message.success('已恢复本地草稿内容');
+    } catch {
+      userTouchedRef.current = true;
+      setMappingViewMode('json');
+      setRawDslText(pendingDraft.dslText);
+      setPendingDraft(null);
+      message.info('已恢复本地草稿至 JSON 源码视图，请修正语法后保存');
+    }
+  };
+
+  const handleDiscardDraft = () => {
+    if (job) clearLocalDraft(job.id);
+    setPendingDraft(null);
+    message.info('已丢弃本地草稿');
+  };
+
+  const handleQuickFixIssue = useCallback(
+    (issue: MappingValidationIssue) => {
+      if (!dslRef.current) return;
+      const fix = getQuickFixForIssue(issue, dslRef.current, targetColsMap);
+      if (!fix) return;
+      let applied = false;
+      updateDsl((draft) => {
+        applied = fix.apply(draft);
+        return draft;
+      });
+      if (applied) {
+        message.success(`已一键修复：${fix.label}（可按 Ctrl+Z 撤销）`);
+      }
+    },
+    [targetColsMap, updateDsl]
+  );
+
+  const handleQuickFixAllSafe = useCallback(() => {
+    if (!dslRef.current) return;
+    let count = 0;
+    updateDsl((draft) => {
+      count = applyAllSafeQuickFixes(validationSummary.issues, draft, targetColsMap);
+      return draft;
+    });
+    if (count > 0) {
+      message.success(`已一键安全修复 ${count} 项体检问题（可按 Ctrl+Z 撤销）`);
+    } else {
+      message.info('当前没有可自动批量修复的安全项');
+    }
+  }, [validationSummary.issues, targetColsMap, updateDsl]);
+
+  const navigateWithUnsavedGuard = async (dest: string) => {
+    const latestPayload = getLatestPayloadText();
+    const reallyDirty = Boolean(dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current);
+    if (!reallyDirty) {
+      navigate(dest);
+      return;
+    }
+    pendingNavDestRef.current = dest;
+    if (autoSaveEnabled) {
+      const ok = await performSave(true);
+      if (ok) {
+        pendingNavDestRef.current = null;
+        navigate(dest);
+        return;
+      }
+      setLeaveConfirmMode('autosave_failed');
+      setLeaveConfirmOpen(true);
+      return;
+    }
+    setLeaveConfirmMode('unsaved');
+    setLeaveConfirmOpen(true);
+  };
+
+  const handleBackToWorkspace = async () => {
+    if (!project) return;
+    await navigateWithUnsavedGuard(`/projects/${project.id}/workspace?tab=dag`);
+  };
+
+  const handleSwitchJob = async (targetJobId: string) => {
+    if (!project || !targetJobId || targetJobId === job?.id) return;
+    await navigateWithUnsavedGuard(`/projects/${project.id}/jobs/${targetJobId}/editor`);
+  };
+
+  const handleLeaveDirect = () => {
+    if (!project) return;
+    const latestPayload = getLatestPayloadText();
+    if (jobRef.current && latestPayload && latestPayload !== lastSavedPayloadRef.current) {
+      writeLocalDraft(jobRef.current.id, latestPayload, jobRef.current.version);
+    }
+    const dest = pendingNavDestRef.current || `/projects/${project.id}/workspace?tab=dag`;
+    pendingNavDestRef.current = null;
+    setLeaveConfirmOpen(false);
+    navigate(dest);
+  };
+
+  const handleSaveAndLeave = async () => {
+    if (!project) return;
+    setLeaveSaving(true);
+    try {
+      const ok = await performSave(false);
+      if (ok) {
+        const dest = pendingNavDestRef.current || `/projects/${project.id}/workspace?tab=dag`;
+        pendingNavDestRef.current = null;
+        setLeaveConfirmOpen(false);
+        navigate(dest);
+      }
+    } finally {
+      setLeaveSaving(false);
+    }
+  };
+
+  // Auto-save scheduling: 3s idle debounce + 30s max-wait guarantee + 1s localStorage backup
+  useEffect(() => {
+    if (loading || !job || !dsl) return;
+
+    if (!isDirty) {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      firstDirtyAtRef.current = null;
+      if (autoSaveStatus === 'dirty' || autoSaveStatus === 'draft_only') {
+        setAutoSaveStatus('saved');
+        setAutoSaveReason('');
+      }
+      return;
+    }
+
+    if (firstDirtyAtRef.current === null) {
+      firstDirtyAtRef.current = Date.now();
+    }
+
+    // 1s debounced localStorage draft backup
+    if (userTouchedRef.current) {
+      if (localDraftTimerRef.current) window.clearTimeout(localDraftTimerRef.current);
+      localDraftTimerRef.current = window.setTimeout(() => {
+        const latest = getLatestPayloadText();
+        if (jobRef.current && latest && latest !== lastSavedPayloadRef.current) {
+          writeLocalDraft(jobRef.current.id, latest, jobRef.current.version);
+        }
+      }, 1000);
+    }
+
+    if (!inFlightSaveRef.current && autoSaveStatus !== 'draft_only') {
+      setAutoSaveStatus('dirty');
+    }
+
+    if (!autoSaveEnabled) return;
+
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    const elapsed = Date.now() - firstDirtyAtRef.current;
+    const delay = elapsed >= AUTOSAVE_MAX_WAIT_MS ? 0 : Math.min(AUTOSAVE_DEBOUNCE_MS, AUTOSAVE_MAX_WAIT_MS - elapsed);
+    debounceTimerRef.current = window.setTimeout(() => {
+      void performSave(true);
+    }, delay);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPayload, isDirty, autoSaveEnabled, loading]);
+
+  // Cleanup timers + flush localStorage draft immediately on unmount if dirty
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
+      if (localDraftTimerRef.current) window.clearTimeout(localDraftTimerRef.current);
+      if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+      if (sectionFlashTimerRef.current) window.clearTimeout(sectionFlashTimerRef.current);
+      if (newlyMatchedTimerRef.current) window.clearTimeout(newlyMatchedTimerRef.current);
+
+      if (jobRef.current && lastSavedPayloadRef.current) {
+        const latest =
+          viewModeRef.current === 'json'
+            ? rawDslTextRef.current
+            : dslRef.current
+              ? JSON.stringify(dslRef.current, null, 2)
+              : currentPayloadRef.current;
+        if (latest && latest !== lastSavedPayloadRef.current) {
+          writeLocalDraft(jobRef.current.id, latest, jobRef.current.version);
+        }
+      }
+    };
+  }, []);
+
+  // Keep latest shortcut handlers/state in ref so keydown listener never suffers stale closures (fixes Alt+[ / Alt+])
+  const shortcutCtxRef = useRef({
+    allJobs,
+    activeTargetIdx,
+    handleSwitchJob: (_id: string) => {},
+    performSave: (_auto: boolean) => {},
+    addFieldRow: () => {},
+  });
+  shortcutCtxRef.current.allJobs = allJobs;
+  shortcutCtxRef.current.activeTargetIdx = activeTargetIdx;
+  shortcutCtxRef.current.handleSwitchJob = (id: string) => {
+    void handleSwitchJob(id);
+  };
+  shortcutCtxRef.current.performSave = (auto: boolean) => {
+    void performSave(auto);
+  };
+  shortcutCtxRef.current.addFieldRow = () => {
+    const tIdx = activeTargetIdx;
+    const newRow: FieldMappingSpec = { mode: 'DIRECT', targetCol: '', transforms: [], onExceedLen: 'ERROR' };
+    const newUid = getRowUid(newRow);
+    updateDsl((d) => {
+      d.targets[tIdx]?.fieldMappings.push(newRow);
+      return d;
+    });
+    setFieldSearch('');
+    setFieldFilterStatus('all');
+    window.setTimeout(() => {
+      fieldGridRef.current?.focusCell(newUid, 'source');
+    }, 60);
+  };
+
+  // Keyboard shortcuts: Ctrl+S (save), Ctrl+F (focus field search), Alt+N (add row), Ctrl+Z/Y (Undo/Redo), Alt+[/] (prev/next job)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '[' || e.key === ']')) {
+        const jobs = shortcutCtxRef.current.allJobs;
+        if (anyOverlayOpenRef.current || jobs.length <= 1 || !jobRef.current) return;
+        const idx = jobs.findIndex((j) => j.id === jobRef.current?.id);
+        if (idx < 0) return;
+        const nextIdx = e.key === '[' ? idx - 1 : idx + 1;
+        if (nextIdx >= 0 && nextIdx < jobs.length) {
+          e.preventDefault();
+          shortcutCtxRef.current.handleSwitchJob(jobs[nextIdx].id);
+        }
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+        if (anyOverlayOpenRef.current || viewModeRef.current !== 'table') return;
+        e.preventDefault();
+        shortcutCtxRef.current.addFieldRow();
+        return;
+      }
+
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+
+      if (key === 'f' && !e.shiftKey) {
+        if (anyOverlayOpenRef.current || viewModeRef.current !== 'table') return;
+        if (fieldSearchInputRef.current) {
+          e.preventDefault();
+          fieldSearchInputRef.current.focus();
+          fieldSearchInputRef.current.select();
+        }
+        return;
+      }
+
+      if (key === 's') {
+        if (anyOverlayOpenRef.current) return;
+        e.preventDefault();
+        shortcutCtxRef.current.performSave(false);
+        return;
+      }
+
+      if (key === 'z' || key === 'y') {
+        if (anyOverlayOpenRef.current || viewModeRef.current === 'json') return;
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.isContentEditable ||
+            target.closest('.cm-editor'))
+        ) {
+          return;
+        }
+        if (key === 'z' && !e.shiftKey) {
+          if (undoStackRef.current.length > 0) {
+            e.preventDefault();
+            handleUndo();
+          }
+        } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+          if (redoStackRef.current.length > 0) {
+            e.preventDefault();
+            handleRedo();
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
+  // Browser close / reload guard + synchronous localStorage backup
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (jobRef.current && lastSavedPayloadRef.current) {
+        const latest =
+          viewModeRef.current === 'json'
+            ? rawDslTextRef.current
+            : dslRef.current
+              ? JSON.stringify(dslRef.current, null, 2)
+              : currentPayloadRef.current;
+        if (latest && latest !== lastSavedPayloadRef.current) {
+          writeLocalDraft(jobRef.current.id, latest, jobRef.current.version);
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  const executeDryRun = async (overrideSandbox?: boolean, overrideSampleSize?: number) => {
+    const curJob = jobRef.current;
+    const curDsl = dslRef.current;
+    if (!curJob || !curDsl) return;
+    const useSandbox = overrideSandbox !== undefined ? overrideSandbox : dryRunSandboxWrite;
+    const effectiveSampleSize = overrideSampleSize !== undefined ? overrideSampleSize : dryRunSampleSize;
+    setDryRunOpen(true);
+    setDryRunLoading(true);
+    try {
+      const jsonStr = viewModeRef.current === 'json' ? rawDslTextRef.current : JSON.stringify(curDsl);
+      const res = await api.dryRunJob(curJob.id, jsonStr, effectiveSampleSize, useSandbox);
+      setDryRunResult(res);
+    } catch (e: unknown) {
+      const errText = e instanceof Error ? e.message : '抽样试跑失败';
+      message.error(errText);
+      setDryRunResult({
+        sampleSql: '',
+        sourceColumns: [],
+        sourceRows: [],
+        targets: {},
+        errors: [{ rowIndex: -1, message: errText }],
+      });
+    } finally {
+      setDryRunLoading(false);
+    }
+  };
+
+  const handleDryRun = async (overrideSandbox?: boolean, overrideSampleSize?: number) => {
+    if (!job || !dsl) return;
+    if (mappingViewMode === 'json' && jsonSyntaxError) {
+      message.error(`JSON DSL 语法错误：${jsonSyntaxError}`);
+      return;
+    }
+    const blockingErrors = validationSummary.errors;
+    if (mappingViewMode !== 'json' && blockingErrors.length > 0) {
+      Modal.confirm({
+        title: `检测到 ${blockingErrors.length} 项校验错误，仍要尝试抽样试跑吗？`,
+        width: 520,
+        content: (
+          <div style={{ marginTop: 8 }}>
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+              以下错误可能导致试跑报错或结果异常：
+            </div>
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)' }}>
+              {blockingErrors.slice(0, 3).map((err) => (
+                <li key={err.id} style={{ marginBottom: 4 }}>
+                  <span className="mono">[{err.scopeLabel}]</span> {err.title}
+                </li>
+              ))}
+              {blockingErrors.length > 3 && (
+                <li style={{ color: 'var(--text-muted)' }}>另有 {blockingErrors.length - 3} 项错误…</li>
+              )}
+            </ul>
+          </div>
+        ),
+        okText: '仍然试跑',
+        cancelText: '去定位修正',
+        onOk: () => void executeDryRun(overrideSandbox, overrideSampleSize),
+        onCancel: () => {
+          setValidationOpen(true);
+          handleLocateIssue(blockingErrors[0]);
+        },
+      });
+      return;
+    }
+    await executeDryRun(overrideSandbox, overrideSampleSize);
+  };
+
+  const handlePreviewSource = async () => {
+    if (!project || !dsl) return;
+    setPreviewLoading(true);
+    try {
+      const res = await api.previewSource(project.id, dsl.source, 10);
+      if (dsl.source.mode === 'CUSTOM_SQL' && res.columns.length > 0) {
+        setSrcColumns(res.columns.map((cn) => ({ name: cn })));
+      }
+      setPreviewData(res);
+      setPreviewOpen(true);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '预览源 SQL 失败');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleAutoMatch = async () => {
+    if (!currentTarget) return;
+    const tCols = currentTargetColMetas.map((c) => ({
+      name: c.name,
+      comment: c.comment,
+      canonicalType: c.canonicalType,
+    }));
+    if (srcColumns.length === 0 || tCols.length === 0) {
+      message.warning('请确保源表与目标表元数据已加载');
+      return;
+    }
+
+    const isEffectivelyMapped = (f: FieldMappingSpec): boolean => {
+      const m = (f.mode || 'DIRECT').toUpperCase();
+      if (m === 'CONST') return f.constVal !== undefined && f.constVal !== null;
+      if (m === 'EXPR') return !!(f.expr && f.expr.trim());
+      if (m === 'DICT') return !!(f.sourceCol && f.sourceCol.trim() && f.dictCode && f.dictCode.trim());
+      return !!(f.sourceCol && f.sourceCol.trim());
+    };
+
+    const alreadyBoundTargetCols = new Set<string>();
+    const alreadyUsedSrcCols = new Set<string>();
+    const isSingleMode = dsl?.source.mode === 'SINGLE';
+    const stripAliasLower = (col: string) => {
+      const low = col.trim().toLowerCase();
+      const dot = low.indexOf('.');
+      return dot >= 0 ? low.slice(dot + 1) : low;
+    };
+    currentTarget.fieldMappings.forEach((f) => {
+      if (isEffectivelyMapped(f)) {
+        alreadyBoundTargetCols.add(f.targetCol.toLowerCase());
+        if (f.sourceCol && f.sourceCol.trim()) {
+          const low = f.sourceCol.trim().toLowerCase();
+          alreadyUsedSrcCols.add(low);
+          if (isSingleMode) {
+            alreadyUsedSrcCols.add(stripAliasLower(low));
+          }
+        }
+      }
+    });
+
+    // Only ask backend to match remaining unmapped target columns so already-mapped columns never steal source columns
+    const unmappedTargetCols = tCols.filter((tc) => !alreadyBoundTargetCols.has(tc.name.toLowerCase()));
+    const availableSrcCols = srcColumns
+      .filter((sc) => {
+        const low = sc.name.toLowerCase();
+        if (alreadyUsedSrcCols.has(low)) return false;
+        if (isSingleMode && alreadyUsedSrcCols.has(stripAliasLower(low))) return false;
+        return true;
+      })
+      .map((c) => ({ name: c.name, comment: c.comment, canonicalType: c.canonicalType }));
+
+    const sourceTableContext =
+      dsl?.source.mode === 'SINGLE' ? dsl.source.baseTable?.table : undefined;
+    const targetTableContext = currentTarget.table || undefined;
+
+    try {
+      const pairs =
+        unmappedTargetCols.length > 0 && availableSrcCols.length > 0
+          ? await api.autoMatch(availableSrcCols, unmappedTargetCols, {
+              sourceTable: sourceTableContext,
+              targetTable: targetTableContext,
+              projectId: project?.id,
+              excludeJobId: job?.id,
+            })
+          : [];
+      const pairObjMap = new Map(pairs.map((p) => [p.targetCol.toLowerCase(), p]));
+      const targetMetaKeySet = new Set(tCols.map((tc) => tc.name.toLowerCase()));
+      const targetMetaByName = new Map(currentTargetColMetas.map((c) => [c.name.toLowerCase(), c]));
+      const matchedUids = new Set<string>();
+
+      updateDsl((draft) => {
+        const tgt = draft.targets[activeTargetIdx];
+        const curByCol = new Map(tgt.fieldMappings.map((f) => [f.targetCol.toLowerCase(), f]));
+        const hadNoRows = tgt.fieldMappings.length === 0;
+        const merged: FieldMappingSpec[] = [];
+
+        tCols.forEach((tc) => {
+          const key = tc.name.toLowerCase();
+          const ex = curByCol.get(key);
+          const pair = pairObjMap.get(key);
+          const matched = pair?.sourceCol;
+          const memPatch: Partial<FieldMappingSpec> =
+            pair && pair.memoryHits && pair.memoryHits > 0
+              ? {
+                  ...(pair.suggestedMode ? { mode: pair.suggestedMode } : {}),
+                  ...(pair.suggestedDictCode ? { dictCode: pair.suggestedDictCode } : {}),
+                  ...(pair.suggestedExpr !== undefined && pair.suggestedExpr !== ''
+                    ? { expr: pair.suggestedExpr }
+                    : {}),
+                  ...(pair.suggestedConstVal !== undefined
+                    ? { constVal: pair.suggestedConstVal }
+                    : {}),
+                  ...(pair.suggestedDefaultVal !== undefined ? { defaultVal: pair.suggestedDefaultVal } : {}),
+                  ...(pair.suggestedTransforms && pair.suggestedTransforms.length > 0
+                    ? { transforms: pair.suggestedTransforms }
+                    : {}),
+                  ...(pair.suggestedOnExceedLen ? { onExceedLen: pair.suggestedOnExceedLen } : {}),
+                }
+              : {};
+          const hasMemoryValue = Boolean(
+            pair &&
+              pair.memoryHits &&
+              pair.memoryHits > 0 &&
+              ((pair.suggestedMode === 'EXPR' && pair.suggestedExpr) ||
+                (pair.suggestedMode === 'CONST' && pair.suggestedConstVal !== undefined))
+          );
+          const hasMatch = Boolean(matched || hasMemoryValue);
+
+          if (ex) {
+            if (!isEffectivelyMapped(ex) && hasMatch) {
+              const updatedRow = attachRowUid(
+                { ...ex, ...(matched ? { sourceCol: matched } : {}), ...memPatch },
+                getRowUid(ex)
+              );
+              matchedUids.add(getRowUid(updatedRow));
+              merged.push(updatedRow);
+            } else {
+              merged.push(ex);
+            }
+          } else if (hasMatch || hadNoRows) {
+            const newRow: FieldMappingSpec = {
+              targetCol: tc.name,
+              mode: 'DIRECT',
+              sourceCol: matched || undefined,
+              transforms:
+                memPatch.mode === 'CONST' ? [] : defaultTransformsForTargetCol(targetMetaByName.get(key)),
+              onExceedLen: 'ERROR',
+              ...memPatch,
+            };
+            if (hasMatch) matchedUids.add(getRowUid(newRow));
+            merged.push(newRow);
+          }
+        });
+
+        // Preserve any custom/extra target column rows that aren't in currentTargetColMetas
+        tgt.fieldMappings.forEach((ex) => {
+          if (!targetMetaKeySet.has(ex.targetCol.toLowerCase())) {
+            merged.push(ex);
+          }
+        });
+
+        tgt.fieldMappings = merged;
+        return draft;
+      });
+
+      if (pairs.length === 0) {
+        message.info(
+          unmappedTargetCols.length === 0
+            ? '目标表所有字段均已配置映射'
+            : '未发现可新增自动匹配的字段，请手动选择或使用表达式配置'
+        );
+      } else {
+        const exactOrNorm = pairs.filter((p) => p.reason === 'EXACT' || p.reason === 'NORM').length;
+        const memoryUsed = pairs.filter((p) => (p.memoryHits || 0) > 0).length;
+        const smartFuzzy = pairs.length - exactOrNorm;
+        setNewlyMatchedUids(matchedUids);
+        setAutoMatchNotice({ total: pairs.length, exact: exactOrNorm, fuzzy: smartFuzzy, memory: memoryUsed });
+        if (newlyMatchedTimerRef.current) window.clearTimeout(newlyMatchedTimerRef.current);
+        newlyMatchedTimerRef.current = window.setTimeout(() => setNewlyMatchedUids(new Set()), 8000);
+        message.success(
+          memoryUsed > 0
+            ? `智能匹配完成：新关联 ${pairs.length} 个字段（其中 ${memoryUsed} 个复用项目映射记忆规则）`
+            : smartFuzzy > 0
+              ? `智能匹配完成：新关联 ${pairs.length} 个字段（精准 ${exactOrNorm}，智能推荐 ${smartFuzzy}）`
+              : `智能匹配完成：新关联 ${pairs.length} 个字段`
+        );
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '智能匹配失败');
+    }
+  };
+
+  const handleApplyUnionColumns = async (
+    unionColumns: UnionColumnSpec[],
+    options: { autoMatchTarget: boolean }
+  ) => {
+    if (!dsl) return;
+    const unions = dsl.source.unionSources || [];
+    const nextSrcCols: SourceColItem[] = unionColumns.map((uc) => {
+      let foundMeta: ColumnMeta | undefined;
+      let allConst = true;
+      (uc.cells || []).forEach((cell, cIdx) => {
+        if (cell?.kind !== 'CONST') allConst = false;
+        if (!foundMeta && cell?.kind === 'COLUMN' && cell.value) {
+          const tblName = unions[cIdx]?.table;
+          if (tblName) {
+            foundMeta = (unionTableColsMap[tblName] || []).find(
+              (x) => x.name.toLowerCase() === cell.value!.toLowerCase()
+            );
+          }
+        }
+      });
+      if (uc.autoCast) {
+        return {
+          name: uc.outputAlias,
+          comment: foundMeta?.comment,
+          nativeType: uc.canonicalType || 'STRING',
+          canonicalType: uc.canonicalType || 'STRING',
+          nullable: true,
+        };
+      }
+      if (foundMeta) {
+        return {
+          name: uc.outputAlias,
+          comment: foundMeta.comment,
+          nativeType: foundMeta.nativeType,
+          canonicalType: foundMeta.canonicalType,
+          length: foundMeta.length,
+          precision: foundMeta.precision,
+          scale: foundMeta.scale,
+          nullable: true,
+        };
+      }
+      if (allConst) {
+        return {
+          name: uc.outputAlias,
+          comment: '来源标识 / 常量列',
+          nativeType: 'VARCHAR',
+          canonicalType: 'STRING',
+          nullable: false,
+        };
+      }
+      return {
+        name: uc.outputAlias,
+        nativeType: uc.canonicalType || 'STRING',
+        canonicalType: uc.canonicalType || 'STRING',
+        nullable: true,
+      };
+    });
+
+    const newSrcSet = new Set(nextSrcCols.map((c) => c.name.toLowerCase()));
+    let autoMatchedCount = 0;
+
+    if (options.autoMatchTarget && currentTarget && currentTargetColMetas.length > 0) {
+      try {
+        const tCols = currentTargetColMetas.map((c) => ({
+          name: c.name,
+          comment: c.comment,
+          canonicalType: c.canonicalType,
+        }));
+        const pairs = await api.autoMatch(
+          nextSrcCols.map((c) => ({ name: c.name, comment: c.comment, canonicalType: c.canonicalType })),
+          tCols,
+          { targetTable: currentTarget.table || undefined }
+        );
+        const pairMap = new Map(pairs.map((p) => [p.targetCol.toLowerCase(), p.sourceCol]));
+        autoMatchedCount = pairs.length;
+
+        updateDsl((draft) => {
+          draft.source.unionColumns = unionColumns;
+          (draft.source.unionSources || []).forEach((u) => {
+            u.selectColumns = [];
+          });
+          const tgt = draft.targets[activeTargetIdx];
+          if (tgt) {
+            const targetMetaByName = new Map(currentTargetColMetas.map((c) => [c.name.toLowerCase(), c]));
+            const existingByCol = new Map(tgt.fieldMappings.map((f) => [f.targetCol.toLowerCase(), f]));
+            tgt.fieldMappings = tCols.map((tc) => {
+              const ex = existingByCol.get(tc.name.toLowerCase());
+              const matched = pairMap.get(tc.name.toLowerCase());
+              if (ex) {
+                const mode = ex.mode === 'TRANSFORM' ? 'DIRECT' : ex.mode || 'DIRECT';
+                if (mode === 'CONST' || mode === 'EXPR') return ex;
+                if (ex.sourceCol && newSrcSet.has(ex.sourceCol.toLowerCase())) return ex;
+                return attachRowUid({ ...ex, sourceCol: matched || ex.sourceCol }, getRowUid(ex));
+              }
+              return {
+                targetCol: tc.name,
+                mode: 'DIRECT',
+                sourceCol: matched || undefined,
+                transforms: defaultTransformsForTargetCol(targetMetaByName.get(tc.name.toLowerCase())),
+                onExceedLen: 'ERROR',
+              };
+            });
+          }
+          return draft;
+        });
+      } catch {
+        updateDsl((draft) => {
+          draft.source.unionColumns = unionColumns;
+          (draft.source.unionSources || []).forEach((u) => {
+            u.selectColumns = [];
+          });
+          return draft;
+        });
+      }
+    } else {
+      updateDsl((draft) => {
+        draft.source.unionColumns = unionColumns;
+        (draft.source.unionSources || []).forEach((u) => {
+          u.selectColumns = [];
+        });
+        return draft;
+      });
+    }
+
+    setSrcColumns(nextSrcCols);
+    setUnionAlignOpen(false);
+    if (options.autoMatchTarget && autoMatchedCount > 0) {
+      message.success(`已应用 ${unionColumns.length} 个合并对齐列，并自动关联 ${autoMatchedCount} 个目标表字段`);
+    } else {
+      message.success(`已应用 ${unionColumns.length} 个合并对齐列`);
+    }
+  };
+
+  const tableSummariesEqual = (a: TableSummary[], b: TableSummary[]) => {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].tableName !== b[i].tableName || a[i].comment !== b[i].comment || a[i].estimatedRows !== b[i].estimatedRows) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const refreshSrcTables = async (force = false, bypassCache = false) => {
+    if (!project) return;
+    const now = Date.now();
+    if (!force && now - lastSrcFetchRef.current < 1500) return;
+    lastSrcFetchRef.current = now;
+    setSrcTablesLoading(true);
+    try {
+      const list = await api.listTables(project.sourceDsId, project.sourceSchema, bypassCache);
+      setSrcTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+    } catch {
+      // ignore
+    } finally {
+      setSrcTablesLoading(false);
+    }
+  };
+
+  const refreshTgtTables = async (force = false, bypassCache = false) => {
+    if (!project) return;
+    const now = Date.now();
+    if (!force && now - lastTgtFetchRef.current < 1500) return;
+    lastTgtFetchRef.current = now;
+    setTgtTablesLoading(true);
+    try {
+      const list = await api.listTables(project.targetDsId, project.targetSchema, bypassCache);
+      setTgtTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+    } catch {
+      // ignore
+    } finally {
+      setTgtTablesLoading(false);
+    }
+  };
+
+  const schemaMismatchInfo = useMemo(() => {
+    const projSrc = (project?.sourceSchema || '').trim();
+    const projTgt = (project?.targetSchema || '').trim();
+    if (!dsl || (!projSrc && !projTgt)) {
+      return { hasMismatch: false, srcMismatches: [] as string[], tgtMismatches: [] as string[] };
+    }
+    const srcSet = new Set<string>();
+    const tgtSet = new Set<string>();
+    const srcMode = (dsl.source?.mode || 'SINGLE').toUpperCase();
+    if (projSrc && srcMode !== 'CUSTOM_SQL') {
+      if (srcMode === 'SINGLE' || srcMode === 'JOIN') {
+        const baseSchema = (dsl.source?.baseTable?.schema || '').trim();
+        if (dsl.source?.baseTable?.table && baseSchema !== projSrc) {
+          srcSet.add(baseSchema || '(空)');
+        }
+      }
+      if (srcMode === 'JOIN') {
+        (dsl.source?.joins || []).forEach((j) => {
+          const s = (j.schema || '').trim();
+          if (j.table && s !== projSrc) {
+            srcSet.add(s || '(空)');
+          }
+        });
+      }
+      if (srcMode === 'UNION') {
+        (dsl.source?.unionSources || []).forEach((u) => {
+          const s = (u.schema || '').trim();
+          if (u.table && s !== projSrc) {
+            srcSet.add(s || '(空)');
+          }
+        });
+      }
+    }
+    if (projTgt) {
+      (dsl.targets || []).forEach((t) => {
+        const s = (t.schema || '').trim();
+        if (t.table && s !== projTgt) {
+          tgtSet.add(s || '(空)');
+        }
+      });
+    }
+    const srcMismatches = Array.from(srcSet);
+    const tgtMismatches = Array.from(tgtSet);
+    return {
+      hasMismatch: srcMismatches.length > 0 || tgtMismatches.length > 0,
+      srcMismatches,
+      tgtMismatches,
+    };
+  }, [dsl, project?.sourceSchema, project?.targetSchema]);
+
+  const handleSyncProjectSchemas = async () => {
+    if (!project || !dsl) return;
+    const projSrc = (project.sourceSchema || '').trim();
+    const projTgt = (project.targetSchema || '').trim();
+    const next = updateDsl((d) => {
+      if (projSrc) {
+        if (d.source?.baseTable) {
+          d.source.baseTable.schema = projSrc;
+        }
+        (d.source?.joins || []).forEach((j) => {
+          j.schema = projSrc;
+        });
+        (d.source?.unionSources || []).forEach((u) => {
+          u.schema = projSrc;
+        });
+      }
+      if (projTgt) {
+        (d.targets || []).forEach((t) => {
+          t.schema = projTgt;
+        });
+      }
+      return d;
+    });
+    if (!next) return;
+    setSchemaMismatchDismissed(false);
+    message.success('已同步为当前迁移批次最新 Schema，请点击「保存版本」生效（或等待自动保存）');
+    setMetaRefreshing(true);
+    try {
+      await Promise.all([
+        refreshSourceColumns(project, next, true),
+        refreshTargetColumns(project, next.targets, true),
+      ]);
+    } catch {
+      // Errors are surfaced via metaError banner
+    } finally {
+      setMetaRefreshing(false);
+    }
+  };
+
+  const handleRefreshMetadata = async () => {
+    if (!project || !dsl) return;
+    setMetaRefreshing(true);
+    try {
+      await Promise.all([
+        refreshSrcTables(true, true),
+        refreshTgtTables(true, true),
+        refreshSourceColumns(project, dsl, true),
+        refreshTargetColumns(project, dsl.targets, true),
+      ]);
+      message.success('已同步来源库与目标库最新表名及字段结构（当前未保存配置已保留）');
+    } catch {
+      message.error('刷新表结构失败');
+    } finally {
+      setMetaRefreshing(false);
+    }
+  };
+
+  const openSnapshots = async () => {
+    if (!job) return;
+    setSnapOpen(true);
+    setSnapshotsLoading(true);
+    try {
+      const list = await api.listSnapshots(job.id);
+      setSnapshots(list);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载历史版本快照失败');
+    } finally {
+      setSnapshotsLoading(false);
+    }
+  };
+
+  const handleExportCurrentJob = async () => {
+    if (!job || !dsl) return;
+    setExportingCurrentJob(true);
+    try {
+      const bundle = await api.exportJob(job.id);
+      const hasLiveEdits = autoSaveStatus === 'dirty' || autoSaveStatus === 'draft_only';
+      if (bundle.jobs && bundle.jobs.length > 0 && hasLiveEdits) {
+        bundle.jobs[0] = {
+          ...bundle.jobs[0],
+          jobCode: dsl.jobCode || job.jobCode,
+          jobName: dsl.jobName || job.jobName,
+          dslJson: JSON.stringify(dsl),
+          dependsOnJson: JSON.stringify(dsl.dependsOn || []),
+        };
+      }
+      const baseName = sanitizeDownloadFileName(dsl.jobName || job.jobName || job.jobCode || 'mapping_job');
+      downloadJsonFile(bundle, `${baseName}_job.json`);
+      const dictCount = bundle.dicts?.length || 0;
+      message.success(
+        hasLiveEdits
+          ? `已导出当前编辑态任务 JSON${dictCount > 0 ? `（含 ${dictCount} 个关联字典）` : ''}`
+          : `已导出当前映射任务 JSON${dictCount > 0 ? `（含 ${dictCount} 个关联字典）` : ''}`
+      );
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '导出当前映射任务失败');
+    } finally {
+      setExportingCurrentJob(false);
+    }
+  };
+
+  const handlePickEditorImportFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      const parsed = parseImportedJobPayload(json);
+      setEditorImportFileName(file.name);
+      setEditorImportBundle(parsed);
+      setEditorImportJobIndex(0);
+      setEditorImportRewriteSchema(true);
+      setEditorImportDicts(parsed.dicts.length > 0);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '解析任务 JSON 失败，请检查文件格式');
+    }
+  };
+
+  const handleApplyEditorImport = async () => {
+    if (!editorImportBundle || !job || !project) return;
+    const picked = editorImportBundle.jobs[editorImportJobIndex];
+    if (!picked || !picked.dsl) {
+      message.error('所选任务缺少有效的映射规则定义');
+      return;
+    }
+    setApplyingEditorImport(true);
+    try {
+      const cloned: MappingJobDsl = JSON.parse(JSON.stringify(picked.dsl));
+      cloned.jobCode = job.jobCode;
+      cloned.jobName = dsl?.jobName || job.jobName;
+      if (editorImportRewriteSchema) {
+        if (project.sourceSchema && cloned.source) {
+          if (cloned.source.baseTable) {
+            cloned.source.baseTable.schema = project.sourceSchema;
+          }
+          if (Array.isArray(cloned.source.joins)) {
+            cloned.source.joins.forEach((jn) => {
+              jn.schema = project.sourceSchema;
+            });
+          }
+          if (Array.isArray(cloned.source.unionSources)) {
+            cloned.source.unionSources.forEach((un) => {
+              un.schema = project.sourceSchema;
+            });
+          }
+        }
+        if (project.targetSchema && Array.isArray(cloned.targets)) {
+          cloned.targets.forEach((t) => {
+            t.schema = project.targetSchema;
+          });
+        }
+      }
+      const normalized = normalizeJobDsl(cloned);
+      updateDsl(() => normalized);
+      setActiveTargetIdx(0);
+      if (viewModeRef.current === 'json') {
+        setRawDslText(JSON.stringify(normalized, null, 2));
+      }
+
+      let importedDictCount = 0;
+      if (editorImportDicts && editorImportBundle.dicts.length > 0) {
+        const existingCodes = new Set(
+          dicts.map((d) => (d.dictCode || '').trim().toUpperCase()).filter(Boolean)
+        );
+        const existingNames = new Set(
+          dicts.map((d) => (d.dictName || '').trim().toLowerCase()).filter(Boolean)
+        );
+        const toCreate: Array<{
+          projectId: string;
+          dictCode: string;
+          dictName: string;
+          remark?: string;
+          items: typeof editorImportBundle.dicts[number]['items'];
+        }> = [];
+        for (const d of editorImportBundle.dicts) {
+          const dCode = (d.dictCode || '').trim();
+          const dName = (d.dictName || '').trim();
+          if (!dCode || !dName) continue;
+          if (existingCodes.has(dCode.toUpperCase()) || existingNames.has(dName.toLowerCase())) {
+            continue;
+          }
+          existingCodes.add(dCode.toUpperCase());
+          existingNames.add(dName.toLowerCase());
+          toCreate.push({
+            projectId: project.id,
+            dictCode: dCode,
+            dictName: dName,
+            remark: d.remark,
+            items: d.items || [],
+          });
+        }
+        if (toCreate.length > 0) {
+          const results = await Promise.allSettled(toCreate.map((item) => api.createDict(item)));
+          importedDictCount = results.filter((r) => r.status === 'fulfilled').length;
+        }
+        if (importedDictCount > 0) {
+          try {
+            setDicts(await api.listDicts(project.id));
+          } catch {
+            // non-blocking dict refresh
+          }
+        }
+      }
+
+      await Promise.all([
+        refreshSourceColumns(project, normalized),
+        refreshTargetColumns(project, normalized.targets),
+      ]);
+      setEditorImportBundle(null);
+      message.success(
+        `已套用「${picked.jobName}」的映射配置${importedDictCount > 0 ? `（并补齐 ${importedDictCount} 个关联字典）` : ''}，可按 Ctrl+Z 撤销，确认无误后点击「保存版本」落库`
+      );
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '套用导入配置失败');
+    } finally {
+      setApplyingEditorImport(false);
+    }
+  };
+
+  const fieldFilterCounts = useMemo(() => {
+    const list = currentTarget?.fieldMappings || [];
+    let issues = 0;
+    let unmapped = 0;
+    let formulaDict = 0;
+    list.forEach((fm) => {
+      const uid = getRowUid(fm);
+      const rowIssues = fieldIssuesByUid.get(`${activeTargetIdx}:${uid}`) || [];
+      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+      const isUnmapped =
+        (mode === 'DIRECT' && !fm.sourceCol?.trim()) ||
+        (mode === 'DICT' && (!fm.sourceCol?.trim() || !fm.dictCode?.trim())) ||
+        (mode === 'EXPR' && !fm.expr?.trim()) ||
+        (mode === 'CONST' && (fm.constVal === undefined || fm.constVal === '')) ||
+        !fm.targetCol?.trim();
+      if (rowIssues.length > 0) issues += 1;
+      if (isUnmapped) unmapped += 1;
+      if (mode === 'EXPR' || mode === 'DICT') formulaDict += 1;
+    });
+    return { all: list.length, issues, unmapped, formulaDict };
+  }, [currentTarget?.fieldMappings, fieldIssuesByUid, activeTargetIdx]);
+
+  // Indexed + filtered + sorted field rows for current target (always preserves original row index `origIdx` & stable `uid`)
+  const filteredFieldRows = useMemo(() => {
+    const list = currentTarget?.fieldMappings || [];
+    const q = deferredFieldSearch.trim().toLowerCase();
+    const out: Array<{
+      fm: FieldMappingSpec;
+      origIdx: number;
+      uid: string;
+      issueRank: number;
+      isUnmapped: boolean;
+    }> = [];
+
+    list.forEach((fm, origIdx) => {
+      const uid = getRowUid(fm);
+      const rowIssues = fieldIssuesByUid.get(`${activeTargetIdx}:${uid}`) || [];
+      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+      const isUnmapped =
+        (mode === 'DIRECT' && !fm.sourceCol?.trim()) ||
+        (mode === 'DICT' && (!fm.sourceCol?.trim() || !fm.dictCode?.trim())) ||
+        (mode === 'EXPR' && !fm.expr?.trim()) ||
+        (mode === 'CONST' && (fm.constVal === undefined || fm.constVal === '')) ||
+        !fm.targetCol?.trim();
+
+      if (fieldFilterStatus === 'issues' && rowIssues.length === 0) return;
+      if (fieldFilterStatus === 'unmapped' && !isUnmapped) return;
+      if (fieldFilterStatus === 'formula_dict' && mode !== 'EXPR' && mode !== 'DICT') return;
+
+      if (q) {
+        const tgtMeta = fm.targetCol ? currentTargetColMetaMap.get(fm.targetCol.toLowerCase()) : undefined;
+        const srcMeta = fm.sourceCol ? srcColMetaMap.get(fm.sourceCol.toLowerCase()) : undefined;
+        const haystack = [
+          fm.targetCol || '',
+          tgtMeta?.comment || '',
+          fm.sourceCol || '',
+          srcMeta?.comment || '',
+          fm.expr || '',
+          fm.constVal || '',
+          fm.dictCode || '',
+          fm.defaultVal || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return;
+      }
+      const hasErr = rowIssues.some((i) => i.severity === 'error');
+      const hasWarn = rowIssues.length > 0;
+      const issueRank = hasErr ? 0 : hasWarn ? 1 : 2;
+      out.push({ fm, origIdx, uid, issueRank, isUnmapped });
+    });
+
+    if (fieldSortMode === 'issues_first') {
+      out.sort((a, b) => (a.issueRank !== b.issueRank ? a.issueRank - b.issueRank : a.origIdx - b.origIdx));
+    } else if (fieldSortMode === 'unmapped_first') {
+      out.sort((a, b) =>
+        a.isUnmapped !== b.isUnmapped ? (a.isUnmapped ? -1 : 1) : a.origIdx - b.origIdx
+      );
+    } else if (fieldSortMode === 'target_asc') {
+      out.sort((a, b) => {
+        const ta = (a.fm.targetCol || '').trim();
+        const tb = (b.fm.targetCol || '').trim();
+        if (!ta && tb) return 1;
+        if (ta && !tb) return -1;
+        const cmp = ta.localeCompare(tb, undefined, { sensitivity: 'base' });
+        return cmp !== 0 ? cmp : a.origIdx - b.origIdx;
+      });
+    }
+
+    return out.map(({ fm, origIdx, uid }) => ({ fm, origIdx, uid }));
+  }, [
+    currentTarget?.fieldMappings,
+    deferredFieldSearch,
+    fieldFilterStatus,
+    fieldSortMode,
+    fieldIssuesByUid,
+    activeTargetIdx,
+    currentTargetColMetaMap,
+    srcColMetaMap,
+  ]);
+
+  const selectedUidSet = useMemo(() => new Set(selectedFieldUids), [selectedFieldUids]);
+
+  const exprSampleRowsMemo = useMemo(
+    () =>
+      dirtySampleMode
+        ? recentDirty?.samples
+            ?.map((s) => s.sourceRow)
+            .filter((r): r is Record<string, unknown> => Boolean(r))
+        : inlineSampleResult?.sourceRows,
+    [dirtySampleMode, recentDirty?.samples, inlineSampleResult?.sourceRows]
+  );
+
+  // Stable UID-keyed handlers for memoized virtualized FieldMappingGrid rows
+  const handleGridToggleRowSelect = useCallback((uid: string, checked: boolean) => {
+    setSelectedFieldUids((prev) =>
+      checked ? (prev.includes(uid) ? prev : [...prev, uid]) : prev.filter((x) => x !== uid)
+    );
+  }, []);
+
+  const handleGridBatchToggleRowSelect = useCallback((uids: string[], checked: boolean) => {
+    if (uids.length === 0) return;
+    setSelectedFieldUids((prev) => {
+      if (checked) {
+        const s = new Set(prev);
+        uids.forEach((u) => s.add(u));
+        return Array.from(s);
+      }
+      const drop = new Set(uids);
+      return prev.filter((u) => !drop.has(u));
+    });
+  }, []);
+
+  const handleGridToggleAllSelect = useCallback(
+    (checked: boolean) => {
+      const visibleUids = filteredFieldRows.map((r) => r.uid);
+      setSelectedFieldUids((prev) => {
+        if (checked) {
+          const s = new Set(prev);
+          visibleUids.forEach((u) => s.add(u));
+          return Array.from(s);
+        }
+        const drop = new Set(visibleUids);
+        return prev.filter((u) => !drop.has(u));
+      });
+    },
+    [filteredFieldRows]
+  );
+
+  const handleGridChangeMode = useCallback(
+    (uid: string, mode: FieldMappingSpec['mode']) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({
+        ...row,
+        mode,
+        transforms: mode === 'CONST' ? [] : row.transforms,
+      }));
+      if (mode !== 'EXPR') {
+        const key = `fm:${activeTargetIdx}:${uid}`;
+        setExprValidations((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeSourceCol = useCallback(
+    (uid: string, val: string | undefined) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, sourceCol: val }));
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeExpr = useCallback(
+    (uid: string, val: string) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, expr: val }), {
+        groupKey: `fmExpr_${activeTargetIdx}_${uid}`,
+      });
+      if (!val.trim()) {
+        const key = `fm:${activeTargetIdx}:${uid}`;
+        setExprValidations((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeConstVal = useCallback(
+    (uid: string, val: string) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, constVal: val }), {
+        groupKey: `fmConst_${activeTargetIdx}_${uid}`,
+      });
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const currentTargetColMetasRef = useRef<ColumnMeta[]>(currentTargetColMetas);
+  currentTargetColMetasRef.current = currentTargetColMetas;
+
+  const handleGridChangeTargetCol = useCallback(
+    (uid: string, val: string) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => {
+        const nextRow = { ...row, targetCol: val };
+        const nextMeta = currentTargetColMetasRef.current.find(
+          (c) => c.name.toLowerCase() === (val || '').toLowerCase()
+        );
+        if ((!nextRow.transforms || nextRow.transforms.length === 0) && nextRow.mode !== 'CONST' && nextRow.mode !== 'DICT') {
+          const defs = defaultTransformsForTargetCol(nextMeta);
+          if (defs.length > 0) {
+            nextRow.transforms = defs;
+          }
+        }
+        return nextRow;
+      });
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeTransforms = useCallback(
+    (uid: string, val: string[]) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, transforms: val }));
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeDictCode = useCallback(
+    (uid: string, val: string | undefined) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, dictCode: val }));
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeDefaultVal = useCallback(
+    (uid: string, val: string) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, defaultVal: val }), {
+        groupKey: `fmDefVal_${activeTargetIdx}_${uid}`,
+      });
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridChangeExceedLen = useCallback(
+    (uid: string, val: 'ERROR' | 'TRUNCATE') => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, onExceedLen: val }));
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridApplyFlashFill = useCallback(
+    (uid: string, patch: Partial<FieldMappingSpec>, summaryLabel: string) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, ...patch }));
+      message.success(`魔术填充已应用：${summaryLabel}（可按 Ctrl+Z 撤销）`);
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridApplyProfileTransforms = useCallback(
+    (uid: string, rules: string[]) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => {
+        const cur = Array.isArray(row.transforms) ? [...row.transforms] : [];
+        rules.forEach((r) => {
+          if (!cur.some((x) => x.toUpperCase() === r.toUpperCase())) {
+            cur.push(r);
+          }
+        });
+        return { ...row, transforms: cur };
+      });
+      message.success(`已追加画像推荐清洗：${rules.join(' + ')}`);
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleGridOpenQuickDict = useCallback(
+    (uid: string, defaultName: string, defaultRemark: string, seedItems: QuickDictSeedItem[]) => {
+      setQuickDictModal({
+        open: true,
+        rowUid: uid,
+        targetIdx: activeTargetIdx,
+        defaultName,
+        defaultRemark,
+        seedItems,
+      });
+    },
+    [activeTargetIdx]
+  );
+
+  const handleGridReportExprValidation = useCallback(
+    (uid: string, origIdx: number, targetCol: string | undefined, rep: ExpressionValidationReport | null) => {
+      const tName = dslRef.current?.targets[activeTargetIdx]?.table;
+      const tScope = tName ? `目标表 ${tName}` : `目标表 #${activeTargetIdx + 1}`;
+      handleReportExprValidation(
+        `fm:${activeTargetIdx}:${uid}`,
+        {
+          scopeLabel: `${tScope} · 第 ${origIdx + 1} 行`,
+          title: `目标列「${targetCol || origIdx + 1}」公式校验异常`,
+          location: {
+            area: 'field_mapping',
+            targetIdx: activeTargetIdx,
+            rowIdx: origIdx,
+            colField: 'source',
+          },
+        },
+        rep
+      );
+    },
+    [activeTargetIdx, handleReportExprValidation]
+  );
+
+  const handleGridDuplicateRow = useCallback(
+    (uid: string) => {
+      let clonedUid: string | null = null;
+      let clonedPos = -1;
+      updateDsl((d) => {
+        const list = d.targets[activeTargetIdx]?.fieldMappings;
+        if (!list) return d;
+        const idx = list.findIndex((fm) => getRowUid(fm) === uid);
+        if (idx < 0) return d;
+        const copied: FieldMappingSpec = JSON.parse(JSON.stringify(list[idx]));
+        copied.targetCol = '';
+        clonedUid = getRowUid(copied);
+        clonedPos = idx + 1;
+        list.splice(clonedPos, 0, copied);
+        return d;
+      });
+      if (clonedUid) {
+        const focusUid = clonedUid;
+        message.success(`已克隆第 ${clonedPos} 行映射规则，请选择新目标列（可按 Ctrl+Z 撤销）`);
+        window.setTimeout(() => {
+          fieldGridRef.current?.focusCell(focusUid, 'target');
+        }, 60);
+      }
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  const handleGridDeleteRow = useCallback(
+    (uid: string) => {
+      updateFieldByUid(activeTargetIdx, uid, () => null);
+      setSelectedFieldUids((prev) => (prev.includes(uid) ? prev.filter((x) => x !== uid) : prev));
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
+  const handleAutoMatchRef = useRef(handleAutoMatch);
+  handleAutoMatchRef.current = handleAutoMatch;
+  const handleGridAutoMatch = useCallback(() => {
+    void handleAutoMatchRef.current();
+  }, []);
+  const handleGridClearFilter = useCallback(() => {
+    setFieldSearch('');
+    setFieldFilterStatus('all');
+    setFieldSortMode('default');
+  }, []);
+
+  // All source columns consumed across EVERY target (debounced to avoid full-DSL regex scan on every keystroke)
+  const allTargetsUsedSourceColsLower = useMemo(() => {
+    const used = new Set<string>();
+    if (!debouncedDsl) return used;
+    const addName = (raw?: string) => {
+      if (!raw?.trim()) return;
+      const low = raw.trim().toLowerCase();
+      used.add(low);
+      const dot = low.indexOf('.');
+      if (dot >= 0) used.add(low.slice(dot + 1));
+    };
+    const scanExprText = (expr?: string) => {
+      if (!expr?.trim()) return;
+      const stripped = expr.replace(/'([^'\\]|\\.|'')*'|"([^"\\]|\\.|"")*"/g, ' ');
+      const qualRe = /([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)/g;
+      let m: RegExpExecArray | null;
+      while ((m = qualRe.exec(stripped)) !== null) addName(m[1]);
+      const bareRe = /(?<![.$A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()/g;
+      while ((m = bareRe.exec(stripped)) !== null) used.add(m[1].toLowerCase());
+    };
+    (debouncedDsl.contextVars || []).forEach((cv) => scanExprText(cv.expr));
+    if (debouncedDsl.idMappingOutput?.enabled) {
+      scanExprText(debouncedDsl.idMappingOutput.oldKeyExpr);
+      scanExprText(debouncedDsl.idMappingOutput.newKeyExpr);
+    }
+    (debouncedDsl.targets || []).forEach((t) => {
+      scanExprText(t.routeCondition);
+      (t.rowExplode?.sourceCols || []).forEach(addName);
+      (t.fieldMappings || []).forEach((fm) => {
+        const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+        if (mode === 'DIRECT' || mode === 'DICT') addName(fm.sourceCol);
+        else if (mode === 'EXPR') scanExprText(fm.expr);
+      });
+    });
+    return used;
+  }, [debouncedDsl]);
+
+  const unmappedSourceCount = useMemo(() => {
+    const isSingle = dsl?.source.mode === 'SINGLE';
+    let cnt = 0;
+    srcColumns.forEach((c) => {
+      const fullLower = c.name.toLowerCase();
+      const bareLower = (c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name).toLowerCase();
+      if (allTargetsUsedSourceColsLower.has(fullLower)) return;
+      if (isSingle && allTargetsUsedSourceColsLower.has(bareLower)) return;
+      cnt += 1;
+    });
+    return cnt;
+  }, [srcColumns, allTargetsUsedSourceColsLower, dsl?.source.mode]);
+
+  const handleMapUnmappedSourceCol = useCallback(
+    (sourceColName: string) => {
+      const isSingle = dslRef.current?.source.mode === 'SINGLE';
+      const baseAlias = (dslRef.current?.source.baseTable?.alias || 't0').trim() || 't0';
+      const bare = sourceColName.includes('.') ? sourceColName.slice(sourceColName.indexOf('.') + 1) : sourceColName;
+      const effectiveSource = isSingle ? `${baseAlias}.${bare}` : sourceColName;
+      const curTargets = dslRef.current?.targets || [];
+      const curTgt = curTargets[activeTargetIdx];
+      const existingTargetsLower = new Set(
+        (curTgt?.fieldMappings || []).map((fm) => (fm.targetCol || '').trim().toLowerCase())
+      );
+      const matchedTgt = currentTargetColMetasRef.current.find(
+        (c) => c.name.toLowerCase() === bare.toLowerCase() && !existingTargetsLower.has(c.name.toLowerCase())
+      );
+      const newRow: FieldMappingSpec = {
+        mode: 'DIRECT',
+        sourceCol: effectiveSource,
+        targetCol: matchedTgt?.name || '',
+        transforms: defaultTransformsForTargetCol(matchedTgt),
+        onExceedLen: 'ERROR',
+      };
+      const newUid = getRowUid(newRow);
+      updateDsl((d) => {
+        d.targets[activeTargetIdx]?.fieldMappings.push(newRow);
+        return d;
+      });
+      message.success(
+        matchedTgt
+          ? `已自动映射 ${effectiveSource} → ${matchedTgt.name}`
+          : `已添加源列 ${effectiveSource}，请选择目标列`
+      );
+      window.setTimeout(() => {
+        fieldGridRef.current?.focusCell(newUid, matchedTgt ? 'clean' : 'target');
+      }, 60);
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  const handleMapAllUnmappedSourceCols = useCallback(
+    (sourceColNames: string[]) => {
+      if (sourceColNames.length === 0) return;
+      const isSingle = dslRef.current?.source.mode === 'SINGLE';
+      const baseAlias = (dslRef.current?.source.baseTable?.alias || 't0').trim() || 't0';
+      const curTgt = dslRef.current?.targets[activeTargetIdx];
+      const existingTargetsLower = new Set(
+        (curTgt?.fieldMappings || []).map((fm) => (fm.targetCol || '').trim().toLowerCase())
+      );
+      let autoMatched = 0;
+      updateDsl((d) => {
+        const list = d.targets[activeTargetIdx]?.fieldMappings;
+        if (!list) return d;
+        sourceColNames.forEach((sc) => {
+          const bare = sc.includes('.') ? sc.slice(sc.indexOf('.') + 1) : sc;
+          const effectiveSource = isSingle ? `${baseAlias}.${bare}` : sc;
+          const matchedTgt = currentTargetColMetasRef.current.find(
+            (c) => c.name.toLowerCase() === bare.toLowerCase() && !existingTargetsLower.has(c.name.toLowerCase())
+          );
+          if (matchedTgt) {
+            existingTargetsLower.add(matchedTgt.name.toLowerCase());
+            autoMatched += 1;
+          }
+          list.push({
+            mode: 'DIRECT',
+            sourceCol: effectiveSource,
+            targetCol: matchedTgt?.name || '',
+            transforms: defaultTransformsForTargetCol(matchedTgt),
+            onExceedLen: 'ERROR',
+          });
+        });
+        return d;
+      });
+      message.success(`已追加 ${sourceColNames.length} 个未用源列（其中 ${autoMatched} 列自动匹配同名目标列）`);
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  const handleRunServerLint = useCallback(async () => {
+    if (!project || !dslRef.current) return;
+    setServerLintLoading(true);
+    try {
+      const res = await api.lintJobDsl(project.id, JSON.stringify(dslRef.current));
+      setServerLintResult(res);
+      if (res.passed) {
+        message.success('服务端深度语义联检全部通过（字典/ID域/前置依赖/实时表结构均合规）');
+      } else {
+        message.warning(`服务端深度联检发现 ${res.errorCount} 项错误、${res.warnCount} 项提醒`);
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '服务端深度联检失败');
+    } finally {
+      setServerLintLoading(false);
+    }
+  }, [project]);
+
+  const handleRenameJobInline = useCallback(
+    (nextName: string) => {
+      const trimmed = nextName.trim();
+      if (!trimmed) {
+        message.warning('映射任务名称不能为空');
+        return;
+      }
+      const dup = allJobs.some(
+        (j) => j.id !== jobRef.current?.id && (j.jobName || '').trim().toLowerCase() === trimmed.toLowerCase()
+      );
+      if (dup) {
+        message.warning('当前批次下已存在同名映射任务，请更换其他名称');
+        return;
+      }
+      updateDsl((d) => {
+        d.jobName = trimmed;
+        return d;
+      });
+      setJob((prev) => (prev ? { ...prev, jobName: trimmed } : prev));
+      setAllJobs((prev) => prev.map((j) => (j.id === jobRef.current?.id ? { ...j, jobName: trimmed } : j)));
+      message.success(
+        autoSaveEnabledRef.current
+          ? `任务名称已修改为「${trimmed}」（3 秒后自动保存，也可按 Ctrl+S 立即保存）`
+          : `任务名称已修改为「${trimmed}」（请点击保存版本或按 Ctrl+S 入库）`
+      );
+    },
+    [allJobs, updateDsl]
+  );
+
+  const handleToggleJobEnabled = useCallback(async () => {
+    const curJob = jobRef.current;
+    if (!curJob || !project) return;
+    const nextEnabled = curJob.enabled === 1 ? 0 : 1;
+    setTogglingJobEnabled(true);
+    try {
+      await api.batchSetJobsEnabled(project.id, [curJob.id], nextEnabled);
+      setJob((prev) => (prev ? { ...prev, enabled: nextEnabled } : prev));
+      setAllJobs((prev) => prev.map((j) => (j.id === curJob.id ? { ...j, enabled: nextEnabled } : j)));
+      message.success(nextEnabled === 1 ? '已启用当前映射任务' : '已停用当前映射任务');
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '切换启用状态失败');
+    } finally {
+      setTogglingJobEnabled(false);
+    }
+  }, [project]);
+
+  const handleCloneCurrentTarget = useCallback(() => {
+    if (!dslRef.current || !project) return;
+    const srcTarget = dslRef.current.targets[activeTargetIdx];
+    if (!srcTarget) return;
+    const next = updateDsl((d) => {
+      const cloned: TargetTableSpec = JSON.parse(JSON.stringify(srcTarget));
+      cloned.targetId = `t_${d.targets.length + 1}_${Date.now().toString(36).slice(-3)}`;
+      d.targets.push(cloned);
+      return d;
+    });
+    if (next) {
+      setActiveTargetIdx(next.targets.length - 1);
+      message.success(`已克隆目标表配置（共 ${srcTarget.fieldMappings.length} 条字段规则），请按需调整目标表名或路由条件`);
+    }
+  }, [activeTargetIdx, project, updateDsl]);
+
+  const handleBatchWrapExpr = useCallback(() => {
+    const tpl = batchWrapExprTemplate.trim();
+    if (!tpl || selectedFieldUids.length === 0) return;
+    const sel = new Set(selectedFieldUids);
+    let affected = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!sel.has(getRowUid(row))) return;
+        let srcExpr = '';
+        if (row.mode === 'EXPR') {
+          srcExpr = (row.expr || '').trim();
+        } else if (row.mode === 'CONST') {
+          srcExpr = `'${(row.constVal || '').replace(/'/g, "\\'")}'`;
+        } else if (row.mode === 'DICT') {
+          const srcCol = (row.sourceCol || '').trim();
+          const code = (row.dictCode || '').trim();
+          if (srcCol && code) {
+            const escCode = code.replace(/'/g, "\\'");
+            srcExpr =
+              row.defaultVal !== undefined && row.defaultVal !== ''
+                ? `dict('${escCode}', ${srcCol}, '${row.defaultVal.replace(/'/g, "\\'")}')`
+                : `dict('${escCode}', ${srcCol})`;
+          } else {
+            srcExpr = srcCol;
+          }
+        } else {
+          srcExpr = (row.sourceCol || '').trim();
+        }
+        if (!srcExpr) return;
+        row.mode = 'EXPR';
+        row.expr = tpl.replace(/\{\{\s*src\s*\}\}/gi, srcExpr);
+        affected += 1;
+      });
+      return d;
+    });
+    setBatchWrapExprOpen(false);
+    message.success(`已将 ${affected} 行批量包装为 Aviator 公式（可 Ctrl+Z 撤销）`);
+  }, [activeTargetIdx, batchWrapExprTemplate, selectedFieldUids, updateDsl]);
+
+  const handleBatchFindReplace = useCallback(() => {
+    if (!batchFindText || selectedFieldUids.length === 0) return;
+    const sel = new Set(selectedFieldUids);
+    let affected = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!sel.has(getRowUid(row))) return;
+        let touched = false;
+        if (row.sourceCol && row.sourceCol.includes(batchFindText)) {
+          row.sourceCol = row.sourceCol.split(batchFindText).join(batchReplaceText);
+          touched = true;
+        }
+        if (row.expr && row.expr.includes(batchFindText)) {
+          row.expr = row.expr.split(batchFindText).join(batchReplaceText);
+          touched = true;
+        }
+        if (touched) affected += 1;
+      });
+      return d;
+    });
+    setBatchReplaceOpen(false);
+    message.success(`已在所选行中替换 ${affected} 处匹配（可 Ctrl+Z 撤销）`);
+  }, [activeTargetIdx, batchFindText, batchReplaceText, selectedFieldUids, updateDsl]);
+
+  const handleBatchBindDict = useCallback(() => {
+    if (!batchDictCodeDraft || selectedFieldUids.length === 0) return;
+    const sel = new Set(selectedFieldUids);
+    let affected = 0;
+    let skippedNoSrc = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!sel.has(getRowUid(row))) return;
+        if (!row.sourceCol || !row.sourceCol.trim()) {
+          skippedNoSrc += 1;
+          return;
+        }
+        row.mode = 'DICT';
+        row.dictCode = batchDictCodeDraft;
+        affected += 1;
+      });
+      return d;
+    });
+    setBatchDictOpen(false);
+    if (affected === 0) {
+      message.warning('所选行均未配置老表源列（如常量/公式/空白行），请先选择源列后再绑定字典');
+    } else if (skippedNoSrc > 0) {
+      message.warning(
+        `已为 ${affected} 行批量绑定字典「${batchDictCodeDraft}」，已跳过 ${skippedNoSrc} 行未配置源列的记录`
+      );
+    } else {
+      message.success(`已为 ${affected} 行批量绑定字典「${batchDictCodeDraft}」`);
+    }
+  }, [activeTargetIdx, batchDictCodeDraft, selectedFieldUids, updateDsl]);
+
+  const handleBatchTransferToTarget = useCallback(() => {
+    if (selectedFieldUids.length === 0 || !dslRef.current) return;
+    if (batchMoveTargetIdx === activeTargetIdx || !dslRef.current.targets[batchMoveTargetIdx]) {
+      message.warning('请选择其他目标表');
+      return;
+    }
+    const sel = new Set(selectedFieldUids);
+    let moved = 0;
+    let skippedDup = 0;
+    const transferredUids = new Set<string>();
+    updateDsl((d) => {
+      const srcList = d.targets[activeTargetIdx]?.fieldMappings || [];
+      const destList = d.targets[batchMoveTargetIdx]?.fieldMappings;
+      if (!destList) return d;
+      const destExistingTargets = new Set(
+        destList.map((r) => (r.targetCol || '').trim().toLowerCase()).filter(Boolean)
+      );
+      const toCopy = srcList.filter((r) => sel.has(getRowUid(r)));
+      toCopy.forEach((r) => {
+        const tKey = (r.targetCol || '').trim().toLowerCase();
+        if (tKey && destExistingTargets.has(tKey)) {
+          skippedDup += 1;
+          return;
+        }
+        if (tKey) destExistingTargets.add(tKey);
+        destList.push(JSON.parse(JSON.stringify(r)));
+        transferredUids.add(getRowUid(r));
+        moved += 1;
+      });
+      if (!batchMoveCopyOnly && transferredUids.size > 0) {
+        d.targets[activeTargetIdx].fieldMappings = srcList.filter(
+          (r) => !transferredUids.has(getRowUid(r))
+        );
+      }
+      return d;
+    });
+    if (!batchMoveCopyOnly && transferredUids.size > 0) {
+      setSelectedFieldUids((prev) => prev.filter((u) => !transferredUids.has(u)));
+    }
+    setBatchMoveTargetOpen(false);
+    const destName = dslRef.current.targets[batchMoveTargetIdx]?.table || `目标表 #${batchMoveTargetIdx + 1}`;
+    if (moved === 0 && skippedDup > 0) {
+      message.warning(`所选 ${skippedDup} 行的目标列在「${destName}」中均已存在，已自动去重跳过`);
+    } else if (skippedDup > 0) {
+      message.success(
+        `已${batchMoveCopyOnly ? '复制' : '移动'} ${moved} 行到「${destName}」（自动跳过 ${skippedDup} 行同名目标列，可 Ctrl+Z 撤销）`
+      );
+    } else {
+      message.success(`已${batchMoveCopyOnly ? '复制' : '移动'} ${moved} 行到「${destName}」（可 Ctrl+Z 撤销）`);
+    }
+  }, [activeTargetIdx, batchMoveCopyOnly, batchMoveTargetIdx, selectedFieldUids, updateDsl]);
+
+  // Black-Tech 3: Suggest dialect-accurate target column widen ALTER DDL (single col or batch over-capacity)
+  const currentTargetTableName = currentTarget?.table;
+  const currentTargetSchemaName = currentTarget?.schema;
+  const handleSuggestWidenDdl = useCallback(
+    async (targetCol: string, measuredLen: number, currentCap: number) => {
+      if (!project || !currentTargetTableName) return;
+      setWidenDdlModal({ open: true, loading: true, result: null });
+      try {
+        const res = await api.suggestWidenDdl(project.id, [
+          {
+            targetTable: currentTargetTableName,
+            targetSchema: currentTargetSchemaName || project.targetSchema,
+            targetCol,
+            measuredLen,
+            currentCap,
+          },
+        ]);
+        setWidenDdlModal({ open: true, loading: false, result: res });
+      } catch (e: unknown) {
+        setWidenDdlModal({ open: false, loading: false, result: null });
+        message.error(e instanceof Error ? e.message : '生成扩容 DDL 失败');
+      }
+    },
+    [project, currentTargetTableName, currentTargetSchemaName]
+  );
+
+  // Target & Source Schema Drift + Profiler Over-Capacity summary across ALL targets (zero extra DB calls)
+  const targetSchemaDriftInfo = useMemo(() => {
+    const droppedTargetCols: string[] = [];
+    const droppedOtherTargetCols: string[] = [];
+    const droppedSourceCols: string[] = [];
+    const overCapItems: Array<{ targetCol: string; measuredLen: number; currentCap: number }> = [];
+    const seenOver = new Set<string>();
+    const seenSrcDrop = new Set<string>();
+    const allTargets = dsl?.targets || [];
+    const hasSrcMeta = srcColumns.length > 0;
+    const isSingleSrc = dsl?.source?.mode === 'SINGLE';
+
+    allTargets.forEach((tgt, tIdx) => {
+      const isActive = tIdx === activeTargetIdx;
+      const tCols = tgt.table ? targetColsMap[tgt.table] || [] : [];
+      const tMetaMap =
+        isActive && currentTargetColMetaMap.size > 0
+          ? currentTargetColMetaMap
+          : new Map(tCols.map((c) => [c.name.toLowerCase(), c]));
+      const hasTgtMeta = tCols.length > 0;
+
+      (tgt.fieldMappings || []).forEach((fm) => {
+        const tCol = (fm.targetCol || '').trim();
+        const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+
+        // Check dropped source column when source metadata is loaded
+        if (hasSrcMeta && (mode === 'DIRECT' || mode === 'DICT') && fm.sourceCol?.trim()) {
+          const sRaw = fm.sourceCol.trim();
+          const sLow = sRaw.toLowerCase();
+          const bareLow = sLow.includes('.') ? sLow.slice(sLow.indexOf('.') + 1) : sLow;
+          const foundSrc = srcColMetaMap.has(sLow) || (isSingleSrc && srcColMetaMap.has(bareLow));
+          if (!foundSrc && !seenSrcDrop.has(sLow)) {
+            seenSrcDrop.add(sLow);
+            droppedSourceCols.push(sRaw);
+          }
+        }
+
+        if (!tCol || !hasTgtMeta) return;
+        const tMeta = tMetaMap.get(tCol.toLowerCase());
+        if (!tMeta) {
+          if (isActive) {
+            if (!droppedTargetCols.includes(tCol)) droppedTargetCols.push(tCol);
+          } else {
+            const label = `${tgt.table || `目标表#${tIdx + 1}`}.${tCol}`;
+            if (!droppedOtherTargetCols.includes(label)) droppedOtherTargetCols.push(label);
+          }
+          return;
+        }
+        if (isActive && fm.sourceCol && sourceProfile) {
+          const sLow = fm.sourceCol.toLowerCase();
+          const bareLow = sLow.includes('.') ? sLow.slice(sLow.indexOf('.') + 1) : sLow;
+          const prof = sourceProfileByCol.get(sLow) || sourceProfileByCol.get(bareLow);
+          if (
+            prof &&
+            tMeta.length &&
+            tMeta.length > 0 &&
+            (tMeta.canonicalType === 'STRING' || /CHAR|VARCHAR/i.test(tMeta.nativeType || '')) &&
+            !/CLOB|TEXT/i.test(tMeta.nativeType || '')
+          ) {
+            const measured = tMeta.charUsed === 'B' ? prof.maxUtf8Bytes : prof.maxCharLen;
+            if (measured > tMeta.length && !seenOver.has(tCol.toLowerCase())) {
+              seenOver.add(tCol.toLowerCase());
+              overCapItems.push({ targetCol: tCol, measuredLen: measured, currentCap: tMeta.length });
+            }
+          }
+        }
+      });
+    });
+
+    return { droppedTargetCols, droppedOtherTargetCols, droppedSourceCols, overCapItems };
+  }, [
+    dsl?.targets,
+    dsl?.source?.mode,
+    activeTargetIdx,
+    targetColsMap,
+    currentTargetColMetaMap,
+    srcColumns.length,
+    srcColMetaMap,
+    sourceProfile,
+    sourceProfileByCol,
+  ]);
+
+  const handleBatchSuggestWidenDdl = useCallback(async () => {
+    if (!project || !currentTargetTableName || targetSchemaDriftInfo.overCapItems.length === 0) return;
+    setWidenDdlModal({ open: true, loading: true, result: null });
+    try {
+      const res = await api.suggestWidenDdl(
+        project.id,
+        targetSchemaDriftInfo.overCapItems.map((it) => ({
+          targetTable: currentTargetTableName,
+          targetSchema: currentTargetSchemaName || project.targetSchema,
+          targetCol: it.targetCol,
+          measuredLen: it.measuredLen,
+          currentCap: it.currentCap,
+        }))
+      );
+      setWidenDdlModal({ open: true, loading: false, result: res });
+    } catch (e: unknown) {
+      setWidenDdlModal({ open: false, loading: false, result: null });
+      message.error(e instanceof Error ? e.message : '批量生成扩容 DDL 失败');
+    }
+  }, [project, currentTargetTableName, currentTargetSchemaName, targetSchemaDriftInfo.overCapItems]);
+
+  // Field mapping lookup by targetId / tableName for DryRunDrawer
+  const fieldMappingsByTarget = useMemo(() => {
+    const out: Record<string, Array<{ targetCol: string; sourceCol?: string; mode?: string }>> = {};
+    (dsl?.targets || []).forEach((t) => {
+      const items = (t.fieldMappings || []).map((fm) => ({
+        targetCol: fm.targetCol,
+        sourceCol: fm.sourceCol,
+        mode: fm.mode,
+      }));
+      if (t.targetId) out[t.targetId] = items;
+      if (t.table) out[t.table] = items;
+    });
+    return out;
+  }, [dsl?.targets]);
+
+  // Safe table switch flow (baseTable or currentTarget) with optional clear + auto-match
+  const executeTableSwitch = useCallback(
+    async (kind: 'source_base' | 'target', nextTable: string, clearAndAutoMatch: boolean) => {
+      const curProj = projectRef.current;
+      if (!curProj) return;
+      setTableSwitchBusy(true);
+      try {
+        const next = updateDsl((d) => {
+          if (kind === 'source_base') {
+            if (!d.source.baseTable) {
+              d.source.baseTable = {
+                alias: d.source.mode === 'JOIN' ? 't0' : 's',
+                schema: curProj.sourceSchema,
+                table: nextTable,
+              };
+            } else {
+              d.source.baseTable.table = nextTable;
+            }
+            if (clearAndAutoMatch) {
+              d.targets.forEach((t) => {
+                t.fieldMappings = [];
+              });
+            }
+          } else {
+            if (d.targets[activeTargetIdx]) {
+              d.targets[activeTargetIdx].table = nextTable;
+              if (clearAndAutoMatch) {
+                d.targets[activeTargetIdx].fieldMappings = [];
+              }
+            }
+          }
+          return d;
+        });
+        setTableSwitchConfirm(null);
+        if (next) {
+          if (clearAndAutoMatch) {
+            pendingAutoMatchAfterSwitchRef.current = true;
+          }
+          if (kind === 'source_base') {
+            await refreshSourceColumnsRef.current(curProj, next);
+          } else {
+            await refreshTargetColumnsRef.current(curProj, next.targets);
+          }
+        }
+      } finally {
+        setTableSwitchBusy(false);
+      }
+    },
+    [activeTargetIdx, updateDsl]
+  );
+
+  // Trigger auto-match after table switch metadata has finished loading into React state
+  useEffect(() => {
+    if (!pendingAutoMatchAfterSwitchRef.current) return;
+    if (srcColumns.length === 0 || currentTargetColMetas.length === 0) return;
+    pendingAutoMatchAfterSwitchRef.current = false;
+    void handleAutoMatchRef.current();
+  }, [srcColumns, currentTargetColMetas]);
+
+  const requestTableSwitch = useCallback(
+    (kind: 'source_base' | 'target', nextTable: string) => {
+      const curDsl = dslRef.current;
+      if (!curDsl || !nextTable) return;
+      const prevTable =
+        kind === 'source_base'
+          ? curDsl.source.baseTable?.table || ''
+          : curDsl.targets[activeTargetIdx]?.table || '';
+      if (nextTable === prevTable) return;
+      const mappingCount =
+        kind === 'source_base'
+          ? curDsl.targets.reduce((acc, t) => acc + (t.fieldMappings?.length || 0), 0)
+          : curDsl.targets[activeTargetIdx]?.fieldMappings?.length || 0;
+      if (prevTable && mappingCount > 0) {
+        setTableSwitchConfirm({ kind, nextTable, prevTable, mappingCount });
+        return;
+      }
+      void executeTableSwitch(kind, nextTable, false);
+    },
+    [activeTargetIdx, executeTableSwitch]
+  );
+
+  // Stable callbacks for EditorTopBar (prevents React.memo invalidation on every render)
+  const topBarRef = useRef({
+    handleBackToWorkspace,
+    handleSwitchJob,
+    handleRefreshMetadata,
+    handleLocateIssue,
+    handleFillMissingNotNull,
+    openSnapshots,
+    handleExportCurrentJob,
+    handleDryRun,
+    handleToggleAutoSave,
+    handleSave,
+    handleRunCurrentJob,
+    handleToggleJobEnabled,
+    handleRunServerLint,
+    handleJumpToDryRunColumn,
+    allJobs,
+  });
+  topBarRef.current = {
+    handleBackToWorkspace,
+    handleSwitchJob,
+    handleRefreshMetadata,
+    handleLocateIssue,
+    handleFillMissingNotNull,
+    openSnapshots,
+    handleExportCurrentJob,
+    handleDryRun,
+    handleToggleAutoSave,
+    handleSave,
+    handleRunCurrentJob,
+    handleToggleJobEnabled,
+    handleRunServerLint,
+    handleJumpToDryRunColumn,
+    allJobs,
+  };
+
+  const handleTopBarBack = useCallback(() => {
+    void topBarRef.current.handleBackToWorkspace();
+  }, []);
+  const handleTopBarSwitchJob = useCallback((tid: string) => {
+    void topBarRef.current.handleSwitchJob(tid);
+  }, []);
+  const handleTopBarToggleSourcePanel = useCallback(() => {
+    setSourcePanelCollapsed((v) => !v);
+  }, []);
+  const handleTopBarRefreshMetadata = useCallback(() => {
+    void topBarRef.current.handleRefreshMetadata();
+  }, []);
+  const handleTopBarLocateIssue = useCallback((issue: MappingValidationIssue) => {
+    topBarRef.current.handleLocateIssue(issue);
+  }, []);
+  const handleTopBarFillMissingNotNull = useCallback((tIdx: number) => {
+    topBarRef.current.handleFillMissingNotNull(tIdx);
+  }, []);
+  const handleTopBarOpenSnapshots = useCallback(() => {
+    topBarRef.current.openSnapshots();
+  }, []);
+  const handleTopBarExportCurrentJob = useCallback(() => {
+    void topBarRef.current.handleExportCurrentJob();
+  }, []);
+  const handleTopBarTriggerImportFile = useCallback(() => {
+    editorImportInputRef.current?.click();
+  }, []);
+  const handleTopBarDryRun = useCallback((overrideSize?: number) => {
+    void topBarRef.current.handleDryRun(undefined, overrideSize);
+  }, []);
+  const handleTopBarToggleAutoSave = useCallback((checked: boolean) => {
+    topBarRef.current.handleToggleAutoSave(checked);
+  }, []);
+  const handleTopBarSave = useCallback((note?: string) => {
+    topBarRef.current.handleSave(note);
+  }, []);
+  const handleTopBarRunCurrentJob = useCallback(() => {
+    void topBarRef.current.handleRunCurrentJob();
+  }, []);
+  const handleTopBarToggleJobEnabled = useCallback(() => {
+    void topBarRef.current.handleToggleJobEnabled();
+  }, []);
+  const handleTopBarRunServerLint = useCallback(() => {
+    void topBarRef.current.handleRunServerLint();
+  }, []);
+  const handleTopBarJumpToTargetCol = useCallback((targetTable?: string, targetCol?: string) => {
+    topBarRef.current.handleJumpToDryRunColumn(targetTable || '', targetCol || '');
+  }, []);
+  const handleTopBarAddDependsOn = useCallback(
+    (jobCodeOrId: string) => {
+      const trimmed = (jobCodeOrId || '').trim();
+      if (!trimmed) return;
+      const matched = topBarRef.current.allJobs.find(
+        (j) => j.id === trimmed || j.jobCode === trimmed || j.jobCode.toLowerCase() === trimmed.toLowerCase()
+      );
+      const depCode = matched?.jobCode || trimmed;
+      let added = false;
+      updateDsl((d) => {
+        const cur = Array.isArray(d.dependsOn) ? [...d.dependsOn] : [];
+        if (!cur.some((x) => x.toLowerCase() === depCode.toLowerCase())) {
+          cur.push(depCode);
+          d.dependsOn = cur;
+          added = true;
+        }
+        return d;
+      });
+      if (added) {
+        message.success(`已自动添加前置依赖任务「${matched?.jobName || depCode}」（可按 Ctrl+Z 撤销）`);
+      } else {
+        message.info(`前置依赖「${matched?.jobName || depCode}」已在依赖列表中`);
+      }
+    },
+    [updateDsl]
+  );
+
+  const handlePinCurrentSample = useCallback(() => {
+    if (!activeSampleSourceRow) return;
+    const entries = Object.entries(activeSampleSourceRow)
+      .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
+      .slice(0, 2)
+      .map(([k, v]) => `${k.includes('.') ? k.slice(k.indexOf('.') + 1) : k}=${String(v).slice(0, 12)}`);
+    const label = `${dirtySampleMode ? '脏样' : sampleSniperWhere ? '狙击' : '样本'} · ${entries.join(', ') || '空行'}`;
+    setPinnedSampleRows((prev) => {
+      if (prev.length >= 6) {
+        message.info('最多固定 6 条边界样本，请先移除旧样本');
+        return prev;
+      }
+      return [...prev, { id: `pin_${Date.now()}`, label, row: activeSampleSourceRow }];
+    });
+    message.success('已固定当前样本行（可在狙击镜浮层随时回放对比）');
+  }, [activeSampleSourceRow, dirtySampleMode, sampleSniperWhere]);
+
+  const handleReplayPinnedRow = useCallback(
+    async (pinned: { id: string; label: string; row: Record<string, unknown> }) => {
+      if (!job?.id || !dslRef.current) return;
+      setDirtySampleMode(false);
+      setInlineSampleLoading(true);
+      try {
+        const res = await api.dryRunJob(job.id, JSON.stringify(dslRef.current), 1, false, {
+          customSourceRows: [pinned.row],
+        });
+        setInlineSampleResult(res);
+        setInlineSampleIdx(0);
+        setSampleSniperOpen(false);
+        message.success(`已切换回放固定样本：${pinned.label}`);
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '回放固定样本失败');
+      } finally {
+        setInlineSampleLoading(false);
+      }
+    },
+    [job?.id]
+  );
+
+  const resolveGridQuickFixMeta = useCallback(
+    (issue: MappingValidationIssue) => {
+      if (!dslRef.current) return null;
+      const fix = getQuickFixForIssue(issue, dslRef.current, targetColsMap);
+      return fix ? { label: fix.label, description: fix.description } : null;
+    },
+    [targetColsMap]
+  );
+
+  if (loading || !project || !job || !dsl) {
+    return (
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 10,
+          padding: 100,
+        }}
+      >
+        <Spin size="large" />
+        <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
+          正在加载字段映射编辑器...
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="editor-shell">
+      {/* Streamlined Modular Top Toolbar with Job Switcher & 2px Progress Hairline */}
+      <EditorTopBar
+        project={project}
+        job={job}
+        allJobs={allJobs}
+        dsl={dsl}
+        liveMappingTopology={liveMappingTopology}
+        autoSaveStatus={autoSaveStatus}
+        autoSaveEnabled={autoSaveEnabled}
+        autoSaveReason={autoSaveReason}
+        lastSavedAt={lastSavedAt}
+        lastSaveKind={lastSaveKind}
+        historyMeta={historyMeta}
+        sourcePanelCollapsed={sourcePanelCollapsed}
+        metaRefreshing={metaRefreshing}
+        validationOpen={validationOpen}
+        validationSummary={validationSummary}
+        targetColsMap={targetColsMap}
+        exportingCurrentJob={exportingCurrentJob}
+        saving={saving}
+        saveNotePopoverOpen={saveNotePopoverOpen}
+        customChangeNote={customChangeNote}
+        runningCurrentJob={runningCurrentJob}
+        isDirty={isDirty}
+        mappingProgress={mappingProgress}
+        buildAutoChangeNote={buildAutoChangeNote}
+        onBack={handleTopBarBack}
+        onSwitchJob={handleTopBarSwitchJob}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onToggleSourcePanel={handleTopBarToggleSourcePanel}
+        onRefreshMetadata={handleTopBarRefreshMetadata}
+        onValidationOpenChange={setValidationOpen}
+        onLocateIssue={handleTopBarLocateIssue}
+        onFillMissingNotNull={handleTopBarFillMissingNotNull}
+        onQuickFixIssue={handleQuickFixIssue}
+        onQuickFixAllSafe={handleQuickFixAllSafe}
+        onOpenSnapshots={handleTopBarOpenSnapshots}
+        onExportCurrentJob={handleTopBarExportCurrentJob}
+        onTriggerImportFile={handleTopBarTriggerImportFile}
+        dryRunSampleSize={dryRunSampleSize}
+        dryRunSampleOptions={DRY_RUN_SAMPLE_OPTIONS}
+        onChangeDryRunSampleSize={handleChangeDryRunSampleSize}
+        onDryRun={handleTopBarDryRun}
+        onToggleAutoSave={handleTopBarToggleAutoSave}
+        onSave={handleTopBarSave}
+        onSaveNotePopoverChange={setSaveNotePopoverOpen}
+        onChangeCustomNote={setCustomChangeNote}
+        onRunCurrentJob={handleTopBarRunCurrentJob}
+        onRenameJob={handleRenameJobInline}
+        onToggleJobEnabled={handleTopBarToggleJobEnabled}
+        togglingEnabled={togglingJobEnabled}
+        serverLintResult={serverLintResult}
+        serverLintLoading={serverLintLoading}
+        onRunServerLint={handleTopBarRunServerLint}
+        onJumpToTargetCol={handleTopBarJumpToTargetCol}
+        onAddDependsOn={handleTopBarAddDependsOn}
+      />
+
+      {/* Main 3-Panel Body */}
+      <div className="editor-body">
+        {pendingDraft && (
+          <Alert
+            type="warning"
+            showIcon
+            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
+            style={{ marginBottom: 12, borderRadius: 8 }}
+            message={
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span>
+                  检测到上次未同步到服务端的本地草稿（备份时间{' '}
+                  <span className="mono">{formatClockTime(pendingDraft.savedAt)}</span>），是否恢复？
+                </span>
+                <Space size={8}>
+                  <Button size="small" type="primary" onClick={handleRestoreDraft}>
+                    恢复草稿
+                  </Button>
+                  <Button size="small" onClick={handleDiscardDraft}>
+                    丢弃
+                  </Button>
+                </Space>
+              </div>
+            }
+          />
+        )}
+        {(metaError.source || metaError.target) && (
+          <Alert
+            type="warning"
+            showIcon
+            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
+            style={{ marginBottom: 12, borderRadius: 8 }}
+            message={
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 'var(--fs-sm)' }}>
+                  {metaError.source && (
+                    <div>
+                      <b>来源库表结构加载失败：</b>
+                      {metaError.source}
+                    </div>
+                  )}
+                  {metaError.target && (
+                    <div>
+                      <b>目标库表结构加载失败：</b>
+                      {metaError.target}
+                    </div>
+                  )}
+                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                    当前仍可正常查看和编辑已有字段映射；网络恢复后点击右侧按钮重新拉取库表元数据即可。
+                  </span>
+                </div>
+                <Button
+                  size="small"
+                  loading={metaLoading}
+                  onClick={() => project && dsl && loadAllMetadata(project, dsl, true)}
+                >
+                  重新加载表结构
+                </Button>
+              </div>
+            }
+          />
+        )}
+        {schemaMismatchInfo.hasMismatch && !schemaMismatchDismissed && project && (
+          <Alert
+            type="warning"
+            showIcon
+            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
+            style={{ marginBottom: 12, borderRadius: 8 }}
+            message={
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 'var(--fs-sm)' }}>
+                  <span>
+                    <b>检测到当前任务的表 Schema 与批次最新配置不一致：</b>
+                    {schemaMismatchInfo.srcMismatches.length > 0 && (
+                      <span>
+                        来源表使用 <span className="code-inline">{schemaMismatchInfo.srcMismatches.join(', ')}</span>
+                        （批次配置为 <span className="code-inline">{project.sourceSchema}</span>）
+                      </span>
+                    )}
+                    {schemaMismatchInfo.srcMismatches.length > 0 && schemaMismatchInfo.tgtMismatches.length > 0 && '；'}
+                    {schemaMismatchInfo.tgtMismatches.length > 0 && (
+                      <span>
+                        目标表使用 <span className="code-inline">{schemaMismatchInfo.tgtMismatches.join(', ')}</span>
+                        （批次配置为 <span className="code-inline">{project.targetSchema}</span>）
+                      </span>
+                    )}
+                    。
+                  </span>
+                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                    若并非刻意跨 Schema 迁移，请一键同步以避免执行时出现表或视图不存在（如 ORA-00942）报错。
+                  </div>
+                </div>
+                <Space size={8}>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={metaRefreshing}
+                    onClick={handleSyncProjectSchemas}
+                  >
+                    一键同步为批次最新 Schema
+                  </Button>
+                  <Button size="small" onClick={() => setSchemaMismatchDismissed(true)}>
+                    暂不修改
+                  </Button>
+                </Space>
+              </div>
+            }
+          />
+        )}
+        {metaLoading && !metaError.source && !metaError.target && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              marginBottom: 10,
+              padding: '6px 12px',
+              borderRadius: 8,
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-default)',
+              fontSize: 'var(--fs-xs)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <StatusPill tone="blue" dot pulse>
+              后台同步库表结构中
+            </StatusPill>
+            <span>界面已就绪，可直接查看或编辑已有映射配置…</span>
+          </div>
+        )}
+        <div className="editor-split">
+          {/* Panel 1: Source Dataset */}
+          {!sourcePanelCollapsed && (
+          <div className={`editor-split-left${dsl.source.mode === 'CUSTOM_SQL' ? ' is-sql-wide' : ''}`}>
+            <Card
+              id="editor-panel-source"
+              size="small"
+              title="① 老表数据来源"
+              style={{
+                marginBottom: 14,
+                transition: 'box-shadow 0.25s ease',
+                boxShadow:
+                  flashingSection === 'editor-panel-source'
+                    ? '0 0 0 2px var(--accent-blue)'
+                    : undefined,
+              }}
+              extra={
+                <Button
+                  size="small"
+                  icon={<Eye size={13} strokeWidth={1.8} />}
+                  onClick={handlePreviewSource}
+                >
+                  预览前 10 行
+                </Button>
+              }
+            >
+              <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 4,
+                    }}
+                  >
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>源读取模式</span>
+                    <ModeSelectionGuideModalTrigger
+                      currentMode={dsl.source.mode}
+                      targetCount={dsl.targets.length}
+                      context="editor"
+                      label="选型速查"
+                      onPickMode={(nextMode, row) => handleSwitchSourceMode(nextMode, row.editorTip || row.selectTip)}
+                    />
+                  </div>
+                  <Segmented
+                    block
+                    size="small"
+                    value={dsl.source.mode}
+                    onChange={(v) =>
+                      handleSwitchSourceMode(v as MappingJobDsl['source']['mode'])
+                    }
+                    options={[
+                      { value: 'SINGLE', label: '单表' },
+                      { value: 'JOIN', label: '关联 JOIN' },
+                      { value: 'UNION', label: '合并 UNION' },
+                      { value: 'CUSTOM_SQL', label: '自定义 SQL' },
+                    ]}
+                  />
+                </div>
+
+                {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
+                  <>
+                    {dsl.source.mode === 'SINGLE' ? (
+                      <div>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>老表表名</div>
+                        <Select
+                          size="small"
+                          showSearch
+                          filterOption={filterDualOption}
+                          optionRender={renderDualOption}
+                          labelRender={renderSrcTableLabel}
+                          popupMatchSelectWidth={false}
+                          styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                          loading={srcTablesLoading}
+                          onOpenChange={(open) => open && refreshSrcTables()}
+                          style={{ width: '100%' }}
+                          value={dsl.source.baseTable?.table}
+                          options={srcTableOptions}
+                          onChange={(tbl) => requestTableSwitch('source_base', tbl)}
+                        />
+                        {dsl.source.baseTable?.table &&
+                          srcTableCommentMap[dsl.source.baseTable.table.toLowerCase()] && (
+                            <div
+                              style={{
+                                fontSize: 'var(--fs-xs)',
+                                color: 'var(--text-muted)',
+                                marginTop: 4,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              表说明：{srcTableCommentMap[dsl.source.baseTable.table.toLowerCase()]}
+                            </div>
+                          )}
+                      </div>
+                    ) : (
+                      <div>
+                        <Row gutter={8} align="bottom">
+                          <Col span={16}>
+                            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>主源表</div>
+                            <Select
+                              size="small"
+                              showSearch
+                              filterOption={filterDualOption}
+                              optionRender={renderDualOption}
+                              labelRender={renderSrcTableLabel}
+                              popupMatchSelectWidth={false}
+                              styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                              loading={srcTablesLoading}
+                              onOpenChange={(open) => open && refreshSrcTables()}
+                              style={{ width: '100%' }}
+                              value={dsl.source.baseTable?.table}
+                              options={srcTableOptions}
+                              onChange={(tbl) => requestTableSwitch('source_base', tbl)}
+                            />
+                          </Col>
+                          <Col span={8}>
+                            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>别名</div>
+                            <Input
+                              size="small"
+                              className="mono"
+                              value={dsl.source.baseTable?.alias || 't0'}
+                              onFocus={() => {
+                                editingAliasPrevRef.current = dsl.source.baseTable?.alias || 't0';
+                              }}
+                              onChange={(e) =>
+                                updateDsl(
+                                  (d) => {
+                                    if (d.source.baseTable) d.source.baseTable.alias = e.target.value;
+                                    return d;
+                                  },
+                                  { groupKey: 'baseAlias' }
+                                )
+                              }
+                              onBlur={() => {
+                                const oldA = editingAliasPrevRef.current;
+                                const newA = (dslRef.current?.source.baseTable?.alias || '').trim();
+                                if (oldA && newA && oldA !== newA) {
+                                  let hits = 0;
+                                  const next = updateDsl((d) => {
+                                    hits = cascadeRenameSourceAlias(d, oldA, newA);
+                                    return d;
+                                  });
+                                  if (hits > 0) {
+                                    message.success(`别名 ${oldA} → ${newA} 已自动级联同步 ${hits} 处字段/公式/ON 引用`);
+                                  }
+                                  if (next) void refreshSourceColumns(project, next);
+                                } else if (dslRef.current) {
+                                  void refreshSourceColumns(project, dslRef.current);
+                                }
+                              }}
+                            />
+                          </Col>
+                        </Row>
+                        {dsl.source.baseTable?.table &&
+                          srcTableCommentMap[dsl.source.baseTable.table.toLowerCase()] && (
+                            <div
+                              style={{
+                                fontSize: 'var(--fs-xs)',
+                                color: 'var(--text-muted)',
+                                marginTop: 4,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              主表说明：{srcTableCommentMap[dsl.source.baseTable.table.toLowerCase()]}
+                            </div>
+                          )}
+                      </div>
+                    )}
+
+                    {dsl.source.mode === 'JOIN' && (
+                      <div
+                        className="editor-sub-panel"
+                        style={{
+                          background: 'var(--bg-canvas)',
+                          padding: 10,
+                          borderRadius: 8,
+                          border: '1px solid var(--border-default)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                          <Text strong style={{ fontSize: 'var(--fs-xs)' }}>关联表 (JOIN)</Text>
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: 0 }}
+                            icon={<Plus size={12} strokeWidth={2} />}
+                            onClick={() => {
+                              updateDsl((d) => {
+                                d.source.joins = d.source.joins || [];
+                                d.source.joins.push({
+                                  type: 'LEFT_JOIN',
+                                  alias: `j${d.source.joins.length + 1}`,
+                                  schema: project.sourceSchema,
+                                  table: '',
+                                  on: '',
+                                });
+                                return d;
+                              });
+                            }}
+                          >
+                            添加关联表
+                          </Button>
+                        </div>
+                        {(dsl.source.joins || []).map((j, idx) => (
+                          <div key={idx} style={{ marginBottom: 8, paddingBottom: 8, borderBottom: '1px dashed var(--border-default)' }}>
+                            <Row gutter={6} align="middle" style={{ marginBottom: 6 }}>
+                              <Col span={8}>
+                                <Select
+                                  size="small"
+                                  style={{ width: '100%' }}
+                                  value={j.type}
+                                  options={[
+                                    { value: 'LEFT_JOIN', label: 'LEFT' },
+                                    { value: 'INNER_JOIN', label: 'INNER' },
+                                    { value: 'RIGHT_JOIN', label: 'RIGHT' },
+                                  ]}
+                                  onChange={(v) =>
+                                    updateDsl((d) => {
+                                      d.source.joins![idx].type = v;
+                                      return d;
+                                    })
+                                  }
+                                />
+                              </Col>
+                              <Col span={10}>
+                                <Select
+                                  size="small"
+                                  showSearch
+                                  filterOption={filterDualOption}
+                                  optionRender={renderDualOption}
+                                  labelRender={renderSrcTableLabel}
+                                  popupMatchSelectWidth={false}
+                                  styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                                  loading={srcTablesLoading}
+                                  onOpenChange={(open) => open && refreshSrcTables()}
+                                  style={{ width: '100%' }}
+                                  value={j.table}
+                                  options={srcTableOptions}
+                                  onChange={(v) => {
+                                    const next = updateDsl((d) => {
+                                      d.source.joins![idx].table = v;
+                                      return d;
+                                    });
+                                    if (next) void refreshSourceColumns(project, next);
+                                  }}
+                                />
+                              </Col>
+                              <Col span={4}>
+                                <Input
+                                  size="small"
+                                  className="mono"
+                                  value={j.alias}
+                                  onFocus={() => {
+                                    editingAliasPrevRef.current = j.alias || '';
+                                  }}
+                                  onChange={(e) =>
+                                    updateDsl(
+                                      (d) => {
+                                        d.source.joins![idx].alias = e.target.value;
+                                        return d;
+                                      },
+                                      { groupKey: `joinAlias_${idx}` }
+                                    )
+                                  }
+                                  onBlur={() => {
+                                    const oldA = editingAliasPrevRef.current;
+                                    const newA = (dslRef.current?.source.joins?.[idx]?.alias || '').trim();
+                                    if (oldA && newA && oldA !== newA) {
+                                      let hits = 0;
+                                      const next = updateDsl((d) => {
+                                        hits = cascadeRenameSourceAlias(d, oldA, newA);
+                                        return d;
+                                      });
+                                      if (hits > 0) {
+                                        message.success(`别名 ${oldA} → ${newA} 已自动级联同步 ${hits} 处引用`);
+                                      }
+                                      if (next) void refreshSourceColumns(project, next);
+                                    } else if (dslRef.current) {
+                                      void refreshSourceColumns(project, dslRef.current);
+                                    }
+                                  }}
+                                />
+                              </Col>
+                              <Col span={2}>
+                                <Button
+                                  size="small"
+                                  danger
+                                  type="text"
+                                  icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                  onClick={() => {
+                                    const next = updateDsl((d) => {
+                                      d.source.joins!.splice(idx, 1);
+                                      return d;
+                                    });
+                                    if (next) void refreshSourceColumns(project, next);
+                                  }}
+                                />
+                              </Col>
+                            </Row>
+                            {j.table && srcTableCommentMap[j.table.toLowerCase()] && (
+                              <div
+                                style={{
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-muted)',
+                                  marginBottom: 5,
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                表说明：{srcTableCommentMap[j.table.toLowerCase()]}
+                              </div>
+                            )}
+                            <Input
+                              size="small"
+                              className="mono"
+                              addonBefore="ON"
+                              value={j.on}
+                              placeholder="t0.CUST_ID = j1.CUST_ID"
+                              onChange={(e) =>
+                                updateDsl(
+                                  (d) => {
+                                    d.source.joins![idx].on = e.target.value;
+                                    return d;
+                                  },
+                                  { groupKey: `joinOn_${idx}` }
+                                )
+                              }
+                            />
+                            {(() => {
+                              const suggestions = !j.on?.trim() ? suggestJoinOnConditions(dsl, idx, srcColumns) : [];
+                              if (suggestions.length === 0) return null;
+                              return (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5, alignItems: 'center' }}>
+                                  <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>推荐关联：</span>
+                                  {suggestions.map((sg) => (
+                                    <button
+                                      key={sg}
+                                      type="button"
+                                      className="route-cond-col-chip mono"
+                                      style={{ fontSize: 11 }}
+                                      onClick={() =>
+                                        updateDsl((d) => {
+                                          d.source.joins![idx].on = sg;
+                                          return d;
+                                        })
+                                      }
+                                    >
+                                      {sg}
+                                    </button>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {dsl.source.mode === 'UNION' && (() => {
+                  const unions = dsl.source.unionSources || [];
+                  const validUnions = unions.filter((u) => Boolean(u.table?.trim()));
+                  const unionCols = dsl.source.unionColumns || [];
+                  const hasAlignedSchema =
+                    unionCols.length > 0 && unionCols.every((uc) => (uc.cells?.length || 0) === unions.length);
+                  const colCounts = validUnions.map((u) => (unionTableColsMap[u.table] || []).length);
+                  const nonZeroCounts = colCounts.filter((c) => c > 0);
+                  const hasCountMismatch =
+                    !hasAlignedSchema && nonZeroCounts.length >= 2 && new Set(nonZeroCounts).size > 1;
+                  const hasNameDiff =
+                    !hasAlignedSchema &&
+                    validUnions.length >= 2 &&
+                    (() => {
+                      const baseSet = new Set((unionTableColsMap[validUnions[0].table] || []).map((c) => c.name.toLowerCase()));
+                      if (baseSet.size === 0) return false;
+                      return validUnions.slice(1).some((u) => {
+                        const cols = unionTableColsMap[u.table] || [];
+                        if (cols.length !== baseSet.size) return true;
+                        return cols.some((c) => !baseSet.has(c.name.toLowerCase()));
+                      });
+                    })();
+                  const nullPaddedRows = unionCols.filter((uc) => (uc.cells || []).some((c) => c.kind === 'NULL')).length;
+                  const constRows = unionCols.filter((uc) => (uc.cells || []).some((c) => c.kind === 'CONST')).length;
+                  const castRows = unionCols.filter((uc) => uc.autoCast).length;
+
+                  return (
+                    <div
+                      className="editor-sub-panel"
+                      style={{
+                        background: 'var(--bg-canvas)',
+                        padding: 10,
+                        borderRadius: 8,
+                        border: '1px solid var(--border-default)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                        <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                          纵向合并源表 (UNION ALL)
+                        </Text>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0 }}
+                          icon={<Plus size={12} strokeWidth={2} />}
+                          onClick={() => {
+                            const next = updateDsl((d) => {
+                              d.source.unionSources = d.source.unionSources || [];
+                              const usedSet = new Set(d.source.unionSources.map((x) => (x.table || '').toLowerCase()));
+                              const nextTbl =
+                                srcTables.find((t) => !usedSet.has(t.tableName.toLowerCase()))?.tableName ||
+                                srcTables[0]?.tableName ||
+                                '';
+                              d.source.unionSources.push({
+                                schema: project.sourceSchema,
+                                table: nextTbl,
+                                selectColumns: [],
+                                whereClause: '',
+                              });
+                              if (d.source.unionColumns && d.source.unionColumns.length > 0) {
+                                d.source.unionColumns.forEach((uc) => {
+                                  uc.cells = uc.cells || [];
+                                  uc.cells.push({ kind: 'NULL', value: '' });
+                                });
+                              }
+                              return d;
+                            });
+                            if (next) void refreshSourceColumns(project, next);
+                          }}
+                        >
+                          添加源表
+                        </Button>
+                      </div>
+
+                      {unions.map((u, idx) => {
+                        const tblCols = unionTableColsMap[u.table] || [];
+                        return (
+                          <div
+                            key={idx}
+                            style={{
+                              marginBottom: 8,
+                              paddingBottom: 8,
+                              borderBottom:
+                                idx < unions.length - 1 ? '1px dashed var(--border-default)' : 'none',
+                            }}
+                          >
+                            <Row gutter={6} align="middle" style={{ marginBottom: 6 }}>
+                              <Col span={4}>
+                                <StatusPill tone="violet" mono>
+                                  #{idx + 1}
+                                </StatusPill>
+                              </Col>
+                              <Col span={17}>
+                                <Select
+                                  size="small"
+                                  showSearch
+                                  filterOption={filterDualOption}
+                                  optionRender={renderDualOption}
+                                  labelRender={renderSrcTableLabel}
+                                  popupMatchSelectWidth={false}
+                                  styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                                  loading={srcTablesLoading}
+                                  onOpenChange={(open) => open && refreshSrcTables()}
+                                  style={{ width: '100%' }}
+                                  placeholder="选择待合并老表"
+                                  value={u.table}
+                                  options={srcTableOptions}
+                                  onChange={(tbl) => {
+                                    const applyUnionTableChange = async () => {
+                                      let newTableCols: ColumnMeta[] = unionTableColsMap[tbl] || [];
+                                      if (newTableCols.length === 0 && tbl) {
+                                        try {
+                                          const meta = await api.inspectTable(
+                                            project.sourceDsId,
+                                            tbl,
+                                            u.schema || project.sourceSchema,
+                                            false
+                                          );
+                                          newTableCols = meta.columns;
+                                        } catch {
+                                          newTableCols = [];
+                                        }
+                                      }
+                                      const newColMap = new Map(
+                                        newTableCols.map((c) => [c.name.toLowerCase(), c.name])
+                                      );
+                                      const next = updateDsl((d) => {
+                                        d.source.unionSources![idx].table = tbl;
+                                        d.source.unionSources![idx].selectColumns = [];
+                                        if (d.source.unionColumns && d.source.unionColumns.length > 0) {
+                                          d.source.unionColumns = d.source.unionColumns.map((uc) => {
+                                            const cells = [...(uc.cells || [])];
+                                            const oldCell = cells[idx];
+                                            if (oldCell?.kind === 'CONST') {
+                                              cells[idx] = { ...oldCell };
+                                            } else {
+                                              const prevName = oldCell?.kind === 'COLUMN' ? oldCell.value : undefined;
+                                              const matched =
+                                                (prevName && newColMap.get(prevName.toLowerCase())) ||
+                                                newColMap.get((uc.outputAlias || '').toLowerCase());
+                                              cells[idx] = matched
+                                                ? { kind: 'COLUMN', value: matched }
+                                                : { kind: 'NULL', value: '' };
+                                            }
+                                            return { ...uc, cells };
+                                          });
+                                        }
+                                        return d;
+                                      });
+                                      if (next) void refreshSourceColumns(project, next);
+                                    };
+
+                                    if (unionCols.length > 0 && tbl !== u.table) {
+                                      Modal.confirm({
+                                        title: `确认将合并源表 #${idx + 1} 切换为 ${tbl}？`,
+                                        content:
+                                          '已配置的字段对齐方案将保留其余源表的映射与常量列，并为新表自动按同名匹配字段（未匹配列自动补 NULL，可再进入对齐工作台微调）。',
+                                        okText: '确认切换并保留对齐',
+                                        cancelText: '取消',
+                                        onOk: () => applyUnionTableChange(),
+                                      });
+                                    } else {
+                                      void applyUnionTableChange();
+                                    }
+                                  }}
+                                />
+                              </Col>
+                              <Col span={3} style={{ textAlign: 'right' }}>
+                                {unions.length > 1 && (
+                                  <Button
+                                    size="small"
+                                    danger
+                                    type="text"
+                                    icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                    onClick={() => {
+                                      const next = updateDsl((d) => {
+                                        d.source.unionSources!.splice(idx, 1);
+                                        if (d.source.unionColumns && d.source.unionColumns.length > 0) {
+                                          d.source.unionColumns = d.source.unionColumns
+                                            .map((uc) => ({
+                                              ...uc,
+                                              cells: (uc.cells || []).filter((_, ci) => ci !== idx),
+                                            }))
+                                            .filter((uc) => uc.cells.some((c) => c.kind !== 'NULL'));
+                                        }
+                                        return d;
+                                      });
+                                      if (next) void refreshSourceColumns(project, next);
+                                    }}
+                                  />
+                                )}
+                              </Col>
+                            </Row>
+                            {u.table && srcTableCommentMap[u.table.toLowerCase()] && (
+                              <div
+                                style={{
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-muted)',
+                                  marginBottom: 5,
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                表说明：{srcTableCommentMap[u.table.toLowerCase()]}
+                              </div>
+                            )}
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 6,
+                                marginBottom: 6,
+                              }}
+                            >
+                              <Input
+                                size="small"
+                                className="mono"
+                                addonBefore="WHERE"
+                                value={u.whereClause}
+                                placeholder="可选过滤条件，如 STATUS = '1'"
+                                onChange={(e) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.source.unionSources![idx].whereClause = e.target.value;
+                                      return d;
+                                    },
+                                    { groupKey: `unionWhere_${idx}` }
+                                  )
+                                }
+                              />
+                              {tblCols.length > 0 && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 'var(--fs-xs)',
+                                    color: 'var(--text-subtle)',
+                                    whiteSpace: 'nowrap',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {tblCols.length}列
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {/* Smart Alignment Summary & Launcher Card */}
+                      <div
+                        style={{
+                          marginTop: 6,
+                          padding: '9px 10px',
+                          borderRadius: 7,
+                          border: hasCountMismatch
+                            ? '1px solid var(--status-red-border)'
+                            : hasNameDiff
+                              ? '1px solid var(--status-amber-border)'
+                              : hasAlignedSchema
+                                ? '1px solid var(--status-green-border)'
+                                : '1px solid var(--border-default)',
+                          background: hasCountMismatch
+                            ? 'var(--status-red-soft)'
+                            : hasNameDiff
+                              ? 'var(--status-amber-soft)'
+                              : hasAlignedSchema
+                                ? 'var(--status-green-soft)'
+                                : 'var(--bg-surface)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 7,
+                        }}
+                      >
+                        <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.45 }}>
+                          {validUnions.length < 2 ? (
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              请至少选择 2 张源表后，点击打开智能字段对齐工作台。
+                            </span>
+                          ) : hasAlignedSchema ? (
+                            <div style={{ color: 'var(--status-green-text)' }}>
+                              <strong>已对齐 {unionCols.length} 个输出列</strong>
+                              <span style={{ color: 'var(--text-secondary)', marginLeft: 6 }}>
+                                {[
+                                  nullPaddedRows > 0 ? `${nullPaddedRows} 列补 NULL` : null,
+                                  constRows > 0 ? `${constRows} 常量列` : null,
+                                  castRows > 0 ? `${castRows} 自动 CAST` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || '各源表严格对齐'}
+                              </span>
+                            </div>
+                          ) : hasCountMismatch ? (
+                            <div style={{ color: 'var(--status-red-text)' }}>
+                              <strong>检测到源表列数不一致（{colCounts.join(' vs ')}）</strong>
+                              <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                                直接执行 UNION ALL 将报错，请打开工作台自动识别相似列并补齐缺列。
+                              </div>
+                            </div>
+                          ) : hasNameDiff ? (
+                            <div style={{ color: 'var(--status-amber-text)' }}>
+                              <strong>检测到源表字段名存在差异</strong>
+                              <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                                建议打开工作台按语义对齐字段，或添加来源标识列区分数据来源。
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{ color: 'var(--text-secondary)' }}>
+                              当前各表结构一致（{colCounts[0] || 0} 列），也可打开工作台筛选目标所需列或添加来源标识列。
+                            </div>
+                          )}
+                        </div>
+
+                        <Button
+                          size="small"
+                          block
+                          type={hasCountMismatch || hasNameDiff ? 'primary' : 'default'}
+                          disabled={validUnions.length < 2}
+                          icon={<GitMerge size={13} strokeWidth={2} style={{ verticalAlign: '-2px' }} />}
+                          onClick={() => setUnionAlignOpen(true)}
+                        >
+                          {hasAlignedSchema
+                            ? '打开字段对齐工作台（修改对齐）'
+                            : hasCountMismatch || hasNameDiff
+                              ? '智能识别并对齐字段'
+                              : '打开字段对齐工作台'}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {dsl.source.mode === 'CUSTOM_SQL' && (() => {
+                  const handleDetectSqlColumns = async () => {
+                    if (!dsl.source.customSql?.trim()) {
+                      message.warning('请先输入只读 SELECT SQL');
+                      return;
+                    }
+                    setDetectingSqlCols(true);
+                    try {
+                      const metas = await api.probeSqlColumns(project.id, dsl.source);
+                      if (metas && metas.length > 0) {
+                        setSrcColumns(
+                          metas.map((c) => ({
+                            name: c.name,
+                            comment: c.comment,
+                            nativeType: c.nativeType,
+                            canonicalType: c.canonicalType,
+                            length: c.length,
+                            precision: c.precision,
+                            scale: c.scale,
+                            nullable: c.nullable,
+                            primaryKey: c.primaryKey,
+                          }))
+                        );
+                        message.success(`已精准探测出 ${metas.length} 个 SQL 源列（含完整数据类型与长度）`);
+                      } else {
+                        const res = await api.previewSource(project.id, dsl.source, 1);
+                        setSrcColumns(res.columns.map((cn) => ({ name: cn })));
+                        message.success(`已从 SQL 自动识别出 ${res.columns.length} 个源端输出列`);
+                      }
+                    } catch (e: unknown) {
+                      message.error(e instanceof Error ? e.message : '解析 SQL 源列失败');
+                    } finally {
+                      setDetectingSqlCols(false);
+                    }
+                  };
+                  return (
+                    <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                      <Suspense
+                        fallback={
+                          <div style={{ padding: 24, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+                            <Spin size="small" />
+                            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>加载 SQL 编辑器...</span>
+                          </div>
+                        }
+                      >
+                        <SqlCodeEditor
+                          value={dsl.source.customSql || ''}
+                          onChange={(nextSql) =>
+                            updateDsl(
+                              (d) => {
+                                d.source.customSql = nextSql;
+                                return d;
+                              },
+                              { groupKey: 'customSql' }
+                            )
+                          }
+                          placeholder="输入只读 SELECT SQL（支持多表 JOIN / UNION / GROUP BY / CTE 聚合，禁止含分号及写关键字）"
+                          sourceTables={srcTables}
+                          sourceColumns={srcColumns}
+                          height="max(470px, calc(100vh - 430px))"
+                          minHeight={470}
+                          maxHeight={1200}
+                          onDetectColumns={handleDetectSqlColumns}
+                          detectingColumns={detectingSqlCols}
+                          onPreviewSource={handlePreviewSource}
+                          previewLoading={previewLoading}
+                        />
+                      </Suspense>
+                      <Row gutter={8}>
+                        <Col span={14}>
+                          <Button
+                            size="small"
+                            block
+                            loading={detectingSqlCols}
+                            icon={<Sparkles size={13} strokeWidth={1.8} style={{ verticalAlign: '-2px' }} />}
+                            onClick={() => void handleDetectSqlColumns()}
+                          >
+                            识别 SQL 源列
+                          </Button>
+                        </Col>
+                        <Col span={10}>
+                          <Button
+                            size="small"
+                            block
+                            loading={previewLoading}
+                            icon={<Eye size={13} strokeWidth={1.8} style={{ verticalAlign: '-2px' }} />}
+                            onClick={() => void handlePreviewSource()}
+                          >
+                            预览数据
+                          </Button>
+                        </Col>
+                      </Row>
+                    </Space>
+                  );
+                })()}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-default)',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    lineHeight: 1.55,
+                  }}
+                >
+                  <Zap size={14} strokeWidth={1.9} color="var(--accent-blue)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    {dsl.source.mode === 'UNION' || dsl.source.mode === 'CUSTOM_SQL'
+                      ? '当前模式自动采用单路顺序安全读取，无需手动设置并发参数。'
+                      : '并发度与分段策略由系统按老表数据量自动调节（小表单线程直读，大表自动并发、封顶 8 路），无需手动配置。'}
+                  </span>
+                </div>
+              </Space>
+            </Card>
+
+            {/* Collapsible Optional Advanced Settings (Filter / Dependencies / Context Vars / ID Map) */}
+            <Card
+              id="editor-panel-source-adv"
+              size="small"
+              style={{
+                transition: 'box-shadow 0.25s ease',
+                boxShadow:
+                  flashingSection === 'editor-panel-source-adv'
+                    ? '0 0 0 2px var(--accent-blue)'
+                    : undefined,
+              }}
+              styles={{ body: { padding: showSourceAdvanced ? 12 : 0 } }}
+              title={
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setShowSourceAdvanced((v) => !v)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setShowSourceAdvanced((v) => !v);
+                    }
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                  }}
+                >
+                  <Space size={6}>
+                    {showSourceAdvanced ? (
+                      <ChevronDown size={14} strokeWidth={2} color="var(--text-subtle)" />
+                    ) : (
+                      <ChevronRight size={14} strokeWidth={2} color="var(--text-subtle)" />
+                    )}
+                    <span>更多选填设置</span>
+                    <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-muted)' }}>
+                      （数据过滤 / 依赖 / 高级变量）
+                    </span>
+                  </Space>
+                  {sourceAdvancedCount > 0 && (
+                    <StatusPill tone="blue" mono>
+                      已配 {sourceAdvancedCount} 项
+                    </StatusPill>
+                  )}
+                </div>
+              }
+            >
+              {showSourceAdvanced && (
+                <Space direction="vertical" style={{ width: '100%' }} size={12}>
+                  {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
+                    <div>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                        数据过滤条件（WHERE，留空则迁移全表）
+                      </div>
+                      <Input
+                        size="small"
+                        className="mono"
+                        value={dsl.source.whereClause}
+                        placeholder="如 STATUS = '1'（可选）"
+                        onChange={(e) =>
+                          updateDsl(
+                            (d) => {
+                              d.source.whereClause = e.target.value;
+                              return d;
+                            },
+                            { groupKey: 'sourceWhere' }
+                          )
+                        }
+                      />
+                    </div>
+                  )}
+
+                  {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        border: '1px solid var(--border-default)',
+                        background: 'var(--bg-canvas)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: dsl.source.incremental?.enabled ? 8 : 0 }}>
+                        <Space size={5}>
+                          <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                            增量水位线同步
+                          </Text>
+                          <Popover
+                            trigger={['hover', 'click']}
+                            placement="rightTop"
+                            title={
+                              <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600 }}>
+                                什么是「增量水位线同步」？
+                              </span>
+                            }
+                            content={
+                              <div
+                                style={{
+                                  width: 340,
+                                  fontSize: 'var(--fs-xs)',
+                                  lineHeight: 1.65,
+                                  color: 'var(--text-secondary)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 8,
+                                }}
+                              >
+                                <div>
+                                  <strong style={{ color: 'var(--text-primary)' }}>一句话说明：</strong>
+                                  用于<strong>「只同步上次之后新增/修改的数据」</strong>，避免重复迁移整张大表。
+                                  <span style={{ color: 'var(--text-muted)' }}>
+                                    （普通一次性全量迁表保持关闭即可）
+                                  </span>
+                                </div>
+                                <div>
+                                  <strong style={{ color: 'var(--text-primary)' }}>典型场景：</strong>
+                                  大表提前几天跑完历史全量后，正式割接停机前再跑一次，几秒钟即可把期间新增或改动的记录追平。
+                                </div>
+                                <div
+                                  style={{
+                                    padding: '6px 8px',
+                                    borderRadius: 6,
+                                    background: 'var(--bg-canvas)',
+                                    border: '1px solid var(--border-default)',
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 3 }}>
+                                    工作原理（3 步）：
+                                  </div>
+                                  <div>
+                                    1. 选一个会随新增/修改不断增大的列（如 <span className="code-inline">UPDATE_TIME</span> 或自增 <span className="code-inline">ID</span>）；
+                                  </div>
+                                  <div>
+                                    2. 每次跑完后，系统自动记住该列读到的最大值（即「当前水位」）；
+                                  </div>
+                                  <div>
+                                    3. 下次再执行时，自动只拉取 <strong>大于上次水位</strong> 的记录。
+                                  </div>
+                                </div>
+                                <div style={{ color: 'var(--text-muted)' }}>
+                                  💡 若按更新时间增量（含旧记录更新），建议目标表写入方式配合选「主键冲突覆盖 (UPSERT)」；如需重跑全量，点「重置水位线」即可。
+                                </div>
+                              </div>
+                            }
+                          >
+                            <button
+                              type="button"
+                              aria-label="查看增量水位线同步说明"
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                padding: 0,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                color: 'var(--text-muted)',
+                                cursor: 'pointer',
+                                lineHeight: 1,
+                              }}
+                            >
+                              <HelpCircle size={13} strokeWidth={1.9} />
+                            </button>
+                          </Popover>
+                          <StatusPill tone={dsl.source.incremental?.enabled ? 'blue' : 'neutral'}>
+                            {dsl.source.incremental?.enabled ? '已开启增量' : '全量模式'}
+                          </StatusPill>
+                        </Space>
+                        <Switch
+                          size="small"
+                          checked={!!dsl.source.incremental?.enabled}
+                          onChange={(checked) => {
+                            updateDsl((d) => {
+                              d.source.incremental = {
+                                enabled: checked,
+                                watermarkColumn: d.source.incremental?.watermarkColumn || '',
+                                watermarkType: d.source.incremental?.watermarkType || 'TIMESTAMP',
+                                initialValue: d.source.incremental?.initialValue || '',
+                              };
+                              return d;
+                            });
+                            if (checked && project && job) {
+                              api.listWatermarks(project.id).then((list) => {
+                                const hit = list.find((w) => w.jobId === job.id);
+                                setJobWatermark(hit || null);
+                              }).catch(() => {});
+                            }
+                          }}
+                        />
+                      </div>
+
+                      {dsl.source.incremental?.enabled && (
+                        <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                          <Row gutter={8}>
+                            <Col span={14}>
+                              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                                水位线列（如 UPDATE_TIME / ID）
+                              </div>
+                              <Select
+                                size="small"
+                                showSearch
+                                allowClear
+                                style={{ width: '100%' }}
+                                placeholder="选择单调递增时间或数值列"
+                                value={dsl.source.incremental.watermarkColumn || undefined}
+                                options={srcColumns.map((c) => ({
+                                  value: c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name,
+                                  label: c.name,
+                                }))}
+                                onChange={(val) =>
+                                  updateDsl((d) => {
+                                    d.source.incremental = {
+                                      ...(d.source.incremental || { enabled: true }),
+                                      enabled: true,
+                                      watermarkColumn: val || '',
+                                    };
+                                    return d;
+                                  })
+                                }
+                              />
+                            </Col>
+                            <Col span={10}>
+                              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                                水位线类型
+                              </div>
+                              <Select
+                                size="small"
+                                style={{ width: '100%' }}
+                                value={dsl.source.incremental.watermarkType || 'TIMESTAMP'}
+                                options={[
+                                  { value: 'TIMESTAMP', label: '时间 (TIMESTAMP)' },
+                                  { value: 'NUMBER', label: '数值 (NUMBER)' },
+                                  { value: 'STRING', label: '字符串 (STRING)' },
+                                ]}
+                                onChange={(val) =>
+                                  updateDsl((d) => {
+                                    d.source.incremental = {
+                                      ...(d.source.incremental || { enabled: true }),
+                                      enabled: true,
+                                      watermarkType: val,
+                                    };
+                                    return d;
+                                  })
+                                }
+                              />
+                            </Col>
+                          </Row>
+                          <div>
+                            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                              初始水位值（选填，留空则首次拉全量并自动记录最大水位）
+                            </div>
+                            <Input
+                              size="small"
+                              className="mono"
+                              placeholder="如 2026-01-01 00:00:00 或 10000"
+                              value={dsl.source.incremental.initialValue || ''}
+                              onChange={(e) =>
+                                updateDsl((d) => {
+                                  d.source.incremental = {
+                                    ...(d.source.incremental || { enabled: true }),
+                                    enabled: true,
+                                    initialValue: e.target.value,
+                                  };
+                                  return d;
+                                })
+                              }
+                            />
+                          </div>
+                          {jobWatermark && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 6,
+                                padding: '4px 8px',
+                                borderRadius: 6,
+                                background: 'var(--bg-surface)',
+                                border: '1px solid var(--border-default)',
+                                fontSize: 'var(--fs-xs)',
+                              }}
+                            >
+                              <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                                当前水位: <b>{jobWatermark.watermarkVal}</b>
+                              </span>
+                              <Popconfirm
+                                title="确认重置增量水位线？"
+                                description="重置后下次执行将重新全量同步（或从上方初始水位值重新开始）。"
+                                okText="确认重置"
+                                okButtonProps={{ danger: true }}
+                                cancelText="取消"
+                                onConfirm={async () => {
+                                  if (!project || !job) return;
+                                  try {
+                                    await api.resetWatermark(project.id, job.id);
+                                    setJobWatermark(null);
+                                    message.success('已重置增量水位线，下次将重新同步');
+                                  } catch (e: unknown) {
+                                    message.error(e instanceof Error ? e.message : '重置水位线失败');
+                                  }
+                                }}
+                              >
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  danger
+                                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                >
+                                  重置水位线
+                                </Button>
+                              </Popconfirm>
+                            </div>
+                          )}
+                        </Space>
+                      )}
+                    </div>
+                  )}
+
+                  {allJobs.length > 1 && (
+                    <div>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                        前置依赖任务（等所选任务跑完后再执行本任务）
+                      </div>
+                      <Select
+                        size="small"
+                        mode="multiple"
+                        allowClear
+                        placeholder="留空则无先后依赖"
+                        style={{ width: '100%' }}
+                        value={dsl.dependsOn}
+                        options={allJobs
+                          .filter((j) => j.jobCode !== job.jobCode)
+                          .map((j) => ({ value: j.jobCode, label: j.jobName }))}
+                        onChange={(v) =>
+                          updateDsl((d) => {
+                            d.dependsOn = v;
+                            return d;
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+
+                  <Divider style={{ margin: '2px 0' }} />
+
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 6, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                          公共临时变量
+                        </Text>
+                        <ContextVarGuideModalTrigger
+                          primaryTargetTable={dsl.targets[0]?.table}
+                          onApplyTemplate={(varName, expr, usageExample) => {
+                            updateDsl((d) => {
+                              const existingIdx = d.contextVars.findIndex((x) => x.name === varName);
+                              if (existingIdx >= 0) {
+                                d.contextVars[existingIdx].expr = expr;
+                              } else {
+                                d.contextVars.push({ name: varName, expr });
+                              }
+                              return d;
+                            });
+                            message.success(`已添加变量 $ctx.${varName}（${usageExample}）`);
+                          }}
+                        />
+                      </div>
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ padding: 0 }}
+                        icon={<Plus size={12} strokeWidth={2} style={{ verticalAlign: '-1px' }} />}
+                        onClick={() =>
+                          updateDsl((d) => {
+                            const tbl = d.targets[0]?.table || '目标表名';
+                            d.contextVars.push({ name: 'newId', expr: `seqNext('${tbl}')` });
+                            return d;
+                          })
+                        }
+                      >
+                        添加变量
+                      </Button>
+                    </div>
+                    {dsl.contextVars.length === 0 ? (
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
+                        未配置（1:1 保留老主键时无需填写；拆表共享新 ID 或复用公式时可点上方「怎么用？」一键套用）
+                      </div>
+                    ) : (
+                      dsl.contextVars.map((cv, idx) => (
+                        <Row gutter={6} align="middle" key={idx} style={{ marginBottom: 6 }}>
+                          <Col span={8}>
+                            <Input
+                              size="small"
+                              className="mono"
+                              prefix="$ctx."
+                              value={cv.name}
+                              onChange={(e) =>
+                                updateDsl(
+                                  (d) => {
+                                    d.contextVars[idx].name = e.target.value;
+                                    return d;
+                                  },
+                                  { groupKey: `ctxName_${idx}` }
+                                )
+                              }
+                            />
+                          </Col>
+                          <Col span={14}>
+                            <ExpressionEditor
+                              value={cv.expr}
+                              contextData={sourceExprContextData}
+                              allowClear
+                              showInlineMessage
+                              placeholder="如 seqNext('目标表名')，输入自动提示"
+                              onValidationChange={(rep) =>
+                                handleReportExprValidation(
+                                  `ctx:${idx}`,
+                                  {
+                                    scopeLabel: `公共临时变量 #${idx + 1}`,
+                                    title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
+                                    location: { area: 'source_advanced', field: 'contextVars', index: idx },
+                                  },
+                                  rep
+                                )
+                              }
+                              onChange={(val) =>
+                                updateDsl(
+                                  (d) => {
+                                    d.contextVars[idx].expr = val;
+                                    return d;
+                                  },
+                                  { groupKey: `ctxExpr_${idx}` }
+                                )
+                              }
+                            />
+                          </Col>
+                          <Col span={2}>
+                            <Button
+                              size="small"
+                              danger
+                              type="text"
+                              icon={<Trash2 size={13} strokeWidth={1.8} />}
+                              onClick={() =>
+                                updateDsl((d) => {
+                                  d.contextVars.splice(idx, 1);
+                                  return d;
+                                })
+                              }
+                            />
+                          </Col>
+                        </Row>
+                      ))
+                    )}
+                  </div>
+
+                  <Divider style={{ margin: '2px 0' }} />
+
+                  <div>
+                    <Space size={6} style={{ marginBottom: dsl.idMappingOutput?.enabled ? 8 : 0 }}>
+                      <Switch
+                        size="small"
+                        checked={!!dsl.idMappingOutput?.enabled}
+                        onChange={(checked) =>
+                          updateDsl((d) => {
+                            d.idMappingOutput = d.idMappingOutput || {
+                              enabled: checked,
+                              domain: 'ENTITY_ID_MAP',
+                              oldKeyExpr: '',
+                              newKeyExpr: '$ctx.newUid',
+                            };
+                            d.idMappingOutput.enabled = checked;
+                            return d;
+                          })
+                        }
+                      />
+                      <Text strong style={{ fontSize: 'var(--fs-xs)' }}>记录新旧主键对照（供后续子表替换外键）</Text>
+                      <Popover
+                        trigger={['hover', 'click']}
+                        placement="rightTop"
+                        title={
+                          <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600 }}>
+                            什么是「记录新旧主键对照」？
+                          </span>
+                        }
+                        content={
+                          <div
+                            style={{
+                              width: 350,
+                              fontSize: 'var(--fs-xs)',
+                              lineHeight: 1.65,
+                              color: 'var(--text-secondary)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                            }}
+                          >
+                            <div>
+                              <strong style={{ color: 'var(--text-primary)' }}>一句话说明：</strong>
+                              当主表迁移到新库需要<strong>重新生成新主键</strong>（如用 <span className="code-inline">seqNext()</span> 或雪花 ID 替换老 UUID/旧编码）时，开启此项会自动记住每条记录的<strong>「老主键 → 新主键」</strong>映射关系，供后续子表自动把老外键翻译为新主键。
+                              <span style={{ color: 'var(--text-muted)' }}>（若新表直接沿用老主键，保持关闭即可）</span>
+                            </div>
+                            <div>
+                              <strong style={{ color: 'var(--text-primary)' }}>典型场景：</strong>
+                              先迁「客户主表」（老 <span className="code-inline">CUST_NO</span> 换成新自增 <span className="code-inline">ID</span>），再迁「订单表 / 联系人表」，子表需要把老 <span className="code-inline">CUST_NO</span> 替换成新生成的客户 <span className="code-inline">ID</span>。
+                            </div>
+                            <div
+                              style={{
+                                padding: '6px 8px',
+                                borderRadius: 6,
+                                background: 'var(--bg-canvas)',
+                                border: '1px solid var(--border-default)',
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 3 }}>
+                                使用步骤（3 步）：
+                              </div>
+                              <div>
+                                1. 在<strong>本主表任务</strong>开启此开关，填好分组名（如 <span className="code-inline">CUST_ID_MAP</span>）、老主键（如 <span className="code-inline">ID</span>）与新主键（如 <span className="code-inline">$ctx.newUid</span>）；
+                              </div>
+                              <div>
+                                2. 在<strong>子表任务</strong>的「前置依赖任务」中勾选本主表，确保主表先跑完；
+                              </div>
+                              <div>
+                                3. 在<strong>子表外键列</strong>选「自定义公式」，填写 <span className="code-inline">idLookup(&apos;CUST_ID_MAP&apos;, OLD_CUST_ID)</span> 即可自动换算新主键。
+                              </div>
+                            </div>
+                            <div style={{ color: 'var(--text-muted)' }}>
+                              💡 同批次内对照表自动持久化落盘，支持千万级主键高速查询；多表拆表且在同一任务内时，直接用上方「公共临时变量」共享 <span className="code-inline">$ctx.newId</span> 即可。
+                            </div>
+                          </div>
+                        }
+                      >
+                        <button
+                          type="button"
+                          aria-label="查看记录新旧主键对照说明"
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            lineHeight: 1,
+                          }}
+                        >
+                          <HelpCircle size={13} strokeWidth={1.9} />
+                        </button>
+                      </Popover>
+                    </Space>
+                    {dsl.idMappingOutput?.enabled && (
+                      <Space direction="vertical" style={{ width: '100%' }} size={6}>
+                        <Input
+                          size="small"
+                          className="mono"
+                          addonBefore="分组名"
+                          value={dsl.idMappingOutput.domain}
+                          onChange={(e) =>
+                            updateDsl(
+                              (d) => {
+                                d.idMappingOutput!.domain = e.target.value;
+                                return d;
+                              },
+                              { groupKey: 'idMapDomain' }
+                            )
+                          }
+                        />
+                        <Row gutter={[6, 6]}>
+                          <Col span={24}>
+                            <ExpressionEditor
+                              addonBefore="老主键"
+                              value={dsl.idMappingOutput.oldKeyExpr}
+                              contextData={sourceExprContextData}
+                              showInlineMessage
+                              placeholder="如 ID 或 t0.CUST_ID"
+                              onValidationChange={(rep) =>
+                                handleReportExprValidation(
+                                  'idmap:old',
+                                  {
+                                    scopeLabel: '新旧主键对照',
+                                    title: '「老主键」表达式校验异常',
+                                    location: { area: 'source_advanced', field: 'idMappingOutput' },
+                                  },
+                                  rep
+                                )
+                              }
+                              onChange={(val) =>
+                                updateDsl(
+                                  (d) => {
+                                    d.idMappingOutput!.oldKeyExpr = val;
+                                    return d;
+                                  },
+                                  { groupKey: 'idMapOld' }
+                                )
+                              }
+                            />
+                          </Col>
+                          <Col span={24}>
+                            <ExpressionEditor
+                              addonBefore="新主键"
+                              value={dsl.idMappingOutput.newKeyExpr}
+                              contextData={sourceExprContextData}
+                              showInlineMessage
+                              placeholder="如 $ctx.newUid"
+                              onValidationChange={(rep) =>
+                                handleReportExprValidation(
+                                  'idmap:new',
+                                  {
+                                    scopeLabel: '新旧主键对照',
+                                    title: '「新主键」表达式校验异常',
+                                    location: { area: 'source_advanced', field: 'idMappingOutput' },
+                                  },
+                                  rep
+                                )
+                              }
+                              onChange={(val) =>
+                                updateDsl(
+                                  (d) => {
+                                    d.idMappingOutput!.newKeyExpr = val;
+                                    return d;
+                                  },
+                                  { groupKey: 'idMapNew' }
+                                )
+                              }
+                            />
+                          </Col>
+                        </Row>
+                      </Space>
+                    )}
+                  </div>
+
+                  <Divider style={{ margin: '2px 0' }} />
+
+                  {/* Task-level Runtime Policy & Custom Split Column */}
+                  <div>
+                    <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
+                      单表容错与分片覆写（选填）
+                    </div>
+                    <Row gutter={[8, 8]}>
+                      <Col span={12}>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                          最大脏数据行数
+                        </div>
+                        <InputNumber
+                          size="small"
+                          className="mono"
+                          min={0}
+                          max={1000000}
+                          step={1000}
+                          style={{ width: '100%' }}
+                          value={dsl.runtimePolicy?.maxDirtyRows ?? 10000}
+                          onChange={(v) =>
+                            updateDsl((d) => {
+                              d.runtimePolicy = { ...(d.runtimePolicy || {}), maxDirtyRows: Number(v) ?? 10000 };
+                              return d;
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col span={12}>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                          最大脏数据比例 (%)
+                        </div>
+                        <InputNumber
+                          size="small"
+                          className="mono"
+                          min={0}
+                          max={100}
+                          step={1}
+                          style={{ width: '100%' }}
+                          value={Math.round(((dsl.runtimePolicy?.maxDirtyRatio ?? 0.05) * 100) * 10) / 10}
+                          onChange={(v) =>
+                            updateDsl((d) => {
+                              d.runtimePolicy = {
+                                ...(d.runtimePolicy || {}),
+                                maxDirtyRatio: Math.max(0, Math.min(1, (Number(v) || 0) / 100)),
+                              };
+                              return d;
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col span={14}>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                          自定义分片列（留空自动探测）
+                        </div>
+                        <Select
+                          size="small"
+                          showSearch
+                          allowClear
+                          style={{ width: '100%' }}
+                          placeholder="自动选择主键/数值列分片"
+                          value={dsl.source.splitConfig?.splitColumn || undefined}
+                          options={srcColumns.map((c) => {
+                            const bare = c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name;
+                            return { value: bare, label: c.comment ? `${bare} (${c.comment})` : bare };
+                          })}
+                          onChange={(v) =>
+                            updateDsl((d) => {
+                              d.source.splitConfig = {
+                                ...(d.source.splitConfig || { strategy: 'AUTO', shardCount: 0 }),
+                                splitColumn: v || undefined,
+                              };
+                              return d;
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col span={10} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 24 }}>
+                          <Tooltip title="自动过滤字符串中的 \\u0000 空字节，防止 PostgreSQL / openGauss UTF-8 写入报错">
+                            <span style={{ fontSize: 11, color: 'var(--text-secondary)', cursor: 'help' }}>
+                              自动剔除 NUL 字节
+                            </span>
+                          </Tooltip>
+                          <Switch
+                            size="small"
+                            checked={dsl.runtimePolicy?.stripNul !== false}
+                            onChange={(checked) =>
+                              updateDsl((d) => {
+                                d.runtimePolicy = { ...(d.runtimePolicy || {}), stripNul: checked };
+                                return d;
+                              })
+                            }
+                          />
+                        </div>
+                      </Col>
+                    </Row>
+                  </div>
+                </Space>
+              )}
+            </Card>
+          </div>
+          )}
+
+          {/* Panel 2 & 3: Plan A Unified Target & Strategy Surface + Field Mapping Editor */}
+          <div className="editor-split-main">
+            <div className="editor-main-surface">
+              {mappingViewMode === 'json' ? (
+                <>
+                  <div className="editor-pill-strip">
+                    <div className="editor-pill-strip-left">
+                      <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                        高级源码 (JSON)
+                      </span>
+                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                        直接编辑映射任务 DSL，切回表格或保存时自动校验同步
+                      </span>
+                    </div>
+                    <div className="editor-pill-strip-right">
+                      <Segmented
+                        size="small"
+                        value={mappingViewMode}
+                        onChange={(v) => handleViewModeChange(v as 'table' | 'visual' | 'json')}
+                        options={[
+                          { value: 'table', label: '表格' },
+                          { value: 'visual', label: '连线' },
+                          { value: 'json', label: 'JSON' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }}>
+                    <Suspense
+                      fallback={
+                        <div style={{ padding: 48, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+                          <Spin />
+                          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>加载 JSON 代码编辑器...</span>
+                        </div>
+                      }
+                    >
+                      <JsonCodeEditor
+                        value={rawDslText}
+                        syntaxError={jsonSyntaxError}
+                        onChange={(nextVal) => {
+                          userTouchedRef.current = true;
+                          setRawDslText(nextVal);
+                        }}
+                      />
+                    </Suspense>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {currentTarget && (
+                    <div className="editor-target-workspace">
+                      {/* Row 1: Unified Target Table + Strategy Pill Strip */}
+                      <div
+                        id="editor-target-strategy-bar"
+                        className="editor-pill-strip"
+                        style={{
+                          transition: 'box-shadow 0.25s ease',
+                          boxShadow:
+                            flashingSection === 'editor-target-strategy-bar'
+                              ? 'inset 0 0 0 2px var(--accent-blue)'
+                              : undefined,
+                        }}
+                      >
+                        <div className="editor-pill-strip-left">
+                          {/* Target Table Tabs / Selector Pill */}
+                          <div className="editor-target-tabs-inline">
+                            {dsl.targets.map((t, idx) => {
+                              const tComment = t.table ? tgtTableCommentMap[t.table.toLowerCase()] : undefined;
+                              const tabIssues = validationSummary.targetIssuesByIdx.get(idx) || [];
+                              const tabErrCount = tabIssues.filter((x) => x.severity === 'error').length;
+                              const isActiveTab = idx === activeTargetIdx;
+                              const tCols = t.table ? targetColsMap[t.table] || [] : [];
+                              const tMappedSet = new Set(
+                                (t.fieldMappings || [])
+                                  .map((fm) => (fm.targetCol || '').trim().toLowerCase())
+                                  .filter(Boolean)
+                              );
+                              const tMappedCount =
+                                tCols.length > 0
+                                  ? tCols.filter((c) => tMappedSet.has(c.name.toLowerCase())).length
+                                  : (t.fieldMappings || []).length;
+                              const tMissingReq = (validationSummary.missingNotNullByTarget.get(idx) || []).length;
+
+                              if (!isActiveTab) {
+                                const progressLabel =
+                                  tCols.length > 0 ? `${tMappedCount}/${tCols.length}` : `${tMappedCount}列`;
+                                return (
+                                  <Tooltip
+                                    key={idx}
+                                    placement="bottom"
+                                    title={`${t.table || `目标表 ${idx + 1}`}${tComment ? `：${tComment}` : ''} · 覆盖 ${progressLabel}${
+                                      tMissingReq > 0 ? ` · 缺 ${tMissingReq} 个必填列` : ''
+                                    }${tabErrCount > 0 ? ` · ${tabErrCount} 项错误` : ''}`}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="editor-target-tab-pill"
+                                      onClick={() => {
+                                        setActiveTargetIdx(idx);
+                                        setFieldTablePage(1);
+                                        setOpenStrategyPopover(null);
+                                      }}
+                                    >
+                                      <span
+                                        className="editor-target-dot"
+                                        style={{
+                                          background:
+                                            tabErrCount > 0
+                                              ? 'var(--status-red)'
+                                              : tMissingReq > 0
+                                                ? 'var(--status-amber)'
+                                                : tCols.length > 0 && tMappedCount > 0
+                                                  ? 'var(--status-green)'
+                                                  : 'var(--border-strong)',
+                                        }}
+                                      />
+                                      <span className="mono">{t.table || `目标表 ${idx + 1}`}</span>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 10.5, color: 'var(--text-muted)', marginLeft: 1 }}
+                                      >
+                                        {progressLabel}
+                                      </span>
+                                      {tabErrCount > 0 && (
+                                        <span className="editor-micro-badge is-red mono">{tabErrCount}错</span>
+                                      )}
+                                      {tMissingReq > 0 && (
+                                        <span className="editor-micro-badge is-amber mono">缺{tMissingReq}必填</span>
+                                      )}
+                                      {t.rowExplode?.enabled && (
+                                        <span className="editor-micro-badge is-violet">拆行</span>
+                                      )}
+                                      {t.routeCondition?.trim() && t.routeCondition.trim().toLowerCase() !== 'true' && (
+                                        <span className="editor-micro-badge is-amber">条件</span>
+                                      )}
+                                    </button>
+                                  </Tooltip>
+                                );
+                              }
+
+                              return (
+                                <Popover
+                                  key={idx}
+                                  open={openStrategyPopover === 'target'}
+                                  onOpenChange={(o) => {
+                                    setOpenStrategyPopover(o ? 'target' : null);
+                                    if (o) refreshTgtTables();
+                                  }}
+                                  trigger="click"
+                                  placement="bottomLeft"
+                                  content={
+                                    <div style={{ width: 380, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                      <div>
+                                        <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
+                                          切换目标表（{project.targetSchema}）
+                                        </div>
+                                        <Select
+                                          size="small"
+                                          showSearch
+                                          filterOption={filterDualOption}
+                                          optionRender={renderDualOption}
+                                          labelRender={renderTgtTableLabel}
+                                          popupMatchSelectWidth={false}
+                                          styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                                          loading={tgtTablesLoading}
+                                          onOpenChange={(open) => open && refreshTgtTables()}
+                                          style={{ width: '100%' }}
+                                          value={currentTarget.table}
+                                          options={tgtTableOptions}
+                                          onChange={(tbl) => {
+                                            setOpenStrategyPopover(null);
+                                            requestTableSwitch('target', tbl);
+                                          }}
+                                        />
+                                      </div>
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          paddingTop: 8,
+                                          borderTop: '1px solid var(--border-default)',
+                                          gap: 8,
+                                        }}
+                                      >
+                                        <Button
+                                          size="small"
+                                          icon={<Copy size={12} strokeWidth={1.9} />}
+                                          onClick={() => {
+                                            setOpenStrategyPopover(null);
+                                            handleCloneCurrentTarget();
+                                          }}
+                                        >
+                                          克隆为新目标表
+                                        </Button>
+                                        {dsl.targets.length > 1 && (
+                                          <Popconfirm
+                                            open={deleteTargetPopOpen}
+                                            onOpenChange={setDeleteTargetPopOpen}
+                                            placement="bottomRight"
+                                            title={`确认删除目标表「${currentTarget.table || `目标表 ${activeTargetIdx + 1}`}」？`}
+                                            description={`将移除该页签及其下 ${currentTarget.fieldMappings.length} 条字段映射（可通过顶部「撤销」恢复）。`}
+                                            okText="确认删除"
+                                            okButtonProps={{ danger: true }}
+                                            cancelText="取消"
+                                            onConfirm={() => {
+                                              setDeleteTargetPopOpen(false);
+                                              setOpenStrategyPopover(null);
+                                              const next = updateDsl((d) => {
+                                                d.targets.splice(activeTargetIdx, 1);
+                                                return d;
+                                              });
+                                              if (next) {
+                                                setActiveTargetIdx(Math.max(0, Math.min(activeTargetIdx, next.targets.length - 1)));
+                                                void refreshTargetColumns(project, next.targets);
+                                              }
+                                            }}
+                                          >
+                                            <Button
+                                              size="small"
+                                              danger
+                                              icon={<Trash2 size={12} strokeWidth={1.8} />}
+                                            >
+                                              删除目标表
+                                            </Button>
+                                          </Popconfirm>
+                                        )}
+                                      </div>
+                                    </div>
+                                  }
+                                >
+                                  <Tooltip
+                                    open={openStrategyPopover === 'target' ? false : undefined}
+                                    placement="bottom"
+                                    title={
+                                      tComment
+                                        ? `新库目标表：${t.table}（${tComment}）· 点击切换或克隆目标表`
+                                        : `新库目标表：${t.table || '未选择'} · 点击切换或克隆目标表`
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`editor-target-tab-pill is-active${openStrategyPopover === 'target' ? ' is-open' : ''}`}
+                                    >
+                                      <span
+                                        className="editor-target-dot"
+                                        style={{
+                                          background: tabErrCount > 0 ? 'var(--status-red)' : 'var(--status-green)',
+                                        }}
+                                      />
+                                      <span className="mono" style={{ fontWeight: 600 }}>
+                                        {t.table || `选择目标表`}
+                                      </span>
+                                      {tComment && (
+                                        <span className="editor-target-tab-comment">{tComment}</span>
+                                      )}
+                                      {tabErrCount > 0 && (
+                                        <span className="editor-micro-badge is-red mono">{tabErrCount}错</span>
+                                      )}
+                                      {t.rowExplode?.enabled && (
+                                        <span className="editor-micro-badge is-violet">拆行</span>
+                                      )}
+                                      {t.routeCondition?.trim() && t.routeCondition.trim().toLowerCase() !== 'true' && (
+                                        <span className="editor-micro-badge is-amber">条件</span>
+                                      )}
+                                      <ChevronDown size={12} strokeWidth={2} style={{ opacity: 0.7, flexShrink: 0 }} />
+                                    </button>
+                                  </Tooltip>
+                                </Popover>
+                              );
+                            })}
+
+                            <Tooltip title="添加目标表（支持 1:N 一表拆多表）">
+                              <Button
+                                size="small"
+                                style={{ width: 26, minWidth: 26, padding: 0 }}
+                                aria-label="添加目标表"
+                                icon={<Plus size={13} strokeWidth={2} />}
+                                onClick={() => {
+                                  const next = updateDsl((d) => {
+                                    const newTgt: TargetTableSpec = {
+                                      targetId: `t_${d.targets.length + 1}`,
+                                      schema: project.targetSchema,
+                                      table: '',
+                                      pkStrategy: { mode: 'KEEP_SOURCE', autoSyncSeq: true },
+                                      writeStrategy: { writeMode: 'AUTO', preCleanMode: 'NONE', batchSize: 5000 },
+                                      routeCondition: 'true',
+                                      fieldMappings: [],
+                                    };
+                                    d.targets.push(newTgt);
+                                    return d;
+                                  });
+                                  if (next) {
+                                    setActiveTargetIdx(next.targets.length - 1);
+                                    setOpenStrategyPopover('target');
+                                    refreshTgtTables();
+                                  }
+                                }}
+                              />
+                            </Tooltip>
+                          </div>
+
+                          <span className="editor-strip-sep" />
+
+                          {/* Clickable Strategy Summary Pills */}
+                          {(() => {
+                            const pkOpt =
+                              PK_STRATEGY_OPTIONS.find((o) => o.value === currentTarget.pkStrategy.mode) ||
+                              PK_STRATEGY_OPTIONS[0];
+                            const writeOpt =
+                              WRITE_MODE_OPTIONS.find((o) => o.value === (currentTarget.writeStrategy.writeMode || 'AUTO')) ||
+                              WRITE_MODE_OPTIONS[0];
+                            const cleanOpt =
+                              PRE_CLEAN_OPTIONS.find((o) => o.value === currentTarget.writeStrategy.preCleanMode) ||
+                              PRE_CLEAN_OPTIONS[0];
+                            const isTruncate = currentTarget.writeStrategy.preCleanMode === 'TRUNCATE';
+                            const curTargetAdvKey = currentTarget.targetId || String(activeTargetIdx);
+                            const isCurTargetAdvOpen = Boolean(targetAdvancedOpenMap[curTargetAdvKey]);
+
+                            const renderOptionCards = (
+                              title: string,
+                              options: DualSelectOption[],
+                              currentValue: string,
+                              onPick: (val: string) => void
+                            ) => (
+                              <div className="editor-strategy-popover">
+                                <div className="editor-strategy-popover-title">{title}</div>
+                                {options.map((opt) => {
+                                  const selected = opt.value === currentValue;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      className={`editor-strategy-opt${selected ? ' is-selected' : ''}`}
+                                      onClick={() => onPick(opt.value)}
+                                    >
+                                      <div className="editor-strategy-opt-head">
+                                        <span>{opt.label}</span>
+                                        {selected && <span className="editor-strategy-opt-check">当前</span>}
+                                      </div>
+                                      {opt.comment && (
+                                        <div className="editor-strategy-opt-desc">{opt.comment}</div>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+
+                            return (
+                              <>
+                                <Popover
+                                  open={openStrategyPopover === 'pk'}
+                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'pk' : null)}
+                                  trigger="click"
+                                  placement="bottomLeft"
+                                  content={renderOptionCards(
+                                    '主键处理策略',
+                                    PK_STRATEGY_OPTIONS,
+                                    currentTarget.pkStrategy.mode,
+                                    (v) => {
+                                      updateDsl((d) => {
+                                        d.targets[activeTargetIdx].pkStrategy.mode = v as TargetTableSpec['pkStrategy']['mode'];
+                                        return d;
+                                      });
+                                      setOpenStrategyPopover(null);
+                                    }
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`editor-strategy-chip${openStrategyPopover === 'pk' ? ' is-open' : ''}`}
+                                    title={pkOpt.comment || pkOpt.label}
+                                  >
+                                    <span className="editor-strategy-chip-key">主键</span>
+                                    <span className="editor-strategy-chip-val">{pkOpt.label}</span>
+                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
+                                  </button>
+                                </Popover>
+
+                                <Popover
+                                  open={openStrategyPopover === 'write'}
+                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'write' : null)}
+                                  trigger="click"
+                                  placement="bottomLeft"
+                                  content={renderOptionCards(
+                                    '目标表写入模式',
+                                    WRITE_MODE_OPTIONS,
+                                    currentTarget.writeStrategy.writeMode || 'AUTO',
+                                    (v) => {
+                                      updateDsl((d) => {
+                                        d.targets[activeTargetIdx].writeStrategy.writeMode =
+                                          v as TargetTableSpec['writeStrategy']['writeMode'];
+                                        return d;
+                                      });
+                                      setOpenStrategyPopover(null);
+                                    }
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`editor-strategy-chip${openStrategyPopover === 'write' ? ' is-open' : ''}`}
+                                    title={writeOpt.comment || writeOpt.label}
+                                  >
+                                    <span className="editor-strategy-chip-key">写入</span>
+                                    <span className="editor-strategy-chip-val">{writeOpt.label}</span>
+                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
+                                  </button>
+                                </Popover>
+
+                                <Popover
+                                  open={openStrategyPopover === 'clean'}
+                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'clean' : null)}
+                                  trigger="click"
+                                  placement="bottomLeft"
+                                  content={renderOptionCards(
+                                    '写入前处理策略',
+                                    PRE_CLEAN_OPTIONS,
+                                    currentTarget.writeStrategy.preCleanMode,
+                                    (v) => {
+                                      updateDsl((d) => {
+                                        d.targets[activeTargetIdx].writeStrategy.preCleanMode =
+                                          v as TargetTableSpec['writeStrategy']['preCleanMode'];
+                                        return d;
+                                      });
+                                      setOpenStrategyPopover(null);
+                                    }
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`editor-strategy-chip${isTruncate ? ' is-warn' : ''}${openStrategyPopover === 'clean' ? ' is-open' : ''}`}
+                                    title={cleanOpt.comment || cleanOpt.label}
+                                  >
+                                    <span className="editor-strategy-chip-key">前处理</span>
+                                    <span className="editor-strategy-chip-val">
+                                      {isTruncate ? '先清空 TRUNCATE' : '保留追加'}
+                                    </span>
+                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
+                                  </button>
+                                </Popover>
+
+                                <Tooltip title="配置条件写入、一列拆多行、逻辑主键及自增序列推进（选填）">
+                                  <button
+                                    type="button"
+                                    className={`editor-strategy-chip${hasCurrentTargetAdvanced ? ' is-accent' : ''}${isCurTargetAdvOpen ? ' is-open' : ''}`}
+                                    onClick={() =>
+                                      setTargetAdvancedOpenMap((prev) => ({
+                                        ...prev,
+                                        [curTargetAdvKey]: !prev[curTargetAdvKey],
+                                      }))
+                                    }
+                                  >
+                                    <SlidersHorizontal size={12} strokeWidth={1.8} />
+                                    <span className="editor-strategy-chip-val">进阶规则</span>
+                                    {hasCurrentTargetAdvanced && (
+                                      <span className="editor-micro-badge is-blue mono">{currentTargetAdvancedCount}</span>
+                                    )}
+                                    {isCurTargetAdvOpen ? (
+                                      <ChevronUp size={11} strokeWidth={2} />
+                                    ) : (
+                                      <ChevronDown size={11} strokeWidth={2} />
+                                    )}
+                                  </button>
+                                </Tooltip>
+                              </>
+                            );
+                          })()}
+                        </div>
+
+                        <div className="editor-pill-strip-right">
+                          <Segmented
+                            size="small"
+                            value={mappingViewMode}
+                            onChange={(v) => handleViewModeChange(v as 'table' | 'visual' | 'json')}
+                            options={[
+                              { value: 'table', label: '表格' },
+                              { value: 'visual', label: '连线' },
+                              { value: 'json', label: 'JSON' },
+                            ]}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Optional Target Advanced Rules Panel (on-demand collapsible below pill strip) */}
+                      {Boolean(targetAdvancedOpenMap[currentTarget.targetId || String(activeTargetIdx)]) && (
+                        <div className="editor-advanced-drawer">
+                          <div className="editor-advanced-panel" style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}>
+                            {/* Row 1: Full-width Route Condition Card */}
+                            <div
+                              id="editor-target-route-cond"
+                              className="editor-advanced-card"
+                              style={{
+                                boxShadow:
+                                  flashingSection === 'editor-target-route-cond'
+                                    ? '0 0 0 2px var(--accent-blue)'
+                                    : undefined,
+                              }}
+                            >
+                              <RouteConditionInput
+                                value={currentTarget.routeCondition}
+                                sourceColumns={srcColumns}
+                                sourceMode={dsl.source.mode}
+                                contextVars={dsl.contextVars}
+                                dicts={dictOptionsForExpr}
+                                targetTables={targetTableOptionsForExpr}
+                                idDomains={idMappingDomains}
+                                onValidationChange={(rep) =>
+                                  handleReportExprValidation(
+                                    `rc:${activeTargetIdx}`,
+                                    {
+                                      scopeLabel: currentTarget.table
+                                        ? `目标表 ${currentTarget.table}`
+                                        : `目标表 #${activeTargetIdx + 1}`,
+                                      title: '条件写入表达式校验异常',
+                                      location: {
+                                        area: 'target',
+                                        targetIdx: activeTargetIdx,
+                                        field: 'routeCondition',
+                                      },
+                                    },
+                                    rep
+                                  )
+                                }
+                                onChange={(nextVal) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.targets[activeTargetIdx].routeCondition = nextVal;
+                                      return d;
+                                    },
+                                    { groupKey: `routeCond_${activeTargetIdx}` }
+                                  )
+                                }
+                              />
+                            </div>
+
+                            {/* Row 2: Balanced 2-Column Equal-Height Cards */}
+                            <Row gutter={[10, 10]} align="stretch">
+                              {/* Left Card: Row Explode */}
+                              <Col xs={24} lg={12}>
+                                <div
+                                  id="editor-target-explode"
+                                  className="editor-advanced-card"
+                                  style={{
+                                    boxShadow:
+                                      flashingSection === 'editor-target-explode'
+                                        ? '0 0 0 2px var(--accent-blue)'
+                                        : undefined,
+                                  }}
+                                >
+                                  <div className="editor-advanced-card-head">
+                                    <div className="editor-advanced-card-title">
+                                      <span>一列多值拆成多行</span>
+                                      <Tooltip title="将源表某一列按分隔符（如逗号 'A,B,C'）拆分成多条独立记录写入目标表，下方字段映射公式中可通过别名（如 item）引用拆分后的单个值">
+                                        <HelpCircle
+                                          size={13}
+                                          strokeWidth={1.9}
+                                          style={{ color: 'var(--text-muted)', cursor: 'help', flexShrink: 0 }}
+                                        />
+                                      </Tooltip>
+                                      <StatusPill tone={currentTarget.rowExplode?.enabled ? 'violet' : 'neutral'}>
+                                        {currentTarget.rowExplode?.enabled ? '已开启' : '未启用'}
+                                      </StatusPill>
+                                    </div>
+                                    <Switch
+                                      size="small"
+                                      checked={!!currentTarget.rowExplode?.enabled}
+                                      onChange={(checked) =>
+                                        updateDsl((d) => {
+                                          const tgt = d.targets[activeTargetIdx];
+                                          tgt.rowExplode = tgt.rowExplode || {
+                                            enabled: checked,
+                                            mode: 'SPLIT_STR',
+                                            sourceCols: [],
+                                            delimiter: ',',
+                                            itemAlias: 'item',
+                                            skipEmpty: true,
+                                          };
+                                          tgt.rowExplode.enabled = checked;
+                                          return d;
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                  {currentTarget.rowExplode?.enabled ? (
+                                    <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                                      <Row gutter={[8, 8]} align="middle">
+                                        <Col xs={24} sm={14}>
+                                          <Segmented
+                                            size="small"
+                                            value={currentTarget.rowExplode.mode || 'SPLIT_STR'}
+                                            onChange={(v) =>
+                                              updateDsl((d) => {
+                                                const ex = d.targets[activeTargetIdx].rowExplode!;
+                                                ex.mode = v as 'SPLIT_STR' | 'COLUMNS';
+                                                return d;
+                                              })
+                                            }
+                                            options={[
+                                              { value: 'SPLIT_STR', label: '按分隔符拆分 (单列)' },
+                                              { value: 'COLUMNS', label: '多列转多行 (Unpivot)' },
+                                            ]}
+                                          />
+                                        </Col>
+                                        <Col xs={24} sm={10} style={{ textAlign: 'right' }}>
+                                          <Space size={6}>
+                                            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>跳过空值</span>
+                                            <Switch
+                                              size="small"
+                                              checked={currentTarget.rowExplode.skipEmpty !== false}
+                                              onChange={(checked) =>
+                                                updateDsl((d) => {
+                                                  d.targets[activeTargetIdx].rowExplode!.skipEmpty = checked;
+                                                  return d;
+                                                })
+                                              }
+                                            />
+                                          </Space>
+                                        </Col>
+                                      </Row>
+                                      <Row gutter={[8, 8]} align="bottom">
+                                        <Col xs={24} sm={(currentTarget.rowExplode.mode || 'SPLIT_STR') === 'COLUMNS' ? 18 : 12}>
+                                          <div className="editor-advanced-field-label">
+                                            {(currentTarget.rowExplode.mode || 'SPLIT_STR') === 'COLUMNS'
+                                              ? '要展开的多个源列（每列值拆成 1 行）'
+                                              : '要拆分的源列'}
+                                          </div>
+                                          {(currentTarget.rowExplode.mode || 'SPLIT_STR') === 'COLUMNS' ? (
+                                            <Select
+                                              size="small"
+                                              mode="multiple"
+                                              showSearch
+                                              filterOption={filterDualOption}
+                                              optionRender={renderDualOption}
+                                              popupMatchSelectWidth={false}
+                                              styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                                              style={{ width: '100%' }}
+                                              value={currentTarget.rowExplode.sourceCols || []}
+                                              placeholder="选择多个源列（如 TEL1, TEL2, TEL3）"
+                                              options={srcColumnOptions}
+                                              onChange={(v) =>
+                                                updateDsl((d) => {
+                                                  d.targets[activeTargetIdx].rowExplode!.sourceCols = v;
+                                                  return d;
+                                                })
+                                              }
+                                            />
+                                          ) : (
+                                            <Select
+                                              size="small"
+                                              showSearch
+                                              filterOption={filterDualOption}
+                                              optionRender={renderDualOption}
+                                              popupMatchSelectWidth={false}
+                                              styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
+                                              style={{ width: '100%' }}
+                                              value={currentTarget.rowExplode.sourceCols[0]}
+                                              placeholder="选择源字段"
+                                              options={srcColumnOptions}
+                                              onChange={(v) =>
+                                                updateDsl((d) => {
+                                                  d.targets[activeTargetIdx].rowExplode!.sourceCols = [v];
+                                                  return d;
+                                                })
+                                              }
+                                            />
+                                          )}
+                                        </Col>
+                                        {(currentTarget.rowExplode.mode || 'SPLIT_STR') !== 'COLUMNS' && (
+                                          <Col xs={12} sm={6}>
+                                            <div className="editor-advanced-field-label">分隔符</div>
+                                            <Input
+                                              size="small"
+                                              className="mono"
+                                              placeholder=","
+                                              value={currentTarget.rowExplode.delimiter}
+                                              onChange={(e) =>
+                                                updateDsl(
+                                                  (d) => {
+                                                    d.targets[activeTargetIdx].rowExplode!.delimiter = e.target.value;
+                                                    return d;
+                                                  },
+                                                  { groupKey: `explodeDelim_${activeTargetIdx}` }
+                                                )
+                                              }
+                                            />
+                                          </Col>
+                                        )}
+                                        <Col xs={12} sm={6}>
+                                          <div className="editor-advanced-field-label">拆分项别名</div>
+                                          <Input
+                                            size="small"
+                                            className="mono"
+                                            placeholder="item"
+                                            value={currentTarget.rowExplode.itemAlias}
+                                            onChange={(e) =>
+                                              updateDsl(
+                                                (d) => {
+                                                  d.targets[activeTargetIdx].rowExplode!.itemAlias = e.target.value;
+                                                  return d;
+                                                },
+                                                { groupKey: `explodeAlias_${activeTargetIdx}` }
+                                              )
+                                            }
+                                          />
+                                        </Col>
+                                      </Row>
+                                    </Space>
+                                  ) : (
+                                    <div className="editor-advanced-card-desc">
+                                      支持单列分隔符拆分（如逗号分隔标签）或多列横转纵（如 PHONE1/PHONE2/PHONE3 拆子表），普通迁移保持关闭即可。
+                                    </div>
+                                  )}
+                                </div>
+                              </Col>
+
+                              {/* Right Card: Auto Sync Sequence + Logical PK & Batch Size Override */}
+                              <Col xs={24} lg={12}>
+                                <div className="editor-advanced-card">
+                                  <div className="editor-advanced-card-head">
+                                    <div className="editor-advanced-card-title">
+                                      <span>迁完后同步自增序列</span>
+                                      <Tooltip title="迁完老数据（保留原主键 ID）后，自动将目标表自增列或 Sequence 推进到 MAX(主键)+1，防止新系统后续新增记录时报主键冲突">
+                                        <HelpCircle
+                                          size={13}
+                                          strokeWidth={1.9}
+                                          style={{ color: 'var(--text-muted)', cursor: 'help', flexShrink: 0 }}
+                                        />
+                                      </Tooltip>
+                                      <StatusPill
+                                        tone={currentTarget.pkStrategy?.autoSyncSeq !== false ? 'green' : 'neutral'}
+                                      >
+                                        {currentTarget.pkStrategy?.autoSyncSeq !== false ? '自动推进' : '已关闭'}
+                                      </StatusPill>
+                                    </div>
+                                    <Switch
+                                      size="small"
+                                      checked={currentTarget.pkStrategy?.autoSyncSeq !== false}
+                                      onChange={(checked) =>
+                                        updateDsl((d) => {
+                                          d.targets[activeTargetIdx].pkStrategy.autoSyncSeq = checked;
+                                          return d;
+                                        })
+                                      }
+                                    />
+                                  </div>
+                                  <Row gutter={[8, 8]} style={{ marginTop: 6 }}>
+                                    <Col xs={24} sm={12}>
+                                      <div className="editor-advanced-field-label">
+                                        逻辑主键列（UPSERT/去重覆写，选填）
+                                      </div>
+                                      <Select
+                                        size="small"
+                                        showSearch
+                                        allowClear
+                                        style={{ width: '100%' }}
+                                        placeholder="默认使用物理主键"
+                                        value={currentTarget.pkStrategy?.pkColumn || undefined}
+                                        options={currentTargetColMetas.map((c) => ({
+                                          value: c.name,
+                                          label: c.comment ? `${c.name} (${c.comment})` : c.name,
+                                        }))}
+                                        onChange={(v) =>
+                                          updateDsl((d) => {
+                                            d.targets[activeTargetIdx].pkStrategy.pkColumn = v || undefined;
+                                            return d;
+                                          })
+                                        }
+                                      />
+                                    </Col>
+                                    <Col xs={24} sm={12}>
+                                      <div className="editor-advanced-field-label">
+                                        单表写入批大小（batchSize）
+                                      </div>
+                                      <InputNumber
+                                        size="small"
+                                        className="mono"
+                                        min={100}
+                                        max={50000}
+                                        step={500}
+                                        style={{ width: '100%' }}
+                                        value={currentTarget.writeStrategy?.batchSize || 5000}
+                                        onChange={(v) =>
+                                          updateDsl((d) => {
+                                            d.targets[activeTargetIdx].writeStrategy.batchSize = Number(v) || 5000;
+                                            return d;
+                                          })
+                                        }
+                                      />
+                                    </Col>
+                                    {currentTarget.pkStrategy?.autoSyncSeq !== false && (
+                                      <Col span={24}>
+                                        <div className="editor-advanced-field-label">
+                                          独立序列名（选填，留空自动识别 IDENTITY / SERIAL / DEFAULT 序列）
+                                        </div>
+                                        <Input
+                                          size="small"
+                                          allowClear
+                                          className="mono"
+                                          value={currentTarget.pkStrategy?.sequenceName || ''}
+                                          placeholder="如 SEQ_USER_ID（表自带自增列可留空）"
+                                          onChange={(e) =>
+                                            updateDsl(
+                                              (d) => {
+                                                d.targets[activeTargetIdx].pkStrategy.sequenceName = e.target.value;
+                                                return d;
+                                              },
+                                              { groupKey: `seqName_${activeTargetIdx}` }
+                                            )
+                                          }
+                                        />
+                                      </Col>
+                                    )}
+                                  </Row>
+                                </div>
+                              </Col>
+                            </Row>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Row 2: Plan A Merged Single-Line Search + Filter + Action + Inline Sample Command Bar */}
+                      {mappingViewMode === 'table' && (
+                        <div className="editor-cmd-bar">
+                          <div className="editor-cmd-bar-left">
+                            {currentTarget.fieldMappings.length > 0 ? (
+                              <>
+                                <Input
+                                  ref={fieldSearchInputRef}
+                                  size="small"
+                                  allowClear
+                                  value={fieldSearch}
+                                  onChange={(e) => {
+                                    setFieldSearch(e.target.value);
+                                  }}
+                                  prefix={<Search size={13} strokeWidth={1.8} color="var(--text-subtle)" />}
+                                  placeholder="搜列名、注释、公式 (Ctrl+F)"
+                                  style={{ width: 200 }}
+                                />
+                                <Segmented
+                                  size="small"
+                                  value={fieldFilterStatus}
+                                  onChange={(v) => {
+                                    setFieldFilterStatus(v as FieldFilterStatus);
+                                    setFieldTablePage(1);
+                                  }}
+                                  options={[
+                                    { value: 'all', label: `全部 ${fieldFilterCounts.all}` },
+                                    { value: 'issues', label: `异常 ${fieldFilterCounts.issues}` },
+                                    { value: 'unmapped', label: `未映射 ${fieldFilterCounts.unmapped}` },
+                                    { value: 'formula_dict', label: `公式/字典 ${fieldFilterCounts.formulaDict}` },
+                                  ]}
+                                />
+                                <Tooltip title="视图排序方式（仅影响展示顺序，不改变物理写入顺序；选默认物理序可拖拽重排）">
+                                  <Select<FieldSortMode>
+                                    size="small"
+                                    value={fieldSortMode}
+                                    onChange={setFieldSortMode}
+                                    style={{ width: 120 }}
+                                    popupMatchSelectWidth={false}
+                                    options={[
+                                      { value: 'default', label: '默认物理序' },
+                                      { value: 'issues_first', label: '异常优先' },
+                                      { value: 'unmapped_first', label: '未映射优先' },
+                                      { value: 'target_asc', label: '目标列名排序' },
+                                    ]}
+                                  />
+                                </Tooltip>
+                                {(fieldSearch.trim() || fieldFilterStatus !== 'all' || fieldSortMode !== 'default') && (
+                                  <Space size={4}>
+                                    <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                      {filteredFieldRows.length}/{currentTarget.fieldMappings.length}
+                                    </span>
+                                    <Button
+                                      size="small"
+                                      type="link"
+                                      style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                      onClick={() => {
+                                        setFieldSearch('');
+                                        setFieldFilterStatus('all');
+                                        setFieldSortMode('default');
+                                      }}
+                                    >
+                                      清空
+                                    </Button>
+                                  </Space>
+                                )}
+                              </>
+                            ) : (
+                              <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                已配置 <span className="mono">{currentTarget.fieldMappings.length}</span> / 目标表共{' '}
+                                <span className="mono">{currentTargetColMetas.length}</span> 列
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="editor-cmd-bar-right">
+                            <Button
+                              size="small"
+                              type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
+                              icon={<Sparkles size={13} strokeWidth={1.8} />}
+                              onClick={handleAutoMatch}
+                            >
+                              智能匹配
+                            </Button>
+                            <Button
+                              size="small"
+                              icon={<Plus size={13} strokeWidth={2} />}
+                              onClick={() => {
+                                const nextUnmapped = currentTargetColMetas.find(
+                                  (c) => !mappedTargetColSet.has(c.name.toLowerCase())
+                                );
+                                if (!nextUnmapped && currentTargetColMetas.length > 0) {
+                                  message.info('目标表所有列均已配置映射，如需新增请先删除或修改已有行');
+                                  return;
+                                }
+                                setFieldSearch('');
+                                setFieldFilterStatus('all');
+                                const newRow: FieldMappingSpec = {
+                                  targetCol: nextUnmapped?.name || '',
+                                  mode: 'DIRECT',
+                                  transforms: defaultTransformsForTargetCol(nextUnmapped),
+                                  onExceedLen: 'ERROR',
+                                };
+                                const newUid = getRowUid(newRow);
+                                updateDsl((d) => {
+                                  d.targets[activeTargetIdx].fieldMappings.push(newRow);
+                                  return d;
+                                });
+                                window.setTimeout(() => {
+                                  fieldGridRef.current?.focusCell(newUid, 'source');
+                                }, 60);
+                              }}
+                            >
+                              新增
+                            </Button>
+
+                            {currentMissingNotNullCols.length > 0 && (
+                              <Tooltip
+                                title={`缺失必填列：${currentMissingNotNullCols.map((c) => c.name).join('、')}`}
+                              >
+                                <Button
+                                  size="small"
+                                  style={{
+                                    background: 'var(--status-amber-soft)',
+                                    borderColor: 'var(--status-amber-border)',
+                                    color: 'var(--status-amber-text)',
+                                  }}
+                                  icon={<AlertTriangle size={12} strokeWidth={2} />}
+                                  onClick={() => handleFillMissingNotNull(activeTargetIdx)}
+                                >
+                                  补 {currentMissingNotNullCols.length} 必填
+                                </Button>
+                              </Tooltip>
+                            )}
+
+                            <FieldRuleTemplatesPopover
+                              memory={projectMemory}
+                              loadingMemory={loadingMemory}
+                              targetCols={currentTargetColMetas}
+                              existingTargetCols={mappedTargetColSet}
+                              onOpenLoadMemory={() => void handleLoadProjectMemory()}
+                              onApplyTemplates={handleApplyRuleTemplates}
+                            />
+
+                            {/* Consolidated Toolbox Menu (Batch Ops + Profiling + Unmapped Source + Clone) */}
+                            <Dropdown
+                              trigger={['click']}
+                              placement="bottomRight"
+                              menu={{
+                                items: [
+                                  ...(srcColumns.length > 0
+                                    ? [
+                                        {
+                                          key: 'unmapped-source',
+                                          label: (
+                                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                                              <span>检查未用老表源列</span>
+                                              <StatusPill tone={unmappedSourceCount > 0 ? 'amber' : 'green'} mono>
+                                                {unmappedSourceCount > 0 ? `${unmappedSourceCount} 列未用` : '已全覆盖'}
+                                              </StatusPill>
+                                            </div>
+                                          ),
+                                        },
+                                      ]
+                                    : []),
+                                  {
+                                    key: 'profile-source',
+                                    icon: <Activity size={13} strokeWidth={1.9} />,
+                                    label: sourceProfile
+                                      ? `重新采样体检源表（已画像 ${sourceProfile.sampledRows} 行）`
+                                      : '源表采样画像（体检长度 / 空值 / 枚举）',
+                                    disabled: profilingSource,
+                                  },
+                                  {
+                                    key: 'clone-target',
+                                    icon: <Copy size={13} strokeWidth={1.8} />,
+                                    label: '克隆当前目标表页签',
+                                  },
+                                  { type: 'divider' },
+                                  {
+                                    key: 'sort-physical',
+                                    icon: <ArrowUpDown size={13} strokeWidth={1.8} />,
+                                    label: '按目标表物理列顺序重排',
+                                    disabled: currentTarget.fieldMappings.length <= 1,
+                                  },
+                                  {
+                                    key: 'append-unmapped',
+                                    label: '一键补齐当前表全部未映射目标列',
+                                  },
+                                  { type: 'divider' },
+                                  {
+                                    key: 'notnull',
+                                    label: '为所有非空列补充「空值按类型兜底」',
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                  {
+                                    key: 'all',
+                                    label: '为全部列（非主键）补充「空值按类型兜底」',
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                  {
+                                    key: 'clear',
+                                    label: '清除当前表全部「空值按类型兜底」',
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                  { type: 'divider' },
+                                  {
+                                    key: 'exceed-truncate',
+                                    label: '批量将字符串列设为「超长自动截断」',
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                  {
+                                    key: 'exceed-error',
+                                    label: '批量恢复全部列为「超长按报错拦截」',
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                  { type: 'divider' },
+                                  {
+                                    key: 'prune-empty',
+                                    label: '清理未配置来源的空白映射行',
+                                    danger: true,
+                                    disabled: currentTarget.fieldMappings.length === 0,
+                                  },
+                                ],
+                                onClick: ({ key }) => {
+                                  if (key === 'unmapped-source') {
+                                    setUnmappedSourceOpen(true);
+                                    return;
+                                  }
+                                  if (key === 'profile-source') {
+                                    void handleProfileSource();
+                                    return;
+                                  }
+                                  if (key === 'clone-target') {
+                                    handleCloneCurrentTarget();
+                                    return;
+                                  }
+                                  if (key === 'sort-physical') {
+                                    handleSortByPhysicalOrder();
+                                    return;
+                                  }
+                                  const metaMap = new Map(
+                                    currentTargetColMetas.map((c) => [c.name.toLowerCase(), c])
+                                  );
+                                  if (key === 'append-unmapped') {
+                                    const missingCols = currentTargetColMetas.filter(
+                                      (c) => !mappedTargetColSet.has(c.name.toLowerCase())
+                                    );
+                                    if (missingCols.length === 0) {
+                                      message.info('当前目标表的所有列均已在映射清单中');
+                                      return;
+                                    }
+                                    updateDsl((d) => {
+                                      missingCols.forEach((cm) => {
+                                        d.targets[activeTargetIdx].fieldMappings.push({
+                                          targetCol: cm.name,
+                                          mode: 'DIRECT',
+                                          transforms: defaultTransformsForTargetCol(cm),
+                                          onExceedLen: 'ERROR',
+                                        });
+                                      });
+                                      return d;
+                                    });
+                                    setFieldSearch('');
+                                    setFieldFilterStatus('all');
+                                    message.success(`已一键追加 ${missingCols.length} 个未映射目标列（可点顶部「撤销」恢复）`);
+                                    return;
+                                  }
+                                  if (key === 'prune-empty') {
+                                    let removed = 0;
+                                    updateDsl((d) => {
+                                      const before = d.targets[activeTargetIdx]?.fieldMappings || [];
+                                      const kept = before.filter((row) => {
+                                        const mode = (row.mode || 'DIRECT').toUpperCase();
+                                        const empty =
+                                          !row.targetCol?.trim() ||
+                                          ((mode === 'DIRECT' || mode === 'TRANSFORM') && !row.sourceCol?.trim()) ||
+                                          (mode === 'DICT' && !row.sourceCol?.trim() && !row.dictCode?.trim()) ||
+                                          (mode === 'EXPR' && !row.expr?.trim()) ||
+                                          (mode === 'CONST' && (row.constVal === undefined || row.constVal === ''));
+                                        if (empty) removed += 1;
+                                        return !empty;
+                                      });
+                                      d.targets[activeTargetIdx].fieldMappings = kept;
+                                      return d;
+                                    });
+                                    message.info(
+                                      removed > 0
+                                        ? `已清理 ${removed} 条空白映射行（可按 Ctrl+Z 撤销）`
+                                        : '当前表没有空白未配置的映射行'
+                                    );
+                                    return;
+                                  }
+                                  if (key === 'exceed-truncate' || key === 'exceed-error') {
+                                    let changed = 0;
+                                    const nextPolicy = key === 'exceed-truncate' ? 'TRUNCATE' : 'ERROR';
+                                    updateDsl((d) => {
+                                      const fms = d.targets[activeTargetIdx]?.fieldMappings || [];
+                                      fms.forEach((row) => {
+                                        const cm = metaMap.get((row.targetCol || '').toLowerCase());
+                                        if (key === 'exceed-truncate' && cm) {
+                                          const ct = (cm.canonicalType || '').toUpperCase();
+                                          if (ct && ct !== 'STRING' && ct !== 'TEXT') return;
+                                        }
+                                        if ((row.onExceedLen || 'ERROR') !== nextPolicy) {
+                                          row.onExceedLen = nextPolicy;
+                                          changed += 1;
+                                        }
+                                      });
+                                      return d;
+                                    });
+                                    message.success(
+                                      changed > 0
+                                        ? `已将 ${changed} 个字段的超长策略更新为「${nextPolicy === 'TRUNCATE' ? '自动截断' : '报错拦截'}」`
+                                        : '所有符合条件的字段均已处于该策略'
+                                    );
+                                    return;
+                                  }
+                                  let changed = 0;
+                                  updateDsl((d) => {
+                                    const fms = d.targets[activeTargetIdx]?.fieldMappings || [];
+                                    fms.forEach((row) => {
+                                      const mode = (row.mode || 'DIRECT').toUpperCase();
+                                      if (mode === 'CONST' || mode === 'DICT') return;
+                                      const cm = metaMap.get((row.targetCol || '').toLowerCase());
+                                      const trs = Array.isArray(row.transforms) ? [...row.transforms] : [];
+                                      if (key === 'clear') {
+                                        const next = trs.filter((t) => t.toUpperCase() !== 'NULL_TO_DEFAULT');
+                                        if (next.length !== trs.length) {
+                                          row.transforms = next;
+                                          changed += 1;
+                                        }
+                                        return;
+                                      }
+                                      if (cm?.primaryKey) return;
+                                      if (key === 'notnull' && cm && cm.nullable !== false) return;
+                                      const hasFallback = trs.some((t) =>
+                                        NULL_FALLBACK_TRANSFORMS.has(t.trim().toUpperCase())
+                                      );
+                                      if (!hasFallback) {
+                                        row.transforms = [...trs, 'NULL_TO_DEFAULT'];
+                                        changed += 1;
+                                      }
+                                    });
+                                    return d;
+                                  });
+                                  if (key === 'clear') {
+                                    message.info(
+                                      changed > 0
+                                        ? `已清除 ${changed} 个字段的空值兜底规则（可点顶部「撤销」恢复）`
+                                        : '当前表没有需要清除的空值兜底规则'
+                                    );
+                                  } else {
+                                    message.success(
+                                      changed > 0
+                                        ? `已为 ${changed} 个字段补充「空值按类型兜底」（文本→空格、数值→0、日期→1970-01-01）`
+                                        : '所有符合条件的字段均已配置空值兜底规则'
+                                    );
+                                  }
+                                },
+                              }}
+                            >
+                              <Button
+                                size="small"
+                                loading={profilingSource}
+                                icon={<ShieldCheck size={13} strokeWidth={1.8} />}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  <span>工具箱</span>
+                                  {unmappedSourceCount > 0 && srcColumns.length > 0 && (
+                                    <span className="editor-micro-badge is-neutral mono" title={`尚有 ${unmappedSourceCount} 个老表列未映射`}>
+                                      {unmappedSourceCount}
+                                    </span>
+                                  )}
+                                  <ChevronDown size={11} />
+                                </span>
+                              </Button>
+                            </Dropdown>
+
+                            {hasExprMapping && (
+                              <Tooltip
+                                title={
+                                  <div>
+                                    公式支持自动补全与实时语法校验（空框点击即提示，也可输入 @ 或点 fx 唤起）；常用：seqNext() / idLookup() / dbLookup() / dict() / concat() / now()
+                                  </div>
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  style={{ padding: '0 4px', color: 'var(--text-muted)' }}
+                                  aria-label="公式提示"
+                                  icon={<HelpCircle size={13} strokeWidth={1.8} />}
+                                />
+                              </Tooltip>
+                            )}
+
+                            {/* Inline Live Sample Controls (merged on the same line!) */}
+                            {currentTarget.fieldMappings.length > 0 && (
+                              <>
+                                <span className="editor-strip-sep" />
+                                <Tooltip title="进入编辑器默认自动拉取真实样例行，行内实时预览清洗/字典/公式转换前后结果">
+                                  <label
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 5,
+                                      fontSize: 'var(--fs-xs)',
+                                      color: 'var(--text-secondary)',
+                                      cursor: 'pointer',
+                                      userSelect: 'none',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    <Switch
+                                      size="small"
+                                      checked={inlineSampleEnabled}
+                                      onChange={(checked) => {
+                                        setInlineSampleEnabled(checked);
+                                        if (checked && !inlineSampleResult && job?.id && dsl) {
+                                          void fetchInlineSample(job.id, dsl, false);
+                                        }
+                                      }}
+                                    />
+                                    <span>样例</span>
+                                  </label>
+                                </Tooltip>
+
+                                {inlineSampleEnabled && (
+                                  <>
+                                    {dirtySampleMode && recentDirty && recentDirty.samples.length > 0 ? (
+                                      <Space size={2}>
+                                        <StatusPill tone="red" mono>
+                                          脏样 {dirtySampleIdx + 1}/{recentDirty.samples.length}
+                                        </StatusPill>
+                                        <Button
+                                          size="small"
+                                          type="text"
+                                          disabled={dirtySampleIdx <= 0}
+                                          aria-label="上一条脏数据样本"
+                                          icon={<ChevronLeft size={12} strokeWidth={2} />}
+                                          onClick={() => setDirtySampleIdx((i) => Math.max(0, i - 1))}
+                                        />
+                                        <Button
+                                          size="small"
+                                          type="text"
+                                          disabled={dirtySampleIdx >= recentDirty.samples.length - 1}
+                                          aria-label="下一条脏数据样本"
+                                          icon={<ChevronRight size={12} strokeWidth={2} />}
+                                          onClick={() =>
+                                            setDirtySampleIdx((i) => Math.min(recentDirty.samples.length - 1, i + 1))
+                                          }
+                                        />
+                                      </Space>
+                                    ) : inlineSampleLoading && !inlineSampleResult ? (
+                                      <Loader2 size={13} className="geist-spin" color="var(--text-muted)" />
+                                    ) : inlineSampleError ? (
+                                      <Tooltip title={`实时样例拉取失败：${inlineSampleError}（点击右侧按钮重试）`}>
+                                        <span>
+                                          <StatusPill tone="amber">样例异常</StatusPill>
+                                        </span>
+                                      </Tooltip>
+                                    ) : inlineSampleResult && inlineSampleResult.sourceRows.length === 0 ? (
+                                      <StatusPill tone="neutral">无数据</StatusPill>
+                                    ) : inlineSampleResult && inlineSampleResult.sourceRows.length > 0 ? (
+                                      <Space size={1}>
+                                        <Tooltip title="上一条抽样记录">
+                                          <Button
+                                            size="small"
+                                            type="text"
+                                            style={{ width: 22, padding: 0 }}
+                                            disabled={inlineSampleIdx <= 0}
+                                            aria-label="上一条样例"
+                                            icon={<ChevronLeft size={12} strokeWidth={2} />}
+                                            onClick={() => setInlineSampleIdx((i) => Math.max(0, i - 1))}
+                                          />
+                                        </Tooltip>
+                                        <Popover
+                                          open={samplePickerOpen}
+                                          onOpenChange={setSamplePickerOpen}
+                                          trigger="click"
+                                          placement="bottomRight"
+                                          content={
+                                            <div style={{ width: 340, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
+                                                选择要预览的老库真实抽样记录（共 {inlineSampleResult.sourceRows.length} 条）
+                                              </div>
+                                              {inlineSampleResult.sourceRows.map((row, idx) => {
+                                                const entries = Object.entries(row || {})
+                                                  .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
+                                                  .slice(0, 3);
+                                                const previewText = entries
+                                                  .map(([k, v]) => {
+                                                    const bare = k.includes('.') ? k.slice(k.indexOf('.') + 1) : k;
+                                                    const sv = String(v).replace(/[\u0000\r\n]/g, ' ');
+                                                    return `${bare}=${sv.length > 14 ? `${sv.slice(0, 14)}…` : sv}`;
+                                                  })
+                                                  .join(' · ');
+                                                const bySource = activeSampleMatchedTarget?.previewRowsBySourceRow;
+                                                const bucket = bySource ? bySource[String(idx)] : undefined;
+                                                const isSkipped = Boolean(
+                                                  activeSampleMatchedTarget?.skippedSourceRows?.includes(idx)
+                                                );
+                                                const rowErr = (inlineSampleResult.errors || []).find(
+                                                  (e) => e.rowIndex === idx + 1
+                                                );
+                                                const explodeCnt = bucket && bucket.length > 1 ? bucket.length : 0;
+                                                const isCur = idx === inlineSampleIdx;
+                                                return (
+                                                  <button
+                                                    key={idx}
+                                                    type="button"
+                                                    className={`job-switcher-item${isCur ? ' is-active' : ''}`}
+                                                    onClick={() => {
+                                                      setInlineSampleIdx(idx);
+                                                      setSamplePickerOpen(false);
+                                                    }}
+                                                  >
+                                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                                        <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
+                                                          样本 #{idx + 1}
+                                                        </span>
+                                                        {isSkipped && (
+                                                          <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                            条件跳过
+                                                          </StatusPill>
+                                                        )}
+                                                        {!isSkipped && rowErr && (
+                                                          <Tooltip title={rowErr.message}>
+                                                            <span>
+                                                              <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                                转换异常
+                                                              </StatusPill>
+                                                            </span>
+                                                          </Tooltip>
+                                                        )}
+                                                        {explodeCnt > 1 && (
+                                                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                            拆出 {explodeCnt} 行
+                                                          </StatusPill>
+                                                        )}
+                                                      </div>
+                                                      <div
+                                                        className="mono"
+                                                        style={{
+                                                          fontSize: 11,
+                                                          color: 'var(--text-muted)',
+                                                          overflow: 'hidden',
+                                                          textOverflow: 'ellipsis',
+                                                          whiteSpace: 'nowrap',
+                                                          marginTop: 2,
+                                                        }}
+                                                      >
+                                                        {previewText || '(空行)'}
+                                                      </div>
+                                                    </div>
+                                                    {isCur && <StatusPill tone="blue">当前</StatusPill>}
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          }
+                                        >
+                                          <Tooltip
+                                            open={samplePickerOpen ? false : undefined}
+                                            title="点击展开真实抽样记录速选列表（或点左右箭头逐条翻页）"
+                                          >
+                                            <button
+                                              type="button"
+                                              className="fm-sample-picker-btn mono"
+                                              aria-label="选择抽样记录"
+                                            >
+                                              {inlineSampleIdx + 1}/{inlineSampleResult.sourceRows.length}
+                                            </button>
+                                          </Tooltip>
+                                        </Popover>
+                                        <Tooltip title="下一条抽样记录">
+                                          <Button
+                                            size="small"
+                                            type="text"
+                                            style={{ width: 22, padding: 0 }}
+                                            disabled={inlineSampleIdx >= inlineSampleResult.sourceRows.length - 1}
+                                            aria-label="下一条样例"
+                                            icon={<ChevronRight size={12} strokeWidth={2} />}
+                                            onClick={() =>
+                                              setInlineSampleIdx((i) =>
+                                                Math.min(inlineSampleResult.sourceRows.length - 1, i + 1)
+                                              )
+                                            }
+                                          />
+                                        </Tooltip>
+                                      </Space>
+                                    ) : null}
+
+                                    <Popover
+                                      open={sampleSniperOpen}
+                                      onOpenChange={(o) => {
+                                        setSampleSniperOpen(o);
+                                        if (o) setSampleSniperDraft(sampleSniperWhere);
+                                      }}
+                                      trigger="click"
+                                      placement="bottomRight"
+                                      title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>样本狙击镜 · 定向抓样 & 固定边界用例</span>}
+                                      content={
+                                        <div style={{ width: 350, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                          <div>
+                                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
+                                              输入只读 WHERE 条件精准抓取指定单据（无需写 WHERE 关键字）：
+                                            </div>
+                                            <Input
+                                              size="small"
+                                              className="mono"
+                                              allowClear
+                                              placeholder="如 ORDER_NO = '2024001' 或 AMOUNT < 0"
+                                              value={sampleSniperDraft}
+                                              onChange={(e) => setSampleSniperDraft(e.target.value)}
+                                              onPressEnter={() => {
+                                                const nextW = sampleSniperDraft.trim();
+                                                setSampleSniperWhere(nextW);
+                                                setDirtySampleMode(false);
+                                                setSampleSniperOpen(false);
+                                                if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, nextW);
+                                              }}
+                                            />
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6 }}>
+                                              <Button
+                                                size="small"
+                                                disabled={!activeSampleSourceRow}
+                                                icon={<Pin size={11} strokeWidth={2} />}
+                                                onClick={handlePinCurrentSample}
+                                              >
+                                                固定当前行
+                                              </Button>
+                                              <Space size={6}>
+                                                {sampleSniperWhere && (
+                                                  <Button
+                                                    size="small"
+                                                    onClick={() => {
+                                                      setSampleSniperDraft('');
+                                                      setSampleSniperWhere('');
+                                                      setSampleSniperOpen(false);
+                                                      if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, '');
+                                                    }}
+                                                  >
+                                                    清除条件
+                                                  </Button>
+                                                )}
+                                                <Button
+                                                  size="small"
+                                                  type="primary"
+                                                  onClick={() => {
+                                                    const nextW = sampleSniperDraft.trim();
+                                                    setSampleSniperWhere(nextW);
+                                                    setDirtySampleMode(false);
+                                                    setSampleSniperOpen(false);
+                                                    if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, nextW);
+                                                  }}
+                                                >
+                                                  定向抓样
+                                                </Button>
+                                              </Space>
+                                            </div>
+                                          </div>
+
+                                          {pinnedSampleRows.length > 0 && (
+                                            <div style={{ borderTop: '1px dashed var(--border-default)', paddingTop: 8 }}>
+                                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
+                                                已固定的边界测试样本 ({pinnedSampleRows.length}) · 点击回放：
+                                              </div>
+                                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                                {pinnedSampleRows.map((p) => (
+                                                  <div
+                                                    key={p.id}
+                                                    style={{
+                                                      display: 'flex',
+                                                      alignItems: 'center',
+                                                      justifyContent: 'space-between',
+                                                      gap: 6,
+                                                      padding: '4px 8px',
+                                                      borderRadius: 6,
+                                                      background: 'var(--bg-subtle)',
+                                                      border: '1px solid var(--border-default)',
+                                                    }}
+                                                  >
+                                                    <button
+                                                      type="button"
+                                                      className="mono"
+                                                      style={{
+                                                        border: 'none',
+                                                        background: 'transparent',
+                                                        padding: 0,
+                                                        fontSize: 11,
+                                                        color: 'var(--text-primary)',
+                                                        cursor: 'pointer',
+                                                        textAlign: 'left',
+                                                        overflow: 'hidden',
+                                                        textOverflow: 'ellipsis',
+                                                        whiteSpace: 'nowrap',
+                                                        flex: 1,
+                                                      }}
+                                                      onClick={() => void handleReplayPinnedRow(p)}
+                                                    >
+                                                      {p.label}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--text-subtle)', padding: 0 }}
+                                                      onClick={() => setPinnedSampleRows((prev) => prev.filter((x) => x.id !== p.id))}
+                                                    >
+                                                      <X size={11} />
+                                                    </button>
+                                                  </div>
+                                                ))}
+                                              </div>
+                                            </div>
+                                          )}
+                                        </div>
+                                      }
+                                    >
+                                      <Tooltip title={sampleSniperWhere ? `定向抓样生效中：${sampleSniperWhere}` : '样本狙击镜：按 WHERE 精准抓指定记录或固定边界行'}>
+                                        <Button
+                                          size="small"
+                                          type={sampleSniperWhere || pinnedSampleRows.length > 0 ? 'default' : 'text'}
+                                          style={
+                                            sampleSniperWhere
+                                              ? {
+                                                  background: 'var(--accent-blue-soft)',
+                                                  borderColor: 'var(--accent-blue-border)',
+                                                  color: 'var(--accent-blue-text)',
+                                                }
+                                              : undefined
+                                          }
+                                          icon={<Filter size={12} strokeWidth={2} />}
+                                        >
+                                          {sampleSniperWhere ? '已狙击' : pinnedSampleRows.length > 0 ? `固定(${pinnedSampleRows.length})` : ''}
+                                        </Button>
+                                      </Tooltip>
+                                    </Popover>
+
+                                    <Tooltip title="重新向老库拉取 5 条最新样本">
+                                      <Button
+                                        size="small"
+                                        type="text"
+                                        aria-label="刷新实时样例"
+                                        loading={inlineSampleLoading}
+                                        icon={<RefreshCw size={12} strokeWidth={1.9} />}
+                                        onClick={() => {
+                                          setDirtySampleMode(false);
+                                          if (job?.id && dsl) {
+                                            void fetchInlineSample(job.id, dsl, true);
+                                          }
+                                        }}
+                                      />
+                                    </Tooltip>
+                                  </>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Auto-match transparency banner with 1-click Undo */}
+                      {autoMatchNotice && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                            flexShrink: 0,
+                            margin: '6px 10px 0',
+                            padding: '6px 12px',
+                            borderRadius: 8,
+                            background: 'var(--accent-blue-soft)',
+                            border: '1px solid var(--accent-blue-border)',
+                            color: 'var(--accent-blue-text)',
+                            fontSize: 'var(--fs-xs)',
+                          }}
+                        >
+                          <span>
+                            智能匹配本次新关联 <strong className="mono">{autoMatchNotice.total}</strong> 个字段（精准/规范{' '}
+                            <span className="mono">{autoMatchNotice.exact}</span> 个
+                            {autoMatchNotice.fuzzy > 0 ? (
+                              <>
+                                ，注释/模糊推荐 <span className="mono">{autoMatchNotice.fuzzy}</span> 个
+                              </>
+                            ) : null}
+                            {autoMatchNotice.memory && autoMatchNotice.memory > 0 ? (
+                              <>
+                                ，<strong>项目记忆复用 <span className="mono">{autoMatchNotice.memory}</span> 个</strong>
+                              </>
+                            ) : null}
+                            ），下方已高亮标出新增行供核对。
+                          </span>
+                          <Space size={6}>
+                            <Button
+                              size="small"
+                              icon={<Undo2 size={12} strokeWidth={2} />}
+                              onClick={handleUndo}
+                              disabled={!historyMeta.canUndo}
+                            >
+                              撤销自动匹配
+                            </Button>
+                            <Button size="small" type="text" onClick={() => setAutoMatchNotice(null)}>
+                              知道了
+                            </Button>
+                          </Space>
+                        </div>
+                      )}
+
+                      {/* Target & Source Schema Drift + Over-Capacity Defense Banner */}
+                      {mappingViewMode === 'table' &&
+                        !schemaDriftDismissed &&
+                        (targetSchemaDriftInfo.droppedTargetCols.length > 0 ||
+                          targetSchemaDriftInfo.droppedOtherTargetCols.length > 0 ||
+                          targetSchemaDriftInfo.droppedSourceCols.length > 0 ||
+                          targetSchemaDriftInfo.overCapItems.length > 0) && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                              flexShrink: 0,
+                              margin: '6px 10px 0',
+                              padding: '6px 12px',
+                              borderRadius: 8,
+                              background: 'var(--status-amber-soft)',
+                              border: '1px solid var(--status-amber-border)',
+                              color: 'var(--status-amber-text)',
+                              fontSize: 'var(--fs-xs)',
+                            }}
+                          >
+                            <span>
+                              <strong>表结构与容量体检提醒：</strong>
+                              {[
+                                targetSchemaDriftInfo.droppedSourceCols.length > 0 ? (
+                                  <span key="src-drop">
+                                    源表已缺失 <span className="mono">{targetSchemaDriftInfo.droppedSourceCols.length}</span> 列（
+                                    <span className="mono">
+                                      {targetSchemaDriftInfo.droppedSourceCols.slice(0, 3).join(', ')}
+                                    </span>
+                                    {targetSchemaDriftInfo.droppedSourceCols.length > 3 ? '…' : ''}）
+                                  </span>
+                                ) : null,
+                                targetSchemaDriftInfo.droppedTargetCols.length > 0 ? (
+                                  <span key="tgt-drop">
+                                    当前目标表已缺失 <span className="mono">{targetSchemaDriftInfo.droppedTargetCols.length}</span> 列（
+                                    <span className="mono">
+                                      {targetSchemaDriftInfo.droppedTargetCols.slice(0, 3).join(', ')}
+                                    </span>
+                                    {targetSchemaDriftInfo.droppedTargetCols.length > 3 ? '…' : ''}）
+                                  </span>
+                                ) : null,
+                                targetSchemaDriftInfo.droppedOtherTargetCols.length > 0 ? (
+                                  <span key="other-tgt-drop">
+                                    其他拆分目标表缺失 <span className="mono">{targetSchemaDriftInfo.droppedOtherTargetCols.length}</span> 列（
+                                    <span className="mono">
+                                      {targetSchemaDriftInfo.droppedOtherTargetCols.slice(0, 2).join(', ')}
+                                    </span>
+                                    {targetSchemaDriftInfo.droppedOtherTargetCols.length > 2 ? '…' : ''}）
+                                  </span>
+                                ) : null,
+                                targetSchemaDriftInfo.overCapItems.length > 0 ? (
+                                  <span key="over-cap">
+                                    源表画像实测 <span className="mono">{targetSchemaDriftInfo.overCapItems.length}</span> 个目标列容量不足（存在截断或爆库风险）
+                                  </span>
+                                ) : null,
+                              ]
+                                .filter(Boolean)
+                                .reduce<React.ReactNode[]>((acc, node, idx) => {
+                                  if (idx > 0) acc.push(<span key={`sep-${idx}`}>；</span>);
+                                  acc.push(node);
+                                  return acc;
+                                }, [])}
+                            </span>
+                            <Space size={6}>
+                              {targetSchemaDriftInfo.overCapItems.length > 0 && (
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  icon={<Wrench size={11} strokeWidth={2} />}
+                                  onClick={() => void handleBatchSuggestWidenDdl()}
+                                >
+                                  一键生成无损扩容 DDL ({targetSchemaDriftInfo.overCapItems.length}列)
+                                </Button>
+                              )}
+                              <Button size="small" type="text" onClick={() => setSchemaDriftDismissed(true)}>
+                                忽略
+                              </Button>
+                            </Space>
+                          </div>
+                        )}
+
+                      {/* Recent Dirty Data Feedback Loop Banner */}
+                      {mappingViewMode === 'table' && recentDirty && recentDirty.totalDirtyRows > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                            flexShrink: 0,
+                            margin: '6px 10px 0',
+                            padding: '6px 12px',
+                            borderRadius: 8,
+                            background: dirtySampleMode ? 'var(--status-red-soft)' : 'var(--status-amber-soft)',
+                            border: `1px solid ${dirtySampleMode ? 'var(--status-red-border)' : 'var(--status-amber-border)'}`,
+                            color: dirtySampleMode ? 'var(--status-red-text)' : 'var(--status-amber-text)',
+                            fontSize: 'var(--fs-xs)',
+                          }}
+                        >
+                          <Space size={8} wrap>
+                            <AlertTriangle size={13} strokeWidth={2} />
+                            <span>
+                              {dirtySampleMode ? (
+                                <>
+                                  <strong>脏数据回灌调试中</strong>（第 <span className="mono">{dirtySampleIdx + 1}/{recentDirty.samples.length}</span> 条）：
+                                  {activeDirtySampleItem?.errorType ? `[${activeDirtySampleItem.errorType}] ` : ''}
+                                  {activeDirtySampleItem?.errorMsg?.slice(0, 90) || '历史失败记录'}
+                                </>
+                              ) : (
+                                <>
+                                  最近一次执行产生 <strong className="mono">{recentDirty.totalDirtyRows}</strong> 条脏数据（
+                                  {Object.entries(recentDirty.errorTypeCounts || {})
+                                    .slice(0, 3)
+                                    .map(([k, v]) => `${k}×${v}`)
+                                    .join('、')}
+                                  ），可直接载入真实失败行到实时样例列调试规则。
+                                </>
+                              )}
+                            </span>
+                          </Space>
+                          <Space size={6}>
+                            {dirtySampleMode ? (
+                              <Button size="small" onClick={() => setDirtySampleMode(false)}>
+                                切回正常抽样
+                              </Button>
+                            ) : (
+                              <Button
+                                size="small"
+                                type="primary"
+                                onClick={() => {
+                                  setInlineSampleEnabled(true);
+                                  setDirtySampleMode(true);
+                                  setDirtySampleIdx(0);
+                                }}
+                              >
+                                载入脏数据样本调试
+                              </Button>
+                            )}
+                          </Space>
+                        </div>
+                      )}
+
+                      {/* (Search, filter & inline sample controls merged into Row 2 command bar above) */}
+
+                      {/* Multi-select Batch Action Bar for Field Rows */}
+                      {mappingViewMode === 'table' && selectedFieldUids.length > 0 && (
+                        <div className="fm-batch-bar" role="region" aria-label="已选字段批量操作栏">
+                          <Space size={8} wrap>
+                            <StatusPill tone="blue" mono>
+                              已选 {selectedFieldUids.length} 行
+                            </StatusPill>
+                            <Popover
+                              open={batchTransformOpen}
+                              onOpenChange={(o) => {
+                                setBatchTransformOpen(o);
+                                if (!o) setBatchTransformsDraft([]);
+                              }}
+                              trigger="click"
+                              placement="bottomLeft"
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {selectedFieldUids.length} 行批量追加清洗规则</span>}
+                              content={
+                                <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                  <Select
+                                    size="small"
+                                    mode="multiple"
+                                    style={{ width: '100%' }}
+                                    placeholder="选择要追加的清洗规则（如去空格/空值兜底）..."
+                                    value={batchTransformsDraft}
+                                    onChange={setBatchTransformsDraft}
+                                    options={TRANSFORM_OPTIONS}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button size="small" onClick={() => setBatchTransformOpen(false)}>
+                                      取消
+                                    </Button>
+                                    <Button
+                                      size="small"
+                                      type="primary"
+                                      disabled={batchTransformsDraft.length === 0}
+                                      onClick={() => handleBatchAddTransforms(batchTransformsDraft)}
+                                    >
+                                      追加到所选行
+                                    </Button>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <Button size="small">批量加清洗</Button>
+                            </Popover>
+
+                            <Button size="small" onClick={handleBatchClearTransforms}>
+                              清空清洗
+                            </Button>
+
+                            <Popover
+                              open={batchDefaultValOpen}
+                              onOpenChange={(o) => {
+                                setBatchDefaultValOpen(o);
+                                if (!o) setBatchDefaultValDraft('');
+                              }}
+                              trigger="click"
+                              placement="bottomLeft"
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {selectedFieldUids.length} 行批量设置默认值 / 常量值</span>}
+                              content={
+                                <div style={{ width: 280, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                  <Input
+                                    size="small"
+                                    className="mono"
+                                    placeholder="输入默认值（留空则清除默认值）"
+                                    value={batchDefaultValDraft}
+                                    onChange={(e) => setBatchDefaultValDraft(e.target.value)}
+                                    onPressEnter={handleBatchSetDefaultVal}
+                                  />
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                    提示：固定常量行将写入常量值，字典/普通行将写入默认值。
+                                  </div>
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button size="small" onClick={() => setBatchDefaultValOpen(false)}>
+                                      取消
+                                    </Button>
+                                    <Button size="small" type="primary" onClick={handleBatchSetDefaultVal}>
+                                      应用到所选行
+                                    </Button>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <Button size="small">批量设默认值</Button>
+                            </Popover>
+
+                            <Dropdown
+                              trigger={['click']}
+                              menu={{
+                                items: [
+                                  {
+                                    key: 'TRUNCATE',
+                                    label: '设为「超长自动截断」',
+                                    onClick: () => handleBatchSetExceedLen('TRUNCATE'),
+                                  },
+                                  {
+                                    key: 'ERROR',
+                                    label: '设为「超长按报错拦截」',
+                                    onClick: () => handleBatchSetExceedLen('ERROR'),
+                                  },
+                                ],
+                              }}
+                            >
+                              <Button size="small">
+                                超长策略 <ChevronDown size={11} style={{ marginLeft: 2 }} />
+                              </Button>
+                            </Dropdown>
+
+                            <Popover
+                              open={batchWrapExprOpen}
+                              onOpenChange={setBatchWrapExprOpen}
+                              trigger="click"
+                              placement="topLeft"
+                              autoAdjustOverflow
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>将已选 {selectedFieldUids.length} 行批量包装为公式</span>}
+                              content={
+                                <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                  <Input
+                                    size="small"
+                                    className="mono"
+                                    value={batchWrapExprTemplate}
+                                    onChange={(e) => setBatchWrapExprTemplate(e.target.value)}
+                                    placeholder="使用 {{src}} 表示当前源字段或原公式"
+                                    onPressEnter={handleBatchWrapExpr}
+                                  />
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                    {[
+                                      'trim({{src}})',
+                                      "coalesce({{src}}, '')",
+                                      'upper(trim({{src}}))',
+                                      "string.length(str({{src}})) > 0 ? {{src}} : nil",
+                                    ].map((preset) => (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        className="route-cond-col-chip mono"
+                                        style={{ fontSize: 11 }}
+                                        onClick={() => setBatchWrapExprTemplate(preset)}
+                                      >
+                                        {preset}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button size="small" onClick={() => setBatchWrapExprOpen(false)}>取消</Button>
+                                    <Button size="small" type="primary" onClick={handleBatchWrapExpr}>应用包装</Button>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <Button size="small">包装为公式</Button>
+                            </Popover>
+
+                            <Popover
+                              open={batchReplaceOpen}
+                              onOpenChange={setBatchReplaceOpen}
+                              trigger="click"
+                              placement="topLeft"
+                              autoAdjustOverflow
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>所选行源列 / 公式批量查找替换</span>}
+                              content={
+                                <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                  <Input
+                                    size="small"
+                                    className="mono"
+                                    placeholder="查找内容（如 t0.）"
+                                    value={batchFindText}
+                                    onChange={(e) => setBatchFindText(e.target.value)}
+                                  />
+                                  <Input
+                                    size="small"
+                                    className="mono"
+                                    placeholder="替换为（如 j1.）"
+                                    value={batchReplaceText}
+                                    onChange={(e) => setBatchReplaceText(e.target.value)}
+                                    onPressEnter={handleBatchFindReplace}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button size="small" onClick={() => setBatchReplaceOpen(false)}>取消</Button>
+                                    <Button size="small" type="primary" disabled={!batchFindText} onClick={handleBatchFindReplace}>执行替换</Button>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <Button size="small">查找替换</Button>
+                            </Popover>
+
+                            <Popover
+                              open={batchDictOpen}
+                              onOpenChange={setBatchDictOpen}
+                              trigger="click"
+                              placement="topLeft"
+                              autoAdjustOverflow
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为所选 {selectedFieldUids.length} 行批量绑定字典</span>}
+                              content={
+                                <div style={{ width: 280, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                  <Select
+                                    size="small"
+                                    showSearch
+                                    style={{ width: '100%' }}
+                                    placeholder="选择项目字典码表..."
+                                    value={batchDictCodeDraft}
+                                    onChange={setBatchDictCodeDraft}
+                                    options={dictSelectOptions}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <Button size="small" onClick={() => setBatchDictOpen(false)}>取消</Button>
+                                    <Button size="small" type="primary" disabled={!batchDictCodeDraft} onClick={handleBatchBindDict}>绑定字典</Button>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <Button size="small">批量绑字典</Button>
+                            </Popover>
+
+                            {dsl.targets.length > 1 && (
+                              <Popover
+                                open={batchMoveTargetOpen}
+                                onOpenChange={(o) => {
+                                  setBatchMoveTargetOpen(o);
+                                  if (o) {
+                                    const otherIdx = dsl.targets.findIndex((_, i) => i !== activeTargetIdx);
+                                    setBatchMoveTargetIdx(otherIdx >= 0 ? otherIdx : 0);
+                                  }
+                                }}
+                                trigger="click"
+                                placement="topLeft"
+                                autoAdjustOverflow
+                                title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>复制 / 移动所选 {selectedFieldUids.length} 行到其他目标表</span>}
+                                content={
+                                  <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                    <Select
+                                      size="small"
+                                      style={{ width: '100%' }}
+                                      value={batchMoveTargetIdx}
+                                      onChange={setBatchMoveTargetIdx}
+                                      options={dsl.targets
+                                        .map((t, i) => ({
+                                          value: i,
+                                          label: `${t.table || `目标表 #${i + 1}`} (${t.fieldMappings.length} 列)`,
+                                          disabled: i === activeTargetIdx,
+                                        }))}
+                                    />
+                                    <Segmented
+                                      size="small"
+                                      block
+                                      value={batchMoveCopyOnly ? 'copy' : 'move'}
+                                      onChange={(v) => setBatchMoveCopyOnly(v === 'copy')}
+                                      options={[
+                                        { value: 'copy', label: '复制过去（保留当前）' },
+                                        { value: 'move', label: '移动过去（当前移除）' },
+                                      ]}
+                                    />
+                                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                      <Button size="small" onClick={() => setBatchMoveTargetOpen(false)}>取消</Button>
+                                      <Button size="small" type="primary" onClick={handleBatchTransferToTarget}>确认</Button>
+                                    </div>
+                                  </div>
+                                }
+                              >
+                                <Button size="small">跨表复制/移动</Button>
+                              </Popover>
+                            )}
+
+                            <Button
+                              size="small"
+                              danger
+                              icon={<Trash2 size={12} strokeWidth={1.8} />}
+                              onClick={handleBatchDeleteSelected}
+                            >
+                              批量删除
+                            </Button>
+                          </Space>
+
+                          <Button
+                            size="small"
+                            type="text"
+                            icon={<X size={13} strokeWidth={2} />}
+                            onClick={() => setSelectedFieldUids([])}
+                          >
+                            取消选择
+                          </Button>
+                        </div>
+                      )}
+
+                      {mappingViewMode === 'visual' ? (
+                        <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }}>
+                          <Suspense
+                            fallback={
+                              <div style={{ padding: 48, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+                                <Spin />
+                                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>加载可视化连线画布...</span>
+                              </div>
+                            }
+                          >
+                            <VisualFieldMapper
+                              dsl={dsl}
+                              activeTargetIdx={activeTargetIdx}
+                              srcColumns={srcColumns}
+                              targetColsMap={targetColsMap}
+                              srcTableCommentMap={srcTableCommentMap}
+                              tgtTableCommentMap={tgtTableCommentMap}
+                              dicts={dicts}
+                              validationSummary={validationSummary}
+                              onSelectTargetIdx={setActiveTargetIdx}
+                              onConnectField={handleVisualConnectField}
+                              onUpdateFieldMapping={handleVisualUpdateField}
+                              onDeleteFieldMapping={handleVisualDeleteField}
+                              onJumpToTableRow={(tIdx, rIdx) => {
+                                handleViewModeChange('table');
+                                scrollAndFlashFieldRow(tIdx, rIdx);
+                              }}
+                              onAutoMatchCurrentTarget={() => void handleAutoMatch()}
+                            />
+                          </Suspense>
+                        </div>
+                      ) : (
+                        <FieldMappingGrid
+                          ref={fieldGridRef}
+                          rows={filteredFieldRows}
+                          totalCount={currentTarget.fieldMappings.length}
+                          activeTargetIdx={activeTargetIdx}
+                          sourceTableLabel={
+                            dsl.source.mode === 'CUSTOM_SQL'
+                              ? '自定义 SQL'
+                              : dsl.source.mode === 'UNION'
+                                ? `${(dsl.source.unionSources || []).length} 张合并老表`
+                                : dsl.source.mode === 'JOIN'
+                                  ? dsl.source.baseTable?.table
+                                    ? `${dsl.source.baseTable.table} + ${(dsl.source.joins || []).length} 关联表`
+                                    : '多表关联'
+                                  : dsl.source.baseTable?.table || '未选老表'
+                          }
+                          targetTableLabel={currentTarget.table || '未选新表'}
+                          selectedUidSet={selectedUidSet}
+                          onToggleRowSelect={handleGridToggleRowSelect}
+                          onBatchToggleRowSelect={handleGridBatchToggleRowSelect}
+                          onToggleAllSelect={handleGridToggleAllSelect}
+                          canDragReorder={canDragReorder}
+                          onReorderRow={handleReorderFieldRow}
+                          flashingRowKey={flashingRowKey}
+                          newlyMatchedUids={newlyMatchedUids}
+                          fieldIssuesByUid={fieldIssuesByUid}
+                          srcColMetaMap={srcColMetaMap}
+                          targetColMetaMap={currentTargetColMetaMap}
+                          sourceProfileByCol={sourceProfileByCol}
+                          srcColumnOptions={srcColumnOptions}
+                          targetColumnOptions={targetColumnOptions}
+                          transformOptions={TRANSFORM_OPTIONS}
+                          transformShortLabelMap={TRANSFORM_SHORT_LABEL_MAP}
+                          fieldModeOptions={FIELD_MODE_OPTIONS}
+                          exceedLenOptions={EXCEED_LEN_OPTIONS}
+                          dicts={dicts}
+                          dictSelectOptions={dictSelectOptions}
+                          dictLookupMap={dictLookupMap}
+                          targetExprContextData={targetExprContextData}
+                          exprSampleRows={exprSampleRowsMemo}
+                          projectId={project?.id}
+                          isJoinMode={dsl.source.mode === 'JOIN'}
+                          stripNul={dsl.runtimePolicy?.stripNul !== false}
+                          inlineSampleEnabled={inlineSampleEnabled}
+                          inlineSampleLoading={inlineSampleLoading}
+                          hasSampleRows={
+                            dirtySampleMode
+                              ? Boolean(recentDirty && recentDirty.samples.length > 0)
+                              : Boolean(inlineSampleResult && inlineSampleResult.sourceRows.length > 0)
+                          }
+                          activeSampleSourceRow={activeSampleSourceRow}
+                          activeSampleTargetRow={activeSampleTargetRow}
+                          activeSampleExplodedRows={activeSampleExplodedRows}
+                          activeSampleSkippedByRoute={activeSampleSkippedByRoute}
+                          sampleVersion={dirtySampleMode ? dirtySampleIdx + 1000 : inlineSampleIdx}
+                          activeSampleColErrorMap={activeSampleColErrorMap}
+                          allSampleSourceRows={exprSampleRowsMemo}
+                          onChangeMode={handleGridChangeMode}
+                          onChangeSourceCol={handleGridChangeSourceCol}
+                          onChangeExpr={handleGridChangeExpr}
+                          onChangeConstVal={handleGridChangeConstVal}
+                          onChangeTargetCol={handleGridChangeTargetCol}
+                          onChangeTransforms={handleGridChangeTransforms}
+                          onChangeDictCode={handleGridChangeDictCode}
+                          onChangeDefaultVal={handleGridChangeDefaultVal}
+                          onChangeExceedLen={handleGridChangeExceedLen}
+                          onApplyFlashFillPatch={handleGridApplyFlashFill}
+                          onApplyProfileTransforms={handleGridApplyProfileTransforms}
+                          onOpenQuickDict={handleGridOpenQuickDict}
+                          onSuggestWidenDdl={handleSuggestWidenDdl}
+                          onReportExprValidation={handleGridReportExprValidation}
+                          onDictUpdated={handleDictUpdated}
+                          onDuplicateRow={handleGridDuplicateRow}
+                          onDeleteRow={handleGridDeleteRow}
+                          onAutoMatch={handleGridAutoMatch}
+                          onClearFilter={handleGridClearFilter}
+                          onQuickFixIssue={handleQuickFixIssue}
+                          resolveQuickFixMeta={resolveGridQuickFixMeta}
+                        />
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Safe Unsaved-Changes Exit Confirmation Modal (× / mask / ESC always keeps user in editor) */}
+      <Modal
+        open={leaveConfirmOpen}
+        title={
+          leaveConfirmMode === 'autosave_failed'
+            ? '当前存在未同步到服务端的修改'
+            : '有未保存的映射修改'
+        }
+        onCancel={() => setLeaveConfirmOpen(false)}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+            <Button onClick={() => setLeaveConfirmOpen(false)}>取消留在本页</Button>
+            <Button danger onClick={handleLeaveDirect}>
+              {leaveConfirmMode === 'autosave_failed' ? '仍然离开（保留本地草稿）' : '直接离开'}
+            </Button>
+            <Button type="primary" loading={leaveSaving} onClick={handleSaveAndLeave}>
+              保存并离开
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          {leaveConfirmMode === 'autosave_failed'
+            ? '刚才的自动保存暂未成功（已自动备份到浏览器本地草稿）。您可以留在本页继续排查，或点击「保存并离开」再次尝试同步，或直接离开。'
+            : '离开当前编辑器前是否先将最新映射配置保存为服务端版本？直接离开也会为您暂存浏览器本地草稿。'}
+        </div>
+      </Modal>
+
+      {/* Dry-Run Drawer (with Zero-Commit Sandbox Write option) */}
+      {dryRunOpen && (
+        <Suspense fallback={null}>
+          <DryRunDrawer
+            open={dryRunOpen}
+            loading={dryRunLoading}
+            rerunning={dryRunLoading}
+            result={dryRunResult}
+            sampleSize={dryRunSampleSize}
+            sampleSizeOptions={DRY_RUN_SAMPLE_OPTIONS}
+            onChangeSampleSize={handleChangeDryRunSampleSize}
+            sandboxWrite={dryRunSandboxWrite}
+            onToggleSandboxWrite={setDryRunSandboxWrite}
+            sourceColComments={sourceColCommentsRecord}
+            targetColComments={targetColCommentsRecord}
+            targetTableComments={tgtTableCommentMap}
+            fieldMappingsByTarget={fieldMappingsByTarget}
+            onClose={() => setDryRunOpen(false)}
+            onRerun={(overrideSandbox, overrideSize) => void handleDryRun(overrideSandbox, overrideSize)}
+            onJumpToColumn={handleJumpToDryRunColumn}
+          />
+        </Suspense>
+      )}
+
+      {/* Quick Inline Dict Create Modal (from Data Profiler Enums or DICT row) */}
+      {quickDictModal.open && (
+        <Suspense fallback={null}>
+          <QuickDictCreateModal
+            open={quickDictModal.open}
+            projectId={project.id}
+            defaultDictName={quickDictModal.defaultName}
+            defaultRemark={quickDictModal.defaultRemark}
+            seedItems={quickDictModal.seedItems}
+            onCancel={() => setQuickDictModal((prev) => ({ ...prev, open: false }))}
+            onCreated={(created) => {
+              handleDictUpdated(created);
+              const rUid = quickDictModal.rowUid;
+              const tIdx = quickDictModal.targetIdx ?? activeTargetIdx;
+              if (rUid && created.dictCode) {
+                updateFieldByUid(tIdx, rUid, (row) => ({
+                  ...row,
+                  mode: 'DICT',
+                  dictCode: created.dictCode,
+                }));
+              }
+              setQuickDictModal((prev) => ({ ...prev, open: false }));
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Source SQL Preview Modal */}
+      <Modal
+        title="源端编译 SQL 与前 10 行真实数据预览"
+        open={previewOpen}
+        onCancel={() => setPreviewOpen(false)}
+        footer={null}
+        width="min(960px, 94vw)"
+      >
+        {previewData && (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 500 }}>
+                  生成的源端查询 SQL
+                </span>
+                <Button
+                  size="small"
+                  icon={<Copy size={12} strokeWidth={1.8} />}
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(previewData.sql);
+                    if (ok) {
+                      message.success('已复制源端查询 SQL');
+                    } else {
+                      message.error('复制失败，请手动选中复制');
+                    }
+                  }}
+                >
+                  复制 SQL
+                </Button>
+              </div>
+              <div className="terminal-box" style={{ maxHeight: 120, padding: '10px 14px' }}>
+                {previewData.sql}
+              </div>
+            </div>
+            <Table
+              size="small"
+              rowKey={(_, idx) => String(idx)}
+              scroll={{ x: 'max-content', y: 340 }}
+              pagination={false}
+              dataSource={previewData.rows}
+              columns={previewData.columns.map((c) => {
+                const colMeta = srcColMetaMap.get(c.toLowerCase());
+                return {
+                  title: colMeta?.comment ? (
+                    <Tooltip title={`${c}：${colMeta.comment}`}>
+                      <div style={{ lineHeight: 1.3 }}>
+                        <div className="mono">{c}</div>
+                        <div
+                          style={{
+                            fontSize: 'var(--fs-xs)',
+                            fontWeight: 400,
+                            color: 'var(--text-muted)',
+                            maxWidth: 150,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {colMeta.comment}
+                        </div>
+                      </div>
+                    </Tooltip>
+                  ) : (
+                    <span className="mono">{c}</span>
+                  ),
+                  dataIndex: c,
+                  width: 160,
+                  ellipsis: true,
+                  render: (v: unknown) =>
+                    v === null || v === undefined ? (
+                      <span className="mono" style={{ color: 'var(--text-subtle)' }}>
+                        NULL
+                      </span>
+                    ) : (
+                      <span className="mono" style={{ fontSize: 'var(--fs-sm)' }}>
+                        {String(v)}
+                      </span>
+                    ),
+                };
+              })}
+            />
+          </Space>
+        )}
+      </Modal>
+
+      <input
+        ref={editorImportInputRef}
+        type="file"
+        accept=".json,application/json"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handlePickEditorImportFile(f);
+          e.target.value = '';
+        }}
+      />
+
+      <Modal
+        open={!!editorImportBundle}
+        onCancel={() => !applyingEditorImport && setEditorImportBundle(null)}
+        onOk={() => void handleApplyEditorImport()}
+        confirmLoading={applyingEditorImport}
+        okText="套用到当前编辑画布"
+        cancelText="取消"
+        width={580}
+        title={
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <UploadIcon size={16} strokeWidth={1.9} />
+            <span>导入任务 JSON 套用到当前任务</span>
+          </div>
+        }
+      >
+        {editorImportBundle && (() => {
+          const picked = editorImportBundle.jobs[editorImportJobIndex] || editorImportBundle.jobs[0];
+          return (
+            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+              <Alert
+                type="info"
+                showIcon
+                style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+                message="套用后会替换当前画布的源表、目标表与字段映射规则（保留当前任务编码与名称），支持 Ctrl+Z 撤销，需点击「保存版本」才会正式落库。"
+              />
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-default)',
+                  fontSize: 'var(--fs-xs)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {editorImportFileName}
+                  </span>
+                  <StatusPill tone="blue" mono>
+                    含 {editorImportBundle.jobs.length} 条任务
+                  </StatusPill>
+                </div>
+                {editorImportBundle.jobs.length > 1 && (
+                  <div style={{ marginTop: 10 }}>
+                    <div style={{ color: 'var(--text-muted)', marginBottom: 4 }}>
+                      选择要套用的具体映射任务：
+                    </div>
+                    <Select
+                      size="small"
+                      showSearch
+                      style={{ width: '100%' }}
+                      value={editorImportJobIndex}
+                      onChange={setEditorImportJobIndex}
+                      optionFilterProp="label"
+                      options={editorImportBundle.jobs.map((j, idx) => ({
+                        value: idx,
+                        label: `${j.jobName}${j.jobCode ? ` (${j.jobCode})` : ''} · ${j.sourceLabel || '-'} → ${j.targetLabels.join(', ') || '-'}`,
+                      }))}
+                    />
+                  </div>
+                )}
+                {picked && (
+                  <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                    <StatusPill tone="neutral" mono>
+                      {picked.sourceLabel || '-'}
+                    </StatusPill>
+                    <ArrowRight size={12} color="var(--text-subtle)" />
+                    <StatusPill tone="green" mono>
+                      {picked.targetLabels.join(', ') || '-'}
+                    </StatusPill>
+                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                      共 {picked.fieldCount} 条字段映射
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <Row gutter={16}>
+                <Col span={13}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Switch
+                      size="small"
+                      checked={editorImportRewriteSchema}
+                      onChange={setEditorImportRewriteSchema}
+                    />
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                      自动适配当前批次 Schema（<span className="mono">{project.sourceSchema}</span> →{' '}
+                      <span className="mono">{project.targetSchema}</span>）
+                    </span>
+                  </div>
+                </Col>
+                <Col span={11}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Switch
+                      size="small"
+                      disabled={editorImportBundle.dicts.length === 0}
+                      checked={editorImportDicts && editorImportBundle.dicts.length > 0}
+                      onChange={setEditorImportDicts}
+                    />
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                      {editorImportBundle.dicts.length > 0
+                        ? `补齐缺失关联字典 (${editorImportBundle.dicts.length})`
+                        : '文件无附带字典'}
+                    </span>
+                  </div>
+                </Col>
+              </Row>
+            </Space>
+          );
+        })()}
+      </Modal>
+
+      {/* Version Snapshot Drawer */}
+      {snapOpen && (
+        <Suspense fallback={null}>
+          <SnapshotHistoryDrawer
+            open={snapOpen}
+            loading={snapshotsLoading}
+            snapshots={snapshots}
+            currentVersion={job.version}
+            currentDsl={dsl}
+            onClose={() => setSnapOpen(false)}
+            onCherryPickPatch={(updater, summaryMsg) => {
+              updateDsl((draft) => updater(draft));
+              message.success(`${summaryMsg}（可按 Ctrl+Z 撤销）`);
+            }}
+            onRollback={async (s) => {
+              const rolled = await api.rollbackSnapshot(job.id, s.id);
+              setJob(rolled);
+              const parsed = normalizeJobDsl(JSON.parse(rolled.dslJson || '{}'));
+              const canonicalJson = JSON.stringify(parsed, null, 2);
+              dslRef.current = parsed;
+              setDsl(parsed);
+              setDebouncedDsl(parsed);
+              setRawDslText(canonicalJson);
+              setSerializedPayload(canonicalJson);
+              lastSavedPayloadRef.current = canonicalJson;
+              currentPayloadRef.current = canonicalJson;
+              firstDirtyAtRef.current = null;
+              undoStackRef.current = [];
+              redoStackRef.current = [];
+              lastEditGroupRef.current = null;
+              syncHistoryMeta();
+              clearLocalDraft(rolled.id);
+              setPendingDraft(null);
+              setAutoSaveStatus('saved');
+              setLastSavedAt(formatClockTime());
+              setLastSaveKind('manual');
+              await Promise.all([refreshSourceColumns(project, parsed), refreshTargetColumns(project, parsed.targets)]);
+              message.success(`已回滚至 v${s.version}（新版本 v${rolled.version}）`);
+              setSnapOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Upstream Dependency Confirmation Modal when Running Current Job */}
+      <Modal
+        title="检测到当前任务配置了前置依赖任务"
+        open={!!runDepConfirm}
+        onCancel={() => setRunDepConfirm(null)}
+        width={560}
+        footer={
+          runDepConfirm && (
+            <Space size={8} wrap style={{ justifyContent: 'flex-end', width: '100%' }}>
+              <Button onClick={() => setRunDepConfirm(null)}>取消</Button>
+              <Button
+                loading={runningCurrentJob}
+                onClick={() => void executeCurrentBatch([runDepConfirm.currentJob.id])}
+              >
+                仅执行当前任务
+              </Button>
+              {runDepConfirm.missingEnabled.length > 0 && (
+                <Button
+                  type="primary"
+                  loading={runningCurrentJob}
+                  icon={<Play size={13} strokeWidth={2} />}
+                  onClick={() =>
+                    void executeCurrentBatch([
+                      runDepConfirm.currentJob.id,
+                      ...runDepConfirm.missingEnabled.map((j) => j.id),
+                    ])
+                  }
+                >
+                  自动带上前置依赖一起执行 ({1 + runDepConfirm.missingEnabled.length})
+                </Button>
+              )}
+            </Space>
+          )
+        }
+      >
+        {runDepConfirm && (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <Alert
+              type="info"
+              showIcon
+              message="当前任务配置了前置依赖（下游任务需等前置任务完成后执行，如使用 idLookup 跨表关联新旧 ID 时建议同批执行）。"
+            />
+            <div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                当前准备执行：
+              </div>
+              <StatusPill tone="blue">{runDepConfirm.currentJob.jobName}</StatusPill>
+            </div>
+            {runDepConfirm.missingEnabled.length > 0 && (
+              <div>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                  关联前置依赖任务（将优先执行，共 {runDepConfirm.missingEnabled.length} 个）：
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {runDepConfirm.missingEnabled.map((j) => (
+                    <StatusPill key={j.id} tone="amber">
+                      {j.jobName}
+                    </StatusPill>
+                  ))}
+                </div>
+              </div>
+            )}
+            {runDepConfirm.missingDisabled.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`注意：前置依赖「${runDepConfirm.missingDisabled.map((j) => j.jobName).join('、')}」当前处于停用状态，不会自动带入；若需一并执行请先启用。`}
+              />
+            )}
+          </Space>
+        )}
+      </Modal>
+
+      {/* High-risk TRUNCATE confirmation modal */}
+      <TruncateConfirmModal
+        open={!!truncateGuard}
+        hits={truncateGuard?.hits || []}
+        loading={runningCurrentJob}
+        projectName={project.name}
+        targetDsName={targetDsName}
+        targetSchema={project.targetSchema}
+        onCancel={() => setTruncateGuard(null)}
+        onConfirm={() => {
+          if (truncateGuard) {
+            void runCurrentBatchConfirmed(truncateGuard.jobIds);
+          }
+        }}
+      />
+
+      {/* Target Column Safe Widen ALTER DDL Modal (Black-Tech 3) */}
+      <Modal
+        open={widenDdlModal.open}
+        onCancel={() => setWidenDdlModal((prev) => ({ ...prev, open: false }))}
+        width={720}
+        title={
+          <Space size={8}>
+            <Wrench size={15} strokeWidth={2} />
+            <span>目标列无损扩容 ALTER DDL 建议</span>
+            {widenDdlModal.result?.dialect && (
+              <StatusPill tone="blue" mono>
+                {widenDdlModal.result.dialect}
+              </StatusPill>
+            )}
+          </Space>
+        }
+        footer={
+          <Space size={8}>
+            <Button onClick={() => setWidenDdlModal((prev) => ({ ...prev, open: false }))}>关闭</Button>
+            {widenDdlModal.result?.combinedSql && (
+              <Button
+                type="primary"
+                icon={<Copy size={12} strokeWidth={2} />}
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(widenDdlModal.result!.combinedSql);
+                  if (ok) message.success('已复制目标库无损扩容 ALTER DDL，可交由 DBA 或在 DDL 工具执行');
+                }}
+              >
+                复制全部扩容 SQL
+              </Button>
+            )}
+          </Space>
+        }
+      >
+        {widenDdlModal.loading ? (
+          <div style={{ padding: 40, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+            <Spin />
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+              正在根据目标库方言与画像实测长度生成安全扩容 DDL...
+            </span>
+          </div>
+        ) : widenDdlModal.result ? (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <Alert
+              type="info"
+              showIcon
+              style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+              message="相比静默截断（TRUNCATE）丢失业务内容，建议在目标库执行下方无损扩容语句后再迁移（系统已按实测最大长度 ×1.35 向上取整留出安全余量）。"
+            />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {widenDdlModal.result.items.map((it) => (
+                <div
+                  key={`${it.targetTable}.${it.targetCol}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-default)',
+                    fontSize: 'var(--fs-xs)',
+                  }}
+                >
+                  <span className="mono" style={{ fontWeight: 600 }}>
+                    {it.targetTable}.{it.targetCol}
+                  </span>
+                  <Space size={6}>
+                    <StatusPill tone="red" mono>
+                      {it.currentType} (实测 {it.measuredLen})
+                    </StatusPill>
+                    <ArrowRight size={11} color="var(--text-subtle)" />
+                    <StatusPill tone="green" mono>
+                      {it.suggestedType}
+                    </StatusPill>
+                  </Space>
+                </div>
+              ))}
+            </div>
+            <div className="terminal-box" style={{ maxHeight: 260, padding: '12px 14px', whiteSpace: 'pre-wrap' }}>
+              {widenDdlModal.result.combinedSql}
+            </div>
+          </Space>
+        ) : null}
+      </Modal>
+
+      {/* Unmapped Source Columns Leak-Prevention Drawer */}
+      {unmappedSourceOpen && (
+        <Suspense fallback={null}>
+          <UnmappedSourceDrawer
+            open={unmappedSourceOpen}
+            onClose={() => setUnmappedSourceOpen(false)}
+            allSourceCols={srcColumns}
+            usedSourceColsLower={allTargetsUsedSourceColsLower}
+            sourceProfileByCol={sourceProfileByCol}
+            isSingleMode={dsl.source.mode === 'SINGLE'}
+            onMapSourceCol={handleMapUnmappedSourceCol}
+            onMapAllUnmapped={handleMapAllUnmappedSourceCols}
+          />
+        </Suspense>
+      )}
+
+      {/* Vertical Merge (UNION ALL) Smart Field Alignment Modal */}
+      {unionAlignOpen && (
+        <Suspense fallback={null}>
+          <UnionAlignModal
+            open={unionAlignOpen}
+            onClose={() => setUnionAlignOpen(false)}
+            unionSources={dsl.source.unionSources || []}
+            unionTableColsMap={unionTableColsMap}
+            existingUnionColumns={dsl.source.unionColumns}
+            targetTableName={currentTarget?.table}
+            targetColumns={currentTargetColMetas}
+            sourceDbType={sourceDbType}
+            onApply={handleApplyUnionColumns}
+          />
+        </Suspense>
+      )}
+
+      {/* Table Switch Safety Confirmation Modal (Source Base Table or Target Table) */}
+      <Modal
+        open={Boolean(tableSwitchConfirm)}
+        title={
+          tableSwitchConfirm?.kind === 'source_base'
+            ? '切换老表来源表确认'
+            : '切换新表目标表确认'
+        }
+        onCancel={() => !tableSwitchBusy && setTableSwitchConfirm(null)}
+        width={520}
+        footer={
+          tableSwitchConfirm && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+              <Button disabled={tableSwitchBusy} onClick={() => setTableSwitchConfirm(null)}>
+                取消
+              </Button>
+              <Button
+                loading={tableSwitchBusy}
+                onClick={() =>
+                  void executeTableSwitch(tableSwitchConfirm.kind, tableSwitchConfirm.nextTable, false)
+                }
+              >
+                仅切换表
+              </Button>
+              <Button
+                type="primary"
+                loading={tableSwitchBusy}
+                icon={<Sparkles size={13} strokeWidth={1.9} />}
+                onClick={() =>
+                  void executeTableSwitch(tableSwitchConfirm.kind, tableSwitchConfirm.nextTable, true)
+                }
+              >
+                清空并重新智能匹配
+              </Button>
+            </div>
+          )
+        }
+      >
+        {tableSwitchConfirm && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              即将将{tableSwitchConfirm.kind === 'source_base' ? '老表主来源表' : '当前目标表'}从{' '}
+              <span className="code-inline">{tableSwitchConfirm.prevTable}</span> 切换为{' '}
+              <span className="code-inline">{tableSwitchConfirm.nextTable}</span>。
+            </div>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+              message={`当前已存在 ${tableSwitchConfirm.mappingCount} 条字段映射规则。选择「仅切换表」将保留原有映射行供手工调整；选择「清空并重新智能匹配」将按新表结构重新生成映射（均支持 Ctrl+Z 撤销）。`}
+            />
+          </Space>
+        )}
+      </Modal>
+    </div>
+  );
+}

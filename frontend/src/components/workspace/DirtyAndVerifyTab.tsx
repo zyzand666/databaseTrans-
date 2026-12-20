@@ -1,0 +1,2618 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  Alert,
+  AutoComplete,
+  Button,
+  Card,
+  Col,
+  Divider,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Row,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd';
+import {
+  ArrowRight,
+  Ban,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  FileText,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  BatchPatchReplayRequest,
+  DirtyErrorSummaryItem,
+  MigDirtyRecord,
+  MigExecBatch,
+  MigProject,
+  MigVerifyReport,
+} from '../../types/migrator';
+import { KpiCard, StatusPill } from '../ui/GeistUI';
+
+const { Text } = Typography;
+
+interface Props {
+  project: MigProject;
+  selectedBatchId?: string;
+  onSelectBatch: (batchId: string) => void;
+  initialTableFilter?: string;
+  onConsumeInitialTableFilter?: () => void;
+}
+
+const BATCH_STATUS_LABEL: Record<string, string> = {
+  SUCCESS: '已完成',
+  RUNNING: '执行中',
+  PENDING: '待执行',
+  PAUSED: '已暂停',
+  PARTIAL_FAIL: '部分失败',
+  FAILED: '失败',
+  FUSED: '异常过多已停',
+  CANCELLED: '已取消',
+};
+
+const COMMON_ERROR_TYPES = [
+  'LEN_OVERFLOW',
+  'TYPE_MISMATCH',
+  'NULL_CONSTRAINT',
+  'UNIQUE_CONFLICT',
+  'FK_VIOLATION',
+  'TRANSFORM_ERROR',
+  'EXPR_ERROR',
+  'DB_WRITE_ERROR',
+];
+
+function isNonZeroDiffVal(v?: string): boolean {
+  if (!v) return false;
+  const trimmed = v.trim();
+  if (!trimmed || trimmed === '-' || trimmed === '一致' || trimmed === 'PASS') return false;
+  if (/^0(\.0+)?$/.test(trimmed)) return false;
+  if (/^0\s*处/.test(trimmed)) return false;
+  return true;
+}
+
+function getVerifyLevelGroup(verifyType: string): 'L1' | 'L2' | 'L3' {
+  if (verifyType === 'COUNT') return 'L1';
+  if (verifyType === 'SAMPLE') return 'L3';
+  return 'L2';
+}
+
+function formatPrettyJson(raw?: string): string {
+  if (!raw) return '{}';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function buildPayloadFromRow(
+  editFields: Record<string, string>,
+  nullFlags: Record<string, boolean>,
+  originalRow: Record<string, unknown>
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const [k, rawStr] of Object.entries(editFields)) {
+    if (nullFlags[k]) {
+      payload[k] = null;
+      continue;
+    }
+    const origVal = originalRow[k];
+    if (typeof origVal === 'number') {
+      if (rawStr === String(origVal)) {
+        payload[k] = origVal;
+      } else {
+        const trimmed = rawStr.trim();
+        const num = Number(trimmed);
+        if (trimmed !== '' && Number.isFinite(num) && String(num) === trimmed) {
+          payload[k] = num;
+        } else {
+          payload[k] = rawStr;
+        }
+      }
+    } else if (typeof origVal === 'boolean') {
+      if (rawStr === 'true') payload[k] = true;
+      else if (rawStr === 'false') payload[k] = false;
+      else payload[k] = rawStr;
+    } else if (typeof origVal === 'object' && origVal !== null) {
+      const origStr = JSON.stringify(origVal);
+      if (rawStr === origStr) {
+        payload[k] = origVal;
+      } else {
+        try {
+          payload[k] = JSON.parse(rawStr);
+        } catch {
+          payload[k] = rawStr;
+        }
+      }
+    } else {
+      // Preserve empty string "" strictly as "" (never silently coerce to null)
+      payload[k] = rawStr;
+    }
+  }
+  return payload;
+}
+
+export default function DirtyAndVerifyTab({
+  project,
+  selectedBatchId,
+  onSelectBatch,
+  initialTableFilter,
+  onConsumeInitialTableFilter,
+}: Props) {
+  const navigate = useNavigate();
+  const [batches, setBatches] = useState<MigExecBatch[]>([]);
+  const [batchId, setBatchId] = useState<string | undefined>(selectedBatchId);
+  const [dirtyRecords, setDirtyRecords] = useState<MigDirtyRecord[]>([]);
+  const [dirtyTotal, setDirtyTotal] = useState<number>(0);
+  const [unfilteredDirtyTotal, setUnfilteredDirtyTotal] = useState<number | null>(null);
+  const [dirtyPage, setDirtyPage] = useState<number>(1);
+  const [dirtyPageSize, setDirtyPageSize] = useState<number>(10);
+  const [verifyReports, setVerifyReports] = useState<MigVerifyReport[]>([]);
+  const [dirtySummary, setDirtySummary] = useState<DirtyErrorSummaryItem[]>([]);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+
+  // Mapping job resolution for jumping directly to Mapping Editor (e.g. on LEN_OVERFLOW)
+  const [jobRunToJobId, setJobRunToJobId] = useState<Record<string, string>>({});
+  const [tableToJobId, setTableToJobId] = useState<Record<string, string>>({});
+
+  // Guard refs to prevent redundant double-fetch on batch switch
+  const loadedProjectIdRef = useRef<string | undefined>(undefined);
+  const loadedBatchIdRef = useRef<string | undefined>(undefined);
+
+  // Verification report triage filters & selective table verify
+  const [onlyFailedVerify, setOnlyFailedVerify] = useState(false);
+  const [verifyLevelFilter, setVerifyLevelFilter] = useState<'ALL' | 'L1' | 'L2' | 'L3'>('ALL');
+  const [verifyTableKeyword, setVerifyTableKeyword] = useState('');
+  const [selectedVerifyRowIds, setSelectedVerifyRowIds] = useState<string[]>([]);
+
+  // Dirty record server-side filters
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
+  const [targetTableFilter, setTargetTableFilter] = useState<string | undefined>(undefined);
+  const [targetTableSearch, setTargetTableSearch] = useState('');
+  const [errorTypeFilter, setErrorTypeFilter] = useState<string | undefined>(undefined);
+  const [errorTypeSearch, setErrorTypeSearch] = useState('');
+  const [knownTables, setKnownTables] = useState<string[]>([]);
+  const [knownErrorTypes, setKnownErrorTypes] = useState<string[]>([]);
+
+  // Bulk selection & loading states
+  const [selectedDirtyIds, setSelectedDirtyIds] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [retryingAll, setRetryingAll] = useState(false);
+  const [retransforming, setRetransforming] = useState(false);
+  const [ignoringId, setIgnoringId] = useState<string | null>(null);
+  const [batchDirtyOpLoading, setBatchDirtyOpLoading] = useState<'ignore' | 'retry' | 'retransform' | null>(null);
+
+  // Batch column patch replay modal
+  const [patchModalOpen, setPatchModalOpen] = useState(false);
+  const [patchSubmitting, setPatchSubmitting] = useState(false);
+  const [patchForm] = Form.useForm<{
+    targetColumn: string;
+    operation: BatchPatchReplayRequest['operation'];
+    value?: string;
+    maxLength?: number;
+    limit?: number;
+  }>();
+  const watchedPatchOp = Form.useWatch('operation', patchForm) as BatchPatchReplayRequest['operation'] | undefined;
+
+  // Online Fix & Retry Modal state
+  const [fixingRecord, setFixingRecord] = useState<MigDirtyRecord | null>(null);
+  const [fixModalLoading, setFixModalLoading] = useState(false);
+  const fixModalSeqRef = useRef(0);
+  const [originalRow, setOriginalRow] = useState<Record<string, unknown>>({});
+  const [editFields, setEditFields] = useState<Record<string, string>>({});
+  const [nullFlags, setNullFlags] = useState<Record<string, boolean>>({});
+  const [fieldSearch, setFieldSearch] = useState('');
+  const [sourceJsonExpanded, setSourceJsonExpanded] = useState(false);
+  const [copiedSourceJson, setCopiedSourceJson] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+
+  // Load targetTable -> jobId fallback map once per project
+  useEffect(() => {
+    let active = true;
+    api
+      .listJobs(project.id)
+      .then((jobs) => {
+        if (!active) return;
+        const map: Record<string, string> = {};
+        jobs.forEach((j) => {
+          (j.targetTables || []).forEach((t) => {
+            if (t && !map[t.toLowerCase()]) map[t.toLowerCase()] = j.id;
+          });
+          if ((!j.targetTables || j.targetTables.length === 0) && j.jobName) {
+            const m = j.jobName.match(/^.+?\s*(?:->|→)\s*(.+)$/);
+            if (m) {
+              m[1]
+                .split(/[,，/]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .forEach((t) => {
+                  if (!map[t.toLowerCase()]) map[t.toLowerCase()] = j.id;
+                });
+            }
+          }
+        });
+        setTableToJobId(map);
+      })
+      .catch(() => {
+        if (active) setTableToJobId({});
+      });
+    return () => {
+      active = false;
+    };
+  }, [project.id]);
+
+  // Load jobRunId -> jobId map for active batch
+  useEffect(() => {
+    if (!batchId) {
+      setJobRunToJobId({});
+      return;
+    }
+    let active = true;
+    api
+      .getBatchDetail(batchId)
+      .then((det) => {
+        if (!active) return;
+        const map: Record<string, string> = {};
+        (det.jobRuns || []).forEach((jr) => {
+          if (jr.id && jr.jobId) map[jr.id] = jr.jobId;
+        });
+        setJobRunToJobId(map);
+      })
+      .catch(() => {
+        if (active) setJobRunToJobId({});
+      });
+    return () => {
+      active = false;
+    };
+  }, [batchId]);
+
+  const resolveJobIdForDirty = useCallback(
+    (rec?: MigDirtyRecord | null): string | undefined => {
+      if (!rec) return undefined;
+      if (rec.jobRunId && jobRunToJobId[rec.jobRunId]) return jobRunToJobId[rec.jobRunId];
+      if (rec.targetTable && tableToJobId[rec.targetTable.toLowerCase()]) {
+        return tableToJobId[rec.targetTable.toLowerCase()];
+      }
+      return undefined;
+    },
+    [jobRunToJobId, tableToJobId]
+  );
+
+  const loadDirtySummary = useCallback(async (bid: string) => {
+    try {
+      const list = await api.getDirtySummary(bid);
+      setDirtySummary(list || []);
+      setKnownTables((prev) =>
+        Array.from(new Set([...prev, ...(list || []).map((x) => x.targetTable).filter(Boolean)]))
+      );
+      setKnownErrorTypes((prev) =>
+        Array.from(new Set([...prev, ...(list || []).map((x) => x.errorType).filter(Boolean)]))
+      );
+    } catch {
+      setDirtySummary([]);
+    }
+  }, []);
+
+  const loadForBatch = useCallback(
+    async (
+      bid: string,
+      opts?: {
+        fixStatus?: string;
+        targetTable?: string;
+        errorType?: string;
+        page?: number;
+        pageSize?: number;
+        skipVerify?: boolean;
+        refreshSummary?: boolean;
+      }
+    ) => {
+      const nextFixStatus = opts && 'fixStatus' in opts ? opts.fixStatus : statusFilter;
+      const nextTargetTable = opts && 'targetTable' in opts ? opts.targetTable : targetTableFilter;
+      const nextErrorType = opts && 'errorType' in opts ? opts.errorType : errorTypeFilter;
+      const nextPage = opts?.page ?? 1;
+      const nextPageSize = opts?.pageSize ?? dirtyPageSize;
+
+      setLoading(true);
+      try {
+        const dirtyPromise = api.pageDirtyRecords(bid, {
+          ...(nextFixStatus ? { fixStatus: nextFixStatus } : {}),
+          ...(nextTargetTable ? { targetTable: nextTargetTable } : {}),
+          ...(nextErrorType ? { errorType: nextErrorType } : {}),
+          page: nextPage,
+          pageSize: nextPageSize,
+        });
+
+        const isUnfiltered = !nextFixStatus && !nextTargetTable && !nextErrorType;
+
+        if (opts?.skipVerify) {
+          const dPage = await dirtyPromise;
+          if (opts.refreshSummary) {
+            void loadDirtySummary(bid);
+          }
+          const recs = dPage.records || [];
+          setDirtyRecords(recs);
+          setDirtyTotal(dPage.total || 0);
+          if (isUnfiltered) setUnfilteredDirtyTotal(dPage.total || 0);
+          setDirtyPage(dPage.page || nextPage);
+          setDirtyPageSize(dPage.pageSize || nextPageSize);
+          setKnownTables((prev) =>
+            Array.from(new Set([...prev, ...recs.map((r) => r.targetTable).filter(Boolean)]))
+          );
+          setKnownErrorTypes((prev) =>
+            Array.from(new Set([...prev, ...recs.map((r) => r.errorType).filter(Boolean)]))
+          );
+          return recs;
+        }
+
+        const [dPage, vList, summaryList] = await Promise.all([
+          dirtyPromise,
+          api.getVerifyReport(bid),
+          api.getDirtySummary(bid).catch(() => [] as DirtyErrorSummaryItem[]),
+        ]);
+        const recs = dPage.records || [];
+        setDirtyRecords(recs);
+        setDirtyTotal(dPage.total || 0);
+        if (isUnfiltered) setUnfilteredDirtyTotal(dPage.total || 0);
+        setDirtyPage(dPage.page || nextPage);
+        setDirtyPageSize(dPage.pageSize || nextPageSize);
+        setVerifyReports(vList);
+        setSelectedVerifyRowIds([]);
+        setDirtySummary(summaryList || []);
+        setKnownTables((prev) =>
+          Array.from(
+            new Set([
+              ...prev,
+              ...recs.map((r) => r.targetTable).filter(Boolean),
+              ...vList.map((v) => v.targetTable).filter(Boolean),
+              ...(summaryList || []).map((s) => s.targetTable).filter(Boolean),
+            ])
+          )
+        );
+        setKnownErrorTypes((prev) =>
+          Array.from(
+            new Set([
+              ...prev,
+              ...recs.map((r) => r.errorType).filter(Boolean),
+              ...(summaryList || []).map((s) => s.errorType).filter(Boolean),
+            ])
+          )
+        );
+        return recs;
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '加载脏数据与对账报告失败');
+        return [];
+      } finally {
+        setLoading(false);
+      }
+    },
+    [statusFilter, targetTableFilter, errorTypeFilter, dirtyPageSize, loadDirtySummary]
+  );
+
+  useEffect(() => {
+    const projectChanged = loadedProjectIdRef.current !== project.id;
+    if (!projectChanged && selectedBatchId && selectedBatchId === loadedBatchIdRef.current) {
+      return;
+    }
+
+    if (projectChanged) {
+      loadedProjectIdRef.current = project.id;
+      loadedBatchIdRef.current = undefined;
+      setKnownTables([]);
+      setKnownErrorTypes([]);
+      setSelectedDirtyIds([]);
+      setStatusFilter(undefined);
+      setTargetTableFilter(initialTableFilter);
+      setErrorTypeFilter(undefined);
+      setVerifyLevelFilter('ALL');
+      setVerifyTableKeyword('');
+      setOnlyFailedVerify(false);
+      if (initialTableFilter) {
+        onConsumeInitialTableFilter?.();
+      }
+      api
+        .listBatches(project.id)
+        .then((list) => {
+          setBatches(list);
+          const target = selectedBatchId || list[0]?.id;
+          if (target) {
+            loadedBatchIdRef.current = target;
+            setBatchId(target);
+            onSelectBatch(target);
+            loadForBatch(target, {
+              fixStatus: undefined,
+              targetTable: initialTableFilter,
+              errorType: undefined,
+              page: 1,
+              pageSize: dirtyPageSize,
+            });
+          } else {
+            setBatchId(undefined);
+            setDirtyRecords([]);
+            setDirtyTotal(0);
+            setUnfilteredDirtyTotal(null);
+            setVerifyReports([]);
+          }
+        })
+        .catch((e: unknown) => {
+          message.error(e instanceof Error ? e.message : '加载执行记录列表失败');
+        });
+      return;
+    }
+
+    if (initialTableFilter && batchId) {
+      setTargetTableFilter(initialTableFilter);
+      setDirtyPage(1);
+      setSelectedDirtyIds([]);
+      onConsumeInitialTableFilter?.();
+      loadForBatch(batchId, {
+        targetTable: initialTableFilter,
+        page: 1,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+      });
+    }
+
+    if (selectedBatchId && selectedBatchId !== loadedBatchIdRef.current) {
+      loadedBatchIdRef.current = selectedBatchId;
+      setBatchId(selectedBatchId);
+      setSelectedDirtyIds([]);
+      setKnownTables([]);
+      setKnownErrorTypes([]);
+      if (!batches.some((b) => b.id === selectedBatchId)) {
+        api
+          .listBatches(project.id)
+          .then(setBatches)
+          .catch((e: unknown) => {
+            message.error(e instanceof Error ? e.message : '刷新执行记录列表失败');
+          });
+      }
+      loadForBatch(selectedBatchId, {
+        fixStatus: statusFilter,
+        targetTable: targetTableFilter,
+        errorType: errorTypeFilter,
+        page: 1,
+        pageSize: dirtyPageSize,
+      });
+    }
+  }, [
+    project.id,
+    selectedBatchId,
+    batches,
+    onSelectBatch,
+    loadForBatch,
+    statusFilter,
+    targetTableFilter,
+    errorTypeFilter,
+    dirtyPageSize,
+  ]);
+
+  const handleBatchChange = (bid: string) => {
+    if (bid === batchId) return;
+    loadedBatchIdRef.current = bid;
+    setBatchId(bid);
+    onSelectBatch(bid);
+    setDirtyPage(1);
+    setSelectedDirtyIds([]);
+    setKnownTables([]);
+    setKnownErrorTypes([]);
+    setTargetTableFilter(undefined);
+    setErrorTypeFilter(undefined);
+    loadForBatch(bid, {
+      fixStatus: statusFilter,
+      targetTable: undefined,
+      errorType: undefined,
+      page: 1,
+      pageSize: dirtyPageSize,
+    });
+  };
+
+  const hydrateFixFields = useCallback((rec: MigDirtyRecord) => {
+    try {
+      const parsed = JSON.parse(
+        rec.fixedRowJson || rec.transformedRowJson || rec.sourceRowJson || '{}'
+      ) as Record<string, unknown>;
+      const flat: Record<string, string> = {};
+      const nulls: Record<string, boolean> = {};
+      Object.entries(parsed).forEach(([k, v]) => {
+        if (v === null || v === undefined) {
+          flat[k] = '';
+          nulls[k] = true;
+        } else if (typeof v === 'object') {
+          flat[k] = JSON.stringify(v);
+          nulls[k] = false;
+        } else {
+          flat[k] = String(v);
+          nulls[k] = false;
+        }
+      });
+      setOriginalRow(parsed);
+      setEditFields(flat);
+      setNullFlags(nulls);
+    } catch {
+      setOriginalRow({});
+      setEditFields({});
+      setNullFlags({});
+    }
+  }, []);
+
+  const closeFixModal = useCallback(() => {
+    fixModalSeqRef.current += 1;
+    setFixModalLoading(false);
+    setFixingRecord(null);
+  }, []);
+
+  const openFixModal = useCallback(
+    async (rec: MigDirtyRecord) => {
+      const seq = ++fixModalSeqRef.current;
+      setFixingRecord(rec);
+      setFieldSearch('');
+      setSourceJsonExpanded(false);
+      setCopiedSourceJson(false);
+      setOriginalRow({});
+      setEditFields({});
+      setNullFlags({});
+      setFixModalLoading(true);
+      try {
+        const full = await api.getDirtyRecordDetail(rec.id);
+        if (seq !== fixModalSeqRef.current) return;
+        setFixingRecord(full);
+        hydrateFixFields(full);
+      } catch (e: unknown) {
+        if (seq !== fixModalSeqRef.current) return;
+        message.error(e instanceof Error ? e.message : '加载失败记录完整字段详情失败');
+        setFixingRecord(null);
+      } finally {
+        if (seq === fixModalSeqRef.current) {
+          setFixModalLoading(false);
+        }
+      }
+    },
+    [hydrateFixFields]
+  );
+
+  const submitFixInternal = async (advanceNext: boolean) => {
+    if (!fixingRecord || !batchId) return;
+    setRetrying(true);
+    try {
+      const payload = buildPayloadFromRow(editFields, nullFlags, originalRow);
+      await api.fixRetryDirty(fixingRecord.id, payload);
+      message.success('异常记录已修改并重新写入目标库！');
+      setSelectedDirtyIds((prev) => prev.filter((id) => id !== fixingRecord.id));
+
+      const currentIdx = dirtyRecords.findIndex((r) => r.id === fixingRecord.id);
+      const localNext =
+        dirtyRecords.slice(currentIdx + 1).find((r) => r.fixStatus === 'UNFIXED') ||
+        dirtyRecords.find((r) => r.id !== fixingRecord.id && r.fixStatus === 'UNFIXED');
+
+      const refreshed = await loadForBatch(batchId, {
+        page: dirtyPage,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+
+      if (!advanceNext) {
+        setFixingRecord(null);
+        return;
+      }
+
+      const nextFromRefreshed = refreshed.find(
+        (r) => r.id !== fixingRecord.id && r.fixStatus === 'UNFIXED'
+      );
+      if (localNext && refreshed.some((r) => r.id === localNext.id && r.fixStatus === 'UNFIXED')) {
+        openFixModal(localNext);
+        return;
+      }
+      if (nextFromRefreshed) {
+        openFixModal(nextFromRefreshed);
+        return;
+      }
+
+      // Check if another page has remaining UNFIXED records under current table/errorType filters
+      try {
+        const probe = await api.pageDirtyRecords(batchId, {
+          fixStatus: 'UNFIXED',
+          ...(targetTableFilter ? { targetTable: targetTableFilter } : {}),
+          ...(errorTypeFilter ? { errorType: errorTypeFilter } : {}),
+          page: 1,
+          pageSize: 5,
+        });
+        const nextRec = (probe.records || []).find((r) => r.id !== fixingRecord.id);
+        if (nextRec) {
+          openFixModal(nextRec);
+          return;
+        }
+      } catch {
+        // fallback to closing modal
+      }
+      setFixingRecord(null);
+      message.success('当前条件下所有待修复记录已处理完毕！');
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '重跑写入失败');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleIgnoreDirty = async (dirtyId: string) => {
+    if (!batchId) return;
+    setIgnoringId(dirtyId);
+    try {
+      await api.ignoreDirty(dirtyId);
+      message.success('已标记忽略');
+      setSelectedDirtyIds((prev) => prev.filter((id) => id !== dirtyId));
+      await loadForBatch(batchId, {
+        page: dirtyPage,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '标记忽略失败');
+    } finally {
+      setIgnoringId(null);
+    }
+  };
+
+  const handleRetryAllDirty = async () => {
+    if (!batchId) return;
+    setRetryingAll(true);
+    try {
+      const s = await api.retryAllDirty(batchId);
+      message.info(
+        `批量重跑完成：成功 ${s.success.toLocaleString()} / 失败 ${s.failed.toLocaleString()} (共 ${s.total.toLocaleString()})`
+      );
+      setSelectedDirtyIds([]);
+      await loadForBatch(batchId, {
+        page: 1,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '重跑全部未修复记录失败');
+    } finally {
+      setRetryingAll(false);
+    }
+  };
+
+  const handleRetransformReplay = async (useSelection: boolean) => {
+    if (!batchId) return;
+    const isSel = useSelection && selectedDirtyIds.length > 0;
+    if (isSel) setBatchDirtyOpLoading('retransform');
+    else setRetransforming(true);
+    try {
+      const res = await api.retransformReplayDirty(
+        batchId,
+        isSel
+          ? { dirtyIds: selectedDirtyIds }
+          : {
+              ...(targetTableFilter ? { targetTable: targetTableFilter } : {}),
+              ...(errorTypeFilter ? { errorType: errorTypeFilter } : {}),
+              limit: 2000,
+            }
+      );
+      setSelectedDirtyIds([]);
+      await loadForBatch(batchId, {
+        page: 1,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+      if (res.failed === 0) {
+        message.success(
+          `按最新规则重算重放成功：尝试 ${res.attempted.toLocaleString()} 条，全部写入 ${res.succeeded.toLocaleString()} 条`
+        );
+      } else {
+        const firstErr = res.errors?.[0] ? `（示例错误：${res.errors[0]}）` : '';
+        message.warning(
+          `重算重放完成：尝试 ${res.attempted.toLocaleString()} 条，成功 ${res.succeeded.toLocaleString()} 条，仍失败 ${res.failed.toLocaleString()} 条${firstErr}`
+        );
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '按最新规则重算重放失败');
+    } finally {
+      setRetransforming(false);
+      setBatchDirtyOpLoading(null);
+    }
+  };
+
+  const openPatchModal = () => {
+    patchForm.resetFields();
+    patchForm.setFieldsValue({
+      operation: errorTypeFilter === 'LEN_OVERFLOW' ? 'TRUNCATE' : 'TRIM',
+      limit: 2000,
+    });
+    setPatchModalOpen(true);
+  };
+
+  const handleSubmitBatchPatch = async () => {
+    if (!batchId) return;
+    const vals = await patchForm.validateFields();
+    setPatchSubmitting(true);
+    try {
+      const body: BatchPatchReplayRequest = {
+        ...(selectedDirtyIds.length > 0
+          ? { dirtyIds: selectedDirtyIds }
+          : {
+              ...(targetTableFilter ? { targetTable: targetTableFilter } : {}),
+              ...(errorTypeFilter ? { errorType: errorTypeFilter } : {}),
+              limit: vals.limit || 2000,
+            }),
+        targetColumn: vals.targetColumn.trim(),
+        operation: vals.operation,
+        ...(vals.operation === 'SET_VALUE' ? { value: vals.value ?? '' } : {}),
+        ...(vals.operation === 'TRUNCATE' ? { maxLength: vals.maxLength } : {}),
+      };
+      const res = await api.batchPatchReplayDirty(batchId, body);
+      setPatchModalOpen(false);
+      setSelectedDirtyIds([]);
+      await loadForBatch(batchId, {
+        page: 1,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+      if (res.failed === 0) {
+        message.success(
+          `批量列补丁重放成功：尝试 ${res.attempted.toLocaleString()} 条，成功写入 ${res.succeeded.toLocaleString()} 条`
+        );
+      } else {
+        const firstErr = res.errors?.[0] ? `（示例错误：${res.errors[0]}）` : '';
+        message.warning(
+          `批量列补丁重放完成：成功 ${res.succeeded.toLocaleString()} 条，失败 ${res.failed.toLocaleString()} 条${firstErr}`
+        );
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '批量列补丁重放失败');
+    } finally {
+      setPatchSubmitting(false);
+    }
+  };
+
+  const handleBatchIgnoreSelected = async () => {
+    if (!batchId || selectedDirtyIds.length === 0) return;
+    setBatchDirtyOpLoading('ignore');
+    try {
+      const res = await api.batchIgnoreDirty(batchId, selectedDirtyIds);
+      setSelectedDirtyIds([]);
+      await loadForBatch(batchId, {
+        page: dirtyPage,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+      message.success(`已批量忽略 ${res.ignoredCount} 条失败记录`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '批量忽略失败记录失败');
+    } finally {
+      setBatchDirtyOpLoading(null);
+    }
+  };
+
+  const handleBatchRetrySelected = async () => {
+    if (!batchId || selectedDirtyIds.length === 0) return;
+    const byId = new Map(dirtyRecords.map((r) => [r.id, r]));
+    const targetIds = selectedDirtyIds.filter((id) => byId.get(id)?.fixStatus === 'UNFIXED');
+    if (targetIds.length === 0) {
+      message.info('当前页勾选的待修复记录为空');
+      return;
+    }
+    setBatchDirtyOpLoading('retry');
+    try {
+      const res = await api.batchRetryDirty(batchId, targetIds);
+      setSelectedDirtyIds([]);
+      await loadForBatch(batchId, {
+        page: dirtyPage,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
+        refreshSummary: true,
+      });
+      if (res.failed === 0) {
+        message.success(`已批量重试并成功写入 ${res.success} 条记录`);
+      } else {
+        message.warning(`批量重试完成：成功 ${res.success} 条，失败 ${res.failed} 条`);
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '批量重试失败记录失败');
+    } finally {
+      setBatchDirtyOpLoading(null);
+    }
+  };
+
+  const handleRunVerify = async (targetTables?: string[]) => {
+    if (!batchId) return;
+    setVerifying(true);
+    try {
+      const hasSubset = Array.isArray(targetTables) && targetTables.length > 0;
+      const reps = await api.runVerify(batchId, hasSubset ? targetTables : undefined);
+      setVerifyReports(reps);
+      setSelectedVerifyRowIds([]);
+      setKnownTables((prev) =>
+        Array.from(new Set([...prev, ...reps.map((v) => v.targetTable).filter(Boolean)]))
+      );
+      const passedCount = reps.filter((r) => r.passed === 1).length;
+      message.success(
+        hasSubset
+          ? `局部复核完成（${targetTables.length} 张表）：当前共 ${passedCount}/${reps.length} 项校验通过`
+          : `深度核验完成（L1/L2/L3）：${passedCount}/${reps.length} 项校验通过`
+      );
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '执行对账失败');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleCopySourceJson = async (raw: string) => {
+    const pretty = formatPrettyJson(raw);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(pretty);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = pretty;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedSourceJson(true);
+      message.success('已复制原始源行 JSON');
+      window.setTimeout(() => setCopiedSourceJson(false), 1800);
+    } catch {
+      message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const triggerDownloadUrl = (url: string) => {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const allPassed = verifyReports.length > 0 && verifyReports.every((r) => r.passed === 1);
+  const failedVerifyCount = useMemo(
+    () => verifyReports.filter((r) => r.passed !== 1).length,
+    [verifyReports]
+  );
+
+  const failedVerifyTables = useMemo(
+    () => Array.from(new Set(verifyReports.filter((r) => r.passed !== 1).map((r) => r.targetTable).filter(Boolean))),
+    [verifyReports]
+  );
+
+  const selectedVerifyTables = useMemo(() => {
+    if (selectedVerifyRowIds.length === 0) return [] as string[];
+    const idSet = new Set(selectedVerifyRowIds);
+    return Array.from(
+      new Set(
+        verifyReports
+          .filter((r) => idSet.has(r.id))
+          .map((r) => r.targetTable)
+          .filter(Boolean)
+      )
+    );
+  }, [verifyReports, selectedVerifyRowIds]);
+
+  const suggestedPatchColumns = useMemo(() => {
+    const colSet = new Set<string>();
+    dirtyRecords.slice(0, 15).forEach((rec) => {
+      const raw = rec.transformedRowJson || rec.sourceRowJson;
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        Object.keys(parsed).forEach((k) => colSet.add(k));
+      } catch {
+        // ignore invalid json
+      }
+    });
+    return Array.from(colSet)
+      .sort()
+      .map((c) => ({ value: c, label: c }));
+  }, [dirtyRecords]);
+
+  const filteredVerifyReports = useMemo(() => {
+    const kw = verifyTableKeyword.trim().toLowerCase();
+    return verifyReports.filter((r) => {
+      if (onlyFailedVerify && r.passed === 1) return false;
+      if (verifyLevelFilter !== 'ALL' && getVerifyLevelGroup(r.verifyType) !== verifyLevelFilter) {
+        return false;
+      }
+      if (kw) {
+        const hay = `${r.targetTable} ${r.columnName || ''}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [verifyReports, onlyFailedVerify, verifyLevelFilter, verifyTableKeyword]);
+
+  const targetTableOptions = useMemo(() => {
+    const set = new Set<string>(knownTables);
+    if (targetTableFilter) set.add(targetTableFilter);
+    const trimmed = targetTableSearch.trim();
+    if (trimmed) set.add(trimmed);
+    return Array.from(set)
+      .sort()
+      .map((t) => ({ value: t, label: t }));
+  }, [knownTables, targetTableFilter, targetTableSearch]);
+
+  const errorTypeOptions = useMemo(() => {
+    const set = new Set<string>([...COMMON_ERROR_TYPES, ...knownErrorTypes]);
+    if (errorTypeFilter) set.add(errorTypeFilter);
+    const trimmed = errorTypeSearch.trim().toUpperCase();
+    if (trimmed) set.add(trimmed);
+    return Array.from(set)
+      .sort()
+      .map((t) => ({ value: t, label: t }));
+  }, [knownErrorTypes, errorTypeFilter, errorTypeSearch]);
+
+  const offendingColSet = useMemo(() => {
+    const set = new Set<string>();
+    const msg = (fixingRecord?.errorMsg || '').toUpperCase();
+    if (!msg) return set;
+    for (const col of Object.keys(editFields)) {
+      const upper = col.toUpperCase();
+      if (upper.length >= 2 && msg.includes(upper)) {
+        set.add(col);
+      }
+    }
+    return set;
+  }, [fixingRecord?.errorMsg, editFields]);
+
+  const filteredModalEntries = useMemo(() => {
+    const entries = Object.entries(editFields);
+    const kw = fieldSearch.trim().toLowerCase();
+    const filtered = kw
+      ? entries.filter(([col, val]) => col.toLowerCase().includes(kw) || val.toLowerCase().includes(kw))
+      : entries;
+    return [...filtered].sort(([a], [b]) => {
+      const aHit = offendingColSet.has(a) ? 0 : 1;
+      const bHit = offendingColSet.has(b) ? 0 : 1;
+      return aHit - bHit;
+    });
+  }, [editFields, fieldSearch, offendingColSet]);
+
+  const modifiedFields = useMemo(() => {
+    const diffs: Array<{ col: string; oldVal: string; newVal: string }> = [];
+    for (const [col, curStr] of Object.entries(editFields)) {
+      const origRaw = originalRow[col];
+      const origIsNull = origRaw === null || origRaw === undefined;
+      const curIsNull = Boolean(nullFlags[col]);
+      const origStr = origIsNull ? '<NULL>' : String(origRaw);
+      const nextStr = curIsNull ? '<NULL>' : curStr;
+      if (origIsNull !== curIsNull || (!origIsNull && origStr !== curStr)) {
+        diffs.push({ col, oldVal: origStr, newVal: nextStr });
+      }
+    }
+    return diffs;
+  }, [editFields, nullFlags, originalRow]);
+
+  const hasAnotherUnfixed = useMemo(() => {
+    if (!fixingRecord) return false;
+    if (dirtyRecords.some((r) => r.id !== fixingRecord.id && r.fixStatus === 'UNFIXED')) {
+      return true;
+    }
+    return statusFilter === 'UNFIXED' && dirtyTotal > 1;
+  }, [fixingRecord, dirtyRecords, dirtyTotal, statusFilter]);
+
+  useEffect(() => {
+    if (!fixingRecord) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !retrying && !fixModalLoading) {
+        e.preventDefault();
+        void submitFixInternal(hasAnotherUnfixed);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fixingRecord, retrying, fixModalLoading, hasAnotherUnfixed]);
+
+  const activeBatchMeta = useMemo(
+    () => batches.find((b) => b.id === batchId) || null,
+    [batches, batchId]
+  );
+
+  const passedVerifyCount = useMemo(
+    () => verifyReports.filter((r) => r.passed === 1).length,
+    [verifyReports]
+  );
+
+  const csvExportUrl = useMemo(() => {
+    if (!batchId) return '';
+    const params = new URLSearchParams();
+    if (statusFilter) params.set('fixStatus', statusFilter);
+    if (targetTableFilter) params.set('targetTable', targetTableFilter);
+    if (errorTypeFilter) params.set('errorType', errorTypeFilter);
+    const qs = params.toString();
+    return `/api/batches/${batchId}/dirty-records/export${qs ? `?${qs}` : ''}`;
+  }, [batchId, statusFilter, targetTableFilter, errorTypeFilter]);
+
+  return (
+    <div>
+      <div
+        className="geist-card"
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 16,
+          padding: '10px 14px',
+          flexWrap: 'wrap',
+          gap: 10,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            flex: '1 1 380px',
+            minWidth: 0,
+          }}
+        >
+          <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, flexShrink: 0 }}>核验执行记录</span>
+          <Select
+            showSearch
+            optionFilterProp="label"
+            className="mono"
+            style={{ minWidth: 320, maxWidth: 480, flex: '1 1 340px' }}
+            value={batchId}
+            onChange={handleBatchChange}
+            placeholder="搜索并选择已执行的迁移记录"
+            options={batches.map((b) => {
+              const statusText = BATCH_STATUS_LABEL[b.status] || b.status;
+              return {
+                value: b.id,
+                label: `${b.batchNo} [${b.triggerType === 'SELECTED' ? `自选·${b.totalJobs}任务` : '全量'}] (${statusText} · 写${b.totalWrite.toLocaleString()}/脏${b.totalDirty.toLocaleString()})`,
+              };
+            })}
+          />
+          <Button
+            loading={loading}
+            icon={<RefreshCw size={13} strokeWidth={1.8} />}
+            onClick={() => batchId && loadForBatch(batchId, { page: dirtyPage, pageSize: dirtyPageSize })}
+          >
+            刷新
+          </Button>
+        </div>
+
+        <Space size={8} wrap>
+          <Tooltip
+            title={
+              !batchId
+                ? '请先选择一条执行记录'
+                : verifyReports.length === 0
+                  ? '当前执行记录尚未生成深度核验报告，请先执行「一键深度核验」'
+                  : '导出结构化 CSV 对账结果，便于 Excel 复核与归档'
+            }
+          >
+            <span>
+              <Button
+                icon={<FileSpreadsheet size={14} strokeWidth={1.8} />}
+                disabled={!batchId || verifyReports.length === 0}
+                onClick={() =>
+                  batchId && triggerDownloadUrl(api.getVerifyCsvExportUrl(batchId))
+                }
+              >
+                导出 CSV
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip
+            title={
+              !batchId
+                ? '请先选择一条执行记录'
+                : verifyReports.length === 0
+                  ? '当前执行记录尚未生成深度核验报告，请先执行「一键深度核验」'
+                  : '导出可打印的 HTML 深度核验验收报告'
+            }
+          >
+            <span>
+              <Button
+                icon={<FileText size={14} strokeWidth={1.8} />}
+                disabled={!batchId || verifyReports.length === 0}
+                onClick={() =>
+                  batchId && triggerDownloadUrl(`/api/batches/${batchId}/verify-report/export`)
+                }
+              >
+                导出 HTML 验收报告
+              </Button>
+            </span>
+          </Tooltip>
+          {(selectedVerifyTables.length > 0 || failedVerifyTables.length > 0) && (
+            <Button
+              loading={verifying}
+              disabled={!batchId}
+              icon={<RefreshCw size={13} strokeWidth={1.8} />}
+              onClick={() =>
+                void handleRunVerify(
+                  selectedVerifyTables.length > 0 ? selectedVerifyTables : failedVerifyTables
+                )
+              }
+            >
+              {selectedVerifyTables.length > 0 ? (
+                <>
+                  仅复核选定表 <span className="mono">({selectedVerifyTables.length})</span>
+                </>
+              ) : (
+                <>
+                  仅复核异常表 <span className="mono">({failedVerifyTables.length})</span>
+                </>
+              )}
+            </Button>
+          )}
+          <Button
+            type="primary"
+            icon={<ShieldCheck size={14} strokeWidth={1.8} />}
+            loading={verifying}
+            disabled={!batchId}
+            onClick={() => void handleRunVerify()}
+          >
+            一键深度核验 (L1/L2/L3)
+          </Button>
+        </Space>
+      </div>
+
+      {!batchId ? (
+        <Card>
+          <Empty description="请先在「配置表映射 & 执行顺序」中启动一次迁移" />
+        </Card>
+      ) : (
+        <Space direction="vertical" style={{ width: '100%' }} size={16}>
+          <div className="geist-kpi-grid" style={{ marginBottom: 0 }}>
+            <KpiCard
+              label="深度核验通过项"
+              value={verifyReports.length > 0 ? `${passedVerifyCount}/${verifyReports.length}` : '未核验'}
+              sub={verifyReports.length > 0 ? (allPassed ? 'L1/L2/L3 全部一致' : `${failedVerifyCount} 项待排查`) : '点击右上角执行深度核验'}
+              dotTone={verifyReports.length === 0 ? 'neutral' : allPassed ? 'green' : 'amber'}
+              valueTone={verifyReports.length === 0 ? 'default' : allPassed ? 'green' : 'amber'}
+            />
+            <KpiCard
+              label="核验差异项"
+              value={failedVerifyCount.toLocaleString()}
+              sub="含行数偏差、聚合差异及抽样字段不一致"
+              dotTone={failedVerifyCount > 0 ? 'red' : 'green'}
+              valueTone={failedVerifyCount > 0 ? 'red' : 'green'}
+            />
+            <KpiCard
+              label="本次执行失败记录总数"
+              value={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal).toLocaleString()}
+              sub={`当前筛选命中 ${dirtyTotal.toLocaleString()} 条`}
+              dotTone={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal) > 0 ? 'red' : 'green'}
+              valueTone={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal) > 0 ? 'red' : 'green'}
+            />
+            <KpiCard
+              label="本次执行成功写入行数"
+              value={(activeBatchMeta?.totalWrite ?? 0).toLocaleString()}
+              sub={`执行状态：${BATCH_STATUS_LABEL[activeBatchMeta?.status || ''] || activeBatchMeta?.status || '-'}`}
+              dotTone="blue"
+            />
+          </div>
+
+          <Card
+            size="small"
+            title="1. 深度数据核验报告（L1 行数 / L2 聚合 SUM·极值·空值 / L3 抽样逐字段比对）"
+            extra={
+              verifyReports.length > 0 && (
+                <StatusPill tone={allPassed ? 'green' : 'red'} dot>
+                  {allPassed
+                    ? `全部 ${verifyReports.length.toLocaleString()} 项深度核验通过`
+                    : `${failedVerifyCount.toLocaleString()} 项存在差异，请排查`}
+                </StatusPill>
+              )
+            }
+          >
+            {verifyReports.length === 0 ? (
+              <Alert
+                type="info"
+                showIcon
+                message="尚未执行深度核验，点击右上角「一键深度核验 (L1/L2/L3)」自动对账行数、数值列 SUM/MIN/MAX/NULL 及主键抽样逐字段比对，并支持导出可打印的 HTML 验收报告。"
+              />
+            ) : (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    marginBottom: 10,
+                  }}
+                >
+                  <Space size={10} wrap>
+                    <Segmented
+                      size="small"
+                      value={verifyLevelFilter}
+                      onChange={(v) => setVerifyLevelFilter(v as 'ALL' | 'L1' | 'L2' | 'L3')}
+                      options={[
+                        { value: 'ALL', label: `全部层级 (${verifyReports.length})` },
+                        { value: 'L1', label: 'L1 行数' },
+                        { value: 'L2', label: 'L2 聚合' },
+                        { value: 'L3', label: 'L3 抽样' },
+                      ]}
+                    />
+                    <Input
+                      size="small"
+                      allowClear
+                      style={{ width: 200 }}
+                      prefix={<Search size={12} color="var(--text-subtle)" />}
+                      placeholder="搜索目标表 / 核验列..."
+                      value={verifyTableKeyword}
+                      onChange={(e) => setVerifyTableKeyword(e.target.value)}
+                    />
+                  </Space>
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 'var(--fs-xs)',
+                      color: failedVerifyCount > 0 ? 'var(--status-red-text)' : 'var(--text-muted)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Switch
+                      size="small"
+                      checked={onlyFailedVerify}
+                      onChange={setOnlyFailedVerify}
+                    />
+                    <span>仅看未通过 (不一致)</span>
+                  </label>
+                </div>
+
+                <Table
+                  size="small"
+                  rowKey="id"
+                  rowSelection={{
+                    selectedRowKeys: selectedVerifyRowIds,
+                    onChange: (keys) => setSelectedVerifyRowIds(keys.map(String)),
+                  }}
+                  pagination={{
+                    pageSize: 20,
+                    showSizeChanger: true,
+                    pageSizeOptions: [20, 50, 100],
+                    showTotal: (t) => `共 ${t.toLocaleString()} 项`,
+                  }}
+                  scroll={{ x: 'max-content' }}
+                  dataSource={filteredVerifyReports}
+                  onRow={(r) => ({
+                    style:
+                      r.passed !== 1 ? { backgroundColor: 'var(--status-red-soft)' } : undefined,
+                  })}
+                  locale={{
+                    emptyText: (
+                      <Empty
+                        image={Empty.PRESENTED_IMAGE_SIMPLE}
+                        description="当前筛选条件下无核验项"
+                      />
+                    ),
+                  }}
+                  expandable={{
+                    rowExpandable: (r: MigVerifyReport) => !!r.detailJson,
+                    expandedRowRender: (r: MigVerifyReport) => {
+                      try {
+                        const det = JSON.parse(r.detailJson || '{}') as {
+                          sampledRows?: number;
+                          matchedRows?: number;
+                          missingInSource?: number;
+                          fieldDiffCount?: number;
+                          checkedColumns?: number;
+                          diffs?: Array<{
+                            pk: string;
+                            column: string;
+                            sourceVal: string;
+                            targetVal: string;
+                          }>;
+                        };
+                        const diffs = det.diffs || [];
+                        const missingInSource = det.missingInSource ?? 0;
+                        return (
+                          <div style={{ padding: '4px 8px' }}>
+                            <div
+                              style={{
+                                fontSize: 'var(--fs-xs)',
+                                color: 'var(--text-secondary)',
+                                marginBottom: 6,
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                gap: 10,
+                              }}
+                            >
+                              <span>
+                                抽样 <b className="mono">{(det.sampledRows ?? 0).toLocaleString()}</b> 行 ×{' '}
+                                <b className="mono">{(det.checkedColumns ?? 0).toLocaleString()}</b> 列
+                              </span>
+                              <span>
+                                · 完全一致{' '}
+                                <b className="mono" style={{ color: 'var(--status-green-text)' }}>
+                                  {(det.matchedRows ?? 0).toLocaleString()}
+                                </b>{' '}
+                                行
+                              </span>
+                              <span>
+                                · 源端缺失{' '}
+                                <b
+                                  className="mono"
+                                  style={{
+                                    color:
+                                      missingInSource > 0
+                                        ? 'var(--status-red-text)'
+                                        : 'var(--text-primary)',
+                                  }}
+                                >
+                                  {missingInSource.toLocaleString()}
+                                </b>{' '}
+                                行
+                              </span>
+                              <span>
+                                · 字段差异{' '}
+                                <b
+                                  className="mono"
+                                  style={{
+                                    color:
+                                      (det.fieldDiffCount ?? 0) > 0
+                                        ? 'var(--status-red-text)'
+                                        : 'var(--text-primary)',
+                                  }}
+                                >
+                                  {(det.fieldDiffCount ?? 0).toLocaleString()}
+                                </b>{' '}
+                                处
+                              </span>
+                            </div>
+                            {diffs.length === 0 && missingInSource === 0 ? (
+                              <Alert
+                                type="success"
+                                showIcon
+                                message="抽样数据逐行逐字段比对 100% 完全一致，无任何精度或字符偏差。"
+                              />
+                            ) : diffs.length === 0 && missingInSource > 0 ? (
+                              <Alert
+                                type="warning"
+                                showIcon
+                                message={`目标表中存在 ${missingInSource.toLocaleString()} 条抽样主键在源端未查到，请确认源端是否已删除或目标表未清空历史数据。`}
+                              />
+                            ) : (
+                              <Table
+                                size="small"
+                                rowKey={(row, i) => `${row.pk}-${row.column}-${i}`}
+                                scroll={{ x: 'max-content' }}
+                                pagination={{
+                                  pageSize: 10,
+                                  size: 'small',
+                                  hideOnSinglePage: true,
+                                  showTotal: (t) => `共 ${t.toLocaleString()} 处差异`,
+                                }}
+                                dataSource={diffs}
+                                columns={[
+                                  {
+                                    title: '主键值',
+                                    dataIndex: 'pk',
+                                    width: 140,
+                                    render: (v: string) => <span className="mono">{v}</span>,
+                                  },
+                                  {
+                                    title: '差异字段',
+                                    dataIndex: 'column',
+                                    width: 160,
+                                    render: (v: string) => <span className="code-inline">{v}</span>,
+                                  },
+                                  {
+                                    title: '源端值',
+                                    dataIndex: 'sourceVal',
+                                    render: (v: string) => <span className="mono">{v ?? 'NULL'}</span>,
+                                  },
+                                  {
+                                    title: '目标端值',
+                                    dataIndex: 'targetVal',
+                                    render: (v: string) => (
+                                      <span
+                                        className="mono"
+                                        style={{ color: 'var(--status-red-text)' }}
+                                      >
+                                        {v ?? 'NULL'}
+                                      </span>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            )}
+                          </div>
+                        );
+                      } catch {
+                        return <pre className="mono">{r.detailJson}</pre>;
+                      }
+                    },
+                  }}
+                  columns={[
+                    {
+                      title: '目标表',
+                      dataIndex: 'targetTable',
+                      render: (v: string) => <span className="code-inline">{v}</span>,
+                    },
+                    {
+                      title: '核验层级',
+                      dataIndex: 'verifyType',
+                      width: 136,
+                      render: (v: string) => {
+                        const map: Record<
+                          string,
+                          { label: string; tone: 'neutral' | 'blue' | 'violet' | 'green' }
+                        > = {
+                          COUNT: { label: 'L1 行数 COUNT', tone: 'neutral' },
+                          SUM: { label: 'L2 求和 SUM', tone: 'blue' },
+                          MIN_MAX: { label: 'L2 极值/NULL', tone: 'violet' },
+                          SAMPLE: { label: 'L3 抽样比对', tone: 'green' },
+                        };
+                        const cfg = map[v] || { label: v, tone: 'neutral' as const };
+                        return (
+                          <StatusPill tone={cfg.tone} mono>
+                            {cfg.label}
+                          </StatusPill>
+                        );
+                      },
+                    },
+                    {
+                      title: '核验列 / 范围',
+                      dataIndex: 'columnName',
+                      width: 150,
+                      render: (v?: string) => <span className="mono">{v || '*'}</span>,
+                    },
+                    {
+                      title: '源端基准值',
+                      dataIndex: 'sourceVal',
+                      width: 160,
+                      ellipsis: true,
+                      render: (v: string) => (
+                        <Tooltip title={v} placement="topLeft">
+                          <span className="mono">{v}</span>
+                        </Tooltip>
+                      ),
+                    },
+                    {
+                      title: '目标端实测值',
+                      dataIndex: 'targetVal',
+                      width: 170,
+                      ellipsis: true,
+                      render: (v: string) => (
+                        <Tooltip title={v} placement="topLeft">
+                          <span className="mono" style={{ fontWeight: 650 }}>
+                            {v}
+                          </span>
+                        </Tooltip>
+                      ),
+                    },
+                    {
+                      title: '差值',
+                      dataIndex: 'diffVal',
+                      width: 140,
+                      ellipsis: true,
+                      render: (v: string, r: MigVerifyReport) => {
+                        const nonZero = isNonZeroDiffVal(v) || r.passed !== 1;
+                        return (
+                          <Tooltip title={v} placement="topLeft">
+                            <span
+                              className="mono"
+                              style={{
+                                fontWeight: nonZero ? 650 : 400,
+                                color:
+                                  r.passed !== 1
+                                    ? 'var(--status-red-text)'
+                                    : nonZero
+                                      ? 'var(--status-amber-text)'
+                                      : 'var(--text-secondary)',
+                              }}
+                            >
+                              {v}
+                            </span>
+                          </Tooltip>
+                        );
+                      },
+                    },
+                    {
+                      title: '核验时间',
+                      dataIndex: 'verifiedAt',
+                      width: 168,
+                      render: (v?: string) => (
+                        <span
+                          className="mono"
+                          style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}
+                        >
+                          {v || '-'}
+                        </span>
+                      ),
+                    },
+                    {
+                      title: '核对结果',
+                      dataIndex: 'passed',
+                      width: 112,
+                      fixed: 'right',
+                      align: 'right',
+                      render: (p: number) =>
+                        p === 1 ? (
+                          <StatusPill tone="green" dot>
+                            通过
+                          </StatusPill>
+                        ) : (
+                          <StatusPill tone="red" dot>
+                            不一致
+                          </StatusPill>
+                        ),
+                    },
+                  ]}
+                />
+              </>
+            )}
+          </Card>
+
+          <Card
+            size="small"
+            styles={{ body: { padding: 0 } }}
+            title={
+              <Space size={8} wrap>
+                <span>2. 迁移失败记录处理（可在线修改并重试）</span>
+                <StatusPill tone={dirtyTotal > 0 ? 'amber' : 'neutral'} mono>
+                  {dirtyTotal.toLocaleString()} 条
+                </StatusPill>
+                {selectedDirtyIds.length > 0 && (
+                  <StatusPill tone="blue" mono>
+                    已选 {selectedDirtyIds.length} 条
+                  </StatusPill>
+                )}
+              </Space>
+            }
+            extra={
+              <Space size={6} wrap>
+                <Popconfirm
+                  title={
+                    selectedDirtyIds.length > 0
+                      ? `确认按最新映射规则重算并重放已选 ${selectedDirtyIds.length} 条记录？`
+                      : '确认按最新映射规则重算并重放当前筛选范围的待修复记录？'
+                  }
+                  description="适用于已在映射编辑器或字典中修正规则后，基于原始源行快照 (sourceRowJson) 重新转换并入库（单次上限 2,000 条）。"
+                  okText="开始重算重放"
+                  cancelText="取消"
+                  onConfirm={() => handleRetransformReplay(selectedDirtyIds.length > 0)}
+                >
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={retransforming || batchDirtyOpLoading === 'retransform'}
+                    disabled={(activeBatchMeta?.totalDirty ?? dirtyTotal) === 0 && dirtyTotal === 0}
+                    icon={<Sparkles size={12} strokeWidth={1.8} />}
+                  >
+                    按最新规则重算重放
+                  </Button>
+                </Popconfirm>
+                <Tooltip title="对同类批量脏数据（如 5,000+ 条字符超长、首尾空格、空值缺失）按列统一下发 TRUNCATE / TRIM / 赋值补丁并重放">
+                  <Button
+                    size="small"
+                    disabled={(activeBatchMeta?.totalDirty ?? dirtyTotal) === 0 && dirtyTotal === 0}
+                    icon={<Wrench size={12} strokeWidth={1.8} />}
+                    onClick={openPatchModal}
+                  >
+                    批量列补丁重放
+                  </Button>
+                </Tooltip>
+                <Popconfirm
+                  title="确认重跑本次执行全部待修复记录？"
+                  description="将重新尝试写入当前执行记录下所有「待修复」状态的失败记录（不受筛选框限制）。"
+                  okText="确认重跑"
+                  cancelText="取消"
+                  onConfirm={handleRetryAllDirty}
+                >
+                  <Button
+                    size="small"
+                    loading={retryingAll}
+                    disabled={(activeBatchMeta?.totalDirty ?? dirtyTotal) === 0 && dirtyTotal === 0}
+                    icon={<RotateCw size={12} strokeWidth={1.8} />}
+                  >
+                    重跑全部未修复
+                  </Button>
+                </Popconfirm>
+                <Tooltip
+                  title={
+                    dirtyTotal === 0
+                      ? '当前筛选条件下无失败记录可导出'
+                      : '导出当前筛选结果下的失败记录为 CSV 文件'
+                  }
+                >
+                  <span>
+                    <Button
+                      size="small"
+                      disabled={!batchId || dirtyTotal === 0}
+                      icon={<Download size={12} strokeWidth={1.8} />}
+                      onClick={() => csvExportUrl && triggerDownloadUrl(csvExportUrl)}
+                    >
+                      导出 CSV
+                    </Button>
+                  </span>
+                </Tooltip>
+              </Space>
+            }
+          >
+            <div
+              style={{
+                padding: '10px 14px',
+                borderBottom: '1px solid var(--border-default)',
+                background: 'var(--bg-canvas)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <Space size={8} wrap>
+                <Select
+                  allowClear
+                  showSearch
+                  size="small"
+                  style={{ width: 184 }}
+                  placeholder="筛选目标表"
+                  value={targetTableFilter}
+                  onSearch={setTargetTableSearch}
+                  onChange={(v) => {
+                    setTargetTableFilter(v);
+                    setTargetTableSearch('');
+                    setDirtyPage(1);
+                    setSelectedDirtyIds([]);
+                    loadForBatch(batchId, {
+                      targetTable: v,
+                      page: 1,
+                      pageSize: dirtyPageSize,
+                      skipVerify: true,
+                    });
+                  }}
+                  options={targetTableOptions}
+                />
+                <Select
+                  allowClear
+                  showSearch
+                  size="small"
+                  style={{ width: 164 }}
+                  placeholder="筛选错误类型"
+                  value={errorTypeFilter}
+                  onSearch={setErrorTypeSearch}
+                  onChange={(v) => {
+                    setErrorTypeFilter(v);
+                    setErrorTypeSearch('');
+                    setDirtyPage(1);
+                    setSelectedDirtyIds([]);
+                    loadForBatch(batchId, {
+                      errorType: v,
+                      page: 1,
+                      pageSize: dirtyPageSize,
+                      skipVerify: true,
+                    });
+                  }}
+                  options={errorTypeOptions}
+                />
+                <Select
+                  allowClear
+                  size="small"
+                  style={{ width: 138 }}
+                  placeholder="筛选修复状态"
+                  value={statusFilter}
+                  onChange={(v) => {
+                    setStatusFilter(v);
+                    setDirtyPage(1);
+                    setSelectedDirtyIds([]);
+                    loadForBatch(batchId, {
+                      fixStatus: v,
+                      page: 1,
+                      pageSize: dirtyPageSize,
+                      skipVerify: true,
+                    });
+                  }}
+                  options={[
+                    { value: 'UNFIXED', label: '待修复' },
+                    { value: 'FIXED_RETRY_OK', label: '已修复重跑' },
+                    { value: 'IGNORED', label: '已忽略' },
+                  ]}
+                />
+                {(targetTableFilter || errorTypeFilter || statusFilter) && (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => {
+                      setTargetTableFilter(undefined);
+                      setErrorTypeFilter(undefined);
+                      setStatusFilter(undefined);
+                      setDirtyPage(1);
+                      setSelectedDirtyIds([]);
+                      loadForBatch(batchId, {
+                        targetTable: undefined,
+                        errorType: undefined,
+                        fixStatus: undefined,
+                        page: 1,
+                        pageSize: dirtyPageSize,
+                        skipVerify: true,
+                      });
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                )}
+              </Space>
+              <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                点击「修复」打开右侧闪电修复抽屉；勾选待修复项可在底部悬浮条批量操作
+              </span>
+            </div>
+            {dirtySummary.length > 0 && (
+              <div
+                style={{
+                  padding: '8px 14px',
+                  borderBottom: '1px solid var(--border-default)',
+                  background: 'var(--bg-surface)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginRight: 2 }}>
+                  高频报错聚类：
+                </span>
+                {(summaryExpanded ? dirtySummary : dirtySummary.slice(0, 10)).map((item) => {
+                  const isActive =
+                    targetTableFilter === item.targetTable && errorTypeFilter === item.errorType;
+                  return (
+                    <button
+                      key={`${item.targetTable}::${item.errorType}`}
+                      type="button"
+                      onClick={() => {
+                        const nextTable = isActive ? undefined : item.targetTable;
+                        const nextErr = isActive ? undefined : item.errorType;
+                        setTargetTableFilter(nextTable);
+                        setErrorTypeFilter(nextErr);
+                        setDirtyPage(1);
+                        setSelectedDirtyIds([]);
+                        void loadForBatch(batchId, {
+                          targetTable: nextTable,
+                          errorType: nextErr,
+                          page: 1,
+                          pageSize: dirtyPageSize,
+                          skipVerify: true,
+                        });
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        cursor: 'pointer',
+                        fontSize: 'var(--fs-xs)',
+                        border: `1px solid ${
+                          isActive
+                            ? 'var(--accent-blue)'
+                            : item.pendingCount > 0
+                              ? 'var(--status-red-border)'
+                              : 'var(--border-default)'
+                        }`,
+                        background: isActive
+                          ? 'var(--accent-blue-soft)'
+                          : item.pendingCount > 0
+                            ? 'var(--status-red-soft)'
+                            : 'var(--bg-subtle)',
+                        color: isActive
+                          ? 'var(--accent-blue-text)'
+                          : item.pendingCount > 0
+                            ? 'var(--status-red-text)'
+                            : 'var(--text-secondary)',
+                      }}
+                      title={`点击${isActive ? '取消' : '筛选'}：表 ${item.targetTable} · ${item.errorType}（待修 ${item.pendingCount} / 已修 ${item.fixedCount} / 已忽略 ${item.ignoredCount}）`}
+                    >
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        {item.targetTable}
+                      </span>
+                      <span style={{ opacity: 0.6 }}>·</span>
+                      <span className="mono">{item.errorType}</span>
+                      <span style={{ opacity: 0.6 }}>·</span>
+                      <span className="mono" style={{ fontWeight: 700 }}>
+                        {item.pendingCount > 0
+                          ? `${item.pendingCount.toLocaleString()}/${item.totalCount.toLocaleString()}`
+                          : item.totalCount.toLocaleString()}
+                      </span>
+                    </button>
+                  );
+                })}
+                {dirtySummary.length > 10 && (
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                    onClick={() => setSummaryExpanded((v) => !v)}
+                  >
+                    {summaryExpanded ? '收起' : `展开全部 (${dirtySummary.length})`}
+                  </Button>
+                )}
+              </div>
+            )}
+            <Table
+              size="small"
+              rowKey="id"
+              loading={loading}
+              scroll={{ x: 1080 }}
+              dataSource={dirtyRecords}
+              rowSelection={{
+                selectedRowKeys: selectedDirtyIds,
+                onChange: (keys) => setSelectedDirtyIds(keys.map(String)),
+                getCheckboxProps: (r: MigDirtyRecord) => ({
+                  disabled: r.fixStatus !== 'UNFIXED',
+                }),
+              }}
+              pagination={{
+                current: dirtyPage,
+                pageSize: dirtyPageSize,
+                total: dirtyTotal,
+                showSizeChanger: true,
+                pageSizeOptions: [10, 20, 50],
+                showTotal: (t) => `共 ${t.toLocaleString()} 条`,
+                onChange: (p, ps) => {
+                  setSelectedDirtyIds([]);
+                  loadForBatch(batchId, { page: p, pageSize: ps, skipVerify: true });
+                },
+              }}
+              columns={[
+                {
+                  title: '目标表',
+                  dataIndex: 'targetTable',
+                  width: 172,
+                  ellipsis: true,
+                  render: (v: string) => (
+                    <Tooltip title={v} placement="topLeft">
+                      <span className="code-inline">{v}</span>
+                    </Tooltip>
+                  ),
+                },
+                {
+                  title: '源主键',
+                  dataIndex: 'sourcePk',
+                  width: 106,
+                  ellipsis: true,
+                  render: (v?: string) => {
+                    const text = v?.trim();
+                    return text ? (
+                      <Tooltip title={text} placement="topLeft">
+                        <span className="mono">{text}</span>
+                      </Tooltip>
+                    ) : (
+                      <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                        无主键
+                      </span>
+                    );
+                  },
+                },
+                {
+                  title: '阶段',
+                  dataIndex: 'stage',
+                  width: 96,
+                  render: (v: string) => (
+                    <StatusPill tone="neutral" mono>
+                      {v}
+                    </StatusPill>
+                  ),
+                },
+                {
+                  title: '错误类型',
+                  dataIndex: 'errorType',
+                  width: 176,
+                  render: (v: string, r: MigDirtyRecord) => {
+                    const jobId = v === 'LEN_OVERFLOW' ? resolveJobIdForDirty(r) : undefined;
+                    return (
+                      <Space size={4} wrap>
+                        <StatusPill tone="red" mono>
+                          {v}
+                        </StatusPill>
+                        {jobId && (
+                          <Tooltip title="直达该任务映射编辑器调整超长截断策略或生成扩列 DDL">
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                              icon={<ExternalLink size={11} strokeWidth={2} />}
+                              onClick={() =>
+                                navigate(
+                                  `/projects/${project.id}/jobs/${jobId}/editor?targetTable=${encodeURIComponent(r.targetTable)}`
+                                )
+                              }
+                            >
+                              改映射
+                            </Button>
+                          </Tooltip>
+                        )}
+                      </Space>
+                    );
+                  },
+                },
+                {
+                  title: '精确报错原因',
+                  dataIndex: 'errorMsg',
+                  width: 240,
+                  ellipsis: true,
+                  render: (v: string) => (
+                    <Tooltip title={v} placement="topLeft">
+                      <span>{v}</span>
+                    </Tooltip>
+                  ),
+                },
+                {
+                  title: '修复状态',
+                  dataIndex: 'fixStatus',
+                  width: 120,
+                  render: (st: string) =>
+                    st === 'FIXED_RETRY_OK' ? (
+                      <StatusPill tone="green" dot>
+                        已修复重跑
+                      </StatusPill>
+                    ) : st === 'IGNORED' ? (
+                      <StatusPill tone="neutral" dot>
+                        已忽略
+                      </StatusPill>
+                    ) : (
+                      <StatusPill tone="amber" dot>
+                        待修复
+                      </StatusPill>
+                    ),
+                },
+                {
+                  title: '操作',
+                  width: 174,
+                  fixed: 'right',
+                  align: 'right',
+                  render: (_: unknown, r: MigDirtyRecord) => (
+                    <Space size={4}>
+                      <Tooltip
+                        title={
+                          r.fixStatus === 'FIXED_RETRY_OK'
+                            ? '该记录已修复重跑成功，无需再次修改'
+                            : '在线修改字段值并重新写入目标表'
+                        }
+                      >
+                        <span>
+                          <Button
+                            size="small"
+                            icon={<Pencil size={12} strokeWidth={1.8} />}
+                            disabled={r.fixStatus === 'FIXED_RETRY_OK'}
+                            onClick={() => openFixModal(r)}
+                          >
+                            修复
+                          </Button>
+                        </span>
+                      </Tooltip>
+                      {r.fixStatus === 'UNFIXED' ? (
+                        <Popconfirm
+                          title="确认忽略该条失败记录？"
+                          description="忽略后将标记为「已忽略」，不再参与批量重跑。"
+                          okText="确认忽略"
+                          cancelText="取消"
+                          onConfirm={() => handleIgnoreDirty(r.id)}
+                        >
+                          <Button
+                            size="small"
+                            loading={ignoringId === r.id}
+                            icon={<Ban size={12} strokeWidth={1.8} />}
+                          >
+                            忽略
+                          </Button>
+                        </Popconfirm>
+                      ) : (
+                        <Tooltip title="仅「待修复」状态的记录可执行忽略">
+                          <span>
+                            <Button
+                              size="small"
+                              disabled
+                              icon={<Ban size={12} strokeWidth={1.8} />}
+                            >
+                              忽略
+                            </Button>
+                          </span>
+                        </Tooltip>
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Card>
+        </Space>
+      )}
+
+      {selectedDirtyIds.length > 0 && (
+        <div className="floating-batch-bar" role="region" aria-label="脏数据批量操作栏">
+          <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
+            已选 {selectedDirtyIds.length} 条待修复记录
+          </span>
+          <span className="floating-batch-sep" />
+          <Popconfirm
+            title={`确认批量重试已选的 ${selectedDirtyIds.length} 条待修复记录？`}
+            description="将按当前保存的字段快照重新尝试写入目标库。"
+            okText="确认重试"
+            cancelText="取消"
+            onConfirm={handleBatchRetrySelected}
+          >
+            <button
+              type="button"
+              className="floating-batch-btn is-primary"
+              disabled={batchDirtyOpLoading !== null}
+            >
+              <RotateCw size={12} strokeWidth={2} />
+              批量重试 ({selectedDirtyIds.length})
+            </button>
+          </Popconfirm>
+          <Popconfirm
+            title={`确认按最新映射规则重算并重放已选的 ${selectedDirtyIds.length} 条记录？`}
+            description="基于原始源行快照 (sourceRowJson) 重新应用当前最新映射与字典规则写入目标库。"
+            okText="重算重放"
+            cancelText="取消"
+            onConfirm={() => handleRetransformReplay(true)}
+          >
+            <button
+              type="button"
+              className="floating-batch-btn"
+              disabled={batchDirtyOpLoading !== null}
+            >
+              <Sparkles size={12} strokeWidth={2} />
+              按最新规则重算 (<span className="mono">{selectedDirtyIds.length}</span>)
+            </button>
+          </Popconfirm>
+          <button
+            type="button"
+            className="floating-batch-btn"
+            disabled={batchDirtyOpLoading !== null}
+            onClick={openPatchModal}
+          >
+            <Wrench size={12} strokeWidth={1.9} />
+            批量列补丁
+          </button>
+          <Popconfirm
+            title={`确认批量忽略已选的 ${selectedDirtyIds.length} 条待修复记录？`}
+            description="忽略后这些记录将不再参与批量重跑。"
+            okText="确认忽略"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={handleBatchIgnoreSelected}
+          >
+            <button
+              type="button"
+              className="floating-batch-btn is-danger"
+              disabled={batchDirtyOpLoading !== null}
+            >
+              <Ban size={12} strokeWidth={1.9} />
+              批量忽略 ({selectedDirtyIds.length})
+            </button>
+          </Popconfirm>
+          <button
+            type="button"
+            className="floating-batch-btn"
+            onClick={() => setSelectedDirtyIds([])}
+          >
+            <X size={13} strokeWidth={2} />
+            取消
+          </button>
+        </div>
+      )}
+
+      <Drawer
+        title={
+          fixingRecord ? (
+            <Space size={8} wrap>
+              <span>脏数据闪电修复台</span>
+              <span className="code-inline">{fixingRecord.targetTable}</span>
+              <StatusPill tone="neutral" mono>
+                主键: {fixingRecord.sourcePk?.trim() || '无主键'}
+              </StatusPill>
+            </Space>
+          ) : (
+            '在线修改记录'
+          )
+        }
+        open={!!fixingRecord}
+        onClose={closeFixModal}
+        width="min(920px, 94vw)"
+        extra={
+          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+            快捷键 <span className="code-inline">Ctrl+Enter</span> 直接提交
+          </span>
+        }
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+              {modifiedFields.length > 0
+                ? `已修改 ${modifiedFields.length} 个字段`
+                : '尚未修改任何字段'}
+            </span>
+            <Space size={8} wrap>
+              <Button onClick={closeFixModal} disabled={retrying}>
+                取消
+              </Button>
+              {hasAnotherUnfixed && (
+                <Button
+                  loading={retrying}
+                  disabled={fixModalLoading}
+                  icon={<ArrowRight size={13} strokeWidth={2} />}
+                  onClick={() => submitFixInternal(true)}
+                >
+                  提交并修复下一条
+                </Button>
+              )}
+              <Button
+                type="primary"
+                loading={retrying}
+                disabled={fixModalLoading}
+                onClick={() => submitFixInternal(false)}
+              >
+                提交修正并重新入库
+              </Button>
+            </Space>
+          </div>
+        }
+      >
+        {fixingRecord && (
+          <Spin spinning={fixModalLoading} tip="正在加载失败记录完整字段快照...">
+            <div>
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 14 }}
+                message={`[${fixingRecord.errorType}] ${fixingRecord.errorMsg}`}
+                action={
+                  fixingRecord.errorType === 'LEN_OVERFLOW' && resolveJobIdForDirty(fixingRecord) ? (
+                    <Button
+                      size="small"
+                      icon={<ExternalLink size={12} strokeWidth={1.8} />}
+                      onClick={() => {
+                        const jid = resolveJobIdForDirty(fixingRecord);
+                        if (jid) {
+                          closeFixModal();
+                          navigate(
+                            `/projects/${project.id}/jobs/${jid}/editor?targetTable=${encodeURIComponent(fixingRecord.targetTable)}`
+                          );
+                        }
+                      }}
+                    >
+                      去映射编辑器改超长策略
+                    </Button>
+                  ) : undefined
+                }
+              />
+
+              {modifiedFields.length > 0 && (
+                <div className="triage-diff-box" style={{ marginBottom: 14 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 6,
+                      fontSize: 'var(--fs-xs)',
+                      fontWeight: 600,
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <span>修改前后 Diff 预览（共 {modifiedFields.length} 处）</span>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: 'auto' }}
+                      icon={<RotateCcw size={12} />}
+                      onClick={() => {
+                        const restored: Record<string, string> = {};
+                        const restoredNulls: Record<string, boolean> = {};
+                        for (const [k, v] of Object.entries(originalRow)) {
+                          if (v === null || v === undefined) {
+                            restored[k] = '';
+                            restoredNulls[k] = true;
+                          } else {
+                            restored[k] = String(v);
+                            restoredNulls[k] = false;
+                          }
+                        }
+                        setEditFields(restored);
+                        setNullFlags(restoredNulls);
+                      }}
+                    >
+                      全部还原原值
+                    </Button>
+                  </div>
+                  <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                    {modifiedFields.map((d) => (
+                      <div
+                        key={d.col}
+                        className="mono"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                          fontSize: 'var(--fs-xs)',
+                        }}
+                      >
+                        <span className="code-inline" style={{ fontWeight: 600 }}>{d.col}</span>
+                        <span
+                          style={{
+                            padding: '1px 6px',
+                            borderRadius: 4,
+                            background: 'var(--status-red-soft)',
+                            color: 'var(--status-red-text)',
+                            textDecoration: 'line-through',
+                            maxWidth: 260,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={d.oldVal}
+                        >
+                          {d.oldVal}
+                        </span>
+                        <ArrowRight size={11} color="var(--text-subtle)" />
+                        <span
+                          style={{
+                            padding: '1px 6px',
+                            borderRadius: 4,
+                            background: 'var(--status-green-soft)',
+                            color: 'var(--status-green-text)',
+                            maxWidth: 260,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={d.newVal}
+                        >
+                          {d.newVal}
+                        </span>
+                      </div>
+                    ))}
+                  </Space>
+                </div>
+              )}
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <div>
+                <Text strong>修改目标字段值</Text>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginLeft: 8 }}>
+                  疑似报错字段已自动置顶标红；点右侧 NULL 胶囊切换空值
+                </span>
+              </div>
+              <Input
+                size="small"
+                allowClear
+                style={{ width: 220 }}
+                prefix={<Search size={12} color="var(--text-subtle)" />}
+                placeholder={`搜索列名 (${Object.keys(editFields).length} 列)...`}
+                value={fieldSearch}
+                onChange={(e) => setFieldSearch(e.target.value)}
+              />
+            </div>
+
+            {filteredModalEntries.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="未匹配到相关字段"
+                style={{ margin: '18px 0' }}
+              />
+            ) : (
+              <Row gutter={[16, 12]}>
+                {filteredModalEntries.map(([col, val]) => {
+                  const isNull = Boolean(nullFlags[col]);
+                  const isOffending = offendingColSet.has(col);
+                  const origRaw = originalRow[col];
+                  const origIsNull = origRaw === null || origRaw === undefined;
+                  const isModified =
+                    origIsNull !== isNull || (!origIsNull && String(origRaw) !== val);
+                  return (
+                    <Col xs={24} md={isOffending ? 24 : 12} key={col}>
+                      <div className={isOffending ? 'triage-offending-card' : undefined}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 8,
+                            minHeight: 24,
+                            fontSize: 'var(--fs-sm)',
+                            color: 'var(--text-muted)',
+                            marginBottom: 4,
+                          }}
+                        >
+                          <Space size={6} style={{ minWidth: 0 }}>
+                            <span
+                              className="code-inline"
+                              title={col}
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontWeight: isOffending || isModified ? 650 : 500,
+                                color: isOffending ? 'var(--status-red-text)' : undefined,
+                              }}
+                            >
+                              {col}
+                            </span>
+                            {isOffending && (
+                              <StatusPill tone="red">疑似报错字段</StatusPill>
+                            )}
+                            {isModified && !isOffending && (
+                              <StatusPill tone="blue">已修改</StatusPill>
+                            )}
+                          </Space>
+                          <Space size={6} style={{ flexShrink: 0 }}>
+                            {isModified && (
+                              <Tooltip title="还原为原始值">
+                                <button
+                                  type="button"
+                                  className="dirty-null-btn"
+                                  onClick={() => {
+                                    setNullFlags((prev) => ({ ...prev, [col]: origIsNull }));
+                                    setEditFields((prev) => ({
+                                      ...prev,
+                                      [col]: origIsNull ? '' : String(origRaw),
+                                    }));
+                                  }}
+                                  style={{
+                                    padding: '0 6px',
+                                    height: 20,
+                                    borderRadius: 999,
+                                    fontSize: 'var(--fs-xs)',
+                                    cursor: 'pointer',
+                                    border: '1px solid var(--border-default)',
+                                    background: 'var(--bg-surface)',
+                                    color: 'var(--text-muted)',
+                                  }}
+                                >
+                                  还原
+                                </button>
+                              </Tooltip>
+                            )}
+                            <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                              {isNull ? 'NULL' : `len=${val.length}`}
+                            </span>
+                            <Tooltip
+                              title={
+                                isNull
+                                  ? '当前提交为 SQL NULL，点击切换为非空值（支持空串 ""）'
+                                  : '点击将该字段设为 SQL NULL'
+                              }
+                            >
+                              <button
+                                type="button"
+                                aria-pressed={isNull}
+                                onClick={() =>
+                                  setNullFlags((prev) => ({ ...prev, [col]: !prev[col] }))
+                                }
+                                className="mono dirty-null-btn"
+                                style={{
+                                  padding: '0 6px',
+                                  height: 20,
+                                  lineHeight: '18px',
+                                  borderRadius: 999,
+                                  fontSize: 'var(--fs-xs)',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  border: `1px solid ${isNull ? 'var(--status-amber-border)' : 'var(--border-default)'}`,
+                                  background: isNull ? 'var(--status-amber-soft)' : 'var(--bg-subtle)',
+                                  color: isNull ? 'var(--status-amber-text)' : 'var(--text-muted)',
+                                }}
+                              >
+                                NULL
+                              </button>
+                            </Tooltip>
+                          </Space>
+                        </div>
+                        {val.length > 100 || val.includes('\n') ? (
+                          <Input.TextArea
+                            className="mono"
+                            rows={2}
+                            value={isNull ? '' : val}
+                            disabled={isNull}
+                            placeholder={isNull ? '<NULL>' : '空字符串 ""'}
+                            onChange={(e) =>
+                              setEditFields((prev) => ({ ...prev, [col]: e.target.value }))
+                            }
+                          />
+                        ) : (
+                          <Input
+                            className="mono"
+                            value={isNull ? '' : val}
+                            disabled={isNull}
+                            placeholder={isNull ? '<NULL>' : '空字符串 ""'}
+                            onChange={(e) =>
+                              setEditFields((prev) => ({ ...prev, [col]: e.target.value }))
+                            }
+                          />
+                        )}
+                      </div>
+                    </Col>
+                  );
+                })}
+              </Row>
+            )}
+
+            <Divider style={{ margin: '14px 0 10px' }} />
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto' }}
+                  icon={sourceJsonExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  onClick={() => setSourceJsonExpanded((v) => !v)}
+                >
+                  {sourceJsonExpanded ? '收起原始源行快照 (sourceRowJson)' : '展开原始源行快照 (sourceRowJson)'}
+                </Button>
+                <Button
+                  size="small"
+                  icon={copiedSourceJson ? <Check size={12} /> : <Copy size={12} />}
+                  onClick={() => handleCopySourceJson(fixingRecord.sourceRowJson)}
+                >
+                  {copiedSourceJson ? '已复制 JSON' : '复制源行 JSON'}
+                </Button>
+              </div>
+              {sourceJsonExpanded && (
+                <div className="terminal-box" style={{ marginTop: 8, maxHeight: 200 }}>
+                  {formatPrettyJson(fixingRecord.sourceRowJson)}
+                </div>
+              )}
+            </div>
+            </div>
+          </Spin>
+        )}
+      </Drawer>
+
+      {/* Batch Column Patch & Replay Modal */}
+      <Modal
+        open={patchModalOpen}
+        onCancel={() => !patchSubmitting && setPatchModalOpen(false)}
+        onOk={() => void handleSubmitBatchPatch()}
+        confirmLoading={patchSubmitting}
+        okText="执行列补丁并重放入库"
+        cancelText="取消"
+        width="min(560px, 92vw)"
+        title={
+          <Space size={8}>
+            <Wrench size={15} strokeWidth={1.9} />
+            <span>批量列补丁重放（同类脏数据一键修复）</span>
+          </Space>
+        }
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Alert
+            type="info"
+            showIcon
+            message={
+              selectedDirtyIds.length > 0
+                ? `生效范围：当前已勾选的 ${selectedDirtyIds.length} 条待修复记录`
+                : `生效范围：当前筛选条件（目标表：${targetTableFilter || '全部'} · 错误类型：${errorTypeFilter || '全部'}）下的待修复记录`
+            }
+          />
+          <Form form={patchForm} layout="vertical">
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="targetColumn"
+                  label="目标列名"
+                  tooltip="需要批量修改的目标表字段名（区分大小写取决于目标库方言，支持从下拉建议选择或手填）"
+                  rules={[{ required: true, whitespace: true, message: '请输入或选择目标列名' }]}
+                >
+                  <AutoComplete
+                    options={suggestedPatchColumns}
+                    filterOption={(input, opt) =>
+                      String(opt?.value || '')
+                        .toLowerCase()
+                        .includes(input.trim().toLowerCase())
+                    }
+                  >
+                    <Input className="mono" placeholder="如 REMARK / ADDRESS" />
+                  </AutoComplete>
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="operation"
+                  label="补丁操作"
+                  rules={[{ required: true, message: '请选择补丁操作' }]}
+                >
+                  <Select
+                    options={[
+                      { value: 'TRUNCATE', label: '截断超长 (TRUNCATE)' },
+                      { value: 'TRIM', label: '去除首尾空白 (TRIM)' },
+                      { value: 'SET_VALUE', label: '统一赋固定值 (SET_VALUE)' },
+                      { value: 'SET_NULL', label: '统一置空 (SET_NULL)' },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+
+            <Row gutter={16}>
+              {watchedPatchOp === 'TRUNCATE' && (
+                <Col span={12}>
+                  <Form.Item
+                    name="maxLength"
+                    label="最大保留长度"
+                    tooltip="按字符数截断目标列的值（例如目标列为 VARCHAR(64) 可填 64）"
+                    rules={[{ required: true, message: '请输入截断长度' }]}
+                  >
+                    <InputNumber min={1} max={65535} className="mono" style={{ width: '100%' }} placeholder="如 64" />
+                  </Form.Item>
+                </Col>
+              )}
+              {watchedPatchOp === 'SET_VALUE' && (
+                <Col span={12}>
+                  <Form.Item
+                    name="value"
+                    label="替换目标值"
+                    tooltip="将目标列统一赋值为该字符串（留空表示空字符串）"
+                  >
+                    <Input className="mono" placeholder="如 UNKNOWN 或 0" />
+                  </Form.Item>
+                </Col>
+              )}
+              {selectedDirtyIds.length === 0 && (
+                <Col span={watchedPatchOp === 'TRUNCATE' || watchedPatchOp === 'SET_VALUE' ? 12 : 24}>
+                  <Form.Item
+                    name="limit"
+                    label="单次处理上限"
+                    tooltip="按筛选范围执行时单次最多处理的待修复记录条数"
+                  >
+                    <InputNumber min={1} max={20000} step={500} className="mono" style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+              )}
+            </Row>
+          </Form>
+        </Space>
+      </Modal>
+    </div>
+  );
+}

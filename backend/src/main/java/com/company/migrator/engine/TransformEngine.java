@@ -1,0 +1,2596 @@
+package com.company.migrator.engine;
+
+import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.spi.TypeMapper;
+import com.company.migrator.spi.impl.generic.GenericTypeMapper;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.ConvertOptions;
+import com.company.migrator.spi.model.RowData;
+import com.company.migrator.spi.model.RowSchema;
+import com.company.migrator.spi.model.TargetRow;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.googlecode.aviator.AviatorEvaluator;
+import com.googlecode.aviator.AviatorEvaluatorInstance;
+import com.googlecode.aviator.Expression;
+import com.googlecode.aviator.runtime.function.AbstractFunction;
+import com.googlecode.aviator.runtime.function.AbstractVariadicFunction;
+import com.googlecode.aviator.runtime.function.FunctionUtils;
+import com.googlecode.aviator.runtime.type.AviatorBoolean;
+import com.googlecode.aviator.runtime.type.AviatorDecimal;
+import com.googlecode.aviator.runtime.type.AviatorLong;
+import com.googlecode.aviator.runtime.type.AviatorNil;
+import com.googlecode.aviator.runtime.type.AviatorObject;
+import com.googlecode.aviator.runtime.type.AviatorRuntimeJavaType;
+import com.googlecode.aviator.runtime.type.AviatorString;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.sql.Date;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * High-performance M:N row transformation engine powered by compiled AviatorScript expressions + built-in transforms.
+ */
+public class TransformEngine {
+
+    private static final DateTimeFormatter DEFAULT_DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+    private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+    private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
+    private static final Pattern SQL_IS_NULL_PATTERN = Pattern.compile("(?i)\\bIS\\s+(NOT\\s+)?NULL\\b");
+    private static final Pattern SQL_LOGIC_OP_PATTERN = Pattern.compile("(?i)\\b(AND|OR)\\b");
+    private static final Pattern SINGLE_ASSIGN_EQ_PATTERN = Pattern.compile("(?<![=!<>])=(?![=~])");
+    private static final Pattern MULTI_WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern FAST_SEQ_NEXT = Pattern.compile("^seqNext\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)$");
+    private static final Pattern FAST_ID_LOOKUP = Pattern.compile("^idLookup\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*([A-Za-z0-9_.$]+)\\s*\\)$");
+    private static final Pattern FAST_CTX_VAR = Pattern.compile("^\\$ctx\\.([A-Za-z0-9_]+)$");
+    private static final Pattern FAST_COL_REF = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?$");
+
+    private static final int MAX_EXPR_CACHE_SIZE = 4096;
+    private static final int MAX_DATE_FMT_CACHE_SIZE = 4096;
+    private static final Pattern PG_DEFAULT_CAST_PATTERN = Pattern.compile("::[A-Za-z0-9_\\s\"()\\[\\]]+$");
+    private static final Pattern NUMERIC_DEFAULT_PATTERN = Pattern.compile("^[+-]?\\d+(?:\\.\\d+)?$");
+
+    private final AviatorEvaluatorInstance aviator;
+    private final ConcurrentHashMap<String, Expression> exprCache = new ConcurrentHashMap<String, Expression>();
+    private final ConcurrentHashMap<String, DateTimeFormatter> dateFmtCache = new ConcurrentHashMap<String, DateTimeFormatter>();
+    private final SnowflakeIdGenerator snowflake;
+
+    public TransformEngine(SnowflakeIdGenerator snowflake) {
+        this.snowflake = snowflake;
+        this.aviator = AviatorEvaluator.newInstance();
+        registerBuiltInFunctions();
+    }
+
+    private void registerBuiltInFunctions() {
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "snowflake"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return AviatorLong.valueOf(snowflake.nextId());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "uuid"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return new AviatorString(UUID.randomUUID().toString());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "uuid32"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return new AviatorString(UUID.randomUUID().toString().replace("-", ""));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "now"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return AviatorRuntimeJavaType.valueOf(LocalDateTime.now());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "seqNext"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1) {
+                String table = FunctionUtils.getStringValue(arg1, env);
+                SequenceBlockAllocator.ThreadLocalSequence seq =
+                        (SequenceBlockAllocator.ThreadLocalSequence) env.get("__seq");
+                if (seq == null) {
+                    throw new IllegalStateException("Sequence allocator not initialized in runtime context");
+                }
+                return AviatorLong.valueOf(seq.nextId(table));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "dict"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
+                return lookupDict(env, FunctionUtils.getStringValue(arg1, env), arg2.getValue(env), null);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2, AviatorObject arg3) {
+                return lookupDict(env, FunctionUtils.getStringValue(arg1, env), arg2.getValue(env), arg3.getValue(env));
+            }
+            @SuppressWarnings("unchecked")
+            private AviatorObject lookupDict(Map<String, Object> env, String code, Object srcVal, Object defVal) {
+                Map<String, Map<String, String>> dicts = (Map<String, Map<String, String>>) env.get("__dicts");
+                if (dicts != null && srcVal != null) {
+                    Map<String, String> items = dicts.get(code);
+                    if (items != null) {
+                        String key = String.valueOf(srcVal);
+                        String mapped = items.get(key);
+                        if (mapped == null) {
+                            String trimmed = key.trim();
+                            if (!trimmed.equals(key)) {
+                                mapped = items.get(trimmed);
+                            }
+                        }
+                        if (mapped != null) {
+                            return new AviatorString(mapped);
+                        }
+                    }
+                }
+                return defVal != null ? AviatorRuntimeJavaType.valueOf(defVal) : AviatorNil.NIL;
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "idLookup"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
+                String domain = FunctionUtils.getStringValue(arg1, env);
+                Object oldKey = arg2.getValue(env);
+                if (oldKey == null) {
+                    return AviatorNil.NIL;
+                }
+                IdMapStore store = (IdMapStore) env.get("__idMapStore");
+                if (store == null) {
+                    return AviatorNil.NIL;
+                }
+                Object newVal = store.getValue(domain, String.valueOf(oldKey));
+                return wrapAviatorValue(newVal);
+            }
+        });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "concat"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                StringBuilder sb = new StringBuilder();
+                for (AviatorObject a : args) {
+                    Object v = a.getValue(env);
+                    if (v != null) sb.append(v);
+                }
+                return new AviatorString(sb.toString());
+            }
+        });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "coalesce"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                for (AviatorObject a : args) {
+                    Object v = a.getValue(env);
+                    if (v != null && !"".equals(v)) {
+                        return AviatorRuntimeJavaType.valueOf(v);
+                    }
+                }
+                return AviatorNil.NIL;
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "regexReplace"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                Object v = a1.getValue(env);
+                if (v == null) return AviatorNil.NIL;
+                return new AviatorString(String.valueOf(v).replaceAll(
+                        FunctionUtils.getStringValue(a2, env), FunctionUtils.getStringValue(a3, env)));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "dbLookup"; }
+            @Override public AviatorObject call(Map<String, Object> env,
+                                                AviatorObject a1, AviatorObject a2, AviatorObject a3, AviatorObject a4) {
+                return execDbLookup(env, a1, a2, a3, a4, null);
+            }
+            @Override public AviatorObject call(Map<String, Object> env,
+                                                AviatorObject a1, AviatorObject a2, AviatorObject a3,
+                                                AviatorObject a4, AviatorObject a5) {
+                return execDbLookup(env, a1, a2, a3, a4, a5.getValue(env));
+            }
+            private AviatorObject execDbLookup(Map<String, Object> env,
+                                               AviatorObject a1, AviatorObject a2, AviatorObject a3,
+                                               AviatorObject a4, Object defVal) {
+                Object keyVal = a3.getValue(env);
+                TargetLookupProvider provider = (TargetLookupProvider) env.get("__targetLookup");
+                if (provider != null && keyVal != null) {
+                    Object res = provider.lookup(
+                            FunctionUtils.getStringValue(a1, env),
+                            FunctionUtils.getStringValue(a2, env),
+                            keyVal,
+                            FunctionUtils.getStringValue(a4, env));
+                    if (res != null) {
+                        return AviatorRuntimeJavaType.valueOf(res);
+                    }
+                }
+                return defVal != null ? AviatorRuntimeJavaType.valueOf(defVal) : AviatorNil.NIL;
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "trim"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return v == null ? AviatorNil.NIL : new AviatorString(String.valueOf(v).trim());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "upper"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return v == null ? AviatorNil.NIL : new AviatorString(String.valueOf(v).toUpperCase());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "lower"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return v == null ? AviatorNil.NIL : new AviatorString(String.valueOf(v).toLowerCase());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "formatDate"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                Object formatted = formatTemporalValue(v, null);
+                return formatted != null ? new AviatorString(String.valueOf(formatted)) : AviatorNil.NIL;
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                String pattern = FunctionUtils.getStringValue(a2, env);
+                Object formatted = formatTemporalValue(v, pattern);
+                return formatted != null ? new AviatorString(String.valueOf(formatted)) : AviatorNil.NIL;
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "parseDate"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                LocalDateTime parsed = GenericTypeMapper.parseLocalDateTime(v, null);
+                return parsed != null ? AviatorRuntimeJavaType.valueOf(parsed) : AviatorNil.NIL;
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                if (v == null) return AviatorNil.NIL;
+                String s = String.valueOf(v).trim();
+                if (s.isEmpty()) return AviatorNil.NIL;
+                String pattern = FunctionUtils.getStringValue(a2, env);
+                if (pattern == null || pattern.trim().isEmpty()) {
+                    LocalDateTime parsed = GenericTypeMapper.parseLocalDateTime(s, null);
+                    return parsed != null ? AviatorRuntimeJavaType.valueOf(parsed) : AviatorNil.NIL;
+                }
+                DateTimeFormatter fmt = getOrCompileDateFmt(pattern.trim());
+                try {
+                    return AviatorRuntimeJavaType.valueOf(LocalDateTime.parse(s, fmt));
+                } catch (Exception ignored) {
+                    try {
+                        return AviatorRuntimeJavaType.valueOf(LocalDate.parse(s, fmt).atStartOfDay());
+                    } catch (Exception ignored2) {
+                        return AviatorRuntimeJavaType.valueOf(LocalTime.parse(s, fmt));
+                    }
+                }
+            }
+        });
+
+        // --- Branching & Null-Safety ---
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "decode"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length < 3) {
+                    return AviatorNil.NIL;
+                }
+                Object target = args[0].getValue(env);
+                for (int i = 1; i + 1 < args.length; i += 2) {
+                    Object key = args[i].getValue(env);
+                    if (valuesEqualTolerant(target, key)) {
+                        return wrapAviatorValue(args[i + 1].getValue(env));
+                    }
+                }
+                if (args.length % 2 == 0) {
+                    return wrapAviatorValue(args[args.length - 1].getValue(env));
+                }
+                return AviatorNil.NIL;
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "ifElse"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject cond, AviatorObject thenVal, AviatorObject elseVal) {
+                boolean truthy = isTruthyValue(cond.getValue(env));
+                return wrapAviatorValue(truthy ? thenVal.getValue(env) : elseVal.getValue(env));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "ifNull"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                return v != null ? wrapAviatorValue(v) : wrapAviatorValue(a2.getValue(env));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "ifBlank"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                return !isBlankValue(v) ? wrapAviatorValue(v) : wrapAviatorValue(a2.getValue(env));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "isBlank"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                return AviatorBoolean.valueOf(isBlankValue(a1.getValue(env)));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "isNotBlank"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                return AviatorBoolean.valueOf(!isBlankValue(a1.getValue(env)));
+            }
+        });
+
+        // --- Null-Safe String Utilities & Masking / Hashing ---
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "substr"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                return execSubstr(a1.getValue(env), a2.getValue(env), null);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execSubstr(a1.getValue(env), a2.getValue(env), a3.getValue(env));
+            }
+            private AviatorObject execSubstr(Object v, Object startObj, Object lenObj) {
+                if (v == null) return AviatorNil.NIL;
+                String s = String.valueOf(v);
+                int total = s.length();
+                int start = toIntClamped(startObj, 0);
+                if (start < 0) {
+                    start = Math.max(0, total + start);
+                }
+                if (start >= total) {
+                    return new AviatorString("");
+                }
+                if (lenObj == null) {
+                    return new AviatorString(s.substring(start));
+                }
+                int len = toIntClamped(lenObj, 0);
+                if (len <= 0) {
+                    return new AviatorString("");
+                }
+                int end = Math.min(total, start + len);
+                return new AviatorString(s.substring(start, end));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "left"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                if (v == null) return AviatorNil.NIL;
+                String s = String.valueOf(v);
+                int n = toIntClamped(a2.getValue(env), 0);
+                if (n <= 0) return new AviatorString("");
+                return new AviatorString(n >= s.length() ? s : s.substring(0, n));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "right"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                Object v = a1.getValue(env);
+                if (v == null) return AviatorNil.NIL;
+                String s = String.valueOf(v);
+                int n = toIntClamped(a2.getValue(env), 0);
+                if (n <= 0) return new AviatorString("");
+                return new AviatorString(n >= s.length() ? s : s.substring(s.length() - n));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "lpad"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                return execPad(a1.getValue(env), a2.getValue(env), " ", true);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execPad(a1.getValue(env), a2.getValue(env), a3.getValue(env), true);
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "rpad"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                return execPad(a1.getValue(env), a2.getValue(env), " ", false);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execPad(a1.getValue(env), a2.getValue(env), a3.getValue(env), false);
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "replace"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                Object v = a1.getValue(env);
+                if (v == null) return AviatorNil.NIL;
+                Object target = a2.getValue(env);
+                Object repl = a3.getValue(env);
+                if (target == null) return new AviatorString(String.valueOf(v));
+                return new AviatorString(String.valueOf(v).replace(String.valueOf(target), repl == null ? "" : String.valueOf(repl)));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "splitGet"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execSplitGet(a1.getValue(env), a2.getValue(env), a3.getValue(env), null);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3, AviatorObject a4) {
+                return execSplitGet(a1.getValue(env), a2.getValue(env), a3.getValue(env), a4.getValue(env));
+            }
+            private AviatorObject execSplitGet(Object v, Object sepObj, Object idxObj, Object defVal) {
+                if (v == null) return wrapAviatorValue(defVal);
+                String s = String.valueOf(v);
+                if (s.isEmpty()) return wrapAviatorValue(defVal);
+                String sep = sepObj == null ? "," : String.valueOf(sepObj);
+                List<String> parts = splitLiteral(s, sep);
+                int idx = toIntClamped(idxObj, 0);
+                if (idx < 0) {
+                    idx = parts.size() + idx;
+                }
+                if (idx < 0 || idx >= parts.size()) {
+                    return wrapAviatorValue(defVal);
+                }
+                return new AviatorString(parts.get(idx));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "length"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return AviatorLong.valueOf(v == null ? 0L : String.valueOf(v).length());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "mask"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execMask(a1.getValue(env), a2.getValue(env), a3.getValue(env), "*");
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3, AviatorObject a4) {
+                return execMask(a1.getValue(env), a2.getValue(env), a3.getValue(env), a4.getValue(env));
+            }
+            private AviatorObject execMask(Object v, Object headObj, Object tailObj, Object maskObj) {
+                if (v == null) return AviatorNil.NIL;
+                String s = String.valueOf(v);
+                int len = s.length();
+                if (len == 0) return new AviatorString("");
+                int head = Math.max(0, toIntClamped(headObj, 0));
+                int tail = Math.max(0, toIntClamped(tailObj, 0));
+                String mc = (maskObj == null || String.valueOf(maskObj).isEmpty()) ? "*" : String.valueOf(maskObj).substring(0, 1);
+                if (head + tail >= len) {
+                    if (len <= 1) return new AviatorString(mc);
+                    StringBuilder sb = new StringBuilder(len);
+                    sb.append(s.charAt(0));
+                    for (int i = 1; i < len; i++) sb.append(mc);
+                    return new AviatorString(sb.toString());
+                }
+                int masked = len - head - tail;
+                StringBuilder sb = new StringBuilder(len);
+                sb.append(s, 0, head);
+                for (int i = 0; i < masked; i++) sb.append(mc);
+                sb.append(s, len - tail, len);
+                return new AviatorString(sb.toString());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "md5"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return v == null ? AviatorNil.NIL : new AviatorString(digestHex("MD5", String.valueOf(v)));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "sha256"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                Object v = a1.getValue(env);
+                return v == null ? AviatorNil.NIL : new AviatorString(digestHex("SHA-256", String.valueOf(v)));
+            }
+        });
+
+        // --- Numbers & Currency ---
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "round"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorDecimal.valueOf(bd.setScale(0, RoundingMode.HALF_UP));
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                if (bd == null) return AviatorNil.NIL;
+                int scale = toIntClamped(a2.getValue(env), 0);
+                return AviatorDecimal.valueOf(bd.setScale(scale, RoundingMode.HALF_UP));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "toInt"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorLong.valueOf(toIntExactRounded(bd, "toInt"));
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? wrapAviatorValue(a2.getValue(env)) : AviatorLong.valueOf(toIntExactRounded(bd, "toInt"));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "toLong"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorLong.valueOf(toLongExactRounded(bd, "toLong"));
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? wrapAviatorValue(a2.getValue(env)) : AviatorLong.valueOf(toLongExactRounded(bd, "toLong"));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "toDecimal"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorDecimal.valueOf(bd);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? wrapAviatorValue(a2.getValue(env)) : AviatorDecimal.valueOf(bd);
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "yuanToFen"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorLong.valueOf(toLongExactRounded(bd.multiply(HUNDRED), "yuanToFen"));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "fenToYuan"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                return bd == null ? AviatorNil.NIL : AviatorDecimal.valueOf(bd.divide(HUNDRED, 2, RoundingMode.HALF_UP));
+            }
+        });
+
+        // --- Date & Time Calculations ---
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "today"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return AviatorRuntimeJavaType.valueOf(LocalDate.now());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "timestamp"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return AviatorLong.valueOf(System.currentTimeMillis());
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                LocalDateTime ldt = toLocalDateTimeSafe(a1.getValue(env));
+                if (ldt == null) return AviatorNil.NIL;
+                return AviatorLong.valueOf(ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "fromTimestamp"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                BigDecimal bd = toBigDecimalSafe(a1.getValue(env));
+                if (bd == null) return AviatorNil.NIL;
+                long raw = bd.longValue();
+                long millis = Math.abs(raw) < 100_000_000_000L ? raw * 1000L : raw;
+                LocalDateTime ldt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDateTime();
+                return AviatorRuntimeJavaType.valueOf(ldt);
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "dateAdd"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                LocalDateTime ldt = toLocalDateTimeSafe(a1.getValue(env));
+                if (ldt == null) return AviatorNil.NIL;
+                BigDecimal amtBd = toBigDecimalSafe(a2.getValue(env));
+                if (amtBd == null) return AviatorRuntimeJavaType.valueOf(ldt);
+                long amount = amtBd.longValue();
+                ChronoUnit unit = resolveChronoUnit(a3.getValue(env));
+                return AviatorRuntimeJavaType.valueOf(ldt.plus(amount, unit));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "dateDiff"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                LocalDateTime dt1 = toLocalDateTimeSafe(a1.getValue(env));
+                LocalDateTime dt2 = toLocalDateTimeSafe(a2.getValue(env));
+                if (dt1 == null || dt2 == null) return AviatorNil.NIL;
+                ChronoUnit unit = resolveChronoUnit(a3.getValue(env));
+                return AviatorLong.valueOf(unit.between(dt2, dt1));
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "year"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                LocalDateTime ldt = toLocalDateTimeSafe(a1.getValue(env));
+                return ldt == null ? AviatorNil.NIL : AviatorLong.valueOf(ldt.getYear());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "month"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                LocalDateTime ldt = toLocalDateTimeSafe(a1.getValue(env));
+                return ldt == null ? AviatorNil.NIL : AviatorLong.valueOf(ldt.getMonthValue());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "day"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                LocalDateTime ldt = toLocalDateTimeSafe(a1.getValue(env));
+                return ldt == null ? AviatorNil.NIL : AviatorLong.valueOf(ldt.getDayOfMonth());
+            }
+        });
+
+        // --- JSON Extraction ---
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "jsonGet"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2) {
+                return execJsonGet(a1.getValue(env), a2.getValue(env), null);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1, AviatorObject a2, AviatorObject a3) {
+                return execJsonGet(a1.getValue(env), a2.getValue(env), a3.getValue(env));
+            }
+        });
+    }
+
+    private static AviatorObject wrapAviatorValue(Object val) {
+        if (val == null) return AviatorNil.NIL;
+        if (val instanceof String) return new AviatorString((String) val);
+        if (val instanceof Long || val instanceof Integer || val instanceof Short || val instanceof Byte) {
+            return AviatorLong.valueOf(((Number) val).longValue());
+        }
+        if (val instanceof BigDecimal) return AviatorDecimal.valueOf((BigDecimal) val);
+        if (val instanceof Boolean) return AviatorBoolean.valueOf((Boolean) val);
+        return AviatorRuntimeJavaType.valueOf(val);
+    }
+
+    private static boolean isBlankValue(Object v) {
+        return v == null || String.valueOf(v).trim().isEmpty();
+    }
+
+    private static boolean isTruthyValue(Object v) {
+        if (v == null) return false;
+        if (v instanceof Boolean) return (Boolean) v;
+        if (v instanceof Number) return ((Number) v).doubleValue() != 0.0d;
+        String s = String.valueOf(v).trim();
+        return !s.isEmpty() && !"false".equalsIgnoreCase(s) && !"0".equals(s);
+    }
+
+    private static boolean valuesEqualTolerant(Object a, Object b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a.equals(b)) return true;
+        if (a instanceof Number && b instanceof Number) {
+            BigDecimal ba = toBigDecimalSafe(a);
+            BigDecimal bb = toBigDecimalSafe(b);
+            if (ba != null && bb != null) {
+                return ba.compareTo(bb) == 0;
+            }
+        }
+        return String.valueOf(a).equals(String.valueOf(b));
+    }
+
+    private static int toIntClamped(Object obj, int fallback) {
+        BigDecimal bd = toBigDecimalSafe(obj);
+        return bd == null ? fallback : bd.intValue();
+    }
+
+    private static BigDecimal toBigDecimalSafe(Object v) {
+        if (v == null) return null;
+        if (v instanceof BigDecimal) return (BigDecimal) v;
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
+            return BigDecimal.valueOf(((Number) v).longValue());
+        }
+        if (v instanceof Number) {
+            double d = ((Number) v).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) return null;
+            return BigDecimal.valueOf(d);
+        }
+        String s = String.valueOf(v).trim();
+        if (s.isEmpty()) return null;
+        if (s.indexOf(',') >= 0) {
+            s = s.replace(",", "");
+        }
+        try {
+            return new BigDecimal(s);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static AviatorObject execPad(Object v, Object lenObj, Object padObj, boolean leftPad) {
+        if (v == null) return AviatorNil.NIL;
+        String s = String.valueOf(v);
+        int targetLen = toIntClamped(lenObj, s.length());
+        if (targetLen <= s.length()) {
+            return new AviatorString(s);
+        }
+        String pad = (padObj == null || String.valueOf(padObj).isEmpty()) ? " " : String.valueOf(padObj);
+        int needed = targetLen - s.length();
+        StringBuilder padBuf = new StringBuilder(needed);
+        while (padBuf.length() < needed) {
+            padBuf.append(pad);
+        }
+        if (padBuf.length() > needed) {
+            padBuf.setLength(needed);
+        }
+        return new AviatorString(leftPad ? padBuf.append(s).toString() : s + padBuf.toString());
+    }
+
+    private static List<String> splitLiteral(String s, String sep) {
+        List<String> out = new ArrayList<String>();
+        if (sep == null || sep.isEmpty()) {
+            out.add(s);
+            return out;
+        }
+        int from = 0;
+        int idx;
+        while ((idx = s.indexOf(sep, from)) >= 0) {
+            out.add(s.substring(from, idx));
+            from = idx + sep.length();
+        }
+        out.add(s.substring(from));
+        return out;
+    }
+
+    private static String digestHex(String algorithm, String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance(algorithm);
+            byte[] bytes = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            char[] hex = new char[bytes.length * 2];
+            for (int i = 0; i < bytes.length; i++) {
+                int b = bytes[i] & 0xFF;
+                hex[i * 2] = HEX_CHARS[b >>> 4];
+                hex[i * 2 + 1] = HEX_CHARS[b & 0x0F];
+            }
+            return new String(hex);
+        } catch (Exception e) {
+            throw new IllegalStateException("Digest algorithm unavailable: " + algorithm, e);
+        }
+    }
+
+    private static LocalDateTime toLocalDateTimeSafe(Object v) {
+        if (v == null) return null;
+        if (v instanceof LocalDateTime) return (LocalDateTime) v;
+        if (v instanceof LocalDate) return ((LocalDate) v).atStartOfDay();
+        if (v instanceof Timestamp) return ((Timestamp) v).toLocalDateTime();
+        if (v instanceof Date) return ((Date) v).toLocalDate().atStartOfDay();
+        if (v instanceof java.util.Date) {
+            return Instant.ofEpochMilli(((java.util.Date) v).getTime()).atZone(ZoneId.systemDefault()).toLocalDateTime();
+        }
+        if (v instanceof String && ((String) v).trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return GenericTypeMapper.parseLocalDateTime(v, null);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static ChronoUnit resolveChronoUnit(Object unitObj) {
+        if (unitObj == null) return ChronoUnit.DAYS;
+        String u = String.valueOf(unitObj).trim().toUpperCase();
+        switch (u) {
+            case "Y":
+            case "YEAR":
+            case "YEARS":
+                return ChronoUnit.YEARS;
+            case "M":
+            case "MON":
+            case "MONTH":
+            case "MONTHS":
+                return ChronoUnit.MONTHS;
+            case "W":
+            case "WEEK":
+            case "WEEKS":
+                return ChronoUnit.WEEKS;
+            case "H":
+            case "HOUR":
+            case "HOURS":
+                return ChronoUnit.HOURS;
+            case "MI":
+            case "MIN":
+            case "MINUTE":
+            case "MINUTES":
+                return ChronoUnit.MINUTES;
+            case "S":
+            case "SEC":
+            case "SECOND":
+            case "SECONDS":
+                return ChronoUnit.SECONDS;
+            case "D":
+            case "DAY":
+            case "DAYS":
+            default:
+                return ChronoUnit.DAYS;
+        }
+    }
+
+    private static AviatorObject execJsonGet(Object jsonObj, Object pathObj, Object defVal) {
+        if (jsonObj == null || pathObj == null) return wrapAviatorValue(defVal);
+        String jsonStr = String.valueOf(jsonObj).trim();
+        String rawPath = String.valueOf(pathObj).trim();
+        if (jsonStr.isEmpty() || rawPath.isEmpty()) return wrapAviatorValue(defVal);
+        if (rawPath.startsWith("$.")) {
+            rawPath = rawPath.substring(2);
+        } else if (rawPath.startsWith("$")) {
+            rawPath = rawPath.substring(1);
+        }
+        try {
+            JsonNode cur = JSON_MAPPER.readTree(jsonStr);
+            if (cur == null || cur.isNull()) return wrapAviatorValue(defVal);
+            int len = rawPath.length();
+            int i = 0;
+            while (i < len && cur != null && !cur.isMissingNode() && !cur.isNull()) {
+                char ch = rawPath.charAt(i);
+                if (ch == '.') {
+                    i++;
+                    continue;
+                }
+                if (ch == '[') {
+                    int close = rawPath.indexOf(']', i + 1);
+                    if (close < 0) return wrapAviatorValue(defVal);
+                    String idxStr = rawPath.substring(i + 1, close).trim();
+                    if ((idxStr.startsWith("'") && idxStr.endsWith("'")) || (idxStr.startsWith("\"") && idxStr.endsWith("\""))) {
+                        cur = cur.get(idxStr.substring(1, idxStr.length() - 1));
+                    } else {
+                        cur = cur.get(Integer.parseInt(idxStr));
+                    }
+                    i = close + 1;
+                    continue;
+                }
+                int start = i;
+                while (i < len && rawPath.charAt(i) != '.' && rawPath.charAt(i) != '[') {
+                    i++;
+                }
+                String seg = rawPath.substring(start, i);
+                if (cur.isArray()) {
+                    cur = cur.get(Integer.parseInt(seg));
+                } else {
+                    cur = cur.get(seg);
+                }
+            }
+            if (cur == null || cur.isMissingNode() || cur.isNull()) {
+                return wrapAviatorValue(defVal);
+            }
+            if (cur.isTextual()) return new AviatorString(cur.asText());
+            if (cur.isIntegralNumber()) return AviatorLong.valueOf(cur.longValue());
+            if (cur.isFloatingPointNumber()) return AviatorDecimal.valueOf(cur.decimalValue());
+            if (cur.isBoolean()) return AviatorBoolean.valueOf(cur.booleanValue());
+            return new AviatorString(cur.toString());
+        } catch (Exception ignored) {
+            return wrapAviatorValue(defVal);
+        }
+    }
+
+    public interface TargetRowSink {
+        void accept(String targetKey, TargetRow row);
+        default void onSkipped(String targetKey) {}
+    }
+
+    private enum FieldMode {
+        DIRECT, CONST, DICT, EXPR
+    }
+
+    private enum FastExprKind {
+        NONE, SNOWFLAKE, UUID, UUID32, NOW, SEQ_NEXT, ID_LOOKUP, CTX_VAR, COL_REF, AVIATOR
+    }
+
+    private static final class CompiledExpr {
+        final FastExprKind kind;
+        final String arg1;
+        final int sourceColIdx;
+        final int ctxVarSlot;
+        final Expression aviatorExpr;
+
+        CompiledExpr(FastExprKind kind, String arg1, int sourceColIdx, int ctxVarSlot, Expression aviatorExpr) {
+            this.kind = kind;
+            this.arg1 = arg1;
+            this.sourceColIdx = sourceColIdx;
+            this.ctxVarSlot = ctxVarSlot;
+            this.aviatorExpr = aviatorExpr;
+        }
+    }
+
+    private enum TransformKind {
+        TRIM, UPPER, LOWER, STRIP_NUL, REMOVE_NEWLINE, EMPTY_TO_NULL,
+        MASK_PHONE, MASK_IDCARD, TO_INT, TO_LONG, TO_DECIMAL,
+        YUAN_TO_FEN, FEN_TO_YUAN, STRIP_TRAILING_ZERO, ZERO_TO_NULL, FORMAT_DATE,
+        NULL_TO_EMPTY, NULL_TO_SPACE, NULL_TO_ZERO, NULL_TO_DEFAULT, NOOP
+    }
+
+    private static final class CompiledTransformOp {
+        final TransformKind kind;
+        final boolean hasScaleArg;
+        final int scaleArg;
+        final DateTimeFormatter dateFmt;
+
+        CompiledTransformOp(TransformKind kind, boolean hasScaleArg, int scaleArg, DateTimeFormatter dateFmt) {
+            this.kind = kind;
+            this.hasScaleArg = hasScaleArg;
+            this.scaleArg = scaleArg;
+            this.dateFmt = dateFmt;
+        }
+    }
+
+    private static final class CompiledContextVar {
+        final String name;
+        final CompiledExpr expr;
+
+        CompiledContextVar(String name, CompiledExpr expr) {
+            this.name = name;
+            this.expr = expr;
+        }
+    }
+
+    private static final class CompiledFieldPlan {
+        final FieldMode mode;
+        final int sourceColIdx;
+        final String sourceCol;
+        final String constVal;
+        final String dictCode;
+        final String defaultVal;
+        final boolean hasDefaultVal;
+        final CompiledExpr expr;
+        final CompiledTransformOp[] normalOps;
+        final CompiledTransformOp[] fallbackOps;
+        final ColumnMeta targetColMeta;
+        final ConvertOptions convertOptions;
+
+        CompiledFieldPlan(FieldMode mode, int sourceColIdx, String sourceCol, String constVal,
+                          String dictCode, String defaultVal, CompiledExpr expr,
+                          CompiledTransformOp[] normalOps, CompiledTransformOp[] fallbackOps,
+                          ColumnMeta targetColMeta, ConvertOptions convertOptions) {
+            this.mode = mode;
+            this.sourceColIdx = sourceColIdx;
+            this.sourceCol = sourceCol;
+            this.constVal = constVal;
+            this.dictCode = dictCode;
+            this.defaultVal = defaultVal;
+            this.hasDefaultVal = defaultVal != null && !defaultVal.isEmpty();
+            this.expr = expr;
+            this.normalOps = normalOps;
+            this.fallbackOps = fallbackOps;
+            this.targetColMeta = targetColMeta;
+            this.convertOptions = convertOptions;
+        }
+    }
+
+    private static final class CompiledTargetPlan {
+        final String targetKey;
+        final String tableName;
+        final CompiledExpr routeCondition;
+        final MappingJobDsl.RowExplodeSpec rowExplode;
+        final boolean explodeEnabled;
+        final String explodeItemAlias;
+        final CompiledFieldPlan[] fields;
+        final boolean enableClientNotNullPrecheck;
+
+        CompiledTargetPlan(String targetKey, String tableName, CompiledExpr routeCondition,
+                           MappingJobDsl.RowExplodeSpec rowExplode, CompiledFieldPlan[] fields,
+                           boolean enableClientNotNullPrecheck) {
+            this.targetKey = targetKey;
+            this.tableName = tableName;
+            this.routeCondition = routeCondition;
+            this.rowExplode = rowExplode;
+            this.explodeEnabled = rowExplode != null && rowExplode.isEnabled();
+            String alias = this.explodeEnabled ? rowExplode.getItemAlias() : null;
+            this.explodeItemAlias = (alias != null && !alias.isEmpty()) ? alias : "item";
+            this.fields = fields;
+            this.enableClientNotNullPrecheck = enableClientNotNullPrecheck;
+        }
+    }
+
+    private static final class EnvLayout {
+        final Map<String, Integer> rootColIndex;
+        final Map<String, Map<String, Integer>> aliasColIndexes;
+
+        EnvLayout(RowSchema schema) {
+            Map<String, Integer> root = new HashMap<String, Integer>(schema != null ? schema.size() * 4 : 16);
+            Map<String, Map<String, Integer>> aliases = new HashMap<String, Map<String, Integer>>();
+            if (schema != null) {
+                for (int i = 0; i < schema.size(); i++) {
+                    String fullName = schema.getColumnNames().get(i);
+                    int dot = fullName.indexOf('.');
+                    if (dot > 0 && dot < fullName.length() - 1) {
+                        String alias = fullName.substring(0, dot);
+                        String col = fullName.substring(dot + 1);
+                        Map<String, Integer> bucket = aliases.computeIfAbsent(alias, k -> new HashMap<String, Integer>());
+                        bucket.put(col, i);
+                        bucket.put(col.toUpperCase(), i);
+                        bucket.put(col.toLowerCase(), i);
+                        if (!root.containsKey(col)) root.put(col, i);
+                        if (!root.containsKey(col.toUpperCase())) root.put(col.toUpperCase(), i);
+                        if (!root.containsKey(col.toLowerCase())) root.put(col.toLowerCase(), i);
+                    } else {
+                        root.put(fullName, i);
+                        root.put(fullName.toUpperCase(), i);
+                        root.put(fullName.toLowerCase(), i);
+                    }
+                }
+            }
+            this.rootColIndex = root;
+            this.aliasColIndexes = aliases;
+        }
+    }
+
+    /**
+     * Zero-allocation per-row Aviator environment map reused across rows within a single worker thread.
+     */
+    public static final class ReusableRowEnv extends AbstractMap<String, Object> {
+        private final EnvLayout layout;
+        private final Map<String, Map<String, Object>> aliasViews;
+        private final Map<String, Object> ctxVars = new LinkedHashMap<String, Object>();
+        private final Object[] ctxSlots;
+        private Map<String, Object> extras;
+        private RowData currentRow;
+        private TransformContext currentCtx;
+        private String explodeAlias;
+        private Object explodeItem;
+        private Integer explodeIdx;
+        private String explodeCol;
+
+        ReusableRowEnv(EnvLayout layout, int ctxSlotCount) {
+            this.layout = layout;
+            this.ctxSlots = ctxSlotCount > 0 ? new Object[ctxSlotCount] : null;
+            if (layout != null && !layout.aliasColIndexes.isEmpty()) {
+                Map<String, Map<String, Object>> views = new HashMap<String, Map<String, Object>>(layout.aliasColIndexes.size() * 2);
+                for (Map.Entry<String, Map<String, Integer>> e : layout.aliasColIndexes.entrySet()) {
+                    views.put(e.getKey(), new AliasRowView(e.getValue()));
+                }
+                this.aliasViews = views;
+            } else {
+                this.aliasViews = Collections.emptyMap();
+            }
+        }
+
+        void reset(RowData row, TransformContext ctx) {
+            this.currentRow = row;
+            this.currentCtx = ctx;
+            this.ctxVars.clear();
+            if (this.ctxSlots != null) {
+                Arrays.fill(this.ctxSlots, null);
+            }
+            if (this.extras != null && !this.extras.isEmpty()) {
+                this.extras.clear();
+            }
+            this.explodeAlias = null;
+            this.explodeItem = null;
+            this.explodeIdx = null;
+            this.explodeCol = null;
+        }
+
+        void setExplodeItem(String alias, Object item) {
+            this.explodeAlias = alias;
+            this.explodeItem = item;
+            this.explodeIdx = null;
+            this.explodeCol = null;
+        }
+
+        void setExplodeItem(String alias, Object item, int idx, String sourceCol) {
+            this.explodeAlias = alias;
+            this.explodeItem = item;
+            this.explodeIdx = Integer.valueOf(idx);
+            this.explodeCol = sourceCol;
+        }
+
+        void clearExplodeItem() {
+            this.explodeAlias = null;
+            this.explodeItem = null;
+            this.explodeIdx = null;
+            this.explodeCol = null;
+        }
+
+        void putCtxVar(int slot, String name, Object val) {
+            if (ctxSlots != null && slot >= 0 && slot < ctxSlots.length) {
+                ctxSlots[slot] = val;
+            }
+            ctxVars.put(name, val);
+        }
+
+        Object getCtxSlot(int slot) {
+            return (ctxSlots != null && slot >= 0 && slot < ctxSlots.length) ? ctxSlots[slot] : null;
+        }
+
+        @Override
+        public Object get(Object key) {
+            if (!(key instanceof String)) {
+                return null;
+            }
+            String k = (String) key;
+            if ("$ctx".equals(k)) return ctxVars;
+            if ("$explodeIdx".equals(k)) return explodeIdx;
+            if ("$explodeCol".equals(k)) return explodeCol;
+            if (explodeAlias != null && explodeAlias.equals(k)) return explodeItem;
+            if (extras != null && extras.containsKey(k)) return extras.get(k);
+            if ("__seq".equals(k)) return currentCtx != null ? currentCtx.getSequenceView() : null;
+            if ("__dicts".equals(k)) return currentCtx != null ? currentCtx.getDicts() : null;
+            if ("__idMapStore".equals(k)) return currentCtx != null ? currentCtx.getIdMapStore() : null;
+            if ("__targetLookup".equals(k)) return currentCtx != null ? currentCtx.getTargetLookup() : null;
+            Map<String, Object> aliasView = aliasViews.get(k);
+            if (aliasView != null) {
+                return aliasView;
+            }
+            if (layout != null && currentRow != null) {
+                Integer idx = layout.rootColIndex.get(k);
+                if (idx != null) {
+                    return currentRow.get(idx.intValue());
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            if (!(key instanceof String)) {
+                return false;
+            }
+            String k = (String) key;
+            if ("$ctx".equals(k) || "__seq".equals(k) || "__dicts".equals(k)
+                    || "__idMapStore".equals(k) || "__targetLookup".equals(k)) {
+                return true;
+            }
+            if ("$explodeIdx".equals(k)) return explodeIdx != null;
+            if ("$explodeCol".equals(k)) return explodeCol != null;
+            if (explodeAlias != null && explodeAlias.equals(k)) return true;
+            if (extras != null && extras.containsKey(k)) return true;
+            if (aliasViews.containsKey(k)) return true;
+            return layout != null && layout.rootColIndex.containsKey(k);
+        }
+
+        @Override
+        public Object put(String key, Object value) {
+            if (explodeAlias != null && explodeAlias.equals(key)) {
+                Object prev = explodeItem;
+                explodeItem = value;
+                return prev;
+            }
+            if (extras == null) {
+                extras = new HashMap<String, Object>(4);
+            }
+            return extras.put(key, value);
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            Map<String, Object> snapshot = new LinkedHashMap<String, Object>();
+            if (layout != null && currentRow != null) {
+                for (Map.Entry<String, Integer> e : layout.rootColIndex.entrySet()) {
+                    snapshot.put(e.getKey(), currentRow.get(e.getValue().intValue()));
+                }
+            }
+            snapshot.putAll(aliasViews);
+            snapshot.put("$ctx", ctxVars);
+            if (explodeAlias != null) snapshot.put(explodeAlias, explodeItem);
+            if (explodeIdx != null) snapshot.put("$explodeIdx", explodeIdx);
+            if (explodeCol != null) snapshot.put("$explodeCol", explodeCol);
+            if (extras != null) snapshot.putAll(extras);
+            return snapshot.entrySet();
+        }
+
+        private final class AliasRowView extends AbstractMap<String, Object> {
+            private final Map<String, Integer> colIndex;
+
+            AliasRowView(Map<String, Integer> colIndex) {
+                this.colIndex = colIndex;
+            }
+
+            @Override
+            public Object get(Object key) {
+                if (currentRow == null) return null;
+                Integer idx = colIndex.get(key);
+                return idx != null ? currentRow.get(idx.intValue()) : null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return colIndex.containsKey(key);
+            }
+
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                Map<String, Object> m = new LinkedHashMap<String, Object>();
+                if (currentRow != null) {
+                    for (Map.Entry<String, Integer> e : colIndex.entrySet()) {
+                        m.put(e.getKey(), currentRow.get(e.getValue().intValue()));
+                    }
+                }
+                return m.entrySet();
+            }
+        }
+    }
+
+    public static final class PreparedTransformPlan {
+        final boolean needsAviatorEnv;
+        final boolean stripNul;
+        final CompiledContextVar[] contextVars;
+        final boolean idMapEnabled;
+        final String idMapDomain;
+        final CompiledExpr idMapOldKeyExpr;
+        final CompiledExpr idMapNewKeyExpr;
+        final CompiledTargetPlan[] targets;
+        final EnvLayout envLayout;
+
+        PreparedTransformPlan(boolean needsAviatorEnv, boolean stripNul,
+                              CompiledContextVar[] contextVars,
+                              boolean idMapEnabled, String idMapDomain,
+                              CompiledExpr idMapOldKeyExpr, CompiledExpr idMapNewKeyExpr,
+                              CompiledTargetPlan[] targets, EnvLayout envLayout) {
+            this.needsAviatorEnv = needsAviatorEnv;
+            this.stripNul = stripNul;
+            this.contextVars = contextVars;
+            this.idMapEnabled = idMapEnabled;
+            this.idMapDomain = idMapDomain;
+            this.idMapOldKeyExpr = idMapOldKeyExpr;
+            this.idMapNewKeyExpr = idMapNewKeyExpr;
+            this.targets = targets;
+            this.envLayout = envLayout;
+        }
+
+        public ReusableRowEnv newReusableEnv() {
+            if (!needsAviatorEnv && contextVars.length == 0) {
+                return null;
+            }
+            return new ReusableRowEnv(needsAviatorEnv ? envLayout : null, contextVars.length);
+        }
+
+        public boolean usesAviatorEnv() {
+            return needsAviatorEnv;
+        }
+    }
+
+    public PreparedTransformPlan preparePlan(
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId) {
+        return preparePlan(sourceSchema, dsl, targetColMetasByTargetId, true);
+    }
+
+    public PreparedTransformPlan preparePlan(
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId,
+            boolean enableClientNotNullPrecheck) {
+        boolean stripNul = dsl.getRuntimePolicy() == null || dsl.getRuntimePolicy().isStripNul();
+        boolean needsAviatorEnv = false;
+
+        Map<String, Integer> ctxVarSlots = new HashMap<String, Integer>();
+        List<MappingJobDsl.ContextVarSpec> rawCtxVars = dsl.getContextVars();
+        CompiledContextVar[] compiledCtxVars;
+        if (rawCtxVars != null && !rawCtxVars.isEmpty()) {
+            compiledCtxVars = new CompiledContextVar[rawCtxVars.size()];
+            for (int i = 0; i < rawCtxVars.size(); i++) {
+                MappingJobDsl.ContextVarSpec cv = rawCtxVars.get(i);
+                CompiledExpr ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots);
+                if (ce.kind == FastExprKind.AVIATOR) {
+                    needsAviatorEnv = true;
+                }
+                ctxVarSlots.put(cv.getName(), i);
+                compiledCtxVars[i] = new CompiledContextVar(cv.getName(), ce);
+            }
+        } else {
+            compiledCtxVars = new CompiledContextVar[0];
+        }
+
+        MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
+        boolean idMapEnabled = idOut != null && idOut.isEnabled();
+        String idMapDomain = idMapEnabled ? idOut.getDomain() : null;
+        CompiledExpr idOldExpr = null;
+        CompiledExpr idNewExpr = null;
+        if (idMapEnabled) {
+            idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots);
+            idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots);
+            if (idOldExpr.kind == FastExprKind.AVIATOR || idNewExpr.kind == FastExprKind.AVIATOR) {
+                needsAviatorEnv = true;
+            }
+        }
+
+        List<MappingJobDsl.TargetTableSpec> rawTargets = dsl.getTargets();
+        CompiledTargetPlan[] compiledTargets = new CompiledTargetPlan[rawTargets.size()];
+        for (int t = 0; t < rawTargets.size(); t++) {
+            MappingJobDsl.TargetTableSpec tSpec = rawTargets.get(t);
+            String targetKey = tSpec.getTargetId() != null ? tSpec.getTargetId() : tSpec.getTable();
+            String rc = tSpec.getRouteCondition();
+            CompiledExpr routeExpr = null;
+            if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
+                routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots);
+                if (routeExpr.kind == FastExprKind.AVIATOR) {
+                    needsAviatorEnv = true;
+                }
+            }
+            if (tSpec.getRowExplode() != null && tSpec.getRowExplode().isEnabled()) {
+                needsAviatorEnv = true;
+            }
+
+            List<ColumnMeta> targetCols = targetColMetasByTargetId != null ? targetColMetasByTargetId.get(targetKey) : null;
+            Map<String, ColumnMeta> colMetaMap = new HashMap<String, ColumnMeta>();
+            if (targetCols != null) {
+                for (ColumnMeta c : targetCols) {
+                    colMetaMap.put(c.getName().toLowerCase(), c);
+                }
+            }
+            List<MappingJobDsl.FieldMappingSpec> mappings = tSpec.getFieldMappings();
+            CompiledFieldPlan[] fieldPlans = new CompiledFieldPlan[mappings.size()];
+            for (int i = 0; i < mappings.size(); i++) {
+                MappingJobDsl.FieldMappingSpec fm = mappings.get(i);
+                String modeStr = fm.getMode() != null ? fm.getMode().toUpperCase() : "DIRECT";
+                FieldMode mode;
+                if ("CONST".equals(modeStr)) mode = FieldMode.CONST;
+                else if ("EXPR".equals(modeStr)) mode = FieldMode.EXPR;
+                else if ("DICT".equals(modeStr)) mode = FieldMode.DICT;
+                else mode = FieldMode.DIRECT;
+
+                CompiledExpr compiledExpr = null;
+                if (mode == FieldMode.EXPR) {
+                    compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots);
+                    if (compiledExpr.kind == FastExprKind.AVIATOR) {
+                        needsAviatorEnv = true;
+                    }
+                }
+                ColumnMeta cm = colMetaMap.get(fm.getTargetCol().toLowerCase());
+                ConvertOptions opt = new ConvertOptions();
+                opt.setStripNul(stripNul);
+                opt.setOnExceedLen(fm.getOnExceedLen());
+                Integer idx = (sourceSchema != null && fm.getSourceCol() != null)
+                        ? sourceSchema.indexOf(fm.getSourceCol()) : null;
+
+                List<CompiledTransformOp> normals = new ArrayList<CompiledTransformOp>(2);
+                List<CompiledTransformOp> fallbacks = new ArrayList<CompiledTransformOp>(1);
+                if (fm.getTransforms() != null && !fm.getTransforms().isEmpty()) {
+                    for (String tr : fm.getTransforms()) {
+                        CompiledTransformOp op = compileTransformOp(tr);
+                        if (op.kind == TransformKind.NOOP) continue;
+                        if (op.kind == TransformKind.NULL_TO_DEFAULT
+                                || op.kind == TransformKind.NULL_TO_SPACE
+                                || op.kind == TransformKind.NULL_TO_ZERO
+                                || op.kind == TransformKind.NULL_TO_EMPTY) {
+                            fallbacks.add(op);
+                        } else {
+                            normals.add(op);
+                        }
+                    }
+                }
+                fieldPlans[i] = new CompiledFieldPlan(
+                        mode,
+                        idx != null ? idx.intValue() : -1,
+                        fm.getSourceCol(),
+                        fm.getConstVal(),
+                        fm.getDictCode(),
+                        fm.getDefaultVal(),
+                        compiledExpr,
+                        normals.isEmpty() ? null : normals.toArray(new CompiledTransformOp[normals.size()]),
+                        fallbacks.isEmpty() ? null : fallbacks.toArray(new CompiledTransformOp[fallbacks.size()]),
+                        cm,
+                        opt);
+            }
+            compiledTargets[t] = new CompiledTargetPlan(targetKey, tSpec.getTable(), routeExpr,
+                    tSpec.getRowExplode(), fieldPlans, enableClientNotNullPrecheck);
+        }
+
+        EnvLayout envLayout = needsAviatorEnv ? new EnvLayout(sourceSchema) : null;
+        return new PreparedTransformPlan(needsAviatorEnv, stripNul, compiledCtxVars,
+                idMapEnabled, idMapDomain, idOldExpr, idNewExpr, compiledTargets, envLayout);
+    }
+
+    private CompiledExpr compileExprFast(String expr, RowSchema schema, Map<String, Integer> ctxVarSlots) {
+        if (expr == null || expr.trim().isEmpty()) {
+            return new CompiledExpr(FastExprKind.NONE, null, -1, -1, null);
+        }
+        String trimmed = expr.trim();
+        if ("snowflake()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.SNOWFLAKE, null, -1, -1, null);
+        }
+        if ("uuid()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.UUID, null, -1, -1, null);
+        }
+        if ("uuid32()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.UUID32, null, -1, -1, null);
+        }
+        if ("now()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.NOW, null, -1, -1, null);
+        }
+        Matcher seqM = FAST_SEQ_NEXT.matcher(trimmed);
+        if (seqM.matches()) {
+            return new CompiledExpr(FastExprKind.SEQ_NEXT, seqM.group(1), -1, -1, null);
+        }
+        Matcher ctxM = FAST_CTX_VAR.matcher(trimmed);
+        if (ctxM.matches()) {
+            Integer slot = ctxVarSlots.get(ctxM.group(1));
+            if (slot != null) {
+                return new CompiledExpr(FastExprKind.CTX_VAR, ctxM.group(1), -1, slot.intValue(), null);
+            }
+        }
+        if (schema != null) {
+            Matcher idM = FAST_ID_LOOKUP.matcher(trimmed);
+            if (idM.matches()) {
+                Integer colIdx = schema.indexOf(idM.group(2));
+                if (colIdx != null) {
+                    return new CompiledExpr(FastExprKind.ID_LOOKUP, idM.group(1), colIdx.intValue(), -1, null);
+                }
+            }
+            if (FAST_COL_REF.matcher(trimmed).matches()
+                    && !"true".equals(trimmed) && !"false".equals(trimmed) && !"nil".equals(trimmed)) {
+                Integer colIdx = schema.indexOf(trimmed);
+                if (colIdx != null) {
+                    return new CompiledExpr(FastExprKind.COL_REF, trimmed, colIdx.intValue(), -1, null);
+                }
+            }
+        }
+        Expression compiled = getOrCompileExpr(trimmed);
+        return new CompiledExpr(FastExprKind.AVIATOR, trimmed, -1, -1, compiled);
+    }
+
+    private CompiledTransformOp compileTransformOp(String spec) {
+        if (spec == null || spec.trim().isEmpty()) {
+            return new CompiledTransformOp(TransformKind.NOOP, false, 0, null);
+        }
+        String trimmed = spec.trim();
+        String fnName = trimmed.toUpperCase();
+        String arg = null;
+        Matcher m = PARAM_FUNC.matcher(trimmed);
+        if (m.matches()) {
+            fnName = m.group(1).toUpperCase();
+            arg = m.group(2).trim();
+        }
+        switch (fnName) {
+            case "NULL_TO_EMPTY": return new CompiledTransformOp(TransformKind.NULL_TO_EMPTY, false, 0, null);
+            case "NULL_TO_SPACE": return new CompiledTransformOp(TransformKind.NULL_TO_SPACE, false, 0, null);
+            case "NULL_TO_ZERO": return new CompiledTransformOp(TransformKind.NULL_TO_ZERO, false, 0, null);
+            case "NULL_TO_DEFAULT": return new CompiledTransformOp(TransformKind.NULL_TO_DEFAULT, false, 0, null);
+            case "TRIM": return new CompiledTransformOp(TransformKind.TRIM, false, 0, null);
+            case "UPPER": return new CompiledTransformOp(TransformKind.UPPER, false, 0, null);
+            case "LOWER": return new CompiledTransformOp(TransformKind.LOWER, false, 0, null);
+            case "STRIP_NUL": return new CompiledTransformOp(TransformKind.STRIP_NUL, false, 0, null);
+            case "REMOVE_NEWLINE": return new CompiledTransformOp(TransformKind.REMOVE_NEWLINE, false, 0, null);
+            case "EMPTY_TO_NULL": return new CompiledTransformOp(TransformKind.EMPTY_TO_NULL, false, 0, null);
+            case "MASK_PHONE": return new CompiledTransformOp(TransformKind.MASK_PHONE, false, 0, null);
+            case "MASK_IDCARD": return new CompiledTransformOp(TransformKind.MASK_IDCARD, false, 0, null);
+            case "TO_INT": return new CompiledTransformOp(TransformKind.TO_INT, false, 0, null);
+            case "TO_LONG": return new CompiledTransformOp(TransformKind.TO_LONG, false, 0, null);
+            case "TO_DECIMAL": {
+                boolean hasScale = arg != null && !arg.isEmpty();
+                int scale = hasScale ? Integer.parseInt(arg) : 0;
+                return new CompiledTransformOp(TransformKind.TO_DECIMAL, hasScale, scale, null);
+            }
+            case "YUAN_TO_FEN": return new CompiledTransformOp(TransformKind.YUAN_TO_FEN, false, 0, null);
+            case "FEN_TO_YUAN": return new CompiledTransformOp(TransformKind.FEN_TO_YUAN, false, 0, null);
+            case "STRIP_TRAILING_ZERO": return new CompiledTransformOp(TransformKind.STRIP_TRAILING_ZERO, false, 0, null);
+            case "ZERO_TO_NULL": return new CompiledTransformOp(TransformKind.ZERO_TO_NULL, false, 0, null);
+            case "FORMAT_DATE": {
+                DateTimeFormatter fmt = (arg != null && !arg.isEmpty())
+                        ? getOrCompileDateFmt(arg) : DEFAULT_DT;
+                return new CompiledTransformOp(TransformKind.FORMAT_DATE, false, 0, fmt);
+            }
+            default:
+                return new CompiledTransformOp(TransformKind.NOOP, false, 0, null);
+        }
+    }
+
+    public TransformResult transformRow(
+            RowData sourceRow,
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId,
+            TypeMapper targetTypeMapper,
+            TransformContext runtimeCtx) {
+        return transformRow(sourceRow, sourceSchema, dsl, targetColMetasByTargetId, targetTypeMapper, runtimeCtx, null);
+    }
+
+    public TransformResult transformRow(
+            RowData sourceRow,
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId,
+            TypeMapper targetTypeMapper,
+            TransformContext runtimeCtx,
+            PreparedTransformPlan plan) {
+        final TransformResult result = new TransformResult();
+        transformRowInto(sourceRow, sourceSchema, dsl, targetColMetasByTargetId, targetTypeMapper,
+                runtimeCtx, plan, null, new TargetRowSink() {
+                    @Override
+                    public void accept(String targetKey, TargetRow row) {
+                        result.addTargetRow(targetKey, row);
+                    }
+                    @Override
+                    public void onSkipped(String targetKey) {
+                        result.incrementSkipped(targetKey);
+                    }
+                });
+        return result;
+    }
+
+    public void transformRowInto(
+            RowData sourceRow,
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId,
+            TypeMapper targetTypeMapper,
+            TransformContext runtimeCtx,
+            PreparedTransformPlan plan,
+            ReusableRowEnv reusableEnv,
+            TargetRowSink sink) {
+
+        PreparedTransformPlan activePlan = plan != null
+                ? plan : preparePlan(sourceSchema, dsl, targetColMetasByTargetId);
+
+        ReusableRowEnv env = reusableEnv;
+        if (activePlan.needsAviatorEnv || activePlan.contextVars.length > 0) {
+            if (env == null) {
+                env = activePlan.newReusableEnv();
+            }
+            env.reset(sourceRow, runtimeCtx);
+
+            // 1. Evaluate row-level contextVars (e.g. $ctx.newUserId = seqNext('sys_user_account'))
+            for (int i = 0; i < activePlan.contextVars.length; i++) {
+                CompiledContextVar cv = activePlan.contextVars[i];
+                Object val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx);
+                env.putCtxVar(i, cv.name, val);
+            }
+        }
+
+        // 2. Record cross-job old_id -> new_id mapping if configured (supports Long and String/UUID new keys)
+        if (activePlan.idMapEnabled && runtimeCtx.getIdMapStore() != null) {
+            Object oldKey = evalCompiledExpr(activePlan.idMapOldKeyExpr, sourceRow, env, runtimeCtx);
+            Object newKey = evalCompiledExpr(activePlan.idMapNewKeyExpr, sourceRow, env, runtimeCtx);
+            if (oldKey != null && newKey != null) {
+                runtimeCtx.getIdMapStore().putValue(activePlan.idMapDomain, String.valueOf(oldKey), newKey);
+            }
+        }
+
+        boolean stripNul = activePlan.stripNul;
+
+        // 3. Emit rows for each configured target table (1:1 or 1:N or M:N)
+        for (int t = 0; t < activePlan.targets.length; t++) {
+            CompiledTargetPlan tPlan = activePlan.targets[t];
+            if (tPlan.routeCondition != null) {
+                Object cond = evalCompiledExpr(tPlan.routeCondition, sourceRow, env, runtimeCtx);
+                if (!isTruthyValue(cond)) {
+                    sink.onSkipped(tPlan.targetKey);
+                    continue;
+                }
+            }
+
+            if (!tPlan.explodeEnabled) {
+                TargetRow emitted = buildTargetRow(tPlan, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper);
+                sink.accept(tPlan.targetKey, emitted);
+            } else {
+                List<ExplodedEntry> explodedItems = resolveExplodedItems(tPlan.rowExplode, sourceRow, sourceSchema);
+                if (explodedItems.isEmpty()) {
+                    sink.onSkipped(tPlan.targetKey);
+                } else {
+                    for (int eIdx = 0; eIdx < explodedItems.size(); eIdx++) {
+                        ExplodedEntry entry = explodedItems.get(eIdx);
+                        if (env != null) {
+                            env.setExplodeItem(tPlan.explodeItemAlias, entry.value, eIdx, entry.sourceCol);
+                        }
+                        TargetRow emitted = buildTargetRow(tPlan, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper);
+                        sink.accept(tPlan.targetKey, emitted);
+                    }
+                    if (env != null) {
+                        env.clearExplodeItem();
+                    }
+                }
+            }
+        }
+    }
+
+    private TargetRow buildTargetRow(CompiledTargetPlan tPlan, RowData sourceRow, RowSchema sourceSchema,
+                                     ReusableRowEnv env, TransformContext runtimeCtx, boolean stripNul,
+                                     TypeMapper targetTypeMapper) {
+        CompiledFieldPlan[] fields = tPlan.fields;
+        int mSize = fields.length;
+        Object[] values = new Object[mSize];
+        RuntimeException firstColError = null;
+        String firstErrType = null;
+        for (int i = 0; i < mSize; i++) {
+            CompiledFieldPlan fp = fields[i];
+            Object rawVal = null;
+            try {
+                rawVal = resolveCompiledField(fp, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper);
+                if (fp.targetColMeta != null && targetTypeMapper != null) {
+                    rawVal = targetTypeMapper.convertForTarget(rawVal, fp.targetColMeta, fp.convertOptions);
+                }
+                if (rawVal == null && tPlan.enableClientNotNullPrecheck && fp.targetColMeta != null
+                        && !fp.targetColMeta.isNullable()
+                        && !fp.targetColMeta.isAutoIncrement()
+                        && (fp.targetColMeta.getDefaultValue() == null || fp.targetColMeta.getDefaultValue().trim().isEmpty())) {
+                    if (firstColError == null) {
+                        firstColError = new IllegalArgumentException(
+                                "Target column [" + fp.targetColMeta.getName() + "] is NOT NULL (client pre-check)");
+                        firstErrType = "NOT_NULL";
+                    }
+                }
+                values[i] = rawVal;
+            } catch (RuntimeException colEx) {
+                values[i] = rawVal;
+                if (firstColError == null) {
+                    firstColError = colEx;
+                }
+            }
+        }
+        if (firstColError != null) {
+            String errMsg = firstColError.getMessage() != null ? firstColError.getMessage() : firstColError.toString();
+            String errType = firstErrType != null
+                    ? firstErrType
+                    : (errMsg.toLowerCase().contains("exceeds column") ? "LENGTH_EXCEED" : "TRANSFORM_ERR");
+            throw new TransformRowException(tPlan.tableName, values, errType, errMsg, firstColError);
+        }
+        // Lazy sourcePk & sourceRowSnapshot: only materialize if this row hits a write error
+        return new TargetRow(sourceRow.getSourcePk(), sourceRow, sourceSchema, values);
+    }
+
+    private Object evalCompiledExpr(CompiledExpr ce, RowData row, ReusableRowEnv env, TransformContext ctx) {
+        if (ce == null) {
+            return null;
+        }
+        switch (ce.kind) {
+            case NONE: return null;
+            case SNOWFLAKE: return Long.valueOf(snowflake.nextId());
+            case UUID: return UUID.randomUUID().toString();
+            case UUID32: return UUID.randomUUID().toString().replace("-", "");
+            case NOW: return LocalDateTime.now();
+            case SEQ_NEXT: {
+                SequenceBlockAllocator.ThreadLocalSequence seq = ctx != null ? ctx.getSequenceView() : null;
+                if (seq == null) {
+                    throw new IllegalStateException("Sequence allocator not initialized in runtime context");
+                }
+                return Long.valueOf(seq.nextId(ce.arg1));
+            }
+            case CTX_VAR:
+                return env != null ? env.getCtxSlot(ce.ctxVarSlot) : null;
+            case COL_REF:
+                return ce.sourceColIdx >= 0 ? row.get(ce.sourceColIdx) : null;
+            case ID_LOOKUP: {
+                if (ctx == null || ctx.getIdMapStore() == null || ce.sourceColIdx < 0) {
+                    return null;
+                }
+                Object oldKey = row.get(ce.sourceColIdx);
+                if (oldKey == null) {
+                    return null;
+                }
+                return ctx.getIdMapStore().getValue(ce.arg1, String.valueOf(oldKey));
+            }
+            case AVIATOR:
+            default:
+                return ce.aviatorExpr != null ? ce.aviatorExpr.execute(env) : null;
+        }
+    }
+
+    private static final class ExplodedEntry {
+        final Object value;
+        final String sourceCol;
+
+        ExplodedEntry(Object value, String sourceCol) {
+            this.value = value;
+            this.sourceCol = sourceCol;
+        }
+    }
+
+    private List<ExplodedEntry> resolveExplodedItems(MappingJobDsl.RowExplodeSpec explode, RowData row, RowSchema schema) {
+        if (explode == null || !explode.isEnabled()) {
+            return Collections.singletonList(new ExplodedEntry(null, null));
+        }
+        List<ExplodedEntry> items = new ArrayList<ExplodedEntry>();
+        if ("SPLIT_STR".equalsIgnoreCase(explode.getMode())) {
+            if (explode.getSourceCols() != null && !explode.getSourceCols().isEmpty()) {
+                Object val = getSourceVal(explode.getSourceCols().get(0), row, schema);
+                if (val != null) {
+                    String delim = explode.getDelimiter() != null ? explode.getDelimiter() : ",";
+                    for (String part : String.valueOf(val).split(Pattern.quote(delim))) {
+                        String trimmed = part.trim();
+                        if (!explode.isSkipEmpty() || !trimmed.isEmpty()) {
+                            items.add(new ExplodedEntry(trimmed, null));
+                        }
+                    }
+                }
+            }
+        } else {
+            // COLUMNS mode: e.g. [u.MOBILE_1, u.MOBILE_2]
+            if (explode.getSourceCols() != null) {
+                for (String col : explode.getSourceCols()) {
+                    Object val = getSourceVal(col, row, schema);
+                    boolean empty = val == null || String.valueOf(val).trim().isEmpty();
+                    if (!explode.isSkipEmpty() || !empty) {
+                        items.add(new ExplodedEntry(val, col));
+                    }
+                }
+            }
+        }
+        return items;
+    }
+
+    private Object resolveCompiledField(CompiledFieldPlan fp, RowData row, RowSchema schema,
+                                        ReusableRowEnv env, TransformContext ctx, boolean stripNul,
+                                        TypeMapper targetTypeMapper) {
+        Object val;
+        switch (fp.mode) {
+            case CONST:
+                val = fp.constVal;
+                break;
+            case EXPR:
+                val = evalCompiledExpr(fp.expr, row, env, ctx);
+                break;
+            case DICT: {
+                Object src = fp.sourceColIdx >= 0 ? row.get(fp.sourceColIdx) : getSourceVal(fp.sourceCol, row, schema);
+                val = ctx.lookupDict(fp.dictCode, src != null ? String.valueOf(src) : null, fp.defaultVal);
+                break;
+            }
+            case DIRECT:
+            default:
+                val = fp.sourceColIdx >= 0 ? row.get(fp.sourceColIdx) : getSourceVal(fp.sourceCol, row, schema);
+                break;
+        }
+
+        if (val == null && fp.hasDefaultVal) {
+            val = fp.defaultVal;
+        }
+        if (val instanceof String && stripNul) {
+            String s = (String) val;
+            if (s.indexOf('\0') >= 0) {
+                val = s.replace("\0", "");
+            }
+        }
+        if (fp.normalOps != null) {
+            for (int i = 0; i < fp.normalOps.length; i++) {
+                val = applyCompiledTransform(fp.normalOps[i], val, fp.targetColMeta, fp.defaultVal, targetTypeMapper);
+            }
+        }
+        // Re-apply defaultVal if normalOps (e.g. EMPTY_TO_NULL / ZERO_TO_NULL) turned the value into null
+        if (val == null && fp.hasDefaultVal) {
+            val = fp.defaultVal;
+        }
+        if (fp.fallbackOps != null) {
+            for (int i = 0; i < fp.fallbackOps.length; i++) {
+                val = applyCompiledTransform(fp.fallbackOps[i], val, fp.targetColMeta, fp.defaultVal, targetTypeMapper);
+            }
+        }
+        return val;
+    }
+
+    private Object applyCompiledTransform(CompiledTransformOp op, Object val, ColumnMeta targetCol,
+                                          String fieldDefaultVal, TypeMapper targetTypeMapper) {
+        switch (op.kind) {
+            case NULL_TO_EMPTY:
+                return val == null ? "" : val;
+            case NULL_TO_SPACE:
+                return (val == null || (val instanceof String && ((String) val).isEmpty())) ? " " : val;
+            case NULL_TO_ZERO:
+                return (val == null || (val instanceof String && ((String) val).trim().isEmpty())) ? Integer.valueOf(0) : val;
+            case NULL_TO_DEFAULT:
+                return applyNullToDefault(val, targetCol, fieldDefaultVal, targetTypeMapper);
+            default:
+                break;
+        }
+        if (val == null) {
+            return null;
+        }
+        switch (op.kind) {
+            case TRIM: return String.valueOf(val).trim();
+            case UPPER: return String.valueOf(val).toUpperCase();
+            case LOWER: return String.valueOf(val).toLowerCase();
+            case STRIP_NUL: return String.valueOf(val).replace("\0", "");
+            case REMOVE_NEWLINE:
+                return String.valueOf(val).replace("\r\n", "").replace("\n", "").replace("\r", "");
+            case EMPTY_TO_NULL: return String.valueOf(val).trim().isEmpty() ? null : val;
+            case MASK_PHONE: return maskPhone(String.valueOf(val));
+            case MASK_IDCARD: return maskIdCard(String.valueOf(val));
+            case TO_INT: {
+                BigDecimal bd = GenericTypeMapper.parseBigDecimal(String.valueOf(val));
+                return bd != null ? Integer.valueOf(toIntExactRounded(bd, "TO_INT")) : null;
+            }
+            case TO_LONG: {
+                BigDecimal bd = GenericTypeMapper.parseBigDecimal(String.valueOf(val));
+                return bd != null ? Long.valueOf(toLongExactRounded(bd, "TO_LONG")) : null;
+            }
+            case TO_DECIMAL: {
+                BigDecimal bd = GenericTypeMapper.parseBigDecimal(String.valueOf(val));
+                if (bd == null) return null;
+                return op.hasScaleArg ? bd.setScale(op.scaleArg, RoundingMode.HALF_UP) : bd;
+            }
+            case YUAN_TO_FEN: {
+                BigDecimal bd = GenericTypeMapper.parseBigDecimal(String.valueOf(val));
+                return bd != null ? Long.valueOf(toLongExactRounded(bd.multiply(HUNDRED), "YUAN_TO_FEN")) : null;
+            }
+            case FEN_TO_YUAN: {
+                BigDecimal bd = GenericTypeMapper.parseBigDecimal(String.valueOf(val));
+                return bd != null ? bd.divide(HUNDRED, 2, RoundingMode.HALF_UP) : null;
+            }
+            case STRIP_TRAILING_ZERO: {
+                if (val instanceof BigDecimal) {
+                    BigDecimal stripped = ((BigDecimal) val).stripTrailingZeros();
+                    return stripped.compareTo(BigDecimal.ZERO) == 0 ? "0" : stripped.toPlainString();
+                }
+                if (val instanceof Double || val instanceof Float) {
+                    double d = ((Number) val).doubleValue();
+                    if (Double.isNaN(d) || Double.isInfinite(d)) return String.valueOf(val);
+                    BigDecimal stripped = BigDecimal.valueOf(d).stripTrailingZeros();
+                    return stripped.compareTo(BigDecimal.ZERO) == 0 ? "0" : stripped.toPlainString();
+                }
+                String s = String.valueOf(val).trim();
+                if (s.isEmpty()) return val;
+                try {
+                    BigDecimal bd = GenericTypeMapper.parseBigDecimal(s);
+                    if (bd != null) {
+                        BigDecimal stripped = bd.stripTrailingZeros();
+                        return stripped.compareTo(BigDecimal.ZERO) == 0 ? "0" : stripped.toPlainString();
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+                return val;
+            }
+            case ZERO_TO_NULL: {
+                if (val instanceof Number) {
+                    if (val instanceof BigDecimal) {
+                        return ((BigDecimal) val).compareTo(BigDecimal.ZERO) == 0 ? null : val;
+                    }
+                    return ((Number) val).doubleValue() == 0.0d ? null : val;
+                }
+                String s = String.valueOf(val).trim();
+                if (s.isEmpty()) return val;
+                try {
+                    BigDecimal bd = GenericTypeMapper.parseBigDecimal(s);
+                    if (bd != null && bd.compareTo(BigDecimal.ZERO) == 0) {
+                        return null;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+                return val;
+            }
+            case FORMAT_DATE:
+                return formatTemporalWithFormatter(val, op.dateFmt);
+            default:
+                return val;
+        }
+    }
+
+    private Object formatTemporalValue(Object val, String pattern) {
+        DateTimeFormatter fmt = (pattern != null && !pattern.trim().isEmpty())
+                ? getOrCompileDateFmt(pattern.trim())
+                : DEFAULT_DT;
+        return formatTemporalWithFormatter(val, fmt);
+    }
+
+    private Object formatTemporalWithFormatter(Object val, DateTimeFormatter fmt) {
+        if (val == null) return null;
+        if (val instanceof String && ((String) val).trim().isEmpty()) {
+            return null;
+        }
+        DateTimeFormatter effectiveFmt = fmt != null ? fmt : DEFAULT_DT;
+        if (val instanceof LocalDateTime) {
+            return ((LocalDateTime) val).format(effectiveFmt);
+        }
+        if (val instanceof Timestamp) {
+            return ((Timestamp) val).toLocalDateTime().format(effectiveFmt);
+        }
+        if (val instanceof LocalDate) {
+            LocalDate ld = (LocalDate) val;
+            try {
+                return ld.format(effectiveFmt);
+            } catch (Exception ignored) {
+                return ld.atStartOfDay().format(effectiveFmt);
+            }
+        }
+        if (val instanceof Date) {
+            LocalDate ld = ((Date) val).toLocalDate();
+            try {
+                return ld.format(effectiveFmt);
+            } catch (Exception ignored) {
+                return ld.atStartOfDay().format(effectiveFmt);
+            }
+        }
+        if (val instanceof LocalTime) {
+            return ((LocalTime) val).format(effectiveFmt);
+        }
+        if (val instanceof Time) {
+            return ((Time) val).toLocalTime().format(effectiveFmt);
+        }
+        if (val instanceof java.util.Date) {
+            return new Timestamp(((java.util.Date) val).getTime()).toLocalDateTime().format(effectiveFmt);
+        }
+        try {
+            LocalDateTime parsed = GenericTypeMapper.parseLocalDateTime(val, null);
+            if (parsed != null) {
+                return parsed.format(effectiveFmt);
+            }
+        } catch (Exception ignored) {
+            try {
+                LocalTime parsedTime = GenericTypeMapper.parseLocalTime(val, null);
+                if (parsedTime != null) {
+                    return parsedTime.format(effectiveFmt);
+                }
+            } catch (Exception ignored2) {
+            }
+        }
+        return String.valueOf(val);
+    }
+
+    private static int toIntExactRounded(BigDecimal bd, String opName) {
+        try {
+            return bd.setScale(0, RoundingMode.HALF_UP).intValueExact();
+        } catch (ArithmeticException ex) {
+            throw new IllegalArgumentException(opName + " integer overflow, value=" + bd.toPlainString(), ex);
+        }
+    }
+
+    private static long toLongExactRounded(BigDecimal bd, String opName) {
+        try {
+            return bd.setScale(0, RoundingMode.HALF_UP).longValueExact();
+        } catch (ArithmeticException ex) {
+            throw new IllegalArgumentException(opName + " long overflow, value=" + bd.toPlainString(), ex);
+        }
+    }
+
+    private static Object applyNullToDefault(Object val, ColumnMeta targetCol,
+                                             String fieldDefaultVal, TypeMapper targetTypeMapper) {
+        CanonicalType ct = resolveCanonicalType(targetCol);
+        boolean emptyStringIsNull = treatsEmptyStringAsNull(targetTypeMapper, targetCol);
+        boolean isEmpty;
+        if (val == null) {
+            isEmpty = true;
+        } else if (val instanceof String) {
+            String s = (String) val;
+            if (ct == CanonicalType.STRING || ct == CanonicalType.TEXT) {
+                isEmpty = s.isEmpty();
+            } else {
+                isEmpty = s.trim().isEmpty();
+            }
+        } else {
+            isEmpty = false;
+        }
+        if (!isEmpty) {
+            return val;
+        }
+        // 1. Prefer explicit field-level defaultVal (when non-null; avoid empty string on Oracle/DM)
+        if (fieldDefaultVal != null) {
+            if (!fieldDefaultVal.isEmpty()) {
+                return fieldDefaultVal;
+            }
+            if (!emptyStringIsNull && (ct == CanonicalType.STRING || ct == CanonicalType.TEXT)) {
+                return "";
+            }
+        }
+        // 2. Prefer target column's database default value when it is a safe literal/current-time expression
+        if (targetCol != null && targetCol.getDefaultValue() != null) {
+            Object dbDef = parseDbDefaultValue(targetCol.getDefaultValue(), ct, emptyStringIsNull);
+            if (dbDef != null) {
+                return dbDef;
+            }
+        }
+        // 3. Fall back to type-safe default (only inject " " on Oracle/DM where "" == NULL)
+        switch (ct) {
+            case TINYINT:
+            case SMALLINT:
+            case INT:
+                return Integer.valueOf(0);
+            case BIGINT:
+                return Long.valueOf(0L);
+            case DECIMAL:
+                return BigDecimal.ZERO;
+            case FLOAT:
+                return Float.valueOf(0.0f);
+            case DOUBLE:
+                return Double.valueOf(0.0d);
+            case BOOLEAN:
+                return Boolean.FALSE;
+            case DATE:
+                return LocalDate.of(1970, 1, 1);
+            case TIME:
+                return LocalTime.of(0, 0, 0);
+            case TIMESTAMP:
+            case TIMESTAMPTZ:
+                return LocalDateTime.of(1970, 1, 1, 0, 0, 0);
+            case BYTES:
+            case BLOB:
+                return new byte[0];
+            case STRING:
+            case TEXT:
+            default:
+                return " ";
+        }
+    }
+
+    private static boolean treatsEmptyStringAsNull(TypeMapper targetTypeMapper, ColumnMeta targetCol) {
+        if (targetTypeMapper != null) {
+            String cls = targetTypeMapper.getClass().getName().toLowerCase();
+            if (cls.contains("oracle") || cls.contains(".dm.") || cls.contains("dm8")) {
+                return true;
+            }
+        }
+        if (targetCol != null && targetCol.getNativeType() != null) {
+            String nt = targetCol.getNativeType().toUpperCase();
+            if (nt.startsWith("VARCHAR2") || nt.startsWith("NVARCHAR2")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Object parseDbDefaultValue(String rawDefault, CanonicalType ct, boolean emptyStringIsNull) {
+        if (rawDefault == null) {
+            return null;
+        }
+        String s = rawDefault.trim();
+        if (s.isEmpty() || "NULL".equalsIgnoreCase(s)) {
+            return null;
+        }
+        // Strip balanced outer wrapping parentheses like (0) or ('N/A')
+        while (hasBalancedOuterParens(s)) {
+            String inner = s.substring(1, s.length() - 1).trim();
+            if (inner.isEmpty()) {
+                return null;
+            }
+            s = inner;
+        }
+        // Strip PostgreSQL / openGauss ::type cast suffix (e.g. 'active'::character varying)
+        s = PG_DEFAULT_CAST_PATTERN.matcher(s).replaceFirst("").trim();
+        if (s.isEmpty() || "NULL".equalsIgnoreCase(s)) {
+            return null;
+        }
+        // Single-quoted SQL string literal
+        if (s.length() >= 2 && s.startsWith("'") && s.endsWith("'")) {
+            String unquoted = s.substring(1, s.length() - 1).replace("''", "'");
+            if (unquoted.isEmpty() && emptyStringIsNull) {
+                return null;
+            }
+            return unquoted;
+        }
+        String upper = s.toUpperCase();
+        if ("CURRENT_TIMESTAMP".equals(upper) || "NOW()".equals(upper) || "SYSDATE".equals(upper)
+                || "SYSTIMESTAMP".equals(upper) || "LOCALTIMESTAMP".equals(upper) || "GETDATE()".equals(upper)) {
+            if (ct == CanonicalType.DATE) return LocalDate.now();
+            if (ct == CanonicalType.TIME) return LocalTime.now();
+            if (ct == CanonicalType.TIMESTAMP || ct == CanonicalType.TIMESTAMPTZ) return LocalDateTime.now();
+            return null;
+        }
+        if ("CURRENT_DATE".equals(upper) || "CURDATE()".equals(upper)) {
+            if (ct == CanonicalType.DATE) return LocalDate.now();
+            if (ct == CanonicalType.TIMESTAMP || ct == CanonicalType.TIMESTAMPTZ) return LocalDate.now().atStartOfDay();
+            return null;
+        }
+        if ("TRUE".equals(upper) || "B'1'".equals(upper)) {
+            return ct == CanonicalType.BOOLEAN ? Boolean.TRUE : s;
+        }
+        if ("FALSE".equals(upper) || "B'0'".equals(upper)) {
+            return ct == CanonicalType.BOOLEAN ? Boolean.FALSE : s;
+        }
+        if (NUMERIC_DEFAULT_PATTERN.matcher(s).matches()) {
+            return s;
+        }
+        return null;
+    }
+
+    private static boolean hasBalancedOuterParens(String s) {
+        if (s == null || s.length() < 2 || s.charAt(0) != '(' || s.charAt(s.length() - 1) != ')') {
+            return false;
+        }
+        int depth = 0;
+        boolean inQuote = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inQuote) {
+                if (c == '\'') {
+                    if (i + 1 < s.length() && s.charAt(i + 1) == '\'') {
+                        i++;
+                    } else {
+                        inQuote = false;
+                    }
+                }
+            } else if (c == '\'') {
+                inQuote = true;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0 && i < s.length() - 1) {
+                    return false;
+                }
+            }
+        }
+        return depth == 0 && !inQuote;
+    }
+
+    private static CanonicalType resolveCanonicalType(ColumnMeta targetCol) {
+        if (targetCol == null) {
+            return CanonicalType.STRING;
+        }
+        if (targetCol.getCanonicalType() != null) {
+            return targetCol.getCanonicalType();
+        }
+        String nt = targetCol.getNativeType() != null ? targetCol.getNativeType().toUpperCase() : "";
+        if (nt.contains("TIMESTAMP") || "DATETIME".equals(nt)) return CanonicalType.TIMESTAMP;
+        if ("DATE".equals(nt)) return CanonicalType.DATE;
+        if ("TIME".equals(nt)) return CanonicalType.TIME;
+        if (nt.contains("BOOL") || "BIT".equals(nt)) return CanonicalType.BOOLEAN;
+        if (nt.contains("BIGINT") || "INT8".equals(nt)) return CanonicalType.BIGINT;
+        if (nt.contains("INT")) return CanonicalType.INT;
+        if (nt.contains("DEC") || nt.contains("NUM") || nt.contains("MONEY")) return CanonicalType.DECIMAL;
+        if (nt.contains("DOUBLE") || nt.contains("FLOAT") || nt.contains("REAL")) return CanonicalType.DOUBLE;
+        if (nt.contains("BLOB") || nt.contains("BYTEA") || nt.contains("BINARY") || nt.contains("RAW")) {
+            return CanonicalType.BLOB;
+        }
+        if (nt.contains("CLOB") || nt.contains("TEXT")) return CanonicalType.TEXT;
+        return CanonicalType.STRING;
+    }
+
+    private String maskPhone(String s) {
+        String t = s.trim();
+        if (t.length() == 11) {
+            return t.substring(0, 3) + "****" + t.substring(7);
+        }
+        return t;
+    }
+
+    private String maskIdCard(String s) {
+        String t = s.trim();
+        if (t.length() >= 15) {
+            return t.substring(0, 6) + "********" + t.substring(t.length() - 4);
+        }
+        return t;
+    }
+
+    private Object getSourceVal(String sourceCol, RowData row, RowSchema schema) {
+        Integer idx = schema.indexOf(sourceCol);
+        return idx != null ? row.get(idx) : null;
+    }
+
+    private Map<String, Object> buildEnv(RowData row, RowSchema schema, TransformContext ctx) {
+        Map<String, Object> env = new HashMap<String, Object>();
+        Map<String, Map<String, Object>> aliasBuckets = new HashMap<String, Map<String, Object>>();
+        for (int i = 0; i < schema.size(); i++) {
+            String fullName = schema.getColumnNames().get(i);
+            Object val = row.get(i);
+            int dot = fullName.indexOf('.');
+            if (dot > 0 && dot < fullName.length() - 1) {
+                String alias = fullName.substring(0, dot);
+                String col = fullName.substring(dot + 1);
+                Map<String, Object> bucket = aliasBuckets.computeIfAbsent(alias, k -> new HashMap<String, Object>());
+                bucket.put(col, val);
+                bucket.put(col.toUpperCase(), val);
+                bucket.put(col.toLowerCase(), val);
+                if (!env.containsKey(col)) {
+                    env.put(col, val);
+                }
+                if (!env.containsKey(col.toUpperCase())) {
+                    env.put(col.toUpperCase(), val);
+                }
+                if (!env.containsKey(col.toLowerCase())) {
+                    env.put(col.toLowerCase(), val);
+                }
+            } else {
+                env.put(fullName, val);
+                env.put(fullName.toUpperCase(), val);
+                env.put(fullName.toLowerCase(), val);
+            }
+        }
+        env.putAll(aliasBuckets);
+        env.put("__seq", ctx.getSequenceView());
+        env.put("__dicts", ctx.getDicts());
+        env.put("__idMapStore", ctx.getIdMapStore());
+        env.put("__targetLookup", ctx.getTargetLookup());
+        return env;
+    }
+
+    private Expression getOrCompileExpr(String expr) {
+        Expression cached = exprCache.get(expr);
+        if (cached != null) {
+            return cached;
+        }
+        Expression compiled = aviator.compile(expr, true);
+        if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
+            synchronized (exprCache) {
+                if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
+                    int toRemove = MAX_EXPR_CACHE_SIZE / 4;
+                    Iterator<String> it = exprCache.keySet().iterator();
+                    while (it.hasNext() && toRemove-- > 0) {
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
+        }
+        Expression existing = exprCache.putIfAbsent(expr, compiled);
+        return existing != null ? existing : compiled;
+    }
+
+    private DateTimeFormatter getOrCompileDateFmt(String pattern) {
+        DateTimeFormatter cached = dateFmtCache.get(pattern);
+        if (cached != null) {
+            return cached;
+        }
+        DateTimeFormatter compiled = DateTimeFormatter.ofPattern(pattern);
+        if (dateFmtCache.size() >= MAX_DATE_FMT_CACHE_SIZE) {
+            synchronized (dateFmtCache) {
+                if (dateFmtCache.size() >= MAX_DATE_FMT_CACHE_SIZE) {
+                    int toRemove = MAX_DATE_FMT_CACHE_SIZE / 4;
+                    Iterator<String> it = dateFmtCache.keySet().iterator();
+                    while (it.hasNext() && toRemove-- > 0) {
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
+        }
+        DateTimeFormatter existing = dateFmtCache.putIfAbsent(pattern, compiled);
+        return existing != null ? existing : compiled;
+    }
+
+    private boolean evalCondition(String expr, Map<String, Object> env) {
+        if (expr == null || expr.trim().isEmpty() || "true".equalsIgnoreCase(expr.trim())) {
+            return true;
+        }
+        Object res = evalExpr(expr, env);
+        return isTruthyValue(res);
+    }
+
+    public Object evalExpr(String expr, Map<String, Object> env) {
+        if (expr == null || expr.trim().isEmpty()) {
+            return null;
+        }
+        Expression compiled = getOrCompileExpr(expr);
+        return compiled.execute(env);
+    }
+
+    /**
+     * Extracts variable full names referenced by an Aviator expression for safe SQL column pruning.
+     * Returns null when the expression cannot be statically analyzed (caller should fall back to full columns).
+     */
+    public List<String> extractExpressionVariables(String expr) {
+        if (expr == null || expr.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        try {
+            Expression compiled = getOrCompileExpr(expr.trim());
+            List<String> vars = compiled.getVariableFullNames();
+            return vars != null ? vars : Collections.<String>emptyList();
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    public ExprValidationResult validateExpression(String expr, String mode) {
+        ExprValidationResult res = new ExprValidationResult();
+        if (expr == null || expr.trim().isEmpty()) {
+            res.setValid(true);
+            res.setSeverity("ok");
+            return res;
+        }
+        String trimmed = expr.trim();
+        String scrubbed = stripQuotedStrings(trimmed);
+
+        if (SQL_IS_NULL_PATTERN.matcher(scrubbed).find()) {
+            res.setValid(false);
+            res.setSeverity("error");
+            res.setMessage("Aviator 表达式不支持 SQL 的 IS [NOT] NULL，请改用 != nil 或 == nil");
+            return res;
+        }
+        if (SQL_LOGIC_OP_PATTERN.matcher(scrubbed).find()) {
+            res.setValid(false);
+            res.setSeverity("error");
+            res.setMessage("逻辑运算符请使用 &&（且）和 ||（或），而非 SQL 的 AND / OR");
+            return res;
+        }
+
+        try {
+            Expression compiled = aviator.compile(trimmed, false);
+            if ("condition".equalsIgnoreCase(mode)) {
+                // Detect accidental single '=' assignment (exclude ==, !=, >=, <=, =~)
+                if (SINGLE_ASSIGN_EQ_PATTERN.matcher(scrubbed).find()) {
+                    res.setValid(false);
+                    res.setSeverity("error");
+                    res.setMessage("条件判断相等请使用 ==（双等号），单个 = 为赋值运算会导致条件恒为 false");
+                    return res;
+                }
+            }
+            res.setValid(true);
+            res.setSeverity("ok");
+            List<String> vars = compiled.getVariableFullNames();
+            if (vars != null) {
+                res.setVariables(new ArrayList<String>(vars));
+            }
+            return res;
+        } catch (Exception ex) {
+            res.setValid(false);
+            res.setSeverity("error");
+            String msg = ex.getMessage() != null
+                    ? MULTI_WHITESPACE_PATTERN.matcher(ex.getMessage()).replaceAll(" ").trim()
+                    : "表达式语法错误";
+            res.setMessage("语法错误：" + msg);
+            return res;
+        }
+    }
+
+    /**
+     * Evaluates an Aviator expression against a small list of sample rows in memory (sandbox playground).
+     * Never writes to any database; returns stringified outputs or per-row error messages.
+     */
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts) {
+        return evalExpressionSandbox(expr, mode, sampleRows, dicts, null);
+    }
+
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts,
+                                                    List<MappingJobDsl.ContextVarSpec> contextVars) {
+        List<ExprEvalItem> out = new ArrayList<ExprEvalItem>();
+        String trimmed = expr != null ? expr.trim() : "";
+        if (trimmed.isEmpty()) {
+            return out;
+        }
+        Expression compiled;
+        try {
+            compiled = aviator.compile(trimmed, true);
+        } catch (Exception ex) {
+            ExprEvalItem err = new ExprEvalItem();
+            err.setOk(false);
+            err.setError("编译失败：" + ex.getMessage());
+            out.add(err);
+            return out;
+        }
+        List<String> ctxVarNames = new ArrayList<String>();
+        List<Expression> ctxVarCompiled = new ArrayList<Expression>();
+        Map<String, String> ctxCompileErrors = new LinkedHashMap<String, String>();
+        if (contextVars != null) {
+            for (MappingJobDsl.ContextVarSpec cv : contextVars) {
+                if (cv == null || cv.getName() == null || cv.getName().trim().isEmpty()
+                        || cv.getExpr() == null || cv.getExpr().trim().isEmpty()) {
+                    continue;
+                }
+                String cvName = cv.getName().trim();
+                try {
+                    Expression ce = aviator.compile(cv.getExpr().trim(), true);
+                    ctxVarNames.add(cvName);
+                    ctxVarCompiled.add(ce);
+                } catch (Exception ex) {
+                    ctxCompileErrors.put(cvName, "编译失败：" + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName()));
+                }
+            }
+        }
+        SequenceBlockAllocator mockSeq = new SequenceBlockAllocator();
+        SequenceBlockAllocator.ThreadLocalSequence seqView = mockSeq.newShardSequenceView();
+        List<Map<String, Object>> rows = (sampleRows != null && !sampleRows.isEmpty())
+                ? sampleRows : Collections.singletonList(Collections.<String, Object>emptyMap());
+        int limit = Math.min(rows.size(), 10);
+        for (int i = 0; i < limit; i++) {
+            Map<String, Object> rawRow = rows.get(i);
+            Map<String, Object> env = new HashMap<String, Object>();
+            if (rawRow != null) {
+                for (Map.Entry<String, Object> e : rawRow.entrySet()) {
+                    if (e.getKey() == null) continue;
+                    String k = e.getKey();
+                    env.put(k, e.getValue());
+                    env.put(k.toUpperCase(), e.getValue());
+                    env.put(k.toLowerCase(), e.getValue());
+                    int dot = k.indexOf('.');
+                    if (dot > 0 && dot < k.length() - 1) {
+                        String alias = k.substring(0, dot);
+                        String col = k.substring(dot + 1);
+                        env.putIfAbsent(col, e.getValue());
+                        env.putIfAbsent(col.toUpperCase(), e.getValue());
+                        env.putIfAbsent(col.toLowerCase(), e.getValue());
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> aliasMap = (Map<String, Object>) env.computeIfAbsent(
+                                alias, a -> new HashMap<String, Object>());
+                        aliasMap.put(col, e.getValue());
+                        aliasMap.put(col.toUpperCase(), e.getValue());
+                        aliasMap.put(col.toLowerCase(), e.getValue());
+                    }
+                }
+            }
+            env.put("__seq", seqView);
+            env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
+            Map<String, Object> ctxMap = new LinkedHashMap<String, Object>();
+            Map<String, String> rowCtxErrors = new LinkedHashMap<String, String>(ctxCompileErrors);
+            env.put("$ctx", ctxMap);
+            for (int cIdx = 0; cIdx < ctxVarNames.size(); cIdx++) {
+                String cName = ctxVarNames.get(cIdx);
+                try {
+                    Object cvVal = ctxVarCompiled.get(cIdx).execute(env);
+                    ctxMap.put(cName, cvVal);
+                } catch (Exception ex) {
+                    ctxMap.put(cName, null);
+                    rowCtxErrors.put(cName, ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                }
+            }
+
+            ExprEvalItem item = new ExprEvalItem();
+            if (!ctxMap.isEmpty()) {
+                Map<String, String> strCtx = new LinkedHashMap<String, String>();
+                for (Map.Entry<String, Object> ce : ctxMap.entrySet()) {
+                    strCtx.put(ce.getKey(), ce.getValue() == null ? null : String.valueOf(ce.getValue()));
+                }
+                item.setCtxValues(strCtx);
+            }
+            if (!rowCtxErrors.isEmpty()) {
+                item.setCtxErrors(rowCtxErrors);
+            }
+            try {
+                Object val = compiled.execute(env);
+                item.setOk(true);
+                if ("condition".equalsIgnoreCase(mode)) {
+                    boolean truthy = isTruthyValue(val);
+                    item.setValue(truthy ? "true（命中写入）" : "false（跳过）");
+                } else {
+                    item.setValue(val == null ? null : String.valueOf(val));
+                }
+            } catch (Exception ex) {
+                item.setOk(false);
+                item.setError(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+            }
+            out.add(item);
+        }
+        return out;
+    }
+
+    public static class ExprEvalItem {
+        private boolean ok;
+        private String value;
+        private String error;
+        private Map<String, String> ctxValues;
+        private Map<String, String> ctxErrors;
+
+        public boolean isOk() { return ok; }
+        public void setOk(boolean ok) { this.ok = ok; }
+        public String getValue() { return value; }
+        public void setValue(String value) { this.value = value; }
+        public String getError() { return error; }
+        public void setError(String error) { this.error = error; }
+        public Map<String, String> getCtxValues() { return ctxValues; }
+        public void setCtxValues(Map<String, String> ctxValues) { this.ctxValues = ctxValues; }
+        public Map<String, String> getCtxErrors() { return ctxErrors; }
+        public void setCtxErrors(Map<String, String> ctxErrors) { this.ctxErrors = ctxErrors; }
+    }
+
+    private static String stripQuotedStrings(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        char quote = 0;
+        boolean escaped = false;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = 0;
+                    sb.append("''");
+                }
+            } else {
+                if (ch == '\'' || ch == '"') {
+                    quote = ch;
+                } else {
+                    sb.append(ch);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    public static class ExprValidationResult {
+        private boolean valid = true;
+        private String severity = "ok";
+        private String message = "";
+        private List<String> variables = new ArrayList<String>();
+
+        public boolean isValid() { return valid; }
+        public void setValid(boolean valid) { this.valid = valid; }
+        public String getSeverity() { return severity; }
+        public void setSeverity(String severity) { this.severity = severity; }
+        public String getMessage() { return message; }
+        public void setMessage(String message) { this.message = message; }
+        public List<String> getVariables() { return variables; }
+        public void setVariables(List<String> variables) { this.variables = variables; }
+    }
+
+    public interface TargetLookupProvider {
+        Object lookup(String table, String lookupCol, Object keyVal, String returnCol);
+    }
+
+    public static class TransformContext {
+        private final SequenceBlockAllocator.ThreadLocalSequence sequenceView;
+        private final Map<String, Map<String, String>> dicts;
+        private final IdMapStore idMapStore;
+        private final TargetLookupProvider targetLookup;
+
+        public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
+                                Map<String, Map<String, String>> dicts,
+                                IdMapStore idMapStore) {
+            this(sequenceView, dicts, idMapStore, null);
+        }
+
+        public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
+                                Map<String, Map<String, String>> dicts,
+                                IdMapStore idMapStore,
+                                TargetLookupProvider targetLookup) {
+            this.sequenceView = sequenceView;
+            this.dicts = dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap();
+            this.idMapStore = idMapStore;
+            this.targetLookup = targetLookup;
+        }
+
+        public SequenceBlockAllocator.ThreadLocalSequence getSequenceView() { return sequenceView; }
+        public Map<String, Map<String, String>> getDicts() { return dicts; }
+        public IdMapStore getIdMapStore() { return idMapStore; }
+        public TargetLookupProvider getTargetLookup() { return targetLookup; }
+
+        public String lookupDict(String dictCode, String srcVal, String defaultVal) {
+            if (dictCode != null && srcVal != null) {
+                Map<String, String> items = dicts.get(dictCode);
+                if (items != null) {
+                    if (items.containsKey(srcVal)) {
+                        return items.get(srcVal);
+                    }
+                    String trimmed = srcVal.trim();
+                    if (!trimmed.equals(srcVal) && items.containsKey(trimmed)) {
+                        return items.get(trimmed);
+                    }
+                }
+            }
+            return defaultVal;
+        }
+    }
+
+    public static class TransformResult {
+        private final Map<String, List<TargetRow>> rowsByTarget = new LinkedHashMap<String, List<TargetRow>>();
+        private final Map<String, Integer> skippedByTarget = new LinkedHashMap<String, Integer>();
+
+        public void addTargetRow(String targetKey, TargetRow row) {
+            rowsByTarget.computeIfAbsent(targetKey, k -> new ArrayList<TargetRow>()).add(row);
+        }
+
+        public void incrementSkipped(String targetKey) {
+            Integer prev = skippedByTarget.get(targetKey);
+            skippedByTarget.put(targetKey, prev == null ? 1 : prev + 1);
+        }
+
+        public Map<String, List<TargetRow>> getRowsByTarget() { return rowsByTarget; }
+        public Map<String, Integer> getSkippedByTarget() { return skippedByTarget; }
+    }
+
+    public static class TransformRowException extends RuntimeException {
+        private final String targetTable;
+        private final Object[] partialValues;
+        private final String errorType;
+
+        public TransformRowException(String targetTable, Object[] partialValues, String errorType, String message, Throwable cause) {
+            super(message, cause);
+            this.targetTable = targetTable;
+            this.partialValues = partialValues;
+            this.errorType = errorType;
+        }
+
+        public String getTargetTable() { return targetTable; }
+        public Object[] getPartialValues() { return partialValues; }
+        public String getErrorType() { return errorType; }
+    }
+}

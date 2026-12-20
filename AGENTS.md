@@ -1,0 +1,119 @@
+---
+description: DB Migrator 项目前端设计开发规范（Vercel Geist / shadcn Zinc 极简工程风）以及代码变更后的强制重新打包重启流程。
+---
+
+# DB Migrator 项目开发与交付规范
+
+本项目为异构数据库可视化迁移平台（Spring Boot 2.7 + React 18 + Vite + Ant Design 5 + `@xyflow/react`），以单 Fat JAR（`backend/target/db-migrator-app.jar`，内嵌 `frontend/dist`）方式运行于 `8899` 端口。所有前端与后端改动必须严格遵守以下规范。
+
+---
+
+## 1. 前端视觉与 UI 设计规范（Vercel Geist / shadcn Zinc 极简工程风）
+
+本项目全站采用 **Vercel Geist / shadcn (New York · Zinc)** 浅色单主题风格，保持轻简纯粹，**不添加深浅色切换开关**。
+
+### 1.1 色彩与表面令牌（严禁硬编码杂色）
+所有样式优先使用 `frontend/src/styles.css` 中定义的 CSS 变量与 `frontend/src/theme/geistTheme.ts` 中的 Ant Design 5 Token：
+- **画布与表面**：页面画布 `--bg-canvas: #fafafa`；卡片/容器 `--bg-surface: #ffffff`；次级浅底 `--bg-subtle: #f4f4f5`。
+- **边框与层次**：统一使用 `1px solid #e4e4e7`（`--border-default`）及极轻微阴影 `--shadow-xs`，悬浮时加深至 `#d4d4d8`（`--border-strong`）。
+- **文字层级**：主文字 `#09090b`（`--text-primary`），次级 `#52525b`（`--text-secondary`），弱化说明 `#71717a`（`--text-muted`），占位/极弱 `#a1a1aa`（`--text-subtle`）。
+- **主操作色**：主按钮与核心激活态统一使用 Zinc 极深灰 `#18181b`（悬停 `#27272a`），配纯白文字 `#fafafa`。
+- **克制语义色**：仅用于状态胶囊、数据指示点与校验结论：
+  - 蓝（进行中 / 链接 / 1:N）：`#2563eb` / 浅底 `#eff6ff` / 边框 `#bfdbfe`
+  - 绿（成功 / 目标库 / 在线）：`#10b981` / 浅底 `#ecfdf5` / 边框 `#a7f3d0`
+  - 琥珀（警告 / 暂停 / 源库角色 / 分流）：`#f59e0b` / 浅底 `#fffbeb` / 边框 `#fde68a`
+  - 红（失败 / 脏数据 / 危险操作）：`#ef4444` / 浅底 `#fef2f2` / 边框 `#fecaca`
+  - 紫（N:1 / 炸裂 / 表达式）：`#7c3aed` / 浅底 `#f5f3ff` / 边框 `#ddd6fe`
+- **禁止项**：禁止使用 Ant Design 默认高饱和彩虹 `<Tag color="orange|magenta|geekblue|cyan|purple">`，禁止重新引入传统深蓝重色侧边栏或深蓝顶栏（终端日志容器 `.terminal-box` 除外）。
+
+### 1.2 排版与等宽数字
+- 正文字体：`Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif`。
+- 等宽字体（`.mono` / `.code-inline`）：所有**项目编码、任务编码、批次号、表名、列名、Schema、JDBC URL、SQL、版本号、分片编号及数值指标**必须使用 `.mono` 与 `font-variant-numeric: tabular-nums` 对齐。
+
+### 1.3 组件、图标与布局约定
+- **图标统一**：所有新旧页面统一使用 `lucide-react` 线性图标（常规 `13px–16px`，`strokeWidth={1.75–2}`），不再新增 `@ant-design/icons` 依赖用法。
+- **基础原语复用**：优先使用 `frontend/src/components/ui/GeistUI.tsx` 提供的组件：
+  - `PageHeader`：统一页面标题、副标题与右侧操作按钮区。
+  - `KpiCard`：统一 4 格统计卡片（`.geist-kpi-grid`）及等宽指标呈现。
+  - `StatusPill`：统一状态胶囊与可选脉冲指示点（`dot` / `pulse` / `mono`）。
+- **工作台与画布**：
+  - 项目工作台保持一体化 4 步可点击流水线（`.geist-stepper`），避免重复堆叠 Steps + Tabs 双层导航。
+  - ReactFlow DAG 画布保持浅色点阵背景（`BackgroundVariant.Dots`，`#d4d4d8`）、Geist 1px 边框节点卡片（`.dag-node-card`）与平滑动画依赖线。
+  - 日志输出与 SQL 预览使用 `.terminal-box`（`#09090b` 炭黑底 + 等宽字体）；分片矩阵使用 `.shard-matrix` 与 `.shard-cell`。
+- **全屏映射编辑器**：保持顶部浅色磨砂工具栏（`.editor-topbar`）与策略配置条（`.editor-strategy-bar`），禁止恢复为厚重深色顶栏。
+- **弹窗与表单对齐规范**：所有 `Modal` / `Drawer` / 卡片内的多列表单必须统一使用 AntD 24 栅格 `<Row gutter={16}>` + `<Col>`（禁止在 `<Space>` 中硬编码像素宽度），保持上下行栅格对齐；所有多列 `Form.Item` 标签保持单行精炼（补充说明放入 `tooltip` 或 `placeholder`，禁止长括号文字导致标签换行错位）；所有同级 `Input` / `Input.Password` / `InputNumber` / `Select` 保持像素级等高（默认 `34px`，`small` 为 `28px`）。
+
+---
+
+## 2. 强制构建、重新打包与重启流程（每次改动后必执行）
+
+**无论修改了前端还是后端代码，每次完成修改后都必须执行完整的重新打包与重启流程，不得跳过：**
+
+1. **前端校验与构建**（如修改了 `frontend/` 下任意文件）：
+   ```powershell
+   cd d:\ai-product\databaseTrans\frontend
+   npx.cmd tsc --noEmit
+   npm.cmd run build
+   ```
+   确认 TypeScript 零错误且 `frontend/dist` 已更新。
+
+2. **停止旧服务进程**（Windows 下运行的 JAR 会锁定 `backend/target/db-migrator-app.jar`，必须先停止旧进程再执行 Maven 打包）：
+   ```powershell
+   Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'db-migrator-app\.jar' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+   ```
+
+3. **重新打包单 Fat JAR**（Maven `maven-resources-plugin` 会自动将 `frontend/dist` 打入 JAR 内 `static/`）：
+   ```powershell
+   cd d:\ai-product\databaseTrans
+   mvn.cmd clean package -DskipTests
+   ```
+   确认 `backend/target/db-migrator-app.jar` 构建成功（`BUILD SUCCESS`）。
+
+4. **后台重启服务（8899 端口）**：
+   使用后台守护进程方式启动：
+   ```powershell
+   java -Xms512m -Xmx2g -jar D:\ai-product\databaseTrans\backend\target\db-migrator-app.jar --server.port=8899
+   ```
+
+5. **健康与静态资源校验**：
+   启动后验证 `http://127.0.0.1:8899/api/system/info` 返回 `200 OK` 且首页 `http://127.0.0.1:8899/` 引用的前端资源文件名与最新 `frontend/dist/index.html` 一致。
+
+---
+
+## 3. Windows PowerShell 5.1 调接口与中文 UTF-8 防乱码规范（严禁违反）
+
+Windows PowerShell 5.1 的 `Invoke-RestMethod` / `Invoke-WebRequest` 在服务端响应头为 `application/json`（未显式携带 `;charset=UTF-8`）时，会默认按 **ISO-8859-1** 解码中文，若将读取出的字段再次 `PUT`/`POST` 回写会造成数据库永久性二次乱码！所有通过脚本调用本平台 API 或读写含中文文件时必须严格遵守：
+
+1. **禁止使用 `Invoke-RestMethod` 读取含中文的 JSON 后直接回写**：
+   - 读取含中文字段（如项目名、数据源名、任务名、备注、字典名等）时，**必须使用 `System.Net.WebClient` 并显式指定 UTF-8 编码**，禁止直接把 `Invoke-RestMethod` 的返回值字段塞回 `PUT`/`POST` 请求体：
+     ```powershell
+     function Get-Utf8Json($url) {
+         $wc = New-Object System.Net.WebClient
+         $wc.Encoding = [System.Text.Encoding]::UTF8
+         return ($wc.DownloadString($url) | ConvertFrom-Json)
+     }
+     ```
+2. **所有 `POST` / `PUT` 请求体必须显式编码为 UTF-8 字节数组**：
+   - 发送 JSON 时必须同时指定 `-ContentType "application/json; charset=utf-8"` 且 `-Body ([System.Text.Encoding]::UTF8.GetBytes($json))`，禁止直接传字符串给 `-Body`。
+3. **写文件时禁止用默认带 BOM 的 `-Encoding UTF8` 写 Java/脚本源码**：
+   - 如需在 PowerShell 中生成 `.java` 等源码文件，必须使用 `[System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))`。
+4. **每次通过脚本创建或更新含中文的数据后必须做 UTF-8 回读校验**：
+   - 写完后必须立即用上述 `Get-Utf8Json` 回读确认中文名称与备注无乱码（不得出现 `ä¸­`、`æœ¬` 等 Mojibake 字符）。
+
+---
+
+## 4. 系统管控库（`MIGZYZ_*`）表结构演进与增量建表 SQL 规范（严禁破坏存量数据）
+
+本项目在内网长期运行时，外部管控库（DM8 / openGauss / PostgreSQL / MySQL / Oracle）与本地 H2 库中会沉淀大量已配置的数据源、项目、映射任务与历史执行数据。所有涉及管控库 `MIGZYZ_*` 表结构的后续变更，**必须严格遵守「基线冻结 + 增量追加」原则，确保老环境 100% 无损保留存量数据**：
+
+1. **严禁直接修改已发布的 V1 基线 `CREATE TABLE` 语句**：
+   - `MetaStoreSchemaInitializer.TABLES` 中已发布的 15 张基线表 `createBodyTemplate` 与基线索引视为 **V1 冻结基线**，严禁直接往旧表 `CREATE TABLE` 里硬插新字段、修改旧字段类型或删除旧列（否则老环境因表已存在会跳过 `CREATE TABLE` 导致运行报错，且 DBA 无法在不删表的情况下升级）。
+2. **所有后续变更必须以增量 `ALTER` / 索引语句追加至 `INCREMENTAL_MIGRATIONS`**：
+   - 包括但不限于：**新增字段（`ADD_COLUMN`）**、**修改字段长度/类型/默认值（`MODIFY_COLUMN`）**、**废弃删除字段（`DROP_COLUMN`）**、**新增索引/唯一索引（`ADD_INDEX` / `ADD_UNIQUE_INDEX`）**、**删除旧索引（`DROP_INDEX`）**、**存量数据回填（`RAW_SQL`）**；
+   - 每一批变更必须标注递增版本号（`V2`、`V3`、...）、日期与变更说明，并确保所有支持方言（DM8 / openGauss / PostgreSQL / MySQL / Oracle / H2）语法正确、可重入。
+3. **启动自动初始化必须保持增量幂等**：
+   - `MetaStoreSchemaInitializer.ensureSchema()` 启动时先幂等检查 V1 基线表与基线索引，再按版本号顺序逐条幂等执行 `INCREMENTAL_MIGRATIONS`（通过 `columnExists` 探测列存在性、安全跳过已存在的索引或已删除对象），**绝不执行 `DROP TABLE` 或 `TRUNCATE`**。
+4. **页面「导出全量建表 SQL」必须清晰拆分为两段**：
+   - **第一部分（PART 1 · V1 基线建表脚本）**：仅供全新空库首次初始化使用；
+   - **第二部分（PART 2 · V2+ 增量变更脚本）**：按版本号列出所有 `ALTER TABLE` / `CREATE INDEX` / `DROP INDEX` 增量语句；**全新库顺序执行整份脚本即可得到最新结构，已有老库原地升级只需复制 PART 2 对应版本之后的增量 SQL 交由 DBA 执行，100% 保留原有数据**。
+   - 若未来新增全新的一张管控表（如第 16 张表），也需标注版本号并确保可安全幂等追加，不影响已有表数据。

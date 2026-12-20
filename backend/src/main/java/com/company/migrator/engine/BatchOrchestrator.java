@@ -1,0 +1,1640 @@
+package com.company.migrator.engine;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
+import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.config.MigratorProperties;
+import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.entity.MigDatasource;
+import com.company.migrator.entity.MigExecBatch;
+import com.company.migrator.entity.MigExecJobRun;
+import com.company.migrator.entity.MigExecShard;
+import com.company.migrator.entity.MigJobWatermark;
+import com.company.migrator.entity.MigMappingJob;
+import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigDatasourceMapper;
+import com.company.migrator.mapper.MigDirtyRecordMapper;
+import com.company.migrator.mapper.MigExecBatchMapper;
+import com.company.migrator.mapper.MigExecJobRunMapper;
+import com.company.migrator.mapper.MigExecShardMapper;
+import com.company.migrator.mapper.MigJobWatermarkMapper;
+import com.company.migrator.mapper.MigMappingJobMapper;
+import com.company.migrator.mapper.MigProjectMapper;
+import com.company.migrator.service.DictService;
+import com.company.migrator.service.MappingJobService;
+import com.company.migrator.service.MetadataService;
+import com.company.migrator.spi.DbDialect;
+import com.company.migrator.spi.DialectRegistry;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.SequenceMeta;
+import com.company.migrator.spi.model.ShardSpec;
+import com.company.migrator.spi.model.SourceSplitRequest;
+import com.company.migrator.spi.model.TableMeta;
+import com.company.migrator.spi.model.TableSummary;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.ibatis.session.ExecutorType;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import java.util.concurrent.atomic.AtomicLong;
+import lombok.Data;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Component;
+
+/**
+ * DAG Topological Batch Orchestrator supporting multi-job scheduling, shard-level RESUME, sequence sync & live metrics.
+ */
+@Component
+public class BatchOrchestrator {
+    private static final Logger log = LoggerFactory.getLogger(BatchOrchestrator.class);
+    private static final DateTimeFormatter BATCH_FMT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    private static final AtomicInteger BATCH_NO_SEQ = new AtomicInteger(0);
+
+    private final MigProjectMapper projectMapper;
+    private final MigDatasourceMapper datasourceMapper;
+    private final MigMappingJobMapper mappingJobMapper;
+    private final MigExecBatchMapper batchMapper;
+    private final MigExecJobRunMapper jobRunMapper;
+    private final MigExecShardMapper shardMapper;
+    private final MigDirtyRecordMapper dirtyMapper;
+    private final MigJobWatermarkMapper watermarkMapper;
+    private final DynamicDataSourceManager dsManager;
+    private final DialectRegistry dialectRegistry;
+    private final DictService dictService;
+    private final MetadataService metadataService;
+    private final WorkDirManager workDirManager;
+    private final MigratorProperties properties;
+    private final ObjectMapper objectMapper;
+    private final TransformEngine transformEngine;
+    private final ExecutorService jobExecutor;
+    private final ExecutorService taskExecutor;
+    private final ExecutorService shardExecutor;
+    private final ExecutorService readerExecutor;
+    private final ExecutorService writerExecutor;
+
+    private final Map<Long, RunningBatchHandle> activeBatches = new ConcurrentHashMap<Long, RunningBatchHandle>();
+    private final Object idMapPoolLock = new Object();
+    private final Map<Long, SharedIdMapHolder> projectIdMapPool = new HashMap<Long, SharedIdMapHolder>();
+
+    private static final class SharedIdMapHolder {
+        final IdMapStore store;
+        int refCount;
+
+        SharedIdMapHolder(IdMapStore store) {
+            this.store = store;
+            this.refCount = 1;
+        }
+    }
+
+    public Path getProjectIdMapDir(Long projectId) {
+        return workDirManager.getIdMapDir("project_" + projectId);
+    }
+
+    public IdMapStore getActiveProjectIdMapStore(Long projectId) {
+        if (projectId == null) return null;
+        synchronized (idMapPoolLock) {
+            SharedIdMapHolder h = projectIdMapPool.get(projectId);
+            return h != null ? h.store : null;
+        }
+    }
+
+    private IdMapStore acquireProjectIdMapStore(Long projectId, Path idMapDir) {
+        synchronized (idMapPoolLock) {
+            SharedIdMapHolder h = projectIdMapPool.get(projectId);
+            if (h != null) {
+                h.refCount++;
+                return h.store;
+            }
+            IdMapStore store = new IdMapStore(idMapDir);
+            projectIdMapPool.put(projectId, new SharedIdMapHolder(store));
+            return store;
+        }
+    }
+
+    private void releaseProjectIdMapStore(Long projectId) {
+        IdMapStore toClose = null;
+        synchronized (idMapPoolLock) {
+            SharedIdMapHolder h = projectIdMapPool.get(projectId);
+            if (h != null) {
+                h.refCount--;
+                if (h.refCount <= 0) {
+                    projectIdMapPool.remove(projectId);
+                    toClose = h.store;
+                }
+            }
+        }
+        if (toClose != null) {
+            toClose.close();
+        }
+    }
+
+    /** Explicitly clears the per-project IdMapStore DB on full project reset. */
+    public void resetProjectIdMap(Long projectId) {
+        if (projectId == null) return;
+        synchronized (idMapPoolLock) {
+            if (projectIdMapPool.containsKey(projectId)) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "该项目存在正在运行的迁移批次，无法清空主键映射库");
+            }
+        }
+        deleteDirQuietly(getProjectIdMapDir(projectId));
+    }
+
+    @Autowired(required = false)
+    private SqlSessionFactory sqlSessionFactory;
+
+    public BatchOrchestrator(
+            MigProjectMapper projectMapper,
+            MigDatasourceMapper datasourceMapper,
+            MigMappingJobMapper mappingJobMapper,
+            MigExecBatchMapper batchMapper,
+            MigExecJobRunMapper jobRunMapper,
+            MigExecShardMapper shardMapper,
+            MigDirtyRecordMapper dirtyMapper,
+            MigJobWatermarkMapper watermarkMapper,
+            DynamicDataSourceManager dsManager,
+            DialectRegistry dialectRegistry,
+            DictService dictService,
+            MetadataService metadataService,
+            WorkDirManager workDirManager,
+            MigratorProperties properties,
+            ObjectMapper objectMapper,
+            SnowflakeIdGenerator snowflake,
+            @Qualifier("etlJobExecutor") ExecutorService jobExecutor,
+            @Qualifier("etlTaskExecutor") ExecutorService taskExecutor,
+            @Qualifier("etlShardExecutor") ExecutorService shardExecutor,
+            @Qualifier("etlReaderExecutor") ExecutorService readerExecutor,
+            @Qualifier("etlWriterExecutor") ExecutorService writerExecutor) {
+        this.projectMapper = projectMapper;
+        this.datasourceMapper = datasourceMapper;
+        this.mappingJobMapper = mappingJobMapper;
+        this.batchMapper = batchMapper;
+        this.jobRunMapper = jobRunMapper;
+        this.shardMapper = shardMapper;
+        this.dirtyMapper = dirtyMapper;
+        this.watermarkMapper = watermarkMapper;
+        this.dsManager = dsManager;
+        this.dialectRegistry = dialectRegistry;
+        this.dictService = dictService;
+        this.metadataService = metadataService;
+        this.workDirManager = workDirManager;
+        this.properties = properties;
+        this.objectMapper = objectMapper;
+        this.transformEngine = new TransformEngine(snowflake);
+        this.jobExecutor = jobExecutor;
+        this.taskExecutor = taskExecutor;
+        this.shardExecutor = shardExecutor;
+        this.readerExecutor = readerExecutor;
+        this.writerExecutor = writerExecutor;
+    }
+
+    /**
+     * Validates DAG and returns topologically ordered jobs (throws DAG_CYCLE_ERR if cyclic).
+     */
+    public List<MigMappingJob> topologicalSort(List<MigMappingJob> jobs) {
+        Map<String, MigMappingJob> byCode = new LinkedHashMap<String, MigMappingJob>();
+        for (MigMappingJob j : jobs) {
+            byCode.put(j.getJobCode(), j);
+        }
+        Map<String, Integer> inDegree = new HashMap<String, Integer>();
+        Map<String, List<String>> adj = new HashMap<String, List<String>>();
+        for (MigMappingJob j : jobs) {
+            inDegree.put(j.getJobCode(), 0);
+            adj.put(j.getJobCode(), new ArrayList<String>());
+        }
+        for (MigMappingJob j : jobs) {
+            List<String> deps = parseDeps(j.getDependsOnJson());
+            for (String dep : deps) {
+                if (byCode.containsKey(dep)) {
+                    adj.get(dep).add(j.getJobCode());
+                    inDegree.put(j.getJobCode(), inDegree.get(j.getJobCode()) + 1);
+                }
+            }
+        }
+        Deque<String> q = new ArrayDeque<String>();
+        for (Map.Entry<String, Integer> e : inDegree.entrySet()) {
+            if (e.getValue() == 0) {
+                q.add(e.getKey());
+            }
+        }
+        List<MigMappingJob> ordered = new ArrayList<MigMappingJob>();
+        while (!q.isEmpty()) {
+            String cur = q.poll();
+            ordered.add(byCode.get(cur));
+            for (String next : adj.get(cur)) {
+                int d = inDegree.get(next) - 1;
+                inDegree.put(next, d);
+                if (d == 0) {
+                    q.add(next);
+                }
+            }
+        }
+        if (ordered.size() != jobs.size()) {
+            throw new BizException(ErrorCode.DAG_CYCLE_ERR, "映射任务依赖存在循环依赖，请检查 DAG 配置");
+        }
+        return ordered;
+    }
+
+    public MigExecBatch startBatch(Long projectId, List<Long> selectedJobIds, boolean async) {
+        MigProject project = projectMapper.selectById(projectId);
+        if (project == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "项目不存在: " + projectId);
+        }
+        LambdaQueryWrapper<MigMappingJob> qw = new LambdaQueryWrapper<MigMappingJob>()
+                .eq(MigMappingJob::getProjectId, projectId)
+                .eq(MigMappingJob::getEnabled, 1);
+        if (selectedJobIds != null && !selectedJobIds.isEmpty()) {
+            qw.in(MigMappingJob::getId, selectedJobIds);
+        }
+        List<MigMappingJob> jobs = mappingJobMapper.selectList(qw);
+        if (jobs.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "当前项目没有可执行的已启用映射任务");
+        }
+        List<MigMappingJob> ordered = topologicalSort(jobs);
+        Set<String> availableDictCodesUpper = null;
+        try {
+            availableDictCodesUpper = new HashSet<String>(dictService.listDictCodesUpper(projectId));
+            for (DictService.DictGroupVo dg : dictService.listGroups(projectId)) {
+                if (dg != null && dg.getDictName() != null && !dg.getDictName().trim().isEmpty()) {
+                    availableDictCodesUpper.add(dg.getDictName().trim().toUpperCase());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        for (MigMappingJob j : ordered) {
+            try {
+                MappingJobDsl parsedDsl = objectMapper.readValue(j.getDslJson(), MappingJobDsl.class);
+                MappingJobService.validateDslStrict(parsedDsl, transformEngine, availableDictCodesUpper, null);
+            } catch (BizException be) {
+                throw new BizException(be.getCode(), "任务「" + j.getJobName() + "」配置校验未通过：" + be.getMessage(), be);
+            } catch (Exception ex) {
+                throw new BizException(ErrorCode.DSL_INVALID, "任务「" + j.getJobName() + "」DSL 格式无效：" + ex.getMessage(), ex);
+            }
+        }
+
+        int seq = Math.floorMod(BATCH_NO_SEQ.incrementAndGet(), 10000);
+        String randTag = UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+        String batchNo = "B" + LocalDateTime.now().format(BATCH_FMT)
+                + "_" + String.format("%04d", seq) + "_" + randTag;
+        // Share per-project IdMapStore directory so SELECTED child runs can reuse parent ID mappings
+        Path idMapDir = getProjectIdMapDir(projectId);
+
+        MigExecBatch batch = new MigExecBatch();
+        batch.setProjectId(projectId);
+        batch.setBatchNo(batchNo);
+        batch.setTriggerType(selectedJobIds != null && !selectedJobIds.isEmpty() ? "SELECTED" : "FULL");
+        batch.setStatus("PENDING");
+        batch.setTotalJobs(ordered.size());
+        batch.setFinishedJobs(0);
+        batch.setTotalRead(0L);
+        batch.setTotalWrite(0L);
+        batch.setTotalDirty(0L);
+        batch.setIdmapDir(idMapDir.toAbsolutePath().toString());
+        batch.setCreatedBy("admin");
+        batch.setCreatedAt(LocalDateTime.now());
+        batchMapper.insert(batch);
+
+        List<MigExecJobRun> jobRuns = new ArrayList<MigExecJobRun>(ordered.size());
+        for (MigMappingJob j : ordered) {
+            MigExecJobRun jr = new MigExecJobRun();
+            jr.setBatchId(batch.getId());
+            jr.setJobId(j.getId());
+            jr.setJobCode(j.getJobCode());
+            jr.setDslSnapshotJson(j.getDslJson());
+            jr.setStatus("PENDING");
+            jr.setTotalShards(0);
+            jr.setFinishedShards(0);
+            jr.setReadRows(0L);
+            jr.setWriteRows(0L);
+            jr.setDirtyRows(0L);
+            jr.setAvgTps(0.0);
+            jobRuns.add(jr);
+        }
+        batchInsertJobRuns(jobRuns);
+
+        Runnable runner = () -> executeBatchInternal(batch, project, jobRuns, false);
+        if (async) {
+            jobExecutor.submit(runner);
+        } else {
+            runner.run();
+        }
+        return batchMapper.selectById(batch.getId());
+    }
+
+    public MigExecBatch resumeBatch(Long batchId, boolean async) {
+        MigExecBatch batch = batchMapper.selectById(batchId);
+        if (batch == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "批次不存在: " + batchId);
+        }
+        if ("RUNNING".equals(batch.getStatus())) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "该批次正在运行中");
+        }
+        MigProject project = projectMapper.selectById(batch.getProjectId());
+        List<MigExecJobRun> jobRuns = jobRunMapper.selectList(
+                new LambdaQueryWrapper<MigExecJobRun>().eq(MigExecJobRun::getBatchId, batchId).orderByAsc(MigExecJobRun::getId));
+
+        batch.setStatus("RUNNING");
+        batch.setEndTime(null);
+        batchMapper.updateById(batch);
+
+        Runnable runner = () -> executeBatchInternal(batch, project, jobRuns, true);
+        if (async) {
+            jobExecutor.submit(runner);
+        } else {
+            runner.run();
+        }
+        return batchMapper.selectById(batchId);
+    }
+
+    public void pauseBatch(Long batchId) {
+        RunningBatchHandle h = activeBatches.get(batchId);
+        if (h != null) {
+            h.paused.set(true);
+        }
+    }
+
+    public void cancelBatch(Long batchId) {
+        RunningBatchHandle h = activeBatches.get(batchId);
+        if (h != null) {
+            h.cancelled.set(true);
+        }
+    }
+
+    public boolean hasActiveBatches() {
+        return !activeBatches.isEmpty();
+    }
+
+    public LiveBatchMetrics getLiveMetrics(Long batchId) {
+        RunningBatchHandle h = activeBatches.get(batchId);
+        if (h != null) {
+            return buildLiveMetricsFromHandle(h);
+        }
+        return buildLiveMetricsFromBatch(batchMapper.selectById(batchId));
+    }
+
+    public LiveBatchMetrics getLiveMetrics(MigExecBatch batch) {
+        if (batch == null) {
+            return buildLiveMetricsFromBatch(null);
+        }
+        RunningBatchHandle h = activeBatches.get(batch.getId());
+        if (h != null) {
+            return buildLiveMetricsFromHandle(h);
+        }
+        return buildLiveMetricsFromBatch(batch);
+    }
+
+    private LiveBatchMetrics buildLiveMetricsFromHandle(RunningBatchHandle h) {
+        LiveBatchMetrics m = new LiveBatchMetrics();
+        m.setBatchId(h.batchId);
+        m.setBatchNo(h.batchNo);
+        m.setStatus(h.status);
+        m.setTotalJobs(h.totalJobs);
+        m.setFinishedJobs(h.finishedJobs.get());
+        m.setTotalRead(h.totalRead.get());
+        m.setTotalWrite(h.totalWrite.get());
+        m.setTotalDirty(h.totalDirty.get());
+        long elapsedSec = Math.max(1L, (System.currentTimeMillis() - h.startEpochMs) / 1000L);
+        m.setCurrentTps((double) h.totalWrite.get() / elapsedSec);
+        populateHeapMetrics(m);
+        return m;
+    }
+
+    private LiveBatchMetrics buildLiveMetricsFromBatch(MigExecBatch batch) {
+        LiveBatchMetrics m = new LiveBatchMetrics();
+        if (batch != null) {
+            m.setBatchId(batch.getId());
+            m.setBatchNo(batch.getBatchNo());
+            m.setStatus(batch.getStatus());
+            m.setTotalJobs(batch.getTotalJobs());
+            m.setFinishedJobs(batch.getFinishedJobs());
+            m.setTotalRead(batch.getTotalRead());
+            m.setTotalWrite(batch.getTotalWrite());
+            m.setTotalDirty(batch.getTotalDirty());
+            m.setCurrentTps(0.0);
+        }
+        populateHeapMetrics(m);
+        return m;
+    }
+
+    private void populateHeapMetrics(LiveBatchMetrics m) {
+        Runtime rt = Runtime.getRuntime();
+        m.setHeapUsedMb((rt.totalMemory() - rt.freeMemory()) / (1024 * 1024));
+        m.setHeapMaxMb(rt.maxMemory() / (1024 * 1024));
+    }
+
+    private void executeBatchInternal(MigExecBatch batch, MigProject project, List<MigExecJobRun> jobRuns, boolean isResume) {
+        int totalJobCount = batch.getTotalJobs() != null ? batch.getTotalJobs() : jobRuns.size();
+        RunningBatchHandle handle = new RunningBatchHandle(batch.getId(), batch.getBatchNo(), totalJobCount);
+        activeBatches.put(batch.getId(), handle);
+        MigDatasource sourceDs = datasourceMapper.selectById(project.getSourceDsId());
+        MigDatasource targetDs = datasourceMapper.selectById(project.getTargetDsId());
+        DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
+        DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
+        Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
+        TargetLookupCache targetLookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema());
+
+        batch.setStatus("RUNNING");
+        if (batch.getStartTime() == null) {
+            batch.setStartTime(LocalDateTime.now());
+        }
+        batchMapper.updateById(batch);
+
+        boolean anyFailed = false;
+        int finishedJobs = 0;
+        Path idMapDir = (batch.getIdmapDir() != null && !batch.getIdmapDir().trim().isEmpty())
+                ? java.nio.file.Paths.get(batch.getIdmapDir().trim())
+                : getProjectIdMapDir(project.getId());
+        IdMapStore idMapStore = null;
+
+        try {
+            idMapStore = acquireProjectIdMapStore(project.getId(), idMapDir);
+            // Build intra-batch DAG dependency graph for parallel execution of independent jobs
+            Map<String, MigExecJobRun> runByCode = new LinkedHashMap<String, MigExecJobRun>();
+            Map<String, MappingJobDsl> dslByCode = new HashMap<String, MappingJobDsl>();
+            Map<String, Integer> inDegree = new HashMap<String, Integer>();
+            Map<String, List<String>> dependents = new HashMap<String, List<String>>();
+            Set<String> completedOkCodes = new HashSet<String>();
+            Set<String> failedJobCodes = new HashSet<String>();
+
+            for (MigExecJobRun jr : jobRuns) {
+                runByCode.put(jr.getJobCode(), jr);
+                inDegree.put(jr.getJobCode(), 0);
+                dependents.put(jr.getJobCode(), new ArrayList<String>());
+                if ("SUCCESS".equals(jr.getStatus())) {
+                    finishedJobs++;
+                    completedOkCodes.add(jr.getJobCode());
+                    handle.totalRead.addAndGet(jr.getReadRows() != null ? jr.getReadRows() : 0L);
+                    handle.totalWrite.addAndGet(jr.getWriteRows() != null ? jr.getWriteRows() : 0L);
+                    handle.totalDirty.addAndGet(jr.getDirtyRows() != null ? jr.getDirtyRows() : 0L);
+                } else {
+                    dslByCode.put(jr.getJobCode(), objectMapper.readValue(jr.getDslSnapshotJson(), MappingJobDsl.class));
+                }
+            }
+            handle.finishedJobs.set(finishedJobs);
+            for (MigExecJobRun jr : jobRuns) {
+                if (completedOkCodes.contains(jr.getJobCode())) {
+                    continue;
+                }
+                MappingJobDsl dsl = dslByCode.get(jr.getJobCode());
+                if (dsl != null && dsl.getDependsOn() != null) {
+                    for (String dep : dsl.getDependsOn()) {
+                        if (runByCode.containsKey(dep) && !completedOkCodes.contains(dep)) {
+                            dependents.get(dep).add(jr.getJobCode());
+                            inDegree.put(jr.getJobCode(), inDegree.get(jr.getJobCode()) + 1);
+                        }
+                    }
+                }
+            }
+
+            Deque<String> readyQueue = new ArrayDeque<String>();
+            for (MigExecJobRun jr : jobRuns) {
+                if (!completedOkCodes.contains(jr.getJobCode()) && inDegree.get(jr.getJobCode()) == 0) {
+                    readyQueue.add(jr.getJobCode());
+                }
+            }
+
+            int maxConcurrentJobs = Math.max(1, properties.getMaxConcurrentJobs());
+            boolean sshTunnelActive = dsManager.isSshTunnelEnabled(sourceDs) || dsManager.isSshTunnelEnabled(targetDs);
+            int globalShards = Math.max(1, properties.getMaxConcurrentShards());
+            if (sshTunnelActive) {
+                int sshCap = Math.max(1, properties.getSshMaxConcurrentShards());
+                if (sshCap < globalShards) {
+                    log.info("SSH tunnel detected on batch {}: capping global concurrent shards {} -> {}",
+                            batch.getBatchNo(), globalShards, sshCap);
+                    globalShards = sshCap;
+                }
+            }
+            final Semaphore globalShardPermits = new Semaphore(globalShards);
+            ExecutorCompletionService<JobOutcome> ecs = new ExecutorCompletionService<JobOutcome>(taskExecutor);
+            int inFlight = 0;
+
+            while (!readyQueue.isEmpty() || inFlight > 0) {
+                while (inFlight < maxConcurrentJobs && !readyQueue.isEmpty()) {
+                    if (handle.cancelled.get() || handle.paused.get()) {
+                        readyQueue.clear();
+                        break;
+                    }
+                    final String code = readyQueue.poll();
+                    final MigExecJobRun jr = runByCode.get(code);
+                    final MappingJobDsl dsl = dslByCode.get(code);
+
+                    boolean upstreamFailed = false;
+                    if (dsl != null && dsl.getDependsOn() != null) {
+                        for (String dep : dsl.getDependsOn()) {
+                            if (failedJobCodes.contains(dep)) {
+                                upstreamFailed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (upstreamFailed) {
+                        jr.setStatus("FAILED");
+                        jr.setErrorMsg("上游依赖任务失败，已跳过执行");
+                        jobRunMapper.updateById(jr);
+                        failedJobCodes.add(code);
+                        anyFailed = true;
+                        for (String next : dependents.get(code)) {
+                            int d = inDegree.get(next) - 1;
+                            inDegree.put(next, d);
+                            if (d == 0) {
+                                readyQueue.add(next);
+                            }
+                        }
+                        continue;
+                    }
+
+                    final IdMapStore activeIdMapStore = idMapStore;
+                    inFlight++;
+                    ecs.submit(() -> {
+                        boolean ok = executeSingleJobRun(batch, project, sourceDs, targetDs, srcDialect, tgtDialect,
+                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, handle, globalShardPermits, isResume);
+                        return new JobOutcome(code, ok);
+                    });
+                }
+
+                if (inFlight == 0) {
+                    break;
+                }
+                JobOutcome outcome = ecs.take().get();
+                inFlight--;
+
+                if (outcome.success) {
+                    finishedJobs++;
+                    handle.finishedJobs.set(finishedJobs);
+                    completedOkCodes.add(outcome.jobCode);
+                } else {
+                    failedJobCodes.add(outcome.jobCode);
+                    anyFailed = true;
+                }
+                idMapStore.flush();
+
+                for (String next : dependents.get(outcome.jobCode)) {
+                    int d = inDegree.get(next) - 1;
+                    inDegree.put(next, d);
+                    if (d == 0) {
+                        readyQueue.add(next);
+                    }
+                }
+
+                batch.setFinishedJobs(finishedJobs);
+                batch.setTotalRead(handle.totalRead.get());
+                batch.setTotalWrite(handle.totalWrite.get());
+                batch.setTotalDirty(handle.totalDirty.get());
+                batchMapper.updateById(batch);
+            }
+
+            if (handle.cancelled.get()) {
+                batch.setStatus("CANCELLED");
+            } else if (handle.paused.get() && finishedJobs < jobRuns.size()) {
+                batch.setStatus("PAUSED");
+            } else if (anyFailed) {
+                batch.setStatus(finishedJobs > 0 ? "PARTIAL_FAIL" : "FAILED");
+            } else {
+                batch.setStatus("SUCCESS");
+            }
+            handle.status = batch.getStatus();
+        } catch (Exception e) {
+            log.error("Batch execution error batchId={}", batch.getId(), e);
+            batch.setStatus("FAILED");
+            handle.status = "FAILED";
+        } finally {
+            if (idMapStore != null) {
+                releaseProjectIdMapStore(project.getId());
+            }
+            batch.setEndTime(LocalDateTime.now());
+            batch.setTotalRead(handle.totalRead.get());
+            batch.setTotalWrite(handle.totalWrite.get());
+            batch.setTotalDirty(handle.totalDirty.get());
+            batchMapper.updateById(batch);
+            activeBatches.remove(batch.getId());
+            // Retain per-project idmap.db across batches so subsequent SELECTED child jobs can resolve idLookup()
+        }
+    }
+
+    private static final class JobOutcome {
+        final String jobCode;
+        final boolean success;
+        JobOutcome(String jobCode, boolean success) {
+            this.jobCode = jobCode;
+            this.success = success;
+        }
+    }
+
+    private void deleteDirQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        try {
+            java.util.stream.Stream<Path> walk = Files.walk(dir);
+            try {
+                List<Path> paths = new ArrayList<Path>();
+                walk.forEach(paths::add);
+                Collections.reverse(paths);
+                for (Path p : paths) {
+                    Files.deleteIfExists(p);
+                }
+            } finally {
+                walk.close();
+            }
+        } catch (Exception e) {
+            log.debug("IdMap directory cleanup skipped for {}: {}", dir, e.getMessage());
+        }
+    }
+
+    private boolean executeSingleJobRun(
+            MigExecBatch batch, MigProject project, MigDatasource sourceDs, MigDatasource targetDs,
+            DbDialect srcDialect, DbDialect tgtDialect, MigExecJobRun jr, MappingJobDsl dsl,
+            Map<String, Map<String, String>> dicts, IdMapStore idMapStore,
+            TargetLookupCache targetLookupCache,
+            RunningBatchHandle handle, Semaphore globalShardPermits, boolean isResume) {
+
+        long jobStartMs = System.currentTimeMillis();
+        jr.setStatus("RUNNING");
+        if (jr.getStartTime() == null) jr.setStartTime(LocalDateTime.now());
+        jr.setErrorMsg(null);
+        jobRunMapper.updateById(jr);
+
+        try {
+            // 1. Inspect target tables, execute optional preClean TRUNCATE, initialize SequenceBlockAllocator
+            Map<String, List<ColumnMeta>> targetColMetas = new LinkedHashMap<String, List<ColumnMeta>>();
+            Map<String, List<ColumnMeta>> targetColsByTable = new LinkedHashMap<String, List<ColumnMeta>>();
+            Map<String, String> targetPkCols = new LinkedHashMap<String, String>();
+            SequenceBlockAllocator seqAllocator = new SequenceBlockAllocator();
+
+            try (Connection tgtConn = dsManager.getConnection(targetDs)) {
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+                    String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
+                            ? ts.getSchema().trim() : project.getTargetSchema();
+                    if (!isResume && ts.getWriteStrategy() != null
+                            && "TRUNCATE".equalsIgnoreCase(ts.getWriteStrategy().getPreCleanMode())) {
+                        tgtDialect.lifecycleHook().truncateTable(tgtConn, tSchema, ts.getTable(), tgtDialect.sqlQuoter());
+                    }
+                    TableMeta tm = inspectTableCached(project.getTargetDsId(), tSchema, ts.getTable(), tgtConn, tgtDialect);
+                    targetColMetas.put(tKey, tm.getColumns());
+                    List<ColumnMeta> mappedCols = new ArrayList<ColumnMeta>();
+                    Map<String, ColumnMeta> byLower = new HashMap<String, ColumnMeta>();
+                    for (ColumnMeta c : tm.getColumns()) {
+                        byLower.put(c.getName().toLowerCase(), c);
+                    }
+                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                        ColumnMeta c = byLower.get(fm.getTargetCol().toLowerCase());
+                        if (c == null) {
+                            c = new ColumnMeta();
+                            c.setName(fm.getTargetCol());
+                        }
+                        mappedCols.add(c);
+                    }
+                    // Key by tKey (targetId + fallback table) so multi-branch same-table targets don't overwrite column labels
+                    targetColsByTable.put(tKey, mappedCols);
+                    if (ts.getTable() != null && !ts.getTable().trim().isEmpty()) {
+                        targetColsByTable.put(tKey + "::" + ts.getTable(), mappedCols);
+                        targetColsByTable.putIfAbsent(ts.getTable(), mappedCols);
+                    }
+
+                    String pkCol = (ts.getPkStrategy() != null
+                            && ts.getPkStrategy().getPkColumn() != null
+                            && !ts.getPkStrategy().getPkColumn().trim().isEmpty())
+                            ? ts.getPkStrategy().getPkColumn().trim()
+                            : (tm.getPrimaryKeys().isEmpty() ? null : tm.getPrimaryKeys().get(0));
+                    if (pkCol == null) {
+                        for (ColumnMeta c : tm.getColumns()) {
+                            if (c.isAutoIncrement()) {
+                                pkCol = c.getName();
+                                break;
+                            }
+                        }
+                    }
+                    if (pkCol != null) {
+                        targetPkCols.put(tKey, pkCol);
+                    }
+                    long nextStart = 1L;
+                    if (pkCol != null && needsSequenceAllocator(dsl, ts)) {
+                        SequenceMeta seqMeta = tgtDialect.metadataInspector()
+                                .inspectAutoIncrement(tgtConn, tSchema, ts.getTable(), pkCol);
+                        if (seqMeta != null) {
+                            long maxTbl = seqMeta.getMaxTableValue() != null ? seqMeta.getMaxTableValue() : 0L;
+                            long seqVal = seqMeta.getCurrentValue() != null ? seqMeta.getCurrentValue() : 0L;
+                            nextStart = Math.max(maxTbl, seqVal) + 1L;
+                        }
+                    }
+                    seqAllocator.initTableCursor(ts.getTable(), nextStart);
+                }
+            }
+
+            // 2. Resolve optional incremental watermark, compile source SQL and plan/load shards
+            final SourceSqlBuilder.CompiledSourceSql compiledSource;
+            String pendingWatermarkUpper = null;
+            MappingJobDsl.IncrementalSpec incSpec = (dsl.getSource() != null) ? dsl.getSource().getIncremental() : null;
+            boolean incrementalActive = incSpec != null && incSpec.isEnabled()
+                    && incSpec.getWatermarkColumn() != null && !incSpec.getWatermarkColumn().trim().isEmpty()
+                    && dsl.getSource().getBaseTable() != null
+                    && !"UNION".equalsIgnoreCase(dsl.getSource().getMode())
+                    && !"CUSTOM_SQL".equalsIgnoreCase(dsl.getSource().getMode());
+
+            List<MigExecShard> shards = shardMapper.selectList(
+                    new LambdaQueryWrapper<MigExecShard>().eq(MigExecShard::getJobRunId, jr.getId())
+                            .orderByAsc(MigExecShard::getShardIndex));
+
+            try (Connection srcConn = dsManager.getConnection(sourceDs)) {
+                if (incrementalActive) {
+                    if (shards.isEmpty()) {
+                        WatermarkWindow window = computeWatermarkWindow(srcConn, srcDialect, project, jr, dsl.getSource(), incSpec);
+                        if (window.noNewData) {
+                            log.info("增量水位线无新数据，跳过同步: job={}, col={}, watermark={}",
+                                    jr.getJobCode(), incSpec.getWatermarkColumn(), window.lastValue);
+                            jr.setTotalShards(0);
+                            jr.setFinishedShards(0);
+                            jr.setReadRows(0L);
+                            jr.setWriteRows(0L);
+                            jr.setDirtyRows(0L);
+                            jr.setAvgTps(0.0);
+                            jr.setSeqSyncStatus("SKIPPED");
+                            jr.setStatus("SUCCESS");
+                            jr.setEndTime(LocalDateTime.now());
+                            jobRunMapper.updateById(jr);
+                            return true;
+                        }
+                        pendingWatermarkUpper = window.upperBound;
+                        if (pendingWatermarkUpper != null) {
+                            incSpec.setLockedUpperBound(pendingWatermarkUpper);
+                        }
+                        if (window.predicate != null && !window.predicate.isEmpty()) {
+                            String origWhere = dsl.getSource().getWhereClause();
+                            String mergedWhere = (origWhere != null && !origWhere.trim().isEmpty())
+                                    ? "(" + origWhere.trim() + ") AND (" + window.predicate + ")"
+                                    : window.predicate;
+                            dsl.getSource().setWhereClause(mergedWhere);
+                            // Persist locked watermark window & upperBound inside jobRun DSL snapshot so RESUME reuses exact same window
+                            jr.setDslSnapshotJson(objectMapper.writeValueAsString(dsl));
+                            jobRunMapper.updateById(jr);
+                        } else if (pendingWatermarkUpper != null) {
+                            jr.setDslSnapshotJson(objectMapper.writeValueAsString(dsl));
+                            jobRunMapper.updateById(jr);
+                        }
+                    } else {
+                        // On RESUME with existing shards, preserve the interrupted run's locked upper bound
+                        // (NEVER re-query live source MAX, which would advance watermark past pause-window rows!)
+                        if (incSpec.getLockedUpperBound() != null && !incSpec.getLockedUpperBound().trim().isEmpty()) {
+                            pendingWatermarkUpper = incSpec.getLockedUpperBound().trim();
+                        } else {
+                            pendingWatermarkUpper = extractLockedWatermarkUpperFromWhere(dsl.getSource().getWhereClause());
+                        }
+                    }
+                }
+
+                com.company.migrator.spi.MetadataInspector cachedSrcInspector = buildCachedInspector(
+                        project.getSourceDsId(), project.getSourceSchema(), srcDialect.metadataInspector());
+                compiledSource = SourceSqlBuilder.build(dsl, project.getSourceSchema(),
+                        srcConn, cachedSrcInspector, srcDialect.sqlQuoter(),
+                        transformEngine, properties.isEnableColumnPruning());
+
+                if (shards.isEmpty()) {
+                    SourceSplitRequest splitReq = buildSplitRequest(dsl, project.getSourceDsId(), project.getSourceSchema(), srcConn, srcDialect);
+                    List<ShardSpec> specs = srcDialect.splitStrategy().planShards(srcConn, splitReq);
+                    shards = new ArrayList<MigExecShard>(specs.size());
+                    for (ShardSpec sp : specs) {
+                        MigExecShard sh = new MigExecShard();
+                        sh.setBatchId(batch.getId());
+                        sh.setJobRunId(jr.getId());
+                        sh.setShardIndex(sp.getShardIndex());
+                        sh.setSplitStrategy(sp.getStrategy());
+                        sh.setSplitRangeJson(objectMapper.writeValueAsString(sp));
+                        sh.setStatus("PENDING");
+                        sh.setReadRows(0L);
+                        sh.setWriteRows(0L);
+                        sh.setDirtyRows(0L);
+                        sh.setRetryCount(0);
+                        shards.add(sh);
+                    }
+                    batchInsertShards(shards);
+                    jr.setTotalShards(shards.size());
+                    jobRunMapper.updateById(jr);
+                }
+            }
+
+            // 3. Dispatch pending/failed shards concurrently (bounded by parallelShards)
+            int maxDirty = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getMaxDirtyRows() > 0)
+                    ? dsl.getRuntimePolicy().getMaxDirtyRows() : properties.getDefaultMaxDirtyRows();
+            double maxDirtyRatio = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getMaxDirtyRatio() > 0.0
+                    && dsl.getRuntimePolicy().getMaxDirtyRatio() <= 1.0)
+                    ? dsl.getRuntimePolicy().getMaxDirtyRatio() : properties.getDefaultMaxDirtyRatio();
+            int fetchSize = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getFetchSize() > 0)
+                    ? dsl.getRuntimePolicy().getFetchSize() : properties.getDefaultFetchSize();
+            int defaultParallel = Math.max(1, properties.getDefaultParallelShards());
+            boolean sshTunnelActive = dsManager.isSshTunnelEnabled(sourceDs) || dsManager.isSshTunnelEnabled(targetDs);
+            int maxAllowedShards = Math.max(1, properties.getMaxConcurrentShards());
+            if (sshTunnelActive) {
+                maxAllowedShards = Math.min(maxAllowedShards, Math.max(1, properties.getSshMaxConcurrentShards()));
+            }
+            int parallelShards = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getParallelShards() > 0)
+                    ? Math.min(dsl.getRuntimePolicy().getParallelShards(), maxAllowedShards)
+                    : Math.min(defaultParallel, maxAllowedShards);
+            final Semaphore shardPermits = new Semaphore(parallelShards);
+
+            final AtomicInteger finishedShards = new AtomicInteger(0);
+            final AtomicLong jobRead = new AtomicLong(0);
+            final AtomicLong jobWrite = new AtomicLong(0);
+            final AtomicLong jobDirty = new AtomicLong(0);
+
+            // Pre-accumulate previously completed shards (for RESUME) into BOTH job & batch counters
+            List<MigExecShard> pendingShards = new ArrayList<MigExecShard>();
+            for (MigExecShard sh : shards) {
+                if ("SUCCESS".equals(sh.getStatus())) {
+                    finishedShards.incrementAndGet();
+                    long sRead = sh.getReadRows() != null ? sh.getReadRows() : 0L;
+                    long sWrite = sh.getWriteRows() != null ? sh.getWriteRows() : 0L;
+                    long sDirty = sh.getDirtyRows() != null ? sh.getDirtyRows() : 0L;
+                    jobRead.addAndGet(sRead);
+                    jobWrite.addAndGet(sWrite);
+                    jobDirty.addAndGet(sDirty);
+                    handle.totalRead.addAndGet(sRead);
+                    handle.totalWrite.addAndGet(sWrite);
+                    handle.totalDirty.addAndGet(sDirty);
+                } else {
+                    pendingShards.add(sh);
+                }
+            }
+
+            final AtomicInteger jobDirtyCounter = new AtomicInteger((int) jobDirty.get());
+            final AtomicLong jobReadCounter = new AtomicLong(jobRead.get());
+
+            List<Future<Boolean>> futures = new ArrayList<Future<Boolean>>();
+            for (final MigExecShard sh : pendingShards) {
+                futures.add(shardExecutor.submit(() -> {
+                    boolean acquired = false;
+                    boolean globalAcquired = false;
+                    try {
+                        shardPermits.acquire();
+                        acquired = true;
+                        if (globalShardPermits != null) {
+                            globalShardPermits.acquire();
+                            globalAcquired = true;
+                        }
+                        if (handle.cancelled.get() || handle.paused.get()) {
+                            return false;
+                        }
+                        sh.setStatus("RUNNING");
+                        sh.setStartTime(LocalDateTime.now());
+                        sh.setRetryCount((sh.getRetryCount() != null ? sh.getRetryCount() : 0) + (isResume ? 1 : 0));
+                        shardMapper.updateById(sh);
+
+                        try (Connection sConn = borrowConnectionWithRetry(sourceDs, handle);
+                             Connection tConn = borrowConnectionWithRetry(targetDs, handle)) {
+                            ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
+                            TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
+                                    seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache);
+                            DirtyRecordSink dirtySink = new DirtyRecordSink(
+                                    batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
+                                    dirtyMapper, workDirManager, objectMapper, targetColsByTable,
+                                    jobDirtyCounter, jobReadCounter);
+                            dirtySink.setSqlSessionFactory(this.sqlSessionFactory);
+                            ShardPipelineWorker worker = new ShardPipelineWorker();
+                            ShardPipelineWorker.PipelineOptions pipeOpts = new ShardPipelineWorker.PipelineOptions();
+                            pipeOpts.setCommitBatchCount(properties.getDefaultCommitBatchCount());
+                            pipeOpts.setEnableAsyncWriter(properties.isEnableAsyncWriter());
+                            pipeOpts.setWriterExecutor(writerExecutor);
+                            pipeOpts.setOpengaussAsyncCommit(properties.isOpengaussAsyncCommit());
+                            pipeOpts.setEnableStagingUpsert(properties.isEnableStagingUpsert());
+                            pipeOpts.setEnableClientNotNullPrecheck(properties.isEnableClientNotNullPrecheck());
+                            ShardPipelineWorker.ShardMetrics m = worker.runShard(
+                                    sConn, tConn, srcDialect, tgtDialect, compiledSource, spec, dsl,
+                                    project.getTargetSchema(), targetColMetas, transformEngine, tCtx, dirtySink,
+                                    readerExecutor, handle.cancelled, handle.paused, fetchSize,
+                                    properties.getDefaultQueueCapacity(),
+                                    handle.totalRead, handle.totalWrite, handle.totalDirty, pipeOpts);
+
+                            if (m.pausedBeforeCommit) {
+                                sh.setStatus("PENDING");
+                                sh.setReadRows(0L);
+                                sh.setWriteRows(0L);
+                                sh.setDirtyRows(0L);
+                                sh.setEndTime(null);
+                                shardMapper.updateById(sh);
+                                return false;
+                            }
+
+                            long rRows = m.readRows.get();
+                            long wRows = m.writeRows.get();
+                            long dRows = m.dirtyRows.get();
+                            sh.setReadRows(rRows);
+                            sh.setWriteRows(wRows);
+                            sh.setDirtyRows(dRows);
+                            sh.setEndTime(LocalDateTime.now());
+                            jobRead.addAndGet(rRows);
+                            jobWrite.addAndGet(wRows);
+                            jobDirty.addAndGet(dRows);
+
+                            if (handle.cancelled.get()) {
+                                sh.setStatus("CANCELLED");
+                                shardMapper.updateById(sh);
+                                return false;
+                            }
+                            if (dirtySink.isFused()) {
+                                sh.setStatus("FAILED");
+                                String reason = dirtySink.getFuseReason();
+                                sh.setErrorMsg(reason != null ? reason : ("脏数据超过熔断阈值(" + maxDirty + ")"));
+                                shardMapper.updateById(sh);
+                                return false;
+                            }
+                            sh.setStatus("SUCCESS");
+                            shardMapper.updateById(sh);
+                            finishedShards.incrementAndGet();
+                            return true;
+                        }
+                    } catch (Exception ex) {
+                        log.error("Shard failed shardId={}", sh.getId(), ex);
+                        sh.setStatus("FAILED");
+                        sh.setErrorMsg(ex.getMessage());
+                        sh.setEndTime(LocalDateTime.now());
+                        shardMapper.updateById(sh);
+                        return false;
+                    } finally {
+                        if (globalAcquired) {
+                            globalShardPermits.release();
+                        }
+                        if (acquired) {
+                            shardPermits.release();
+                        }
+                    }
+                }));
+            }
+
+            boolean allShardsOk = true;
+            for (Future<Boolean> f : futures) {
+                if (!Boolean.TRUE.equals(f.get())) {
+                    allShardsOk = false;
+                }
+            }
+
+            boolean countFused = jobDirtyCounter.get() > maxDirty;
+            boolean ratioFused = !handle.cancelled.get()
+                    && !(handle.paused.get() && finishedShards.get() < shards.size())
+                    && jobRead.get() > 0L
+                    && maxDirtyRatio > 0.0 && maxDirtyRatio < 1.0
+                    && ((double) jobDirty.get() / (double) jobRead.get()) > maxDirtyRatio;
+            boolean isFused = countFused || ratioFused;
+            if (isFused) {
+                allShardsOk = false;
+            }
+
+            // 4. Sync auto-increment sequences on target tables after all shards complete
+            if (allShardsOk && !handle.cancelled.get() && finishedShards.get() == shards.size()) {
+                try (Connection tgtConn = dsManager.getConnection(targetDs)) {
+                    boolean anySynced = false;
+                    for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                        boolean autoSync = ts.getPkStrategy() == null || ts.getPkStrategy().isAutoSyncSeq();
+                        if (!autoSync) {
+                            continue;
+                        }
+                        String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+                        String resolvedPkCol = targetPkCols.get(tKey);
+                        String explicitSeq = ts.getPkStrategy() != null ? ts.getPkStrategy().getSequenceName() : null;
+                        if (resolvedPkCol != null && !resolvedPkCol.trim().isEmpty()) {
+                            String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
+                                    ? ts.getSchema().trim() : project.getTargetSchema();
+                            tgtDialect.lifecycleHook().syncAutoIncrementSequence(
+                                    tgtConn, tSchema, ts.getTable(), resolvedPkCol, explicitSeq);
+                            anySynced = true;
+                        }
+                    }
+                    jr.setSeqSyncStatus(anySynced ? "SUCCESS" : "SKIPPED");
+                } catch (Exception seqEx) {
+                    log.warn("Sequence sync warning for job {}: {}", jr.getJobCode(), seqEx.getMessage());
+                    jr.setSeqSyncStatus("FAILED");
+                }
+                // 4b. Persist incremental watermark upper bound once all shards succeed
+                if (incrementalActive && pendingWatermarkUpper != null) {
+                    saveWatermark(project.getId(), jr.getJobId(), jr.getJobCode(), incSpec, pendingWatermarkUpper, batch.getId());
+                }
+            }
+
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - jobStartMs);
+            jr.setFinishedShards(finishedShards.get());
+            jr.setReadRows(jobRead.get());
+            jr.setWriteRows(jobWrite.get());
+            jr.setDirtyRows(jobDirty.get());
+            jr.setAvgTps((double) jobWrite.get() * 1000.0 / elapsedMs);
+            jr.setEndTime(LocalDateTime.now());
+            if (handle.cancelled.get()) {
+                jr.setStatus("CANCELLED");
+            } else if (handle.paused.get() && finishedShards.get() < shards.size()) {
+                jr.setStatus("PAUSED");
+            } else if (isFused) {
+                jr.setStatus("FUSED");
+                if (countFused) {
+                    jr.setErrorMsg("任务因脏数据行数(" + jobDirtyCounter.get() + ")超过熔断阈值(" + maxDirty + ")已停止");
+                } else {
+                    jr.setErrorMsg(String.format("任务因脏数据比例(%.1f%%, %d/%d)超过熔断阈值(%.1f%%)已停止",
+                            (double) jobDirty.get() * 100.0 / jobRead.get(), jobDirty.get(), jobRead.get(), maxDirtyRatio * 100.0));
+                }
+            } else {
+                jr.setStatus(allShardsOk ? "SUCCESS" : "FAILED");
+            }
+            jobRunMapper.updateById(jr);
+            return allShardsOk;
+        } catch (Exception e) {
+            log.error("Job run failed jobRunId={}", jr.getId(), e);
+            jr.setStatus("FAILED");
+            jr.setErrorMsg(e.getMessage());
+            jr.setEndTime(LocalDateTime.now());
+            jobRunMapper.updateById(jr);
+            return false;
+        }
+    }
+
+    private Connection borrowConnectionWithRetry(MigDatasource ds, RunningBatchHandle handle) throws Exception {
+        try {
+            return dsManager.getConnection(ds);
+        } catch (Exception firstEx) {
+            if (!dsManager.isSshTunnelEnabled(ds) || handle.cancelled.get() || handle.paused.get()) {
+                throw firstEx;
+            }
+            log.warn("Transient connection acquisition failure over SSH tunnel for ds={}; retrying once: {}",
+                    ds.getName(), firstEx.getMessage());
+            try {
+                Thread.sleep(600L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw firstEx;
+            }
+            if (handle.cancelled.get() || handle.paused.get()) {
+                throw firstEx;
+            }
+            return dsManager.getConnection(ds);
+        }
+    }
+
+    private SourceSplitRequest buildSplitRequest(
+            MappingJobDsl dsl, Long sourceDsId, String defaultSchema, Connection srcConn, DbDialect srcDialect) {
+        SourceSplitRequest req = new SourceSplitRequest();
+        MappingJobDsl.SourceSpec src = dsl.getSource();
+        MappingJobDsl.SplitConfigSpec sc = src.getSplitConfig();
+        String mode = src.getMode() != null ? src.getMode().toUpperCase() : "SINGLE";
+        if ("UNION".equals(mode) || "CUSTOM_SQL".equals(mode) || src.getBaseTable() == null) {
+            req.setPreferredStrategy("SINGLE_STREAM");
+            req.setShardCount(1);
+            return req;
+        }
+        MappingJobDsl.TableRef base = src.getBaseTable();
+        String schema = (base.getSchema() != null && !base.getSchema().isEmpty()) ? base.getSchema() : defaultSchema;
+        String table = base.getTable();
+        req.setSchema(schema);
+        req.setTable(table);
+        req.setAlias(base.getAlias() != null && !base.getAlias().isEmpty() ? base.getAlias() : "t0");
+        req.setWhereClause(src.getWhereClause());
+
+        String preferredStrategy = (sc != null && sc.getStrategy() != null && !sc.getStrategy().trim().isEmpty())
+                ? sc.getStrategy().trim().toUpperCase() : "AUTO";
+        req.setPreferredStrategy(preferredStrategy);
+
+        int maxHardCap = Math.max(1, properties.getMaxConcurrentShards());
+        int autoCap = Math.max(1, Math.min(properties.getMaxAutoShards(), maxHardCap));
+
+        int shardCount;
+        if ("SINGLE_STREAM".equals(preferredStrategy)) {
+            shardCount = 1;
+        } else if (sc == null || sc.getShardCount() <= 0) {
+            long estRows = estimateSourceRowCount(sourceDsId, srcConn, srcDialect, schema, table);
+            shardCount = recommendShardCount(estRows, autoCap);
+            log.info("Auto-planned shard concurrency for {}.{}: estimatedRows={}, shards={} (cap={})",
+                    schema, table, estRows, shardCount, autoCap);
+        } else {
+            shardCount = Math.max(1, Math.min(sc.getShardCount(), maxHardCap));
+        }
+        req.setShardCount(shardCount);
+
+        String splitCol = (sc != null && sc.getSplitColumn() != null && !sc.getSplitColumn().trim().isEmpty())
+                ? sc.getSplitColumn().trim()
+                : (base.getPkColumns() != null && !base.getPkColumns().isEmpty() ? base.getPkColumns().get(0) : null);
+        if (splitCol == null && shardCount > 1) {
+            splitCol = detectNumericOrFirstPk(sourceDsId, srcConn, srcDialect, schema, table);
+        }
+        req.setSplitColumn(splitCol);
+        return req;
+    }
+
+    /**
+     * Estimates source table row count using cached MetadataService first, falling back to a bounded COUNT(*).
+     * Returns -1 when unknown (e.g., query timeout on a huge unanalyzed table).
+     */
+    private long estimateSourceRowCount(Long sourceDsId, Connection conn, DbDialect dialect, String schema, String table) {
+        if (table == null || table.trim().isEmpty()) {
+            return 0L;
+        }
+        try {
+            List<TableSummary> summaries = sourceDsId != null
+                    ? metadataService.listTables(sourceDsId, schema, false)
+                    : dialect.metadataInspector().listTables(conn, schema);
+            for (TableSummary ts : summaries) {
+                if (ts.getTableName() != null && ts.getTableName().equalsIgnoreCase(table)) {
+                    if (ts.getEstimatedRows() != null && ts.getEstimatedRows() > 0L) {
+                        return ts.getEstimatedRows();
+                    }
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Catalog row estimate unavailable for {}.{}: {}", schema, table, e.getMessage());
+        }
+        String qualified = dialect.sqlQuoter().qualifyTable(schema, table);
+        try (Statement st = conn.createStatement()) {
+            st.setQueryTimeout(5);
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + qualified)) {
+                if (rs.next()) {
+                    return rs.getLong(1);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Fast COUNT(*) skipped for {}.{}: {}", schema, table, e.getMessage());
+            return -1L;
+        }
+        return 0L;
+    }
+
+    /**
+     * Picks an optimal shard count based on table size while respecting the configured upper cap (default 8).
+     */
+    static int recommendShardCount(long estimatedRows, int maxCap) {
+        int cap = Math.max(1, maxCap);
+        if (estimatedRows < 0L) {
+            return Math.min(4, cap);
+        }
+        if (estimatedRows < 10_000L) {
+            return 1;
+        }
+        if (estimatedRows < 100_000L) {
+            return Math.min(2, cap);
+        }
+        if (estimatedRows < 500_000L) {
+            return Math.min(4, cap);
+        }
+        if (estimatedRows < 2_000_000L) {
+            return Math.min(6, cap);
+        }
+        return Math.min(8, cap);
+    }
+
+    private String detectNumericOrFirstPk(Long sourceDsId, Connection conn, DbDialect dialect, String schema, String table) {
+        try {
+            TableMeta meta = inspectTableCached(sourceDsId, schema, table, conn, dialect);
+            if (meta == null || meta.getPrimaryKeys() == null || meta.getPrimaryKeys().isEmpty()) {
+                return null;
+            }
+            if (meta.getColumns() != null) {
+                for (String pk : meta.getPrimaryKeys()) {
+                    for (ColumnMeta cm : meta.getColumns()) {
+                        if (pk.equalsIgnoreCase(cm.getName()) && cm.getCanonicalType() != null) {
+                            String ct = cm.getCanonicalType().name();
+                            if ("INT".equals(ct) || "BIGINT".equals(ct) || "DECIMAL".equals(ct)) {
+                                return cm.getName();
+                            }
+                        }
+                    }
+                }
+            }
+            return meta.getPrimaryKeys().get(0);
+        } catch (Exception e) {
+            log.debug("Auto PK detection skipped for {}.{}: {}", schema, table, e.getMessage());
+            return null;
+        }
+    }
+
+    private TableMeta inspectTableCached(Long dsId, String schema, String table, Connection conn, DbDialect dialect) throws java.sql.SQLException {
+        if (dsId != null && metadataService != null && table != null && !table.trim().isEmpty()) {
+            try {
+                TableMeta cached = metadataService.inspectTable(dsId, schema, table);
+                if (cached != null && cached.getColumns() != null && !cached.getColumns().isEmpty()) {
+                    return cached;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return dialect.metadataInspector().inspectTable(conn, schema, table);
+    }
+
+    private com.company.migrator.spi.MetadataInspector buildCachedInspector(
+            final Long dsId, final String defaultSchema, final com.company.migrator.spi.MetadataInspector delegate) {
+        return new com.company.migrator.spi.MetadataInspector() {
+            @Override
+            public List<String> listSchemas(Connection conn) throws java.sql.SQLException {
+                return delegate.listSchemas(conn);
+            }
+
+            @Override
+            public List<TableSummary> listTables(Connection conn, String schema) throws java.sql.SQLException {
+                return delegate.listTables(conn, schema);
+            }
+
+            @Override
+            public TableMeta inspectTable(Connection conn, String schema, String table) throws java.sql.SQLException {
+                if (dsId != null && metadataService != null && table != null && !table.trim().isEmpty()) {
+                    try {
+                        String sc = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : defaultSchema;
+                        TableMeta cached = metadataService.inspectTable(dsId, sc, table);
+                        if (cached != null && cached.getColumns() != null && !cached.getColumns().isEmpty()) {
+                            return cached;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                return delegate.inspectTable(conn, schema, table);
+            }
+
+            @Override
+            public SequenceMeta inspectAutoIncrement(Connection conn, String schema, String table, String pkCol) throws java.sql.SQLException {
+                return delegate.inspectAutoIncrement(conn, schema, table, pkCol);
+            }
+        };
+    }
+
+    private boolean needsSequenceAllocator(MappingJobDsl dsl, MappingJobDsl.TargetTableSpec ts) {
+        if (ts.getFieldMappings() != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                if (fm != null && fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
+                    return true;
+                }
+            }
+        }
+        if (dsl != null && dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null && cv.getExpr() != null && cv.getExpr().contains("seqNext")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void batchInsertJobRuns(List<MigExecJobRun> jobRuns) {
+        if (jobRuns == null || jobRuns.isEmpty()) return;
+        if (sqlSessionFactory != null && jobRuns.size() > 1) {
+            try (SqlSession session = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+                MigExecJobRunMapper batchMapperRef = session.getMapper(MigExecJobRunMapper.class);
+                for (int i = 0; i < jobRuns.size(); i++) {
+                    batchMapperRef.insert(jobRuns.get(i));
+                    if ((i + 1) % 200 == 0) {
+                        session.flushStatements();
+                    }
+                }
+                session.flushStatements();
+                session.commit();
+                return;
+            } catch (Exception e) {
+                log.warn("Batch insert jobRuns fallback to single insert: {}", e.getMessage());
+            }
+        }
+        for (MigExecJobRun jr : jobRuns) {
+            jobRunMapper.insert(jr);
+        }
+    }
+
+    private void batchInsertShards(List<MigExecShard> shards) {
+        if (shards == null || shards.isEmpty()) return;
+        if (sqlSessionFactory != null && shards.size() > 1) {
+            try (SqlSession session = sqlSessionFactory.openSession(ExecutorType.BATCH, false)) {
+                MigExecShardMapper batchMapperRef = session.getMapper(MigExecShardMapper.class);
+                for (int i = 0; i < shards.size(); i++) {
+                    batchMapperRef.insert(shards.get(i));
+                    if ((i + 1) % 200 == 0) {
+                        session.flushStatements();
+                    }
+                }
+                session.flushStatements();
+                session.commit();
+                return;
+            } catch (Exception e) {
+                log.warn("Batch insert shards fallback to single insert: {}", e.getMessage());
+            }
+        }
+        for (MigExecShard sh : shards) {
+            shardMapper.insert(sh);
+        }
+    }
+
+    private static final DateTimeFormatter WM_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter WM_DT_MILLIS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    private static final java.util.regex.Pattern LEGACY_WM_UPPER_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)<=\\s*(?:TO_TIMESTAMP\\(\\s*'([^']+)'|TIMESTAMP\\s+'([^']+)'|'([^']+)'|(-?\\d+(?:\\.\\d+)?))");
+
+    private static String extractLockedWatermarkUpperFromWhere(String whereClause) {
+        if (whereClause == null || whereClause.trim().isEmpty()) {
+            return null;
+        }
+        java.util.regex.Matcher m = LEGACY_WM_UPPER_PATTERN.matcher(whereClause);
+        String lastMatch = null;
+        while (m.find()) {
+            for (int g = 1; g <= 4; g++) {
+                if (m.group(g) != null && !m.group(g).trim().isEmpty()) {
+                    lastMatch = m.group(g).trim();
+                    break;
+                }
+            }
+        }
+        return lastMatch;
+    }
+
+    private static class WatermarkWindow {
+        boolean noNewData;
+        String lastValue;
+        String upperBound;
+        String predicate;
+    }
+
+    private WatermarkWindow computeWatermarkWindow(
+            Connection srcConn, DbDialect srcDialect, MigProject project, MigExecJobRun jr,
+            MappingJobDsl.SourceSpec source, MappingJobDsl.IncrementalSpec inc) throws Exception {
+        WatermarkWindow win = new WatermarkWindow();
+        MigJobWatermark existing = watermarkMapper.selectOne(
+                new LambdaQueryWrapper<MigJobWatermark>().eq(MigJobWatermark::getJobId, jr.getJobId()));
+        String lastVal = (existing != null && existing.getWatermarkVal() != null && !existing.getWatermarkVal().trim().isEmpty())
+                ? existing.getWatermarkVal().trim()
+                : (inc.getInitialValue() != null && !inc.getInitialValue().trim().isEmpty() ? inc.getInitialValue().trim() : null);
+        win.lastValue = lastVal;
+
+        MappingJobDsl.TableRef base = source.getBaseTable();
+        String baseSchema = (base.getSchema() != null && !base.getSchema().trim().isEmpty())
+                ? base.getSchema().trim() : project.getSourceSchema();
+        String baseAlias = (base.getAlias() != null && !base.getAlias().trim().isEmpty())
+                ? base.getAlias().trim() : "t0";
+        String wmColRaw = inc.getWatermarkColumn().trim();
+        String qualifiedCol;
+        int dot = wmColRaw.indexOf('.');
+        if (dot > 0 && dot < wmColRaw.length() - 1) {
+            qualifiedCol = wmColRaw.substring(0, dot).trim() + "."
+                    + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw.substring(dot + 1).trim());
+        } else {
+            qualifiedCol = baseAlias + "." + srcDialect.sqlQuoter().quoteIdentifier(wmColRaw);
+        }
+
+        StringBuilder maxSql = new StringBuilder();
+        maxSql.append("SELECT MAX(").append(qualifiedCol).append(") FROM ")
+                .append(srcDialect.sqlQuoter().qualifyTable(baseSchema, base.getTable()))
+                .append(" ").append(baseAlias);
+        // Emit source.joins so JOIN-mode watermark columns or join-table WHERE filters resolve cleanly
+        if (source.getJoins() != null && !source.getJoins().isEmpty()) {
+            int jIdx = 1;
+            for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                if (j == null || j.getTable() == null || j.getTable().trim().isEmpty()) {
+                    jIdx++;
+                    continue;
+                }
+                String jSchema = (j.getSchema() != null && !j.getSchema().trim().isEmpty())
+                        ? j.getSchema().trim() : project.getSourceSchema();
+                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty())
+                        ? j.getAlias().trim() : ("t" + jIdx);
+                String jType = j.getType() != null ? j.getType().trim().toUpperCase() : "LEFT_JOIN";
+                String joinKw;
+                if ("INNER_JOIN".equals(jType) || "INNER JOIN".equals(jType)) {
+                    joinKw = " INNER JOIN ";
+                } else if ("RIGHT_JOIN".equals(jType) || "RIGHT JOIN".equals(jType)) {
+                    joinKw = " RIGHT JOIN ";
+                } else {
+                    joinKw = " LEFT JOIN ";
+                }
+                maxSql.append(joinKw)
+                        .append(srcDialect.sqlQuoter().qualifyTable(jSchema, j.getTable().trim()))
+                        .append(" ").append(jAlias);
+                if (j.getOn() != null && !j.getOn().trim().isEmpty()) {
+                    maxSql.append(" ON ").append(j.getOn().trim());
+                }
+                jIdx++;
+            }
+        }
+        if (source.getWhereClause() != null && !source.getWhereClause().trim().isEmpty()) {
+            maxSql.append(" WHERE ").append(source.getWhereClause().trim());
+        }
+
+        Object rawMax = null;
+        try (Statement st = srcConn.createStatement(); ResultSet rs = st.executeQuery(maxSql.toString())) {
+            if (rs.next()) {
+                rawMax = rs.getObject(1);
+            }
+        }
+        if (rawMax == null) {
+            win.noNewData = true;
+            return win;
+        }
+        String wmType = inc.getWatermarkType() != null ? inc.getWatermarkType().trim().toUpperCase() : "TIMESTAMP";
+        String upperStr = formatWatermarkValue(rawMax, wmType);
+        win.upperBound = upperStr;
+
+        if (lastVal != null && !isGreater(upperStr, lastVal, wmType)) {
+            win.noNewData = true;
+            return win;
+        }
+
+        String upperLit = toSqlLiteral(upperStr, wmType, srcDialect.dbType());
+        if (lastVal != null) {
+            String lowerLit = toSqlLiteral(lastVal, wmType, srcDialect.dbType());
+            win.predicate = qualifiedCol + " > " + lowerLit + " AND " + qualifiedCol + " <= " + upperLit;
+        } else {
+            win.predicate = qualifiedCol + " <= " + upperLit;
+        }
+        return win;
+    }
+
+    private String formatWatermarkValue(Object raw, String wmType) {
+        if (raw instanceof Timestamp) {
+            LocalDateTime ldt = ((Timestamp) raw).toLocalDateTime();
+            return ldt.getNano() != 0 ? ldt.format(WM_DT_MILLIS_FMT) : ldt.format(WM_DT_FMT);
+        }
+        if (raw instanceof LocalDateTime) {
+            LocalDateTime ldt = (LocalDateTime) raw;
+            return ldt.getNano() != 0 ? ldt.format(WM_DT_MILLIS_FMT) : ldt.format(WM_DT_FMT);
+        }
+        if (raw instanceof java.sql.Date) {
+            return ((java.sql.Date) raw).toLocalDate().atStartOfDay().format(WM_DT_FMT);
+        }
+        if (raw instanceof LocalDate) {
+            return ((LocalDate) raw).atStartOfDay().format(WM_DT_FMT);
+        }
+        if (raw instanceof BigDecimal) {
+            return ((BigDecimal) raw).stripTrailingZeros().toPlainString();
+        }
+        String s = String.valueOf(raw).trim();
+        if ("TIMESTAMP".equals(wmType) && s.length() >= 19) {
+            if (s.charAt(10) == 'T') {
+                s = s.substring(0, 10) + " " + s.substring(11);
+            }
+            if (s.length() > 19 && s.charAt(19) == '.') {
+                String frac = s.substring(20).replaceAll("[^0-9].*$", "");
+                if (frac.length() > 3) {
+                    frac = frac.substring(0, 3);
+                }
+                while (frac.length() < 3 && !frac.isEmpty()) {
+                    frac = frac + "0";
+                }
+                if (frac.isEmpty() || "000".equals(frac)) {
+                    s = s.substring(0, 19);
+                } else {
+                    s = s.substring(0, 19) + "." + frac;
+                }
+            }
+        }
+        return s;
+    }
+
+    private boolean isGreater(String upper, String last, String wmType) {
+        if ("NUMBER".equals(wmType)) {
+            try {
+                return new BigDecimal(upper).compareTo(new BigDecimal(last)) > 0;
+            } catch (Exception ignored) {
+            }
+        }
+        if ("TIMESTAMP".equals(wmType)) {
+            LocalDateTime uDt = parseWatermarkDateTime(upper);
+            LocalDateTime lDt = parseWatermarkDateTime(last);
+            if (uDt != null && lDt != null) {
+                return uDt.isAfter(lDt);
+            }
+        }
+        return upper.compareTo(last) > 0;
+    }
+
+    private static LocalDateTime parseWatermarkDateTime(String s) {
+        if (s == null || s.trim().isEmpty()) {
+            return null;
+        }
+        String norm = s.trim().replace('T', ' ');
+        try {
+            if (norm.contains(".")) {
+                int dot = norm.indexOf('.');
+                String frac = norm.substring(dot + 1);
+                if (frac.length() > 3) frac = frac.substring(0, 3);
+                while (frac.length() < 3) frac = frac + "0";
+                return LocalDateTime.parse(norm.substring(0, dot) + "." + frac, WM_DT_MILLIS_FMT);
+            }
+            if (norm.length() == 10) {
+                return LocalDate.parse(norm).atStartOfDay();
+            }
+            return LocalDateTime.parse(norm, WM_DT_FMT);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String toSqlLiteral(String val, String wmType, String dbType) {
+        String safe = val.replace("'", "''");
+        if ("NUMBER".equals(wmType)) {
+            if (!safe.matches("^-?\\d+(\\.\\d+)?$")) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "数值型水位线值格式非法: " + val);
+            }
+            return safe;
+        }
+        if ("TIMESTAMP".equals(wmType)) {
+            String upperDb = dbType != null ? dbType.toUpperCase() : "";
+            if ("ORACLE".equals(upperDb) || "DM8".equals(upperDb)) {
+                String fmt = safe.contains(".") ? "YYYY-MM-DD HH24:MI:SS.FF" : "YYYY-MM-DD HH24:MI:SS";
+                return "TO_TIMESTAMP('" + safe + "', '" + fmt + "')";
+            }
+            return "TIMESTAMP '" + safe + "'";
+        }
+        return "'" + safe + "'";
+    }
+
+    private void saveWatermark(Long projectId, Long jobId, String jobCode,
+                               MappingJobDsl.IncrementalSpec inc, String upperVal, Long batchId) {
+        MigJobWatermark existing = watermarkMapper.selectOne(
+                new LambdaQueryWrapper<MigJobWatermark>().eq(MigJobWatermark::getJobId, jobId));
+        if (existing == null) {
+            MigJobWatermark row = new MigJobWatermark();
+            row.setProjectId(projectId);
+            row.setJobId(jobId);
+            row.setJobCode(jobCode);
+            row.setWatermarkCol(inc.getWatermarkColumn());
+            row.setWatermarkType(inc.getWatermarkType() != null ? inc.getWatermarkType() : "TIMESTAMP");
+            row.setWatermarkVal(upperVal);
+            row.setLastBatchId(batchId);
+            row.setUpdatedAt(LocalDateTime.now());
+            watermarkMapper.insert(row);
+        } else {
+            existing.setJobCode(jobCode);
+            existing.setWatermarkCol(inc.getWatermarkColumn());
+            existing.setWatermarkType(inc.getWatermarkType() != null ? inc.getWatermarkType() : "TIMESTAMP");
+            existing.setWatermarkVal(upperVal);
+            existing.setLastBatchId(batchId);
+            existing.setUpdatedAt(LocalDateTime.now());
+            watermarkMapper.updateById(existing);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<String> parseDeps(String json) {
+        if (json == null || json.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        try {
+            return objectMapper.readValue(json, List.class);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static class RunningBatchHandle {
+        final Long batchId;
+        final String batchNo;
+        final int totalJobs;
+        final AtomicInteger finishedJobs = new AtomicInteger(0);
+        volatile String status = "RUNNING";
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean paused = new AtomicBoolean(false);
+        final AtomicLong totalRead = new AtomicLong(0);
+        final AtomicLong totalWrite = new AtomicLong(0);
+        final AtomicLong totalDirty = new AtomicLong(0);
+        final long startEpochMs = System.currentTimeMillis();
+
+        RunningBatchHandle(Long batchId, String batchNo, int totalJobs) {
+            this.batchId = batchId;
+            this.batchNo = batchNo;
+            this.totalJobs = totalJobs;
+        }
+    }
+
+    @Data
+    public static class LiveBatchMetrics {
+        private Long batchId;
+        private String batchNo;
+        private String status;
+        private Integer totalJobs;
+        private Integer finishedJobs;
+        private Long totalRead;
+        private Long totalWrite;
+        private Long totalDirty;
+        private double currentTps;
+        private long heapUsedMb;
+        private long heapMaxMb;
+    }
+}

@@ -1,0 +1,407 @@
+package com.company.migrator.service;
+
+import com.company.migrator.common.AesGcmCryptoUtil;
+import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
+import com.company.migrator.config.ControlPlaneDataSourceConfig;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
+import com.company.migrator.config.MetaStoreSchemaInitializer;
+import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.datasource.SshTunnelConfig;
+import com.company.migrator.engine.BatchOrchestrator;
+import com.company.migrator.entity.MigDatasource;
+import com.company.migrator.mapper.MigDatasourceMapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zaxxer.hikari.HikariDataSource;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Service;
+
+/**
+ * 系统管控库（元数据存储库）管理服务：
+ * - 查看当前管控库连接信息与 15 张 MIGZYZ_* 表的实时行数
+ * - 探测目标外部库（DM8 / openGauss / PostgreSQL / MySQL / Oracle / H2）连通性
+ * - 一键在目标库初始化 15 张 MIGZYZ_* 表、无损迁移当前所有存量数据、落盘 meta-store.json 并在线热切换
+ */
+@Slf4j
+@Service
+public class MetaStoreService {
+    private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private final HotSwappableControlDataSource controlDs;
+    private final ControlPlaneDataSourceConfig cpConfig;
+    private final DynamicDataSourceManager dsManager;
+    private final MigDatasourceMapper datasourceMapper;
+    private final AesGcmCryptoUtil cryptoUtil;
+    private final ObjectMapper objectMapper;
+    private final AuditLogService auditLogService;
+    private final ObjectProvider<BatchOrchestrator> batchOrchestratorProvider;
+
+    public MetaStoreService(HotSwappableControlDataSource controlDs,
+                            ControlPlaneDataSourceConfig cpConfig,
+                            DynamicDataSourceManager dsManager,
+                            MigDatasourceMapper datasourceMapper,
+                            AesGcmCryptoUtil cryptoUtil,
+                            ObjectMapper objectMapper,
+                            AuditLogService auditLogService,
+                            ObjectProvider<BatchOrchestrator> batchOrchestratorProvider) {
+        this.controlDs = controlDs;
+        this.cpConfig = cpConfig;
+        this.dsManager = dsManager;
+        this.datasourceMapper = datasourceMapper;
+        this.cryptoUtil = cryptoUtil;
+        this.objectMapper = objectMapper;
+        this.auditLogService = auditLogService;
+        this.batchOrchestratorProvider = batchOrchestratorProvider;
+    }
+
+    public MetaStoreStatusVo getStatus() {
+        MetaStoreConfig cur = controlDs.getCurrentConfig();
+        MetaStoreStatusVo vo = new MetaStoreStatusVo();
+        vo.setCurrentConfig(maskConfig(cur));
+        vo.setConfigFilePath(cpConfig.getMetaStoreConfigFile().toAbsolutePath().toString());
+        vo.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
+
+        List<TableStatVo> stats = new ArrayList<TableStatVo>();
+        long total = 0L;
+        try (Connection conn = controlDs.getConnection()) {
+            Map<String, Long> counts = MetaStoreSchemaInitializer.inspectTableCounts(
+                    conn, cur.getDbType(), cur.getSchema());
+            for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.TABLES) {
+                long cnt = counts.getOrDefault(td.tableName, 0L);
+                TableStatVo ts = new TableStatVo();
+                ts.setTableName(td.tableName.toUpperCase());
+                ts.setLabel(td.label);
+                ts.setRowCount(Math.max(0L, cnt));
+                ts.setExists(cnt >= 0L);
+                stats.add(ts);
+                if (cnt > 0L) total += cnt;
+            }
+        } catch (Exception e) {
+            log.warn("读取管控库表行数统计失败: {}", e.getMessage());
+        }
+        vo.setTables(stats);
+        vo.setTotalRows(total);
+        return vo;
+    }
+
+    public MetaStoreDdlVo generateDdl(String dbType, String schema) {
+        String dt = MetaStoreSchemaInitializer.normalizeDbType(dbType, null);
+        String cleanSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
+        String sql = MetaStoreSchemaInitializer.generateFullDdlScript(dt, cleanSchema);
+        MetaStoreDdlVo vo = new MetaStoreDdlVo();
+        vo.setDbType(dt);
+        vo.setSchema(cleanSchema);
+        vo.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
+        vo.setTableCount(MetaStoreSchemaInitializer.TABLES.size());
+        String suffix = "OPENGAUSS".equals(dt) ? "opengauss" : dt.toLowerCase();
+        vo.setFileName("migzyz_init_" + suffix + (cleanSchema != null ? ("_" + cleanSchema.toLowerCase()) : "") + ".sql");
+        vo.setSql(sql);
+        return vo;
+    }
+
+    public DynamicDataSourceManager.TestConnectionResult testTarget(MetaStoreSwitchReq req) {
+        MetaStoreConfig resolved = resolveTargetConfig(req);
+        String plainPwd = decryptPlainPassword(resolved);
+        return dsManager.testConnection(
+                resolved.getDbType(),
+                resolved.getJdbcUrl(),
+                resolved.getDriverClass(),
+                resolved.getDriverJar(),
+                resolved.getUsername(),
+                plainPwd,
+                resolved.getExtParamsJson());
+    }
+
+    public synchronized MetaStoreSwitchResult migrateAndSwitch(MetaStoreSwitchReq req) {
+        if (req == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "目标存储库配置不能为空");
+        }
+        BatchOrchestrator orchestrator = batchOrchestratorProvider != null
+                ? batchOrchestratorProvider.getIfAvailable() : null;
+        if (orchestrator != null && orchestrator.hasActiveBatches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "当前存在正在执行的迁移批次，请等待任务完成或暂停/取消后再切换系统管控库");
+        }
+        MetaStoreConfig cur = controlDs.getCurrentConfig();
+        MetaStoreConfig target = resolveTargetConfig(req);
+        if (target.getJdbcUrl() == null || target.getJdbcUrl().trim().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "目标存储库 JDBC URL 不能为空");
+        }
+        boolean migrateData = req.getMigrateData() == null || req.getMigrateData();
+        boolean overwriteTarget = req.getOverwriteTarget() == null || req.getOverwriteTarget();
+        boolean switchImmediately = req.getSwitchImmediately() == null || req.getSwitchImmediately();
+
+        boolean sameStore = isSameStore(cur, target);
+
+        HikariDataSource newPool = null;
+        MetaStoreSwitchResult result = new MetaStoreSwitchResult();
+        result.setTargetDbType(target.getDbType());
+        result.setTargetSchema(target.getSchema());
+        result.setTargetJdbcUrl(target.getJdbcUrl());
+
+        try {
+            newPool = cpConfig.buildHikariPool(target);
+
+            // 1. Initialize all 15 MIGZYZ_* tables on target DB
+            try (Connection tgtConn = newPool.getConnection()) {
+                int createdTables = MetaStoreSchemaInitializer.ensureSchema(tgtConn, target.getDbType(), target.getSchema());
+                result.setCreatedTables(createdTables);
+            }
+
+            // 2. Migrate all 15 MIGZYZ_* tables from current control-plane DB -> target DB
+            if (migrateData && !sameStore) {
+                long totalMigrated = 0L;
+                try (Connection srcConn = controlDs.getConnection();
+                     Connection tgtConn = newPool.getConnection()) {
+                    MetaStoreSchemaInitializer.applySchemaContext(tgtConn, target.getDbType(), target.getSchema());
+                    for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.TABLES) {
+                        String srcRef = MetaStoreSchemaInitializer.qualifyTable(
+                                MetaStoreSchemaInitializer.normalizeDbType(cur.getDbType(), srcConn),
+                                cur.getSchema(), td.tableName);
+                        String tgtRef = MetaStoreSchemaInitializer.qualifyTable(
+                                MetaStoreSchemaInitializer.normalizeDbType(target.getDbType(), tgtConn),
+                                target.getSchema(), td.tableName);
+                        long srcRows = MetaStoreSchemaInitializer.countRows(srcConn, srcRef);
+                        long copied = MetaStoreSchemaInitializer.copyTableData(
+                                srcConn, srcRef, tgtConn, tgtRef,
+                                MetaStoreSchemaInitializer.normalizeDbType(target.getDbType(), tgtConn),
+                                overwriteTarget);
+                        long tgtRowsAfter = MetaStoreSchemaInitializer.countRows(tgtConn, tgtRef);
+                        if (srcRows != copied || (overwriteTarget && tgtRowsAfter != srcRows)) {
+                            throw new BizException(ErrorCode.ENGINE_ERR,
+                                    String.format("管控表 %s 迁移校验不一致: 源=%d, 迁入=%d, 目标=%d",
+                                            td.tableName.toUpperCase(), srcRows, copied, tgtRowsAfter));
+                        }
+                        TableMigrateDetail detail = new TableMigrateDetail();
+                        detail.setTableName(td.tableName.toUpperCase());
+                        detail.setLabel(td.label);
+                        detail.setSourceRows(srcRows);
+                        detail.setMigratedRows(copied);
+                        detail.setTargetRows(tgtRowsAfter);
+                        result.getTableDetails().add(detail);
+                        totalMigrated += copied;
+                    }
+                }
+                result.setTotalMigratedRows(totalMigrated);
+            }
+
+            // 3. Persist meta-store.json (password encrypted, plaintext stripped)
+            target.setPassword(null);
+            target.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
+            target.setUpdatedAt(LocalDateTime.now().format(DT_FMT));
+            Path cfgFile = cpConfig.getMetaStoreConfigFile();
+            Files.createDirectories(cfgFile.getParent());
+            String json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(target);
+            Files.write(cfgFile, json.getBytes(StandardCharsets.UTF_8));
+
+            // 4. Hot-swap live DataSource pool
+            if (switchImmediately) {
+                controlDs.hotSwap(newPool, target);
+                newPool = null; // ownership transferred to controlDs
+                result.setSwitched(true);
+                auditLogService.recordSuccess("META_STORE", "SWITCH_STORAGE",
+                        target.getDbType() + (target.getSchema() != null ? "." + target.getSchema() : ""),
+                        null,
+                        String.format("切换系统管控库至 %s (%s)，建表 %d 张，迁移存量数据 %d 条",
+                                target.getDbType(), target.getJdbcUrl(),
+                                result.getCreatedTables(), result.getTotalMigratedRows()));
+            } else {
+                result.setSwitched(false);
+            }
+            return result;
+        } catch (BizException be) {
+            throw be;
+        } catch (Exception e) {
+            log.error("切换系统管控库失败: {}", e.getMessage(), e);
+            throw new BizException(ErrorCode.ENGINE_ERR, "初始化或切换系统管控库失败: " + e.getMessage(), e);
+        } finally {
+            if (newPool != null) {
+                try {
+                    newPool.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private MetaStoreConfig resolveTargetConfig(MetaStoreSwitchReq req) {
+        MetaStoreConfig out = new MetaStoreConfig();
+        MetaStoreConfig cur = controlDs.getCurrentConfig();
+
+        if ("EMBEDDED_H2".equalsIgnoreCase(req.getStorageType())) {
+            return cpConfig.buildDefaultEmbeddedH2Config();
+        }
+
+        MigDatasource refDs = null;
+        if (req.getCopyFromDatasourceId() != null) {
+            refDs = datasourceMapper.selectById(req.getCopyFromDatasourceId());
+        }
+
+        out.setStorageType("EXTERNAL_DB");
+        String dbType = firstNonBlank(req.getDbType(), refDs != null ? refDs.getDbType() : null, "DM8").toUpperCase();
+        out.setDbType(dbType);
+        out.setHost(firstNonBlank(req.getHost(), refDs != null ? refDs.getHost() : null, null));
+        out.setPort(req.getPort() != null ? req.getPort() : (refDs != null ? refDs.getPort() : null));
+        out.setDatabaseName(firstNonBlank(req.getDatabaseName(), refDs != null ? refDs.getDatabaseName() : null, null));
+        out.setSchema(firstNonBlank(req.getSchema(), refDs != null ? refDs.getDefaultSchema() : null, null));
+        out.setJdbcUrl(firstNonBlank(req.getJdbcUrl(), refDs != null ? refDs.getJdbcUrl() : null, null));
+        out.setDriverClass(firstNonBlank(req.getDriverClass(), refDs != null ? refDs.getDriverClass() : null,
+                ControlPlaneDataSourceConfig.resolveDriverClass(dbType, out.getJdbcUrl(), null)));
+        out.setDriverJar(firstNonBlank(req.getDriverJar(), refDs != null ? refDs.getDriverJar() : null, null));
+        out.setUsername(firstNonBlank(req.getUsername(), refDs != null ? refDs.getUsername() : null, null));
+        out.setExtParamsJson(firstNonBlank(req.getExtParamsJson(), refDs != null ? refDs.getExtParamsJson() : null, null));
+        out.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
+
+        // Encrypt / preserve password cleanly
+        if (req.getPassword() != null && !req.getPassword().isEmpty() && !"******".equals(req.getPassword())) {
+            out.setPasswordEnc(cryptoUtil.encrypt(req.getPassword()));
+        } else if (refDs != null && refDs.getPasswordEnc() != null && !refDs.getPasswordEnc().isEmpty()) {
+            out.setPasswordEnc(refDs.getPasswordEnc());
+        } else if (cur != null && cur.getPasswordEnc() != null) {
+            out.setPasswordEnc(cur.getPasswordEnc());
+        } else {
+            out.setPasswordEnc(cryptoUtil.encrypt(""));
+        }
+        return out;
+    }
+
+    private String decryptPlainPassword(MetaStoreConfig cfg) {
+        if (cfg.getPassword() != null && !cfg.getPassword().isEmpty() && !"******".equals(cfg.getPassword())) {
+            return cfg.getPassword();
+        }
+        if (cfg.getPasswordEnc() != null && !cfg.getPasswordEnc().isEmpty()) {
+            return cryptoUtil.decrypt(cfg.getPasswordEnc());
+        }
+        return "";
+    }
+
+    private MetaStoreConfig maskConfig(MetaStoreConfig src) {
+        MetaStoreConfig copy = new MetaStoreConfig();
+        if (src == null) return copy;
+        copy.setStorageType(src.getStorageType());
+        copy.setDbType(src.getDbType());
+        copy.setHost(src.getHost());
+        copy.setPort(src.getPort());
+        copy.setDatabaseName(src.getDatabaseName());
+        copy.setSchema(src.getSchema());
+        copy.setJdbcUrl(src.getJdbcUrl());
+        copy.setDriverClass(src.getDriverClass());
+        copy.setDriverJar(src.getDriverJar());
+        copy.setUsername(src.getUsername());
+        copy.setPassword("******");
+        copy.setPasswordEnc(null);
+        copy.setExtParamsJson(maskExtSsh(src.getExtParamsJson()));
+        copy.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
+        copy.setUpdatedAt(src.getUpdatedAt());
+        return copy;
+    }
+
+    private String maskExtSsh(String ext) {
+        if (ext == null || ext.trim().isEmpty()) return ext;
+        try {
+            SshTunnelConfig c = objectMapper.readValue(ext, SshTunnelConfig.class);
+            if (c.getSshPasswordEnc() != null && !c.getSshPasswordEnc().isEmpty()) {
+                c.setSshPassword("******");
+            }
+            c.setSshPasswordEnc(null);
+            c.setSshPassphraseEnc(null);
+            return objectMapper.writeValueAsString(c);
+        } catch (Exception ignored) {
+            return ext;
+        }
+    }
+
+    private boolean isSameStore(MetaStoreConfig a, MetaStoreConfig b) {
+        if (a == null || b == null) return false;
+        String urlA = a.getJdbcUrl() != null ? a.getJdbcUrl().trim().toLowerCase() : "";
+        String urlB = b.getJdbcUrl() != null ? b.getJdbcUrl().trim().toLowerCase() : "";
+        String scA = a.getSchema() != null ? a.getSchema().trim().toLowerCase() : "";
+        String scB = b.getSchema() != null ? b.getSchema().trim().toLowerCase() : "";
+        return urlA.equals(urlB) && scA.equals(scB);
+    }
+
+    private String firstNonBlank(String a, String b, String c) {
+        if (a != null && !a.trim().isEmpty()) return a.trim();
+        if (b != null && !b.trim().isEmpty()) return b.trim();
+        return c;
+    }
+
+    @Data
+    public static class MetaStoreStatusVo {
+        private MetaStoreConfig currentConfig;
+        private String configFilePath;
+        private String tablePrefix;
+        private List<TableStatVo> tables = new ArrayList<TableStatVo>();
+        private long totalRows;
+    }
+
+    @Data
+    public static class TableStatVo {
+        private String tableName;
+        private String label;
+        private long rowCount;
+        private boolean exists;
+    }
+
+    @Data
+    public static class MetaStoreSwitchReq {
+        private String storageType = "EXTERNAL_DB"; // EMBEDDED_H2 | EXTERNAL_DB
+        private Long copyFromDatasourceId;
+        private String dbType;
+        private String host;
+        private Integer port;
+        private String databaseName;
+        private String schema;
+        private String jdbcUrl;
+        private String driverClass;
+        private String driverJar;
+        private String username;
+        private String password;
+        private String extParamsJson;
+        private Boolean migrateData = true;
+        private Boolean overwriteTarget = true;
+        private Boolean switchImmediately = true;
+    }
+
+    @Data
+    public static class TableMigrateDetail {
+        private String tableName;
+        private String label;
+        private long sourceRows;
+        private long migratedRows;
+        private long targetRows;
+    }
+
+    @Data
+    public static class MetaStoreSwitchResult {
+        private boolean switched;
+        private String targetDbType;
+        private String targetSchema;
+        private String targetJdbcUrl;
+        private int createdTables;
+        private long totalMigratedRows;
+        private List<TableMigrateDetail> tableDetails = new ArrayList<TableMigrateDetail>();
+    }
+
+    @Data
+    public static class MetaStoreDdlVo {
+        private String dbType;
+        private String schema;
+        private String tablePrefix;
+        private int tableCount;
+        private String fileName;
+        private String sql;
+    }
+}

@@ -1,0 +1,51 @@
+# ==============================================================================
+# DB Migrator (.gitignore)
+# ==============================================================================
+
+# Local runtime data, AES master key, MetaStore credentials, H2/MapDB & logs
+/data/
+*.mv.db
+*.trace.db
+*.log
+.secret.key
+
+# External runtime JDBC driver drop-in directory (keep backend/libs/ for Maven build)
+/drivers/*.jar
+
+# Backend Maven build outputs
+target/
+backend/target/
+*.jar
+!backend/libs/*.jar
+*.war
+*.ear
+
+# Frontend Node / Vite build outputs
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/*.local
+.eslintcache
+*.tsbuildinfo
+
+# IDE & Editor files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.factorypath
+
+# OS junk & temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+*.tmp
+*.bak

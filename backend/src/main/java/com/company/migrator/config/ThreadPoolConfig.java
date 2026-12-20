@@ -1,0 +1,101 @@
+package com.company.migrator.config;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class ThreadPoolConfig {
+
+    @Bean(name = "etlJobExecutor", destroyMethod = "shutdown")
+    public ExecutorService etlJobExecutor(MigratorProperties props) {
+        int maxJobs = Math.max(2, props.getMaxConcurrentJobs());
+        return new ThreadPoolExecutor(
+                maxJobs, maxJobs * 2,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(256),
+                namedFactory("etl-batch-"));
+    }
+
+    @Bean(name = "etlTaskExecutor", destroyMethod = "shutdown")
+    public ExecutorService etlTaskExecutor(MigratorProperties props) {
+        int maxJobs = Math.max(2, props.getMaxConcurrentJobs());
+        return new ThreadPoolExecutor(
+                maxJobs, maxJobs * 2,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(2048),
+                namedFactory("etl-task-"));
+    }
+
+    @Bean(name = "etlShardExecutor", destroyMethod = "shutdown")
+    public ExecutorService etlShardExecutor(MigratorProperties props) {
+        int maxShards = Math.max(4, props.getMaxConcurrentShards());
+        return new ThreadPoolExecutor(
+                maxShards, maxShards * 2,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(1024),
+                namedFactory("etl-shard-"));
+    }
+
+    @Bean(name = "etlReaderExecutor", destroyMethod = "shutdown")
+    public ExecutorService etlReaderExecutor(MigratorProperties props) {
+        int maxShards = Math.max(4, props.getMaxConcurrentShards());
+        return new ThreadPoolExecutor(
+                maxShards, maxShards * 2,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(1024),
+                namedFactory("etl-reader-"));
+    }
+
+    @Bean(name = "etlWriterExecutor", destroyMethod = "shutdown")
+    public ExecutorService etlWriterExecutor(MigratorProperties props) {
+        int maxShards = Math.max(4, props.getMaxConcurrentShards());
+        return new ThreadPoolExecutor(
+                maxShards, maxShards * 2,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(1024),
+                namedFactory("etl-writer-"));
+    }
+
+    /**
+     * 共享有界辅助异步线程池：供元数据探测、核验并发、DDL 并发及预导入子进程使用，避免每次请求新建/泄漏线程池。
+     */
+    @Bean(name = "controlPlaneIoExecutor", destroyMethod = "shutdown")
+    public ExecutorService controlPlaneIoExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                16, 16,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(512),
+                namedFactory("cp-io-"),
+                new ThreadPoolExecutor.CallerRunsPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    /**
+     * 共享轻量级 SSE 调度线程池（守护线程）。
+     */
+    @Bean(name = "controlPlaneScheduler", destroyMethod = "shutdown")
+    public ScheduledExecutorService controlPlaneScheduler() {
+        return Executors.newScheduledThreadPool(4, namedFactory("cp-sched-"));
+    }
+
+    private ThreadFactory namedFactory(final String prefix) {
+        final AtomicInteger idx = new AtomicInteger(1);
+        return new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, prefix + idx.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        };
+    }
+}

@@ -1,0 +1,879 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Button, Dropdown, Input, Popover, Space, Switch, Tooltip } from 'antd';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CloudOff,
+  Download,
+  Edit3,
+  Eye,
+  History,
+  Keyboard,
+  Loader2,
+  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  Power,
+  Redo2,
+  RefreshCw,
+  Save,
+  Search,
+  Undo2,
+  Upload as UploadIcon,
+  X,
+} from 'lucide-react';
+import type { ColumnMeta, MappingJobDsl, MigMappingJob, MigProject, ServerLintResult } from '../../types/migrator';
+import { FontScaleSwitcher } from '../../theme/FontScaleContext';
+import { StatusPill, type PillTone } from '../ui/GeistUI';
+import type { MappingValidationIssue, MappingValidationSummary } from './mappingValidator';
+import ValidationStatusPopover from './ValidationStatusPopover';
+
+export interface EditorTopBarProps {
+  project: MigProject;
+  job: MigMappingJob;
+  allJobs: MigMappingJob[];
+  dsl: MappingJobDsl;
+  liveMappingTopology: { label: string; tone: PillTone };
+  autoSaveStatus: 'saved' | 'dirty' | 'saving' | 'draft_only';
+  autoSaveEnabled: boolean;
+  autoSaveReason: string;
+  lastSavedAt: string | null;
+  lastSaveKind: 'auto' | 'manual' | null;
+  historyMeta: { canUndo: boolean; canRedo: boolean; undoCount: number; redoCount: number };
+  sourcePanelCollapsed: boolean;
+  metaRefreshing: boolean;
+  validationOpen: boolean;
+  validationSummary: MappingValidationSummary;
+  targetColsMap: Record<string, ColumnMeta[]>;
+  exportingCurrentJob: boolean;
+  saving: boolean;
+  saveNotePopoverOpen: boolean;
+  customChangeNote: string;
+  runningCurrentJob: boolean;
+  isDirty: boolean;
+  mappingProgress: { mapped: number; total: number; missingRequired: number; percent: number };
+  buildAutoChangeNote: (d: MappingJobDsl) => string;
+  onBack: () => void;
+  onSwitchJob: (targetJobId: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onToggleSourcePanel: () => void;
+  onRefreshMetadata: () => void;
+  onValidationOpenChange: (open: boolean) => void;
+  onLocateIssue: (issue: MappingValidationIssue) => void;
+  onFillMissingNotNull: (targetIdx: number) => void;
+  onQuickFixIssue: (issue: MappingValidationIssue) => void;
+  onQuickFixAllSafe: () => void;
+  onOpenSnapshots: () => void;
+  onExportCurrentJob: () => void;
+  onTriggerImportFile: () => void;
+  dryRunSampleSize?: number;
+  dryRunSampleOptions?: readonly number[];
+  onChangeDryRunSampleSize?: (size: number) => void;
+  onDryRun: (overrideSampleSize?: number) => void;
+  onToggleAutoSave: (checked: boolean) => void;
+  onSave: (noteOverride?: string) => void;
+  onSaveNotePopoverChange: (open: boolean) => void;
+  onChangeCustomNote: (val: string) => void;
+  onRunCurrentJob: () => void;
+  onRenameJob?: (nextName: string) => void;
+  onToggleJobEnabled?: () => void;
+  togglingEnabled?: boolean;
+  serverLintResult?: ServerLintResult | null;
+  serverLintLoading?: boolean;
+  onRunServerLint?: () => void;
+  onJumpToTargetCol?: (targetTable?: string, targetCol?: string) => void;
+  onAddDependsOn?: (jobCodeOrId: string) => void;
+}
+
+const EditorTopBar = React.memo(function EditorTopBar({
+  project,
+  job,
+  allJobs,
+  dsl,
+  liveMappingTopology,
+  autoSaveStatus,
+  autoSaveEnabled,
+  autoSaveReason,
+  lastSavedAt,
+  lastSaveKind,
+  historyMeta,
+  sourcePanelCollapsed,
+  metaRefreshing,
+  validationOpen,
+  validationSummary,
+  targetColsMap,
+  exportingCurrentJob,
+  saving,
+  saveNotePopoverOpen,
+  customChangeNote,
+  runningCurrentJob,
+  isDirty,
+  mappingProgress,
+  buildAutoChangeNote,
+  onBack,
+  onSwitchJob,
+  onUndo,
+  onRedo,
+  onToggleSourcePanel,
+  onRefreshMetadata,
+  onValidationOpenChange,
+  onLocateIssue,
+  onFillMissingNotNull,
+  onQuickFixIssue,
+  onQuickFixAllSafe,
+  onOpenSnapshots,
+  onExportCurrentJob,
+  onTriggerImportFile,
+  dryRunSampleSize = 20,
+  dryRunSampleOptions = [20, 50, 100, 200],
+  onChangeDryRunSampleSize,
+  onDryRun,
+  onToggleAutoSave,
+  onSave,
+  onSaveNotePopoverChange,
+  onChangeCustomNote,
+  onRunCurrentJob,
+  onRenameJob,
+  onToggleJobEnabled,
+  togglingEnabled = false,
+  serverLintResult,
+  serverLintLoading = false,
+  onRunServerLint,
+  onJumpToTargetCol,
+  onAddDependsOn,
+}: EditorTopBarProps) {
+  const [jobSwitcherOpen, setJobSwitcherOpen] = useState(false);
+  const [jobSwitchSearch, setJobSwitchSearch] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1920
+  );
+  const [enabledHover, setEnabledHover] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const isTightViewport = viewportWidth <= 1420;
+  const isVeryTightViewport = viewportWidth <= 1340;
+
+  useEffect(() => {
+    if (!shortcutsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShortcutsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shortcutsOpen]);
+
+  const curJobIdx = useMemo(() => allJobs.findIndex((j) => j.id === job.id), [allJobs, job.id]);
+  const prevJob = curJobIdx > 0 ? allJobs[curJobIdx - 1] : null;
+  const nextJob = curJobIdx >= 0 && curJobIdx < allJobs.length - 1 ? allJobs[curJobIdx + 1] : null;
+
+  const filteredSwitchJobs = useMemo(() => {
+    const q = jobSwitchSearch.trim().toLowerCase();
+    if (!q) return allJobs;
+    return allJobs.filter(
+      (j) =>
+        (j.jobName || '').toLowerCase().includes(q) ||
+        (j.jobCode || '').toLowerCase().includes(q)
+    );
+  }, [allJobs, jobSwitchSearch]);
+
+  const progressColor =
+    mappingProgress.missingRequired > 0
+      ? 'var(--status-amber)'
+      : mappingProgress.percent >= 100
+        ? 'var(--status-green)'
+        : 'var(--accent-blue)';
+
+  const jobSwitcherContent = (
+    <div style={{ width: 340, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <Input
+        size="small"
+        allowClear
+        autoFocus
+        prefix={<Search size={12} color="var(--text-subtle)" />}
+        placeholder={`快速切换同项目任务（共 ${allJobs.length} 个）...`}
+        value={jobSwitchSearch}
+        onChange={(e) => setJobSwitchSearch(e.target.value)}
+      />
+      <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 3 }}>
+        {filteredSwitchJobs.map((j) => {
+          const isCurrent = j.id === job.id;
+          return (
+            <button
+              key={j.id}
+              type="button"
+              className={`job-switcher-item${isCurrent ? ' is-active' : ''}`}
+              onClick={() => {
+                setJobSwitcherOpen(false);
+                setJobSwitchSearch('');
+                if (!isCurrent) onSwitchJob(j.id);
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    fontWeight: isCurrent ? 600 : 500,
+                    fontSize: 'var(--fs-sm)',
+                    color: 'var(--text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {j.jobName}
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                  {j.jobCode} · v{j.version}
+                </div>
+              </div>
+              {isCurrent && <StatusPill tone="blue">当前</StatusPill>}
+              {j.enabled !== 1 && !isCurrent && <StatusPill tone="neutral">停用</StatusPill>}
+            </button>
+          );
+        })}
+        {filteredSwitchJobs.length === 0 && (
+          <div style={{ textAlign: 'center', padding: 16, fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
+            未找到匹配任务
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="editor-topbar" style={{ position: 'relative' }}>
+      <div className="editor-topbar-left">
+        <Button size="small" icon={<ArrowLeft size={14} strokeWidth={1.8} />} onClick={onBack}>
+          返回
+        </Button>
+
+        {allJobs.length > 1 && (
+          <Space.Compact size="small">
+            <Tooltip title={prevJob ? `上一张表：${prevJob.jobName} (Alt+[)` : '已是第一张表'}>
+              <Button
+                size="small"
+                disabled={!prevJob}
+                aria-label="上一张表"
+                icon={<ChevronLeft size={13} strokeWidth={2} />}
+                onClick={() => prevJob && onSwitchJob(prevJob.id)}
+              />
+            </Tooltip>
+            <Tooltip title={nextJob ? `下一张表：${nextJob.jobName} (Alt+])` : '已是最后一张表'}>
+              <Button
+                size="small"
+                disabled={!nextJob}
+                aria-label="下一张表"
+                icon={<ChevronRight size={13} strokeWidth={2} />}
+                onClick={() => nextJob && onSwitchJob(nextJob.id)}
+              />
+            </Tooltip>
+          </Space.Compact>
+        )}
+
+        <div className="editor-topbar-meta">
+          {renaming ? (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Input
+                size="small"
+                autoFocus
+                style={{ width: 220 }}
+                maxLength={128}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onPressEnter={() => {
+                  const trimmed = renameDraft.trim();
+                  if (trimmed && trimmed !== (dsl.jobName || job.jobName) && onRenameJob) {
+                    onRenameJob(trimmed);
+                  }
+                  setRenaming(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setRenaming(false);
+                }}
+              />
+              <Tooltip title="确认修改 (Enter)">
+                <Button
+                  size="small"
+                  type="primary"
+                  aria-label="确认修改任务名称"
+                  icon={<Check size={12} strokeWidth={2.2} />}
+                  onClick={() => {
+                    const trimmed = renameDraft.trim();
+                    if (trimmed && trimmed !== (dsl.jobName || job.jobName) && onRenameJob) {
+                      onRenameJob(trimmed);
+                    }
+                    setRenaming(false);
+                  }}
+                />
+              </Tooltip>
+              <Tooltip title="取消 (Esc)">
+                <Button
+                  size="small"
+                  aria-label="取消修改任务名称"
+                  icon={<X size={12} strokeWidth={2} />}
+                  onClick={() => setRenaming(false)}
+                />
+              </Tooltip>
+            </div>
+          ) : (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, minWidth: 0 }}>
+              <Popover
+                open={jobSwitcherOpen}
+                onOpenChange={(o) => {
+                  setJobSwitcherOpen(o);
+                  if (!o) setJobSwitchSearch('');
+                }}
+                trigger="click"
+                placement="bottomLeft"
+                content={jobSwitcherContent}
+              >
+                <button
+                  type="button"
+                  className="editor-job-switcher-btn"
+                  style={{ minWidth: 0 }}
+                  title={`${project.name} · ${liveMappingTopology.label}${
+                    mappingProgress.total > 0
+                      ? ` · 覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)`
+                      : ''
+                  } · 点击切换同项目其他任务，双击可原地重命名`}
+                  onDoubleClick={(e) => {
+                    if (!onRenameJob) return;
+                    e.stopPropagation();
+                    setJobSwitcherOpen(false);
+                    setRenameDraft(dsl.jobName || job.jobName || '');
+                    setRenaming(true);
+                  }}
+                >
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: 'clamp(120px, 16vw, 240px)',
+                    }}
+                  >
+                    {dsl.jobName || job.jobName}
+                  </span>
+                  {allJobs.length > 1 && <ChevronDown size={13} strokeWidth={2} color="var(--text-muted)" />}
+                </button>
+              </Popover>
+              {onRenameJob && (
+                <Tooltip title="修改映射任务名称">
+                  <button
+                    type="button"
+                    className="inline-rename-btn"
+                    aria-label="修改映射任务名称"
+                    onClick={() => {
+                      setRenameDraft(dsl.jobName || job.jobName || '');
+                      setRenaming(true);
+                    }}
+                  >
+                    <Edit3 size={13} strokeWidth={1.9} />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          )}
+
+          {!isVeryTightViewport && (
+            <StatusPill tone={liveMappingTopology.tone}>{liveMappingTopology.label}</StatusPill>
+          )}
+          <Tooltip title={`当前版本 v${job.version}（只读版本号，保存后自动递增）`}>
+            <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+              <StatusPill tone="neutral" mono>
+                v{job.version}
+              </StatusPill>
+            </span>
+          </Tooltip>
+
+          {onToggleJobEnabled ? (
+            <Tooltip title={job.enabled === 1 ? '当前已启用，点击切换为停用' : '当前已停用，点击切换为启用'}>
+              <button
+                type="button"
+                className="editor-enabled-toggle-btn"
+                aria-pressed={job.enabled === 1}
+                disabled={togglingEnabled}
+                onClick={onToggleJobEnabled}
+                onMouseEnter={() => setEnabledHover(true)}
+                onMouseLeave={() => setEnabledHover(false)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 9px',
+                  borderRadius: 999,
+                  fontSize: 'var(--fs-xs)',
+                  fontWeight: 550,
+                  lineHeight: 1.5,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                  cursor: togglingEnabled ? 'wait' : 'pointer',
+                  transition: 'background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease',
+                  background:
+                    job.enabled === 1
+                      ? enabledHover
+                        ? '#d1fae5'
+                        : 'var(--status-green-soft)'
+                      : enabledHover
+                        ? '#e4e4e7'
+                        : 'var(--bg-subtle)',
+                  border:
+                    job.enabled === 1
+                      ? `1px solid ${enabledHover ? 'var(--status-green)' : 'var(--status-green-border)'}`
+                      : `1px dashed ${enabledHover ? 'var(--text-muted)' : 'var(--border-strong)'}`,
+                  color: job.enabled === 1 ? 'var(--status-green-text)' : 'var(--text-secondary)',
+                  boxShadow: enabledHover ? '0 1px 3px rgba(9, 9, 11, 0.08)' : 'none',
+                }}
+              >
+                <Power size={11} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                <span>{job.enabled === 1 ? '启用中' : '已停用'}</span>
+              </button>
+            </Tooltip>
+          ) : (
+            job.enabled !== 1 && <StatusPill tone="neutral">已停用</StatusPill>
+          )}
+
+          {!isTightViewport && mappingProgress.total > 0 && (
+            <Tooltip
+              title={`所属批次：${project.name} · 目标列覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
+                mappingProgress.missingRequired > 0 ? ` · 尚缺 ${mappingProgress.missingRequired} 个必填列` : ' · 全部必填列已覆盖'
+              }`}
+            >
+              <span className="editor-topbar-coverage mono">
+                覆盖 {mappingProgress.mapped}/{mappingProgress.total} ({mappingProgress.percent}%)
+                {mappingProgress.missingRequired > 0 ? (
+                  <span style={{ color: 'var(--status-amber-text)', marginLeft: 4 }}>
+                    缺{mappingProgress.missingRequired}必填
+                  </span>
+                ) : null}
+              </span>
+            </Tooltip>
+          )}
+        </div>
+
+        {/* Always-visible autosave / dirty indicator OUTSIDE overflow:hidden so it never clips at 1280px–1366px */}
+        <div
+          className="editor-topbar-save-slot"
+          style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center' }}
+        >
+          {autoSaveStatus === 'saving' && (
+            <span className="editor-save-indicator is-saving">
+              <Loader2 size={12} strokeWidth={2} className="geist-spin" />
+              <span>保存中...</span>
+            </span>
+          )}
+          {autoSaveStatus === 'dirty' && (
+            <Tooltip
+              title={
+                autoSaveEnabled
+                  ? '停顿 3 秒或每 30 秒将自动静默保存'
+                  : '自动保存已关闭，请按 Ctrl+S 或点击右侧保存按钮'
+              }
+            >
+              <span className="editor-save-indicator is-dirty">
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: 'var(--status-amber)',
+                    display: 'inline-block',
+                  }}
+                />
+                <span>未保存</span>
+              </span>
+            </Tooltip>
+          )}
+          {autoSaveStatus === 'draft_only' && (
+            <Tooltip title={autoSaveReason || '暂未同步到服务端，已自动备份至浏览器本地草稿'}>
+              <span className="editor-save-indicator is-draft">
+                <CloudOff size={12} strokeWidth={2} />
+                <span>本地草稿</span>
+              </span>
+            </Tooltip>
+          )}
+          {autoSaveStatus === 'saved' && lastSavedAt && (
+            <Tooltip title={`${lastSaveKind === 'auto' ? '已自动保存' : '已保存'}于 ${lastSavedAt}`}>
+              <span className="editor-save-indicator is-saved">
+                <Check size={12} strokeWidth={2.2} />
+                <span className="mono">{lastSavedAt}</span>
+              </span>
+            </Tooltip>
+          )}
+        </div>
+      </div>
+
+      {/* Right Streamlined Action Cluster */}
+      <Space size={6} wrap={false} style={{ flexShrink: 0 }}>
+        <Space.Compact size="small">
+          <Tooltip
+            title={
+              historyMeta.canUndo
+                ? `撤销上一步修改（Ctrl+Z，可撤销 ${historyMeta.undoCount} 步）`
+                : '暂无可撤销的修改'
+            }
+          >
+            <Button
+              size="small"
+              disabled={!historyMeta.canUndo}
+              aria-label="撤销"
+              icon={<Undo2 size={13} strokeWidth={1.9} />}
+              onClick={onUndo}
+            />
+          </Tooltip>
+          <Tooltip
+            title={
+              historyMeta.canRedo
+                ? `重做修改（Ctrl+Shift+Z，可重做 ${historyMeta.redoCount} 步）`
+                : '暂无可重做的修改'
+            }
+          >
+            <Button
+              size="small"
+              disabled={!historyMeta.canRedo}
+              aria-label="重做"
+              icon={<Redo2 size={13} strokeWidth={1.9} />}
+              onClick={onRedo}
+            />
+          </Tooltip>
+        </Space.Compact>
+
+        <Tooltip title={sourcePanelCollapsed ? '展开左侧老表来源配置栏' : '收起左侧配置栏，最大化映射视野'}>
+          <Button
+            size="small"
+            aria-label={sourcePanelCollapsed ? '展开老表配置' : '收起老表配置'}
+            icon={
+              sourcePanelCollapsed ? (
+                <PanelLeftOpen size={13} strokeWidth={1.8} />
+              ) : (
+                <PanelLeftClose size={13} strokeWidth={1.8} />
+              )
+            }
+            onClick={onToggleSourcePanel}
+          />
+        </Tooltip>
+
+        <ValidationStatusPopover
+          open={validationOpen}
+          onOpenChange={onValidationOpenChange}
+          summary={validationSummary}
+          dsl={dsl}
+          targetColsMap={targetColsMap}
+          onLocateIssue={onLocateIssue}
+          onFillMissingNotNull={onFillMissingNotNull}
+          onQuickFixIssue={onQuickFixIssue}
+          onQuickFixAllSafe={onQuickFixAllSafe}
+          serverLintResult={serverLintResult}
+          serverLintLoading={serverLintLoading}
+          onRunServerLint={onRunServerLint}
+          onJumpToTargetCol={onJumpToTargetCol}
+          onAddDependsOn={onAddDependsOn}
+        />
+
+        <Popover
+          open={shortcutsOpen}
+          onOpenChange={setShortcutsOpen}
+          trigger="click"
+          placement="bottomRight"
+          content={
+            <div style={{ width: 300, fontSize: 'var(--fs-xs)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 2 }}>编辑器快捷键速查</div>
+              {[
+                ['Ctrl + S', '立即保存新版本'],
+                ['Ctrl + Z / Y', '撤销 / 重做（支持 30 步）'],
+                ['Ctrl + F', '聚焦字段搜索框'],
+                ['Alt + N', '新增映射行并聚焦'],
+                ['Alt + [ / Alt + ]', '切换上一个 / 下一个任务'],
+                ['Tab / Shift+Tab', '网格单元格向右 / 向左切换'],
+                ['↑ / ↓ + Enter', '上下切行并激活单元格编辑'],
+                ['Shift + 点击勾选', '批量区间勾选映射行'],
+                ['Esc', '退出当前单元格编辑'],
+              ].map(([k, desc]) => (
+                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ color: 'var(--text-secondary)' }}>{desc}</span>
+                  <kbd className="mono" style={{ padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-strong)', background: 'var(--bg-subtle)', fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}>{k}</kbd>
+                </div>
+              ))}
+            </div>
+          }
+        >
+          <Tooltip title="键盘快捷键速查" open={shortcutsOpen ? false : undefined}>
+            <Button size="small" icon={<Keyboard size={13} strokeWidth={1.8} />} />
+          </Tooltip>
+        </Popover>
+
+        <Space.Compact size="small">
+          <Tooltip title={`抽取源库前 ${dryRunSampleSize} 条真实样本模拟转换并预演目标库约束`}>
+            <Button
+              size="small"
+              style={{
+                background: 'var(--status-green-soft)',
+                borderColor: 'var(--status-green-border)',
+                color: 'var(--status-green-text)',
+                fontWeight: 550,
+              }}
+              icon={<Eye size={13} strokeWidth={1.9} />}
+              onClick={() => onDryRun()}
+            >
+              <span>抽样试跑</span>
+              <span
+                className="mono"
+                style={{
+                  marginLeft: 4,
+                  padding: '0 4px',
+                  borderRadius: 4,
+                  fontSize: 11,
+                  lineHeight: '16px',
+                  background: 'rgba(16, 185, 129, 0.14)',
+                  color: 'var(--status-green-text)',
+                }}
+              >
+                {dryRunSampleSize}
+              </span>
+            </Button>
+          </Tooltip>
+          <Dropdown
+            trigger={['click']}
+            placement="bottomRight"
+            menu={{
+              items: dryRunSampleOptions.map((size) => ({
+                key: String(size),
+                label: (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 16,
+                      minWidth: 112,
+                    }}
+                  >
+                    <span>
+                      试跑前 <span className="mono" style={{ fontWeight: 600 }}>{size}</span> 条
+                    </span>
+                    {dryRunSampleSize === size && (
+                      <Check size={12} strokeWidth={2.4} color="var(--status-green-text)" />
+                    )}
+                  </div>
+                ),
+                onClick: () => {
+                  onChangeDryRunSampleSize?.(size);
+                  onDryRun(size);
+                },
+              })),
+            }}
+          >
+            <Tooltip title="选择抽样试跑条数（20 / 50 / 100 / 200）">
+              <Button
+                size="small"
+                aria-label="选择抽样试跑条数"
+                style={{
+                  background: 'var(--status-green-soft)',
+                  borderColor: 'var(--status-green-border)',
+                  color: 'var(--status-green-text)',
+                  paddingInline: 6,
+                }}
+                icon={<ChevronDown size={12} strokeWidth={2.1} />}
+              />
+            </Tooltip>
+          </Dropdown>
+        </Space.Compact>
+
+        <Space.Compact size="small">
+          <Tooltip title="立即保存并生成新历史版本快照（快捷键 Ctrl+S）">
+            <Button
+              size="small"
+              type="primary"
+              icon={<Save size={13} strokeWidth={1.8} />}
+              loading={saving}
+              onClick={() => onSave()}
+            >
+              保存版本
+            </Button>
+          </Tooltip>
+          <Popover
+            open={saveNotePopoverOpen}
+            onOpenChange={onSaveNotePopoverChange}
+            trigger="click"
+            placement="bottomRight"
+            content={
+              <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  自定义本次版本变更说明（选填）
+                </div>
+                <Input.TextArea
+                  rows={2}
+                  size="small"
+                  value={customChangeNote}
+                  onChange={(e) => onChangeCustomNote(e.target.value)}
+                  placeholder={`留空将自动生成：${buildAutoChangeNote(dsl)}`}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                  <Button size="small" onClick={() => onSaveNotePopoverChange(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={saving}
+                    onClick={() => onSave(customChangeNote)}
+                  >
+                    保存新版本
+                  </Button>
+                </div>
+              </div>
+            }
+          >
+            <Tooltip title="填写自定义变更说明后保存版本">
+              <Button
+                size="small"
+                type="primary"
+                aria-label="填写版本备注并保存"
+                icon={<Edit3 size={12} strokeWidth={1.9} />}
+              />
+            </Tooltip>
+          </Popover>
+        </Space.Compact>
+
+        <Tooltip
+          title={
+            job.enabled !== 1
+              ? '当前任务已停用，点击可一键启用并立即执行本任务'
+              : isDirty
+                ? '将自动保存最新修改后，立即单独执行当前迁移任务并进入监控页'
+                : '无需返回任务列表，立即单独执行当前迁移任务并进入监控页'
+          }
+        >
+          <Button
+            size="small"
+            loading={runningCurrentJob}
+            style={{
+              background: 'var(--accent-blue-soft)',
+              borderColor: 'var(--accent-blue-border)',
+              color: 'var(--accent-blue-text)',
+              fontWeight: 600,
+            }}
+            icon={<Play size={13} strokeWidth={2.1} />}
+            onClick={onRunCurrentJob}
+          >
+            执行任务
+          </Button>
+        </Tooltip>
+
+        {/* Secondary Tools Consolidated Menu */}
+        <Dropdown
+          open={moreMenuOpen}
+          onOpenChange={setMoreMenuOpen}
+          trigger={['click']}
+          placement="bottomRight"
+          menu={{
+            items: [
+              {
+                key: 'refresh-meta',
+                label: metaRefreshing ? '正在刷新表结构...' : '刷新来源与目标表结构',
+                icon: <RefreshCw size={13} strokeWidth={1.8} />,
+                disabled: metaRefreshing,
+                onClick: onRefreshMetadata,
+              },
+              {
+                key: 'snapshots',
+                label: '历史版本与语义 Diff',
+                icon: <History size={13} strokeWidth={1.8} />,
+                onClick: onOpenSnapshots,
+              },
+              { type: 'divider' },
+              {
+                key: 'export-job',
+                label: exportingCurrentJob ? '正在导出任务...' : '导出当前任务 JSON',
+                icon: <Download size={13} strokeWidth={1.8} />,
+                disabled: exportingCurrentJob,
+                onClick: onExportCurrentJob,
+              },
+              {
+                key: 'import-job',
+                label: '导入 JSON 套用到当前任务',
+                icon: <UploadIcon size={13} strokeWidth={1.8} />,
+                onClick: onTriggerImportFile,
+              },
+              { type: 'divider' },
+              {
+                key: 'autosave',
+                label: (
+                  <div
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span>静默自动保存（3s 防抖）</span>
+                    <Switch size="small" checked={autoSaveEnabled} onChange={onToggleAutoSave} />
+                  </div>
+                ),
+              },
+              {
+                key: 'fontscale',
+                label: (
+                  <div
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span>界面字号</span>
+                    <FontScaleSwitcher />
+                  </div>
+                ),
+              },
+            ],
+          }}
+        >
+          <Tooltip
+            title="更多工具（刷新表结构 / 历史版本 / 导入导出 / 自动保存 / 字号）"
+            open={moreMenuOpen ? false : undefined}
+          >
+            <Button
+              size="small"
+              loading={metaRefreshing || exportingCurrentJob}
+              aria-label="更多工具"
+              icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
+            />
+          </Tooltip>
+        </Dropdown>
+      </Space>
+
+      {/* Bottom 2px Mapping Completion Progress Hairline */}
+      {mappingProgress.total > 0 && (
+        <Tooltip
+          title={`目标表字段覆盖率：${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
+            mappingProgress.missingRequired > 0
+              ? `，尚有 ${mappingProgress.missingRequired} 个必填列未映射`
+              : '，全部必填列已覆盖'
+          }`}
+        >
+          <div className="editor-topbar-progress-track">
+            <div
+              className="editor-topbar-progress-fill"
+              style={{
+                width: `${Math.min(100, mappingProgress.percent)}%`,
+                background: progressColor,
+              }}
+            />
+          </div>
+        </Tooltip>
+      )}
+    </div>
+  );
+});
+
+export default EditorTopBar;

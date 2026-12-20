@@ -1,0 +1,766 @@
+import axios from 'axios';
+import type {
+  ApiResult,
+  AuditPageResult,
+  AutoMatchPairResult,
+  BatchDetailPayload,
+  BatchGenerateResult,
+  BatchLintResult,
+  BatchPatchReplayRequest,
+  BatchPreviewResult,
+  BatchUpdateJobConfigRequest,
+  BatchUpdateJobConfigResult,
+  CloneProjectRequest,
+  ColumnCoverageDetail,
+  ColumnMeta,
+  DdlExecuteResult,
+  DdlSequencePreview,
+  DdlSequenceSummary,
+  DdlTablePreview,
+  DeletedProjectVo,
+  DictGroupVo,
+  DictImportResult,
+  DictPageResult,
+  DictReferenceResult,
+  DirtyBatchReplayResult,
+  DirtyErrorSummaryItem,
+  DirtyPageResult,
+  DriverListPayload,
+  DryRunResult,
+  EngineTuningConfig,
+  EngineTuningUpdateResult,
+  EngineTuningView,
+  ImportJobsReq,
+  ImportJobsResult,
+  JobExportBundle,
+  JobPageResult,
+  MappingJobDsl,
+  McpOverviewPayload,
+  McpPolicyView,
+  MetaStoreDdlVo,
+  MetaStoreStatus,
+  MetaStoreSwitchReq,
+  MetaStoreSwitchResult,
+  MigDatasource,
+  MigDdlHistory,
+  MigDirtyRecord,
+  MigExecBatch,
+  MigExecShard,
+  MigJobWatermark,
+  MigMappingJob,
+  MigMappingSnapshot,
+  MigPreimportJob,
+  MigProject,
+  MigVerifyReport,
+  OverviewProgressPayload,
+  PrecheckReport,
+  ProjectLineageGraph,
+  ProjectMappingMemoryVo,
+  ProjectPageResult,
+  RecentDirtySamplesVo,
+  RetransformReplayRequest,
+  ServerLintResult,
+  SourceProfileResult,
+  SystemInfo,
+  TableCoverageReport,
+  TableMeta,
+  TableSummary,
+  TestConnectionResult,
+  TruncateTargetHit,
+  UnionAlignRequest,
+  UnionAlignResult,
+  WidenDdlResult,
+} from '../types/migrator';
+
+const http = axios.create({
+  baseURL: '/api',
+  timeout: 60000,
+});
+
+http.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (axios.isAxiosError(error)) {
+      const data = error.response?.data as { message?: string; error?: string } | undefined;
+      if (data && typeof data === 'object') {
+        const backendMsg = data.message || data.error;
+        if (backendMsg) {
+          return Promise.reject(new Error(String(backendMsg)));
+        }
+      }
+      if (error.code === 'ECONNABORTED' || String(error.message || '').includes('timeout')) {
+        return Promise.reject(new Error('请求超时，服务端处理耗时较长，请稍后刷新查看状态'));
+      }
+      if (!error.response) {
+        return Promise.reject(new Error('无法连接到后端服务，请检查服务是否已启动或网络连接'));
+      }
+      const status = error.response.status;
+      const statusHints: Record<number, string> = {
+        400: '请求参数有误 (400)',
+        401: '未授权访问 (401)',
+        403: '无权限执行此操作 (403)',
+        404: '请求的资源或接口不存在 (404)',
+        409: '操作冲突，请刷新后重试 (409)',
+        500: '服务端内部错误 (500)',
+        502: '网关错误，后端服务不可用 (502)',
+        503: '服务暂时不可用 (503)',
+        504: '服务响应超时 (504)',
+      };
+      return Promise.reject(new Error(statusHints[status] || `请求失败 (HTTP ${status})`));
+    }
+    return Promise.reject(error);
+  }
+);
+
+const HEAVY_TIMEOUT = { timeout: 300000 };
+
+/**
+ * In-flight GET coalescing + short-TTL memory cache to eliminate duplicate burst requests across workspace/modals.
+ */
+interface ApiCacheEntry<T = unknown> {
+  value: T;
+  expiresAt: number;
+}
+const apiReadCache = new Map<string, ApiCacheEntry>();
+const apiInFlight = new Map<string, Promise<unknown>>();
+
+function invalidateApiCache(prefix?: string) {
+  if (!prefix) {
+    apiReadCache.clear();
+    return;
+  }
+  for (const key of apiReadCache.keys()) {
+    if (key.startsWith(prefix)) {
+      apiReadCache.delete(key);
+    }
+  }
+}
+
+function dedupedGet<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, forceRefresh = false): Promise<T> {
+  const now = Date.now();
+  if (!forceRefresh && ttlMs > 0) {
+    const hit = apiReadCache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return Promise.resolve(hit.value as T);
+    }
+  }
+  if (!forceRefresh) {
+    const existing = apiInFlight.get(key);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+  }
+  const p = fetcher()
+    .then((val) => {
+      if (ttlMs > 0) {
+        if (apiReadCache.size > 300) {
+          apiReadCache.clear();
+        }
+        apiReadCache.set(key, { value: val, expiresAt: Date.now() + ttlMs });
+      }
+      return val;
+    })
+    .finally(() => {
+      if (apiInFlight.get(key) === p) {
+        apiInFlight.delete(key);
+      }
+    });
+  apiInFlight.set(key, p);
+  return p;
+}
+
+async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promise<T> {
+  const res = await promise;
+  if (res.data.code !== 0) {
+    throw new Error(res.data.message || '请求失败');
+  }
+  return res.data.data;
+}
+
+export const api = {
+  // System & Overview
+  getSystemInfo: (includeCounts = true) =>
+    unwrap<SystemInfo>(
+      http.get('/system/info', { params: includeCounts ? {} : { includeCounts: false } })
+    ),
+  getOverviewBatchesProgress: () =>
+    unwrap<OverviewProgressPayload>(http.get('/overview/batches-progress')),
+  getEngineTuning: () => unwrap<EngineTuningView>(http.get('/system/tuning')),
+  updateEngineTuning: (payload: EngineTuningConfig) =>
+    unwrap<EngineTuningUpdateResult>(http.put('/system/tuning', payload)),
+  resetEngineTuning: () => unwrap<EngineTuningUpdateResult>(http.post('/system/tuning/reset')),
+  initDemoSandbox: () =>
+    unwrap<{ projectId: string; projectName: string; sourceDsId: string; targetDsId: string; message: string }>(
+      http.post('/demo/init')
+    ),
+
+  // Drivers
+  listDrivers: () => unwrap<DriverListPayload>(http.get('/drivers')),
+  reloadDrivers: () => unwrap<DriverListPayload>(http.post('/drivers/reload')),
+
+  // Datasources & Metadata
+  invalidateCache: invalidateApiCache,
+  listDatasources: (forceRefresh = false) =>
+    dedupedGet('datasources:list', 15000, () => unwrap<MigDatasource[]>(http.get('/datasources')), forceRefresh),
+  createDatasource: async (payload: Partial<MigDatasource>) => {
+    const res = await unwrap<MigDatasource>(http.post('/datasources', payload));
+    invalidateApiCache('datasources:');
+    return res;
+  },
+  updateDatasource: async (id: string, payload: Partial<MigDatasource>) => {
+    const res = await unwrap<MigDatasource>(http.put(`/datasources/${id}`, payload));
+    invalidateApiCache('datasources:');
+    invalidateApiCache(`meta:${id}:`);
+    return res;
+  },
+  deleteDatasource: async (id: string) => {
+    await unwrap<void>(http.delete(`/datasources/${id}`));
+    invalidateApiCache('datasources:');
+    invalidateApiCache(`meta:${id}:`);
+  },
+  testDatasource: async (payload: Partial<MigDatasource>) => {
+    const res = await unwrap<TestConnectionResult>(http.post('/datasources/test', payload));
+    invalidateApiCache('datasources:');
+    return res;
+  },
+  listSchemas: (dsId: string, refresh = false, signal?: AbortSignal) =>
+    dedupedGet(
+      `meta:${dsId}:schemas`,
+      30000,
+      () =>
+        unwrap<string[]>(
+          http.get(`/datasources/${dsId}/schemas`, {
+            params: refresh ? { refresh: true } : {},
+            signal,
+          })
+        ),
+      refresh
+    ),
+  listTables: (dsId: string, schema?: string, refresh = false, signal?: AbortSignal) =>
+    dedupedGet(
+      `meta:${dsId}:tables:${(schema || '').toUpperCase()}`,
+      30000,
+      () =>
+        unwrap<TableSummary[]>(
+          http.get(`/datasources/${dsId}/tables`, {
+            params: { ...(schema ? { schema } : {}), ...(refresh ? { refresh: true } : {}) },
+            signal,
+          })
+        ),
+      refresh
+    ),
+  inspectTable: (dsId: string, table: string, schema?: string, refresh = false, signal?: AbortSignal) =>
+    dedupedGet(
+      `meta:${dsId}:table:${(schema || '').toUpperCase()}:${table.toUpperCase()}`,
+      30000,
+      () =>
+        unwrap<TableMeta>(
+          http.get(`/datasources/${dsId}/tables/${encodeURIComponent(table)}`, {
+            params: { ...(schema ? { schema } : {}), ...(refresh ? { refresh: true } : {}) },
+            signal,
+          })
+        ),
+      refresh
+    ),
+  inspectTablesBatch: (
+    dsId: string,
+    payload: { schema?: string; tables: string[]; refresh?: boolean }
+  ) =>
+    unwrap<Record<string, TableMeta>>(
+      http.post(`/datasources/${dsId}/tables/inspect-batch`, payload, HEAVY_TIMEOUT)
+    ),
+
+  // Projects
+  listProjects: () => unwrap<MigProject[]>(http.get('/projects')),
+  pageProjects: (params?: { keyword?: string; status?: string; page?: number; pageSize?: number }, signal?: AbortSignal) =>
+    unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })),
+  getProject: (id: string) =>
+    dedupedGet(`project:${id}:detail`, 5000, () => unwrap<MigProject>(http.get(`/projects/${id}`))),
+  createProject: async (payload: Partial<MigProject>) => {
+    const res = await unwrap<MigProject>(http.post('/projects', payload));
+    invalidateApiCache('project:');
+    return res;
+  },
+  updateProject: async (id: string, payload: Partial<MigProject>) => {
+    const res = await unwrap<MigProject>(http.put(`/projects/${id}`, payload));
+    invalidateApiCache(`project:${id}:`);
+    return res;
+  },
+  deleteProject: async (id: string) => {
+    await unwrap<void>(http.delete(`/projects/${id}`));
+    invalidateApiCache(`project:${id}:`);
+  },
+  cloneProject: async (projectId: string, body: CloneProjectRequest) => {
+    const res = await unwrap<MigProject>(http.post(`/projects/${projectId}/clone`, body, HEAVY_TIMEOUT));
+    invalidateApiCache('project:');
+    return res;
+  },
+  listDeletedProjects: () => unwrap<DeletedProjectVo[]>(http.get('/projects/recycle-bin')),
+  restoreProject: (id: string) => unwrap<MigProject>(http.post(`/projects/${id}/restore`)),
+  runPrecheck: (projectId: string) => unwrap<PrecheckReport>(http.post(`/projects/${projectId}/precheck`, undefined, HEAVY_TIMEOUT)),
+  exportTemplate: (projectId: string) => unwrap<Record<string, unknown>>(http.get(`/projects/${projectId}/template/export`, HEAVY_TIMEOUT)),
+  importTemplate: (projectId: string, tpl: Record<string, unknown>) =>
+    unwrap<{ importedJobs: number }>(http.post(`/projects/${projectId}/template/import`, tpl, HEAVY_TIMEOUT)),
+
+  // Dicts
+  listDicts: (projectId?: string) => unwrap<DictGroupVo[]>(http.get('/dicts', { params: projectId ? { projectId } : {} })),
+  pageDicts: (params?: { projectId?: string; keyword?: string; page?: number; pageSize?: number }) =>
+    unwrap<DictPageResult>(http.get('/dicts/page', { params })),
+  createDict: (payload: DictGroupVo) => unwrap<DictGroupVo>(http.post('/dicts', payload)),
+  updateDict: (id: string, payload: DictGroupVo) => unwrap<DictGroupVo>(http.put(`/dicts/${id}`, payload)),
+  deleteDict: (id: string) => unwrap<void>(http.delete(`/dicts/${id}`)),
+  getDictReferences: (id: string) =>
+    unwrap<DictReferenceResult>(http.get(`/dicts/${id}/references`)),
+  exportDicts: (projectId?: string) =>
+    unwrap<any>(http.get('/dicts/export', { params: projectId ? { projectId } : {} })),
+  importDicts: (bundle: any, overwrite?: boolean) => {
+    const dicts = Array.isArray(bundle) ? bundle : (bundle?.dicts ?? []);
+    const payload = {
+      ...(bundle && !Array.isArray(bundle) && typeof bundle === 'object' ? bundle : {}),
+      dicts,
+      ...(overwrite !== undefined ? { overwrite } : {}),
+    };
+    return unwrap<DictImportResult>(http.post('/dicts/import', payload, HEAVY_TIMEOUT));
+  },
+
+  // Pre-Import
+  listPreimports: (projectId: string) => unwrap<MigPreimportJob[]>(http.get(`/projects/${projectId}/preimport`)),
+  startPreimport: (projectId: string, payload: Record<string, unknown>) =>
+    unwrap<MigPreimportJob>(http.post(`/projects/${projectId}/preimport`, payload)),
+  getPreimportLogs: (jobId: string) => unwrap<string[]>(http.get(`/preimport/${jobId}/logs`)),
+  cancelPreimport: (jobId: string) => unwrap<void>(http.post(`/preimport/${jobId}/cancel`)),
+  cleanupPreimportTables: (jobId: string, tables: string[]) =>
+    unwrap<{ dropped: string[]; failed: string[] }>(http.post(`/preimport/${jobId}/cleanup-tables`, { tables })),
+
+  // Mapping Jobs
+  listJobs: (projectId: string, includeDsl = false, forceRefresh = false) =>
+    dedupedGet(
+      `project:${projectId}:jobs:${includeDsl ? 'full' : 'lite'}`,
+      3000,
+      () =>
+        unwrap<MigMappingJob[]>(
+          http.get(`/projects/${projectId}/jobs`, { params: includeDsl ? { includeDsl: true } : {} })
+        ),
+      forceRefresh
+    ),
+  pageJobs: (
+    projectId: string,
+    params?: { keyword?: string; mappingType?: string; enabled?: number; page?: number; pageSize?: number }
+  ) => unwrap<JobPageResult>(http.get(`/projects/${projectId}/jobs/page`, { params })),
+  listIdMappingDomains: (projectId: string) =>
+    unwrap<string[]>(http.get(`/projects/${projectId}/jobs/id-domains`)),
+  checkTruncateTargets: (projectId: string, jobIds?: string[]) =>
+    unwrap<TruncateTargetHit[]>(
+      http.post(`/projects/${projectId}/jobs/truncate-check`, jobIds ? { jobIds } : {})
+    ),
+  getJob: (jobId: string) => unwrap<MigMappingJob>(http.get(`/jobs/${jobId}`)),
+  exportJob: (jobId: string) =>
+    unwrap<JobExportBundle>(http.get(`/jobs/${jobId}/export`, HEAVY_TIMEOUT)),
+  exportJobs: (projectId: string, jobIds: string[], includeDicts = true) =>
+    unwrap<JobExportBundle>(
+      http.post(`/projects/${projectId}/jobs/export`, { jobIds, includeDicts }, HEAVY_TIMEOUT)
+    ),
+  importJobs: async (projectId: string, payload: ImportJobsReq) => {
+    const res = await unwrap<ImportJobsResult>(
+      http.post(`/projects/${projectId}/jobs/import`, payload, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  createJob: async (payload: Partial<MigMappingJob>, changeNote?: string) => {
+    const res = await unwrap<MigMappingJob>(http.post('/jobs', payload, { params: changeNote ? { changeNote } : {} }));
+    if (payload.projectId) invalidateApiCache(`project:${payload.projectId}:`);
+    return res;
+  },
+  updateJob: async (
+    jobId: string,
+    payload: Partial<MigMappingJob>,
+    changeNote?: string,
+    autoSave = false,
+    forceSave = false
+  ) => {
+    const res = await unwrap<MigMappingJob>(
+      http.put(`/jobs/${jobId}`, payload, {
+        params: {
+          ...(changeNote ? { changeNote } : {}),
+          ...(autoSave ? { autoSave: true } : {}),
+          ...(forceSave ? { forceSave: true } : {}),
+        },
+      })
+    );
+    invalidateApiCache('project:');
+    return res;
+  },
+  deleteJob: async (jobId: string) => {
+    await unwrap<void>(http.delete(`/jobs/${jobId}`));
+    invalidateApiCache('project:');
+  },
+  cloneJob: async (jobId: string, body?: { jobCode?: string; jobName?: string }) => {
+    const res = await unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/clone`, body || {}));
+    invalidateApiCache('project:');
+    return res;
+  },
+  batchUpdateJobConfig: async (projectId: string, body: BatchUpdateJobConfigRequest) => {
+    const res = await unwrap<BatchUpdateJobConfigResult>(
+      http.post(`/projects/${projectId}/jobs/batch-update-config`, body, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  batchLintJobs: (projectId: string, jobIds?: string[]) =>
+    unwrap<BatchLintResult>(
+      http.post(`/projects/${projectId}/jobs/batch-lint`, jobIds ? { jobIds } : {}, HEAVY_TIMEOUT)
+    ),
+  batchDeleteJobs: async (projectId: string, jobIds: string[]) => {
+    const res = await unwrap<{ deletedCount: number }>(
+      http.post(`/projects/${projectId}/jobs/batch-delete`, { jobIds }, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  listDeletedJobs: (projectId: string) =>
+    unwrap<MigMappingJob[]>(http.get(`/projects/${projectId}/jobs/recycle-bin`)),
+  restoreJob: async (jobId: string) => {
+    const res = await unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/restore`));
+    invalidateApiCache('project:');
+    return res;
+  },
+  batchRestoreJobs: async (projectId: string, jobIds: string[]) => {
+    const res = await unwrap<{ restoredCount: number }>(
+      http.post(`/projects/${projectId}/jobs/batch-restore`, { jobIds }, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  batchSetJobsEnabled: async (projectId: string, jobIds: string[], enabled: 0 | 1) => {
+    const res = await unwrap<{ updatedCount: number }>(
+      http.post(`/projects/${projectId}/jobs/batch-enabled`, { jobIds, enabled }, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  batchUpdateJobLayouts: (
+    projectId: string,
+    items: Array<{ id: string; uiLayoutJson: string }>
+  ) =>
+    unwrap<{ updatedCount: number }>(
+      http.post(`/projects/${projectId}/jobs/batch-layout`, { items })
+    ),
+  autoMatch: (
+    sourceCols: Array<{ name: string; comment?: string; canonicalType?: string }>,
+    targetCols: Array<{ name: string; comment?: string; canonicalType?: string }>,
+    context?: { sourceTable?: string; targetTable?: string; projectId?: string; excludeJobId?: string }
+  ) =>
+    unwrap<AutoMatchPairResult[]>(
+      http.post('/jobs/auto-match', { sourceCols, targetCols, ...(context || {}) })
+    ),
+  getProjectMappingMemory: (projectId: string, excludeJobId?: string) =>
+    unwrap<ProjectMappingMemoryVo>(
+      http.get(`/projects/${projectId}/mapping-memory`, {
+        params: excludeJobId ? { excludeJobId } : {},
+      })
+    ),
+  profileSource: (projectId: string, source: MappingJobDsl['source'], sampleSize = 500) =>
+    unwrap<SourceProfileResult>(
+      http.post('/jobs/profile-source', { projectId, source, sampleSize }, HEAVY_TIMEOUT)
+    ),
+  evalExprSandbox: (payload: {
+    expr: string;
+    mode?: 'condition' | 'expr';
+    projectId?: string;
+    rows?: Record<string, unknown>[];
+    contextVars?: Array<{ name: string; expr: string }>;
+  }) =>
+    unwrap<{ results: Array<{ ok: boolean; value?: string; error?: string; ctxValues?: Record<string, string | null>; ctxErrors?: Record<string, string> }> }>(
+      http.post('/jobs/eval-expr', payload)
+    ),
+  probeSqlColumns: (projectId: string, source: MappingJobDsl['source']) =>
+    unwrap<ColumnMeta[]>(http.post('/jobs/probe-sql-columns', { projectId, source })),
+  lintJobDsl: (projectId: string, dslJson: string) =>
+    unwrap<ServerLintResult>(http.post('/jobs/lint', { projectId, dslJson })),
+  suggestWidenDdl: (
+    projectId: string,
+    items: Array<{
+      targetTable: string;
+      targetSchema?: string;
+      targetCol: string;
+      measuredLen: number;
+      currentCap: number;
+    }>
+  ) => unwrap<WidenDdlResult>(http.post('/jobs/suggest-widen-ddl', { projectId, items })),
+  getRecentDirtySamples: (jobId: string, limit = 10) =>
+    unwrap<RecentDirtySamplesVo>(http.get(`/jobs/${jobId}/recent-dirty-samples`, { params: { limit } })),
+  unionAlign: (payload: UnionAlignRequest) =>
+    unwrap<UnionAlignResult>(http.post('/jobs/union-align', payload)),
+  validateExpr: (expr: string, mode: 'condition' | 'expr' = 'expr') =>
+    unwrap<{ valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>(
+      http.post('/jobs/validate-expr', { expr, mode })
+    ),
+  validateExprBatch: (items: Array<{ key: string; expr: string; mode?: 'condition' | 'expr' }>) =>
+    unwrap<
+      Record<string, { valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>
+    >(http.post('/jobs/validate-expr/batch', { items })),
+  dryRunJob: (
+    jobId: string,
+    dslJson?: string,
+    sampleSize = 20,
+    sandboxWrite = false,
+    extra?: { sampleWhere?: string; customSourceRows?: Record<string, unknown>[] }
+  ) =>
+    unwrap<DryRunResult>(
+      http.post(
+        `/jobs/${jobId}/dry-run`,
+        {
+          dslJson,
+          sampleSize,
+          sandboxWrite,
+          ...(extra || {}),
+        },
+        { timeout: 120000 }
+      )
+    ),
+  previewSource: (projectId: string, source: MappingJobDsl['source'], limit = 10) =>
+    unwrap<{ sql: string; columns: string[]; rows: Record<string, unknown>[] }>(
+      http.post('/jobs/preview-source', { projectId, source, limit })
+    ),
+  listSnapshots: (jobId: string) => unwrap<MigMappingSnapshot[]>(http.get(`/jobs/${jobId}/snapshots`)),
+  rollbackSnapshot: (jobId: string, snapshotId: string) =>
+    unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/snapshots/${snapshotId}/rollback`)),
+
+  // Batches
+  listBatches: (projectId: string, forceRefresh = false) =>
+    dedupedGet(
+      `project:${projectId}:batches`,
+      3000,
+      () => unwrap<MigExecBatch[]>(http.get(`/projects/${projectId}/batches`)),
+      forceRefresh
+    ),
+  startBatch: async (projectId: string, selectedJobIds?: string[]) => {
+    const res = await unwrap<MigExecBatch>(http.post(`/projects/${projectId}/batches`, selectedJobIds ? { selectedJobIds } : {}));
+    invalidateApiCache(`project:${projectId}:batches`);
+    return res;
+  },
+  getBatchDetail: (batchId: string) => unwrap<BatchDetailPayload>(http.get(`/batches/${batchId}`)),
+  getShardDetail: (shardId: string) => unwrap<MigExecShard>(http.get(`/shards/${shardId}`)),
+  pauseBatch: (batchId: string) => unwrap<void>(http.post(`/batches/${batchId}/pause`)),
+  resumeBatch: (batchId: string) => unwrap<MigExecBatch>(http.post(`/batches/${batchId}/resume`)),
+  cancelBatch: (batchId: string) => unwrap<void>(http.post(`/batches/${batchId}/cancel`)),
+
+  // Dirty Records & Verification
+  listDirtyRecords: (batchId: string, params?: { targetTable?: string; fixStatus?: string; errorType?: string }) =>
+    unwrap<MigDirtyRecord[]>(http.get(`/batches/${batchId}/dirty-records`, { params })),
+  pageDirtyRecords: (
+    batchId: string,
+    params?: { targetTable?: string; fixStatus?: string; errorType?: string; page?: number; pageSize?: number }
+  ) => unwrap<DirtyPageResult>(http.get(`/batches/${batchId}/dirty-records/page`, { params })),
+  getDirtyRecordDetail: (dirtyId: string) =>
+    unwrap<MigDirtyRecord>(http.get(`/dirty-records/${dirtyId}`)),
+  fixRetryDirty: (dirtyId: string, fixedFields: Record<string, unknown>) =>
+    unwrap<MigDirtyRecord>(http.post(`/dirty-records/${dirtyId}/fix-retry`, fixedFields)),
+  ignoreDirty: (dirtyId: string) => unwrap<MigDirtyRecord>(http.post(`/dirty-records/${dirtyId}/ignore`)),
+  batchIgnoreDirty: (batchId: string, ids: string[]) =>
+    unwrap<{ ignoredCount: number }>(
+      http.post(`/batches/${batchId}/dirty-records/batch-ignore`, { ids }, HEAVY_TIMEOUT)
+    ),
+  batchRetryDirty: (batchId: string, ids: string[]) =>
+    unwrap<{ total: number; success: number; failed: number }>(
+      http.post(`/batches/${batchId}/dirty-records/batch-retry`, { ids }, HEAVY_TIMEOUT)
+    ),
+  retryAllDirty: (batchId: string) =>
+    unwrap<{ total: number; success: number; failed: number }>(http.post(`/batches/${batchId}/dirty-records/retry-all`, undefined, HEAVY_TIMEOUT)),
+  getDirtySummary: (batchId: string) =>
+    unwrap<DirtyErrorSummaryItem[]>(http.get(`/batches/${batchId}/dirty-records/summary`)),
+  retransformReplayDirty: (batchId: string, body: RetransformReplayRequest) =>
+    unwrap<DirtyBatchReplayResult>(
+      http.post(`/batches/${batchId}/dirty-records/retransform-replay`, body, HEAVY_TIMEOUT)
+    ),
+  batchPatchReplayDirty: (batchId: string, body: BatchPatchReplayRequest) =>
+    unwrap<DirtyBatchReplayResult>(
+      http.post(`/batches/${batchId}/dirty-records/batch-patch-replay`, body, HEAVY_TIMEOUT)
+    ),
+  runVerify: (batchId: string, targetTables?: string[]) =>
+    unwrap<MigVerifyReport[]>(
+      http.post(
+        `/batches/${batchId}/verify`,
+        targetTables && targetTables.length > 0 ? { targetTables } : {},
+        HEAVY_TIMEOUT
+      )
+    ),
+  getVerifyReport: (batchId: string) => unwrap<MigVerifyReport[]>(http.get(`/batches/${batchId}/verify-report`)),
+  getVerifyCsvExportUrl: (batchId: string) => `/api/batches/${encodeURIComponent(batchId)}/verify/export-csv`,
+
+  // Batch 1:1 Job Generator & Watermarks
+  batchPreviewJobs: (projectId: string, forceRefresh = false) =>
+    dedupedGet(
+      `project:${projectId}:batch-preview`,
+      20000,
+      () => unwrap<BatchPreviewResult>(http.get(`/projects/${projectId}/jobs/batch-preview`, HEAVY_TIMEOUT)),
+      forceRefresh
+    ),
+  batchGenerateJobs: async (
+    projectId: string,
+    payload: {
+      items: Array<{ sourceTable: string; targetTable: string; jobName?: string }>;
+      writeMode?: string;
+      preCleanMode?: string;
+      batchSize?: number;
+      defaultNullFallback?: boolean;
+    }
+  ) => {
+    const res = await unwrap<BatchGenerateResult>(
+      http.post(`/projects/${projectId}/jobs/batch-generate`, payload, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  listWatermarks: (projectId: string) =>
+    unwrap<MigJobWatermark[]>(http.get(`/projects/${projectId}/watermarks`)),
+  resetWatermark: (projectId: string, jobId: string) =>
+    unwrap<void>(http.delete(`/projects/${projectId}/jobs/${jobId}/watermark`)),
+
+  // DDL Structure Migration
+  previewDdl: (
+    projectId: string,
+    payload: {
+      sourceTables: string[];
+      varcharScale?: number;
+      targetTablePrefix?: string;
+      casePolicy?: string;
+      includeComments?: boolean;
+      forceRefresh?: boolean;
+    }
+  ) => unwrap<DdlTablePreview[]>(http.post(`/projects/${projectId}/ddl/preview`, payload, HEAVY_TIMEOUT)),
+  listDdlSequences: (projectId: string, refresh = false) =>
+    unwrap<DdlSequenceSummary[]>(
+      http.get(`/projects/${projectId}/ddl/sequences`, {
+        params: refresh ? { refresh: true } : undefined,
+      })
+    ),
+  previewDdlSequences: (
+    projectId: string,
+    payload: {
+      sourceSequences?: string[];
+      targetTablePrefix?: string;
+      casePolicy?: string;
+      startOffset?: number;
+      forceRefresh?: boolean;
+    }
+  ) =>
+    unwrap<DdlSequencePreview[]>(
+      http.post(`/projects/${projectId}/ddl/preview-sequences`, payload, HEAVY_TIMEOUT)
+    ),
+  executeDdl: async (
+    projectId: string,
+    payload: {
+      ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE';
+      dropIfExists?: boolean;
+      items: Array<{ sourceTable: string; targetTable: string; sqls: string[] }>;
+    }
+  ) => {
+    const res = await unwrap<DdlExecuteResult>(http.post(`/projects/${projectId}/ddl/execute`, payload, HEAVY_TIMEOUT));
+    invalidateApiCache('meta:');
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  listDdlHistory: (projectId: string) =>
+    unwrap<MigDdlHistory[]>(http.get(`/projects/${projectId}/ddl/history`)),
+
+  // Intranet IP Operation Audit Logs
+  pageAuditLogs: (
+    params?: {
+      clientIp?: string;
+      module?: string;
+      action?: string;
+      status?: string;
+      keyword?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal
+  ) => unwrap<AuditPageResult>(http.get('/audit-logs/page', { params, signal })),
+  getClientIp: () => unwrap<{ clientIp: string }>(http.get('/audit-logs/client-ip')),
+
+  // Migration Coverage Audit (Table & Column Lineage)
+  getTableCoverage: (projectId: string, refresh = false, summaryOnly = false) =>
+    dedupedGet(
+      `project:${projectId}:coverage:${summaryOnly ? 'summary' : 'full'}`,
+      15000,
+      () =>
+        unwrap<TableCoverageReport>(
+          http.get(`/projects/${projectId}/coverage`, {
+            ...HEAVY_TIMEOUT,
+            params: {
+              ...(refresh ? { refresh: true } : {}),
+              ...(summaryOnly ? { summaryOnly: true } : {}),
+            },
+          })
+        ),
+      refresh
+    ),
+  updateIgnoredTables: async (
+    projectId: string,
+    payload: { tables: string[]; ignored: boolean; reason?: string }
+  ) => {
+    const res = await unwrap<{ updated: number }>(http.put(`/projects/${projectId}/coverage/ignore`, payload));
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  getColumnCoverage: (projectId: string, tableName: string, refresh = false) =>
+    unwrap<ColumnCoverageDetail>(
+      http.get(`/projects/${projectId}/coverage/tables/${encodeURIComponent(tableName)}/columns`, {
+        ...HEAVY_TIMEOUT,
+        params: refresh ? { refresh: true } : {},
+      })
+    ),
+  exportCoverageCsv: async (projectId: string): Promise<Blob> => {
+    const res = await http.get(`/projects/${projectId}/coverage/export`, {
+      ...HEAVY_TIMEOUT,
+      responseType: 'blob',
+    });
+    const contentType = String(res.headers?.['content-type'] || '');
+    if (contentType.includes('application/json')) {
+      const text = await (res.data as Blob).text();
+      let msg = '导出盘点 CSV 失败';
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed?.message) msg = parsed.message;
+      } catch {
+        // fallback message
+      }
+      throw new Error(msg);
+    }
+    return res.data as Blob;
+  },
+
+  // Project Full-Chain Lineage (X-Ray)
+  getProjectLineage: (projectId: string, refresh = false) =>
+    unwrap<ProjectLineageGraph>(
+      http.get(`/projects/${projectId}/lineage`, {
+        ...HEAVY_TIMEOUT,
+        params: refresh ? { refresh: true } : {},
+      })
+    ),
+
+  // System MetaStore (Control-Plane Storage)
+  getMetaStoreStatus: () => unwrap<MetaStoreStatus>(http.get('/system/meta-store')),
+  testMetaStoreTarget: (payload: MetaStoreSwitchReq) =>
+    unwrap<TestConnectionResult>(http.post('/system/meta-store/test', payload)),
+  switchMetaStore: (payload: MetaStoreSwitchReq) =>
+    unwrap<MetaStoreSwitchResult>(http.post('/system/meta-store/switch', payload, HEAVY_TIMEOUT)),
+  getMetaStoreDdl: (dbType: string, schema?: string) =>
+    unwrap<MetaStoreDdlVo>(
+      http.get('/system/meta-store/ddl', { params: { dbType, ...(schema ? { schema } : {}) } })
+    ),
+
+  // AI / MCP Access Hub
+  getMcpOverview: () => unwrap<McpOverviewPayload>(http.get('/mcp/overview')),
+  updateMcpConfig: (payload: { enabled?: boolean; token?: string; clearToken?: boolean }) =>
+    unwrap<McpPolicyView>(http.put('/mcp/config', payload)),
+  testMcpTool: (toolName: string, args: Record<string, unknown>, profile: 'default' | 'readonly' = 'default') =>
+    unwrap<Record<string, unknown>>(
+      http.post(`/mcp/tools/${encodeURIComponent(toolName)}/test`, args, {
+        ...HEAVY_TIMEOUT,
+        params: { profile },
+      })
+    ),
+};

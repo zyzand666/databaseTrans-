@@ -1,0 +1,805 @@
+package com.company.migrator.engine;
+
+import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.spi.MetadataInspector;
+import com.company.migrator.spi.SqlQuoter;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.TableMeta;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Compiles MappingJobDsl.SourceSpec into safe SELECT SQL with qualified column aliases
+ * and optional projection pushdown (column pruning).
+ */
+public class SourceSqlBuilder {
+    private static final Logger log = LoggerFactory.getLogger(SourceSqlBuilder.class);
+    private static final Pattern FORBIDDEN_SQL = Pattern.compile(
+            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
+
+    public static class CompiledSourceSql {
+        private final String sql;
+        private final List<String> columnAliases;
+        private final List<ColumnMeta> columnMetas;
+        private final List<String> pkColumnAliases;
+
+        public CompiledSourceSql(String sql, List<String> columnAliases,
+                                 List<ColumnMeta> columnMetas, List<String> pkColumnAliases) {
+            this.sql = sql;
+            this.columnAliases = columnAliases;
+            this.columnMetas = columnMetas;
+            this.pkColumnAliases = pkColumnAliases;
+        }
+
+        public String getSql() { return sql; }
+        public List<String> getColumnAliases() { return columnAliases; }
+        public List<ColumnMeta> getColumnMetas() { return columnMetas; }
+        public List<String> getPkColumnAliases() { return pkColumnAliases; }
+    }
+
+    public static CompiledSourceSql build(MappingJobDsl.SourceSpec source, String defaultSchema,
+                                          Connection conn, MetadataInspector inspector, SqlQuoter quoter) throws SQLException {
+        return buildInternal(source, null, defaultSchema, conn, inspector, quoter, null, false);
+    }
+
+    public static CompiledSourceSql build(MappingJobDsl dsl, String defaultSchema,
+                                          Connection conn, MetadataInspector inspector, SqlQuoter quoter,
+                                          TransformEngine transformEngine, boolean enableColumnPruning) throws SQLException {
+        if (dsl == null || dsl.getSource() == null) {
+            throw new BizException(ErrorCode.DSL_INVALID, "dsl.source is required");
+        }
+        return buildInternal(dsl.getSource(), dsl, defaultSchema, conn, inspector, quoter, transformEngine, enableColumnPruning);
+    }
+
+    private static CompiledSourceSql buildInternal(MappingJobDsl.SourceSpec source, MappingJobDsl dsl,
+                                                   String defaultSchema, Connection conn,
+                                                   MetadataInspector inspector, SqlQuoter quoter,
+                                                   TransformEngine transformEngine, boolean enableColumnPruning) throws SQLException {
+        String mode = source.getMode() != null ? source.getMode().toUpperCase() : "SINGLE";
+        if ("CUSTOM_SQL".equals(mode)) {
+            String custom = source.getCustomSql();
+            if (custom == null || custom.trim().isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "CUSTOM_SQL mode requires source.customSql");
+            }
+            validateReadOnlySql(custom, "CUSTOM_SQL", "CUSTOM_SQL must be a single read-only SELECT statement");
+            return new CompiledSourceSql(custom.trim(), new ArrayList<String>(), new ArrayList<ColumnMeta>(), new ArrayList<String>());
+        }
+
+        if ("UNION".equals(mode)) {
+            List<MappingJobDsl.UnionSourceSpec> unions = source.getUnionSources();
+            if (unions == null || unions.isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "UNION mode requires source.unionSources");
+            }
+            List<MappingJobDsl.UnionColumnSpec> unionCols = source.getUnionColumns();
+            if (unionCols != null && !unionCols.isEmpty()) {
+                return buildAlignedUnion(unions, unionCols, defaultSchema, conn, inspector, quoter);
+            }
+            StringBuilder sb = new StringBuilder();
+            List<String> aliases = new ArrayList<String>();
+            List<ColumnMeta> metas = new ArrayList<ColumnMeta>();
+            for (int i = 0; i < unions.size(); i++) {
+                MappingJobDsl.UnionSourceSpec u = unions.get(i);
+                String sc = resolveSchema(u.getSchema(), defaultSchema);
+                TableMeta tm = inspector.inspectTable(conn, sc, u.getTable());
+                if (i > 0) sb.append(" UNION ALL ");
+                sb.append("SELECT ");
+                List<String> cols = u.getSelectColumns();
+                if (cols == null || cols.isEmpty()) {
+                    for (int c = 0; c < tm.getColumns().size(); c++) {
+                        ColumnMeta cm = tm.getColumns().get(c);
+                        if (c > 0) sb.append(", ");
+                        sb.append(quoter.quoteIdentifier(cm.getName()));
+                        if (i == 0) {
+                            aliases.add(cm.getName());
+                            metas.add(cm);
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < cols.size(); c++) {
+                        if (c > 0) sb.append(", ");
+                        sb.append(quoter.quoteIdentifier(cols.get(c)));
+                        if (i == 0) {
+                            aliases.add(cols.get(c));
+                            metas.add(findCol(tm, cols.get(c)));
+                        }
+                    }
+                }
+                sb.append(" FROM ").append(quoter.qualifyTable(sc, u.getTable()));
+                if (u.getWhereClause() != null && !u.getWhereClause().trim().isEmpty()) {
+                    validateReadOnlyFragment(u.getWhereClause(), "unionSources[].whereClause");
+                    sb.append(" WHERE ").append(u.getWhereClause().trim());
+                }
+            }
+            return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>());
+        }
+
+        // SINGLE or JOIN
+        MappingJobDsl.TableRef base = source.getBaseTable();
+        if (base == null || base.getTable() == null || base.getTable().trim().isEmpty()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "source.baseTable.table is required");
+        }
+        String baseSchema = resolveSchema(base.getSchema(), defaultSchema);
+        String baseAlias = (base.getAlias() != null && !base.getAlias().trim().isEmpty()) ? base.getAlias().trim() : "t0";
+        TableMeta baseMeta = inspector.inspectTable(conn, baseSchema, base.getTable());
+
+        Set<String> knownAliases = new HashSet<String>();
+        knownAliases.add(baseAlias.toLowerCase());
+        if ("JOIN".equals(mode) && source.getJoins() != null) {
+            int jIdx = 1;
+            for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx++);
+                knownAliases.add(jAlias.toLowerCase());
+            }
+        }
+
+        ColumnPruningPlan pruning = (enableColumnPruning && dsl != null && dsl.getTargets() != null && !dsl.getTargets().isEmpty())
+                ? analyzeRequiredColumns(dsl, knownAliases, transformEngine) : null;
+        Set<String> explicitBasePks = new HashSet<String>();
+        if (base.getPkColumns() != null) {
+            for (String pk : base.getPkColumns()) {
+                if (pk != null && !pk.trim().isEmpty()) {
+                    explicitBasePks.add(pk.trim().toLowerCase());
+                }
+            }
+        }
+
+        StringBuilder selectCols = new StringBuilder();
+        List<String> aliases = new ArrayList<String>();
+        List<ColumnMeta> metas = new ArrayList<ColumnMeta>();
+        List<String> pkAliases = new ArrayList<String>();
+        int totalCandidateCols = baseMeta.getColumns().size();
+
+        for (ColumnMeta cm : baseMeta.getColumns()) {
+            boolean isPk = cm.isPrimaryKey() || explicitBasePks.contains(cm.getName().toLowerCase());
+            if (pruning != null && !isPk && !pruning.isRequired(baseAlias, cm.getName())) {
+                continue;
+            }
+            if (selectCols.length() > 0) selectCols.append(", ");
+            String aliasCol = baseAlias + "." + cm.getName();
+            selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
+                    .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+            aliases.add(aliasCol);
+            metas.add(cm);
+            if (cm.isPrimaryKey()) {
+                pkAliases.add(aliasCol);
+            }
+        }
+
+        StringBuilder fromClause = new StringBuilder();
+        fromClause.append(" FROM ").append(quoter.qualifyTable(baseSchema, base.getTable())).append(" ").append(baseAlias);
+
+        if ("JOIN".equals(mode) && source.getJoins() != null) {
+            int joinIdx = 1;
+            for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                String jSchema = resolveSchema(j.getSchema(), defaultSchema);
+                String jAlias = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + joinIdx++);
+                TableMeta jMeta = inspector.inspectTable(conn, jSchema, j.getTable());
+                totalCandidateCols += jMeta.getColumns().size();
+                for (ColumnMeta cm : jMeta.getColumns()) {
+                    if (pruning != null && !pruning.isRequired(jAlias, cm.getName())) {
+                        continue;
+                    }
+                    if (selectCols.length() > 0) selectCols.append(", ");
+                    String aliasCol = jAlias + "." + cm.getName();
+                    selectCols.append(jAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
+                            .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+                    aliases.add(aliasCol);
+                    metas.add(cm);
+                }
+                String joinKw = "LEFT JOIN";
+                if ("INNER_JOIN".equalsIgnoreCase(j.getType())) joinKw = "INNER JOIN";
+                else if ("RIGHT_JOIN".equalsIgnoreCase(j.getType())) joinKw = "RIGHT JOIN";
+                validateReadOnlyFragment(j.getOn(), "joins[].on");
+                fromClause.append(" ").append(joinKw).append(" ")
+                        .append(quoter.qualifyTable(jSchema, j.getTable())).append(" ").append(jAlias)
+                        .append(" ON ").append(j.getOn());
+            }
+        }
+
+        // Guard: if all mappings are CONST and base table has no PK, keep 1 non-LOB column so SELECT is valid
+        if (aliases.isEmpty() && !baseMeta.getColumns().isEmpty()) {
+            ColumnMeta pick = baseMeta.getColumns().get(0);
+            for (ColumnMeta cm : baseMeta.getColumns()) {
+                if (cm.getCanonicalType() != CanonicalType.BLOB
+                        && cm.getCanonicalType() != CanonicalType.TEXT
+                        && cm.getCanonicalType() != CanonicalType.BYTES) {
+                    pick = cm;
+                    break;
+                }
+            }
+            String aliasCol = baseAlias + "." + pick.getName();
+            selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(pick.getName()))
+                    .append(" AS ").append(quoter.quoteIdentifier(aliasCol));
+            aliases.add(aliasCol);
+            metas.add(pick);
+        }
+
+        if (pruning != null && aliases.size() < totalCandidateCols) {
+            log.info("Projection pushdown on {}.{}: pruned source columns {} -> {}",
+                    baseSchema, base.getTable(), totalCandidateCols, aliases.size());
+        }
+
+        StringBuilder sql = new StringBuilder("SELECT ").append(selectCols).append(fromClause);
+        if (source.getWhereClause() != null && !source.getWhereClause().trim().isEmpty()) {
+            validateReadOnlyFragment(source.getWhereClause(), "source.whereClause");
+            sql.append(" WHERE ").append(source.getWhereClause().trim());
+        }
+        return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases);
+    }
+
+    private static final class ColumnPruningPlan {
+        boolean fallbackAll = false;
+        final Set<String> keepAllForAliases = new HashSet<String>();
+        final Set<String> qualifiedRequired = new HashSet<String>();
+        final Set<String> unqualifiedRequired = new HashSet<String>();
+
+        boolean isRequired(String alias, String colName) {
+            if (fallbackAll) {
+                return true;
+            }
+            String a = alias != null ? alias.toLowerCase() : "";
+            String c = colName != null ? colName.toLowerCase() : "";
+            if (keepAllForAliases.contains(a)) {
+                return true;
+            }
+            return qualifiedRequired.contains(a + "." + c) || unqualifiedRequired.contains(c);
+        }
+
+        void addColRef(String ref, Set<String> knownAliases) {
+            if (ref == null) {
+                return;
+            }
+            String r = ref.trim();
+            if (r.isEmpty()) {
+                return;
+            }
+            int dot = r.indexOf('.');
+            if (dot > 0 && dot < r.length() - 1) {
+                String prefix = r.substring(0, dot).trim().toLowerCase();
+                String col = r.substring(dot + 1).trim().toLowerCase();
+                if (!prefix.startsWith("$")) {
+                    qualifiedRequired.add(prefix + "." + col);
+                }
+            } else {
+                String lower = r.toLowerCase();
+                if (knownAliases.contains(lower)) {
+                    keepAllForAliases.add(lower);
+                } else if (!lower.startsWith("$")) {
+                    unqualifiedRequired.add(lower);
+                }
+            }
+        }
+    }
+
+    private static ColumnPruningPlan analyzeRequiredColumns(MappingJobDsl dsl,
+                                                            Set<String> knownAliases,
+                                                            TransformEngine transformEngine) {
+        ColumnPruningPlan plan = new ColumnPruningPlan();
+        Set<String> ignoredVars = new HashSet<String>();
+        ignoredVars.add("nil");
+        ignoredVars.add("true");
+        ignoredVars.add("false");
+        ignoredVars.add("$ctx");
+        ignoredVars.add("$explodeidx");
+        ignoredVars.add("$explodecol");
+
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts.getRowExplode() != null && ts.getRowExplode().isEnabled()) {
+                String itemAlias = ts.getRowExplode().getItemAlias();
+                ignoredVars.add(itemAlias != null && !itemAlias.trim().isEmpty() ? itemAlias.trim().toLowerCase() : "item");
+                if (ts.getRowExplode().getSourceCols() != null) {
+                    for (String col : ts.getRowExplode().getSourceCols()) {
+                        plan.addColRef(col, knownAliases);
+                    }
+                }
+            }
+        }
+
+        if (dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null && !collectExprVars(cv.getExpr(), transformEngine, knownAliases, ignoredVars, plan)) {
+                    plan.fallbackAll = true;
+                    return plan;
+                }
+            }
+        }
+        if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
+            if (!collectExprVars(dsl.getIdMappingOutput().getOldKeyExpr(), transformEngine, knownAliases, ignoredVars, plan)
+                    || !collectExprVars(dsl.getIdMappingOutput().getNewKeyExpr(), transformEngine, knownAliases, ignoredVars, plan)) {
+                plan.fallbackAll = true;
+                return plan;
+            }
+        }
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            String rc = ts.getRouteCondition();
+            if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
+                if (!collectExprVars(rc, transformEngine, knownAliases, ignoredVars, plan)) {
+                    plan.fallbackAll = true;
+                    return plan;
+                }
+            }
+            if (ts.getFieldMappings() != null) {
+                for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                    if (fm == null) {
+                        continue;
+                    }
+                    String m = fm.getMode() != null ? fm.getMode().trim().toUpperCase() : "DIRECT";
+                    if ("EXPR".equals(m)) {
+                        if (!collectExprVars(fm.getExpr(), transformEngine, knownAliases, ignoredVars, plan)) {
+                            plan.fallbackAll = true;
+                            return plan;
+                        }
+                    } else if (!"CONST".equals(m) && fm.getSourceCol() != null && !fm.getSourceCol().trim().isEmpty()) {
+                        plan.addColRef(fm.getSourceCol(), knownAliases);
+                    }
+                }
+            }
+        }
+        return plan;
+    }
+
+    private static boolean collectExprVars(String expr, TransformEngine transformEngine,
+                                           Set<String> knownAliases, Set<String> ignoredVars,
+                                           ColumnPruningPlan plan) {
+        if (expr == null || expr.trim().isEmpty()) {
+            return true;
+        }
+        if (transformEngine == null) {
+            return false;
+        }
+        List<String> vars = transformEngine.extractExpressionVariables(expr);
+        if (vars == null) {
+            return false;
+        }
+        for (String v : vars) {
+            if (v == null || v.trim().isEmpty()) {
+                continue;
+            }
+            String trimmed = v.trim();
+            String lower = trimmed.toLowerCase();
+            if (ignoredVars.contains(lower) || lower.startsWith("$ctx.") || lower.startsWith("__")) {
+                continue;
+            }
+            int dot = trimmed.indexOf('.');
+            if (dot > 0) {
+                String root = trimmed.substring(0, dot).toLowerCase();
+                if (ignoredVars.contains(root)) {
+                    continue;
+                }
+                // Handle nested property access like t0.COL.length -> keep t0.COL
+                int secondDot = trimmed.indexOf('.', dot + 1);
+                String normalized = secondDot > 0 ? trimmed.substring(0, secondDot) : trimmed;
+                plan.addColRef(normalized, knownAliases);
+            } else {
+                plan.addColRef(trimmed, knownAliases);
+            }
+        }
+        return true;
+    }
+
+    private static CompiledSourceSql buildAlignedUnion(
+            List<MappingJobDsl.UnionSourceSpec> unions,
+            List<MappingJobDsl.UnionColumnSpec> unionCols,
+            String defaultSchema,
+            Connection conn,
+            MetadataInspector inspector,
+            SqlQuoter quoter) throws SQLException {
+        // Validate output aliases first
+        Set<String> seenAliases = new HashSet<String>();
+        for (int c = 0; c < unionCols.size(); c++) {
+            MappingJobDsl.UnionColumnSpec uc = unionCols.get(c);
+            String alias = uc.getOutputAlias() != null ? uc.getOutputAlias().trim() : "";
+            if (alias.isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "纵向合并第 " + (c + 1) + " 个对齐字段的输出列名不能为空");
+            }
+            if (!seenAliases.add(alias.toLowerCase())) {
+                throw new BizException(ErrorCode.DSL_INVALID, "纵向合并输出列名「" + alias + "」重复，请修改为唯一名称");
+            }
+        }
+
+        // Inspect all union source tables once
+        List<TableMeta> tableMetas = new ArrayList<TableMeta>(unions.size());
+        List<String> resolvedSchemas = new ArrayList<String>(unions.size());
+        for (MappingJobDsl.UnionSourceSpec u : unions) {
+            if (u.getTable() == null || u.getTable().trim().isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "纵向合并源表名不能为空");
+            }
+            String sc = resolveSchema(u.getSchema(), defaultSchema);
+            resolvedSchemas.add(sc);
+            tableMetas.add(inspector.inspectTable(conn, sc, u.getTable()));
+        }
+
+        String dbProduct = detectDbProduct(conn);
+
+        // Pre-compute unified type group and output ColumnMeta for each aligned column
+        List<String> aliases = new ArrayList<String>(unionCols.size());
+        List<ColumnMeta> metas = new ArrayList<ColumnMeta>(unionCols.size());
+        List<String> unifiedTypeGroups = new ArrayList<String>(unionCols.size());
+        List<ColumnMeta> representativeMetas = new ArrayList<ColumnMeta>(unionCols.size());
+
+        for (MappingJobDsl.UnionColumnSpec uc : unionCols) {
+            String alias = uc.getOutputAlias().trim();
+            aliases.add(alias);
+
+            ColumnMeta firstPhysicalMeta = null;
+            Set<String> observedGroups = new HashSet<String>();
+            boolean hasConstCell = false;
+
+            List<MappingJobDsl.UnionCellSpec> cells = uc.getCells();
+            for (int i = 0; i < unions.size(); i++) {
+                MappingJobDsl.UnionCellSpec cell = (cells != null && i < cells.size()) ? cells.get(i) : null;
+                String kind = resolveCellKind(cell);
+                if ("COLUMN".equals(kind) && cell != null && cell.getValue() != null && !cell.getValue().trim().isEmpty()) {
+                    ColumnMeta cm = findColOrNull(tableMetas.get(i), cell.getValue().trim());
+                    if (cm != null) {
+                        if (firstPhysicalMeta == null) {
+                            firstPhysicalMeta = cm;
+                        }
+                        observedGroups.add(normalizeTypeGroup(cm));
+                    }
+                } else if ("CONST".equals(kind)) {
+                    hasConstCell = true;
+                }
+            }
+
+            String unifiedGroup;
+            if (uc.isAutoCast() && observedGroups.size() > 1) {
+                unifiedGroup = "STRING";
+            } else if (hasConstCell && observedGroups.isEmpty()) {
+                unifiedGroup = "STRING";
+            } else if (uc.getCanonicalType() != null && !uc.getCanonicalType().trim().isEmpty()) {
+                unifiedGroup = normalizeGroupName(uc.getCanonicalType());
+            } else if (observedGroups.size() == 1) {
+                unifiedGroup = observedGroups.iterator().next();
+            } else {
+                unifiedGroup = "STRING";
+            }
+            unifiedTypeGroups.add(unifiedGroup);
+            representativeMetas.add(firstPhysicalMeta);
+
+            ColumnMeta outMeta = new ColumnMeta();
+            outMeta.setName(alias);
+            if (firstPhysicalMeta != null && !uc.isAutoCast()) {
+                outMeta.setNativeType(firstPhysicalMeta.getNativeType());
+                outMeta.setCanonicalType(firstPhysicalMeta.getCanonicalType() != null
+                        ? firstPhysicalMeta.getCanonicalType() : groupToCanonicalType(unifiedGroup));
+                outMeta.setLength(firstPhysicalMeta.getLength());
+                outMeta.setPrecision(firstPhysicalMeta.getPrecision());
+                outMeta.setScale(firstPhysicalMeta.getScale());
+                outMeta.setNullable(true);
+                outMeta.setComment(firstPhysicalMeta.getComment());
+            } else {
+                outMeta.setCanonicalType(groupToCanonicalType(unifiedGroup));
+                outMeta.setNativeType(sqlCastType(unifiedGroup, dbProduct));
+                outMeta.setLength("STRING".equals(unifiedGroup) ? 4000 : 0);
+                outMeta.setNullable(true);
+                if (firstPhysicalMeta != null) {
+                    outMeta.setComment(firstPhysicalMeta.getComment());
+                }
+            }
+            metas.add(outMeta);
+        }
+
+        // Compile each UNION ALL branch
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < unions.size(); i++) {
+            MappingJobDsl.UnionSourceSpec u = unions.get(i);
+            TableMeta tm = tableMetas.get(i);
+            if (i > 0) {
+                sb.append(" UNION ALL ");
+            }
+            sb.append("SELECT ");
+            for (int c = 0; c < unionCols.size(); c++) {
+                if (c > 0) {
+                    sb.append(", ");
+                }
+                MappingJobDsl.UnionColumnSpec uc = unionCols.get(c);
+                String alias = uc.getOutputAlias().trim();
+                String quotedAlias = quoter.quoteIdentifier(alias);
+                String unifiedGroup = unifiedTypeGroups.get(c);
+                ColumnMeta repMeta = representativeMetas.get(c);
+                List<MappingJobDsl.UnionCellSpec> cells = uc.getCells();
+                MappingJobDsl.UnionCellSpec cell = (cells != null && i < cells.size()) ? cells.get(i) : null;
+                String kind = resolveCellKind(cell);
+
+                if ("COLUMN".equals(kind)) {
+                    String colName = cell != null && cell.getValue() != null ? cell.getValue().trim() : "";
+                    if (colName.isEmpty()) {
+                        sb.append(buildNullExpr(unifiedGroup, repMeta, uc.isAutoCast(), dbProduct)).append(" AS ").append(quotedAlias);
+                    } else {
+                        ColumnMeta cm = findColOrNull(tm, colName);
+                        String quotedCol = quoter.quoteIdentifier(colName);
+                        boolean needCast = uc.isAutoCast()
+                                && cm != null
+                                && !unifiedGroup.equals(normalizeTypeGroup(cm));
+                        if (needCast) {
+                            sb.append("CAST(").append(quotedCol).append(" AS ")
+                                    .append(sqlCastType(unifiedGroup, dbProduct)).append(") AS ").append(quotedAlias);
+                        } else {
+                            sb.append(quotedCol).append(" AS ").append(quotedAlias);
+                        }
+                    }
+                } else if ("CONST".equals(kind)) {
+                    String val = cell != null && cell.getValue() != null ? cell.getValue() : "";
+                    if ("NUMBER".equals(unifiedGroup) && !uc.isAutoCast() && isNumericLiteral(val)) {
+                        sb.append(val.trim()).append(" AS ").append(quotedAlias);
+                    } else {
+                        String escaped = val.replace("'", "''");
+                        if (isPostgresLike(dbProduct)) {
+                            sb.append("CAST('").append(escaped).append("' AS VARCHAR) AS ").append(quotedAlias);
+                        } else {
+                            sb.append("'").append(escaped).append("' AS ").append(quotedAlias);
+                        }
+                    }
+                } else {
+                    sb.append(buildNullExpr(unifiedGroup, repMeta, uc.isAutoCast(), dbProduct)).append(" AS ").append(quotedAlias);
+                }
+            }
+            sb.append(" FROM ").append(quoter.qualifyTable(resolvedSchemas.get(i), u.getTable()));
+            if (u.getWhereClause() != null && !u.getWhereClause().trim().isEmpty()) {
+                validateReadOnlyFragment(u.getWhereClause(), "unionSources[].whereClause");
+                sb.append(" WHERE ").append(u.getWhereClause().trim());
+            }
+        }
+        return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>());
+    }
+
+    private static void validateReadOnlyFragment(String fragment, String fieldName) {
+        validateReadOnlySql(fragment, fieldName,
+                fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords");
+    }
+
+    private static void validateReadOnlySql(String sql, String fieldName, String errorMsg) {
+        if (sql == null || sql.trim().isEmpty()) {
+            return;
+        }
+        String stripped = stripSqlLiteralsAndComments(sql, fieldName);
+        if (stripped.contains(";") || FORBIDDEN_SQL.matcher(stripped).find()) {
+            throw new BizException(ErrorCode.DSL_INVALID, errorMsg);
+        }
+    }
+
+    /**
+     * Strips single-quoted SQL string literals ('...' with '' escapes), -- line comments,
+     * and /* block comments * / so legitimate string literals like WHERE action = 'UPDATE'
+     * are not falsely flagged while real DDL/DML injection outside literals is still caught.
+     */
+    static String stripSqlLiteralsAndComments(String sql, String fieldName) {
+        int len = sql.length();
+        StringBuilder out = new StringBuilder(len);
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '\'') {
+                i++;
+                boolean closed = false;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        closed = true;
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL string literal");
+                }
+                out.append(" '' ");
+                continue;
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') {
+                    i++;
+                }
+                out.append(' ');
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                boolean closed = false;
+                while (i + 1 < len) {
+                    if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                        closed = true;
+                        i += 2;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL block comment");
+                }
+                out.append(' ');
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String resolveCellKind(MappingJobDsl.UnionCellSpec cell) {
+        if (cell == null || cell.getKind() == null || cell.getKind().trim().isEmpty()) {
+            return "NULL";
+        }
+        String k = cell.getKind().trim().toUpperCase();
+        if ("COLUMN".equals(k) || "CONST".equals(k) || "NULL".equals(k)) {
+            return k;
+        }
+        return "NULL";
+    }
+
+    private static String detectDbProduct(Connection conn) {
+        if (conn == null) {
+            return "";
+        }
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            return md != null && md.getDatabaseProductName() != null
+                    ? md.getDatabaseProductName().toLowerCase() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static boolean isOracleOrDm(String dbProduct) {
+        return dbProduct.contains("oracle") || dbProduct.contains("dm") || dbProduct.contains("dameng");
+    }
+
+    private static boolean isMysqlLike(String dbProduct) {
+        return dbProduct.contains("mysql") || dbProduct.contains("mariadb");
+    }
+
+    private static boolean isPostgresLike(String dbProduct) {
+        return dbProduct.contains("postgres") || dbProduct.contains("opengauss") || dbProduct.contains("kingbase");
+    }
+
+    private static String buildNullExpr(String unifiedGroup, ColumnMeta repMeta, boolean autoCast, String dbProduct) {
+        if (isMysqlLike(dbProduct)) {
+            return "NULL";
+        }
+        if (!autoCast && repMeta != null) {
+            String nativeUp = repMeta.getNativeType() != null ? repMeta.getNativeType().toUpperCase() : "";
+            CanonicalType ct = repMeta.getCanonicalType();
+            if (isOracleOrDm(dbProduct)) {
+                if (nativeUp.contains("NCLOB")) {
+                    return "TO_NCLOB(NULL)";
+                }
+                if (nativeUp.contains("CLOB") || ct == CanonicalType.TEXT) {
+                    return "TO_CLOB(NULL)";
+                }
+                if (nativeUp.contains("BLOB") || ct == CanonicalType.BLOB) {
+                    return "TO_BLOB(NULL)";
+                }
+                if (nativeUp.equals("DATE") || ct == CanonicalType.DATE) {
+                    return "CAST(NULL AS DATE)";
+                }
+                if (nativeUp.contains("NCHAR") || nativeUp.contains("NVARCHAR")) {
+                    return "CAST(NULL AS NVARCHAR2(2000))";
+                }
+            } else {
+                if (ct == CanonicalType.DATE) {
+                    return "CAST(NULL AS DATE)";
+                }
+                if (ct == CanonicalType.TEXT && isPostgresLike(dbProduct)) {
+                    return "CAST(NULL AS TEXT)";
+                }
+            }
+        }
+        return "CAST(NULL AS " + sqlCastType(unifiedGroup, dbProduct) + ")";
+    }
+
+    private static String sqlCastType(String unifiedGroup, String dbProduct) {
+        String grp = unifiedGroup != null ? unifiedGroup.toUpperCase() : "STRING";
+        if (isOracleOrDm(dbProduct)) {
+            if ("NUMBER".equals(grp)) return "NUMBER";
+            if ("DATE".equals(grp)) return "TIMESTAMP";
+            if ("BOOLEAN".equals(grp)) return "NUMBER(1)";
+            if ("BINARY".equals(grp)) return "RAW(2000)";
+            return "VARCHAR2(4000)";
+        }
+        if (isMysqlLike(dbProduct)) {
+            if ("NUMBER".equals(grp)) return "DECIMAL(38,6)";
+            if ("DATE".equals(grp)) return "DATETIME";
+            if ("BOOLEAN".equals(grp)) return "SIGNED";
+            return "CHAR(1024)";
+        }
+        if (isPostgresLike(dbProduct)) {
+            if ("NUMBER".equals(grp)) return "NUMERIC";
+            if ("DATE".equals(grp)) return "TIMESTAMP";
+            if ("BOOLEAN".equals(grp)) return "BOOLEAN";
+            if ("BINARY".equals(grp)) return "BYTEA";
+            return "VARCHAR";
+        }
+        // H2 / Generic ANSI SQL
+        if ("NUMBER".equals(grp)) return "DECIMAL(38,6)";
+        if ("DATE".equals(grp)) return "TIMESTAMP";
+        if ("BOOLEAN".equals(grp)) return "BOOLEAN";
+        if ("BINARY".equals(grp)) return "VARBINARY(2000)";
+        return "VARCHAR(4000)";
+    }
+
+    private static String normalizeTypeGroup(ColumnMeta cm) {
+        if (cm == null) return "STRING";
+        if (cm.getCanonicalType() != null) {
+            return normalizeGroupName(cm.getCanonicalType().name());
+        }
+        return normalizeGroupName(cm.getNativeType());
+    }
+
+    private static String normalizeGroupName(String typeName) {
+        String c = typeName != null ? typeName.toUpperCase() : "";
+        if (c.contains("INT") || c.contains("DECIMAL") || c.contains("NUMERIC") || c.contains("NUMBER")
+                || c.contains("FLOAT") || c.contains("DOUBLE") || c.contains("REAL") || c.contains("MONEY")) {
+            return "NUMBER";
+        }
+        if (c.contains("DATE") || c.contains("TIME")) {
+            return "DATE";
+        }
+        if (c.contains("BOOL") || c.contains("BIT")) {
+            return "BOOLEAN";
+        }
+        if (c.contains("BLOB") || c.contains("BYTE") || c.contains("BINARY") || c.contains("RAW")) {
+            return "BINARY";
+        }
+        return "STRING";
+    }
+
+    private static CanonicalType groupToCanonicalType(String grp) {
+        if ("NUMBER".equals(grp)) return CanonicalType.DECIMAL;
+        if ("DATE".equals(grp)) return CanonicalType.TIMESTAMP;
+        if ("BOOLEAN".equals(grp)) return CanonicalType.BOOLEAN;
+        if ("BINARY".equals(grp)) return CanonicalType.BYTES;
+        return CanonicalType.STRING;
+    }
+
+    private static boolean isNumericLiteral(String val) {
+        if (val == null) return false;
+        return val.trim().matches("^[+-]?\\d+(\\.\\d+)?$");
+    }
+
+    private static String resolveSchema(String schema, String defaultSchema) {
+        if (schema != null && !schema.trim().isEmpty()) {
+            return schema.trim();
+        }
+        return defaultSchema;
+    }
+
+    private static ColumnMeta findColOrNull(TableMeta tm, String colName) {
+        if (tm == null || tm.getColumns() == null || colName == null) {
+            return null;
+        }
+        for (ColumnMeta c : tm.getColumns()) {
+            if (c.getName().equalsIgnoreCase(colName)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static ColumnMeta findCol(TableMeta tm, String colName) {
+        ColumnMeta found = findColOrNull(tm, colName);
+        if (found != null) {
+            return found;
+        }
+        ColumnMeta fallback = new ColumnMeta();
+        fallback.setName(colName);
+        return fallback;
+    }
+}

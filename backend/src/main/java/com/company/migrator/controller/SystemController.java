@@ -1,0 +1,220 @@
+package com.company.migrator.controller;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.company.migrator.common.Result;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
+import com.company.migrator.config.MetaStoreSchemaInitializer;
+import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.entity.MigExecBatch;
+import com.company.migrator.entity.MigMappingJob;
+import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigDatasourceMapper;
+import com.company.migrator.mapper.MigExecBatchMapper;
+import com.company.migrator.mapper.MigMappingJobMapper;
+import com.company.migrator.mapper.MigProjectMapper;
+import com.company.migrator.service.AuditLogService;
+import com.company.migrator.service.DemoSandboxService;
+import com.company.migrator.service.EngineTuningService;
+import com.company.migrator.spi.DialectRegistry;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class SystemController {
+    private static final long COUNTS_CACHE_TTL_MS = 15_000L;
+
+    private final DemoSandboxService demoSandboxService;
+    private final WorkDirManager workDirManager;
+    private final DialectRegistry dialectRegistry;
+    private final MigDatasourceMapper datasourceMapper;
+    private final MigProjectMapper projectMapper;
+    private final MigMappingJobMapper jobMapper;
+    private final MigExecBatchMapper batchMapper;
+    private final HotSwappableControlDataSource controlDs;
+    private final EngineTuningService engineTuningService;
+    private final AuditLogService auditLogService;
+    private final Object countsLock = new Object();
+    private volatile CountsSnapshot cachedCounts;
+
+    public SystemController(DemoSandboxService demoSandboxService,
+                            WorkDirManager workDirManager,
+                            DialectRegistry dialectRegistry,
+                            MigDatasourceMapper datasourceMapper,
+                            MigProjectMapper projectMapper,
+                            MigMappingJobMapper jobMapper,
+                            MigExecBatchMapper batchMapper,
+                            HotSwappableControlDataSource controlDs,
+                            EngineTuningService engineTuningService,
+                            AuditLogService auditLogService) {
+        this.demoSandboxService = demoSandboxService;
+        this.workDirManager = workDirManager;
+        this.dialectRegistry = dialectRegistry;
+        this.datasourceMapper = datasourceMapper;
+        this.projectMapper = projectMapper;
+        this.jobMapper = jobMapper;
+        this.batchMapper = batchMapper;
+        this.controlDs = controlDs;
+        this.engineTuningService = engineTuningService;
+        this.auditLogService = auditLogService;
+    }
+
+    @GetMapping("/api/system/tuning")
+    public Result<EngineTuningService.EngineTuningView> getTuning() {
+        return Result.ok(engineTuningService.getTuningView());
+    }
+
+    @PutMapping("/api/system/tuning")
+    public Result<EngineTuningService.EngineTuningUpdateResult> updateTuning(
+            @RequestBody EngineTuningService.EngineTuningConfig req) {
+        EngineTuningService.EngineTuningUpdateResult res = engineTuningService.updateTuning(req);
+        EngineTuningService.EngineTuningConfig cur = res.getCurrent();
+        auditLogService.recordSuccess("SYSTEM", "UPDATE_TUNING", "engine-tuning", null,
+                String.format("更新引擎性能调优参数: jobs=%d, shards=%d, sshShards=%d, batch=%dx%d, sshTimeout=%dms",
+                        cur.getMaxConcurrentJobs(), cur.getMaxConcurrentShards(),
+                        cur.getSshMaxConcurrentShards(), cur.getDefaultBatchSize(),
+                        cur.getDefaultCommitBatchCount(), cur.getSshConnectionTimeoutMs()));
+        return Result.ok(res);
+    }
+
+    @PostMapping("/api/system/tuning/reset")
+    public Result<EngineTuningService.EngineTuningUpdateResult> resetTuning() {
+        EngineTuningService.EngineTuningUpdateResult res = engineTuningService.resetDefaults();
+        auditLogService.recordSuccess("SYSTEM", "RESET_TUNING", "engine-tuning", null,
+                "恢复引擎性能调优参数为生产推荐默认值");
+        return Result.ok(res);
+    }
+
+    @PostMapping("/api/demo/init")
+    public Result<DemoSandboxService.DemoInitResult> initDemo() {
+        cachedCounts = null;
+        return Result.ok(demoSandboxService.initDemoSandbox());
+    }
+
+    @GetMapping("/api/system/info")
+    public Result<Map<String, Object>> systemInfo(
+            @RequestParam(defaultValue = "true") boolean includeCounts) {
+        Runtime rt = Runtime.getRuntime();
+        MetaStoreConfig ms = controlDs.getCurrentConfig();
+        String storeKey = buildStoreKey(ms);
+
+        Map<String, Object> info = new LinkedHashMap<String, Object>();
+        info.put("appName", "通用异构数据库迁移平台 (DB Migrator)");
+        info.put("version", "1.0.0-MVP");
+        info.put("javaVersion", System.getProperty("java.version"));
+        info.put("workDir", workDirManager.getWorkDir().toAbsolutePath().toString());
+        info.put("driversDir", workDirManager.getDriversDir().toAbsolutePath().toString());
+        info.put("dialectCount", dialectRegistry.listDescriptors().size());
+
+        if (includeCounts) {
+            CountsSnapshot snap = getOrLoadCounts(storeKey);
+            info.put("datasourceCount", snap.datasourceCount);
+            info.put("projectCount", snap.projectCount);
+            info.put("jobCount", snap.jobCount);
+            info.put("batchCount", snap.batchCount);
+        } else {
+            CountsSnapshot snap = cachedCounts;
+            if (snap != null && storeKey.equals(snap.storeKey)) {
+                info.put("datasourceCount", snap.datasourceCount);
+                info.put("projectCount", snap.projectCount);
+                info.put("jobCount", snap.jobCount);
+                info.put("batchCount", snap.batchCount);
+            } else {
+                info.put("datasourceCount", -1L);
+                info.put("projectCount", -1L);
+                info.put("jobCount", -1L);
+                info.put("batchCount", -1L);
+            }
+        }
+
+        info.put("heapUsedMb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024));
+        info.put("heapMaxMb", rt.maxMemory() / (1024 * 1024));
+        info.put("metaStoreType", ms != null ? ms.getStorageType() : "EMBEDDED_H2");
+        info.put("metaStoreDbType", ms != null ? ms.getDbType() : "H2");
+        info.put("metaStoreSchema", ms != null ? ms.getSchema() : "");
+        info.put("metaStoreTablePrefix", MetaStoreSchemaInitializer.TABLE_PREFIX);
+        return Result.ok(info);
+    }
+
+    private CountsSnapshot getOrLoadCounts(String storeKey) {
+        long now = System.currentTimeMillis();
+        CountsSnapshot snap = cachedCounts;
+        if (snap != null && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+            return snap;
+        }
+        synchronized (countsLock) {
+            now = System.currentTimeMillis();
+            snap = cachedCounts;
+            if (snap != null && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+                return snap;
+            }
+            List<MigProject> activeProjects = projectMapper.selectList(
+                    new LambdaQueryWrapper<MigProject>().select(MigProject::getId));
+            List<Long> activeProjectIds = new ArrayList<Long>();
+            if (activeProjects != null) {
+                for (MigProject p : activeProjects) {
+                    if (p != null && p.getId() != null) {
+                        activeProjectIds.add(p.getId());
+                    }
+                }
+            }
+            long activeJobCount = activeProjectIds.isEmpty()
+                    ? 0L
+                    : safeCount(jobMapper.selectCount(
+                            new LambdaQueryWrapper<MigMappingJob>().in(MigMappingJob::getProjectId, activeProjectIds)));
+            long activeBatchCount = activeProjectIds.isEmpty()
+                    ? 0L
+                    : safeCount(batchMapper.selectCount(
+                            new LambdaQueryWrapper<MigExecBatch>().in(MigExecBatch::getProjectId, activeProjectIds)));
+            CountsSnapshot fresh = new CountsSnapshot(
+                    safeCount(datasourceMapper.selectCount(null)),
+                    activeProjectIds.size(),
+                    activeJobCount,
+                    activeBatchCount,
+                    storeKey,
+                    now + COUNTS_CACHE_TTL_MS);
+            cachedCounts = fresh;
+            return fresh;
+        }
+    }
+
+    private static long safeCount(Long val) {
+        return val != null ? val : 0L;
+    }
+
+    private static String buildStoreKey(MetaStoreConfig ms) {
+        if (ms == null) {
+            return "H2|";
+        }
+        String url = ms.getJdbcUrl() != null ? ms.getJdbcUrl() : "";
+        String schema = ms.getSchema() != null ? ms.getSchema() : "";
+        return url + "|" + schema;
+    }
+
+    private static final class CountsSnapshot {
+        final long datasourceCount;
+        final long projectCount;
+        final long jobCount;
+        final long batchCount;
+        final String storeKey;
+        final long expiresAtMs;
+
+        CountsSnapshot(long datasourceCount, long projectCount, long jobCount, long batchCount,
+                       String storeKey, long expiresAtMs) {
+            this.datasourceCount = datasourceCount;
+            this.projectCount = projectCount;
+            this.jobCount = jobCount;
+            this.batchCount = batchCount;
+            this.storeKey = storeKey;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+}

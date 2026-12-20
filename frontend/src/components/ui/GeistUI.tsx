@@ -1,0 +1,89 @@
+import React from 'react';
+
+export type PillTone = 'neutral' | 'blue' | 'green' | 'amber' | 'red' | 'violet';
+
+interface StatusPillProps {
+  tone?: PillTone;
+  dot?: boolean;
+  pulse?: boolean;
+  mono?: boolean;
+  children: React.ReactNode;
+  style?: React.CSSProperties;
+  className?: string;
+  title?: string;
+}
+
+export function StatusPill({
+  tone = 'neutral',
+  dot = false,
+  pulse = false,
+  mono = false,
+  children,
+  style,
+  className,
+  title,
+}: StatusPillProps) {
+  return (
+    <span
+      className={`geist-pill geist-pill-${tone}${mono ? ' mono' : ''}${className ? ` ${className}` : ''}`}
+      style={style}
+      title={title}
+    >
+      {dot && <span className={`geist-pill-dot${pulse ? ' is-pulse' : ''}`} />}
+      {children}
+    </span>
+  );
+}
+
+interface KpiCardProps {
+  label: string;
+  value: React.ReactNode;
+  sub?: React.ReactNode;
+  dotTone?: PillTone;
+  icon?: React.ReactNode;
+  valueTone?: 'default' | 'green' | 'red' | 'blue' | 'amber';
+  className?: string;
+}
+
+export function KpiCard({
+  label,
+  value,
+  sub,
+  dotTone = 'neutral',
+  icon,
+  valueTone = 'default',
+  className,
+}: KpiCardProps) {
+  return (
+    <div className={`geist-kpi-card${className ? ` ${className}` : ''}`}>
+      <div className="geist-kpi-head">
+        <span className="geist-kpi-label">{label}</span>
+        {icon ? (
+          <span className="geist-kpi-icon">{icon}</span>
+        ) : (
+          <span className={`geist-kpi-dot geist-dot-${dotTone}`} />
+        )}
+      </div>
+      <div className={`geist-kpi-value mono geist-val-${valueTone}`}>{value}</div>
+      {sub && <div className="geist-kpi-sub">{sub}</div>}
+    </div>
+  );
+}
+
+interface SectionHeadingProps {
+  title: string;
+  subtitle?: React.ReactNode;
+  extra?: React.ReactNode;
+}
+
+export function PageHeader({ title, subtitle, extra }: SectionHeadingProps) {
+  return (
+    <div className="page-header">
+      <div style={{ minWidth: 0 }}>
+        <h1 className="page-title">{title}</h1>
+        {subtitle && <p className="page-subtitle">{subtitle}</p>}
+      </div>
+      {extra && <div className="page-header-actions">{extra}</div>}
+    </div>
+  );
+}

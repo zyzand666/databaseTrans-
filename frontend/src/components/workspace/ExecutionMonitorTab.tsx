@@ -1,0 +1,1804 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  Alert,
+  Button,
+  Card,
+  Descriptions,
+  Dropdown,
+  Empty,
+  Input,
+  Modal,
+  Pagination,
+  Popconfirm,
+  Progress,
+  Segmented,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tooltip,
+  message,
+} from 'antd';
+import {
+  ArrowUpDown,
+  Bug,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  Copy,
+  ExternalLink,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Square,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  BatchDetailPayload,
+  LiveBatchMetrics,
+  MigExecBatch,
+  MigExecJobRun,
+  MigExecShard,
+  MigMappingJob,
+  MigProject,
+  TruncateTargetHit,
+} from '../../types/migrator';
+import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
+import TruncateConfirmModal from './TruncateConfirmModal';
+
+interface Props {
+  project: MigProject;
+  targetDsName?: string;
+  selectedBatchId?: string;
+  onSelectBatch: (batchId: string) => void;
+  onOpenDirtyAndVerify: (batchId: string, targetTable?: string) => void;
+}
+
+const SHARD_COLLAPSE_LIMIT = 16;
+
+const renderStatusPill = (status?: string) => {
+  const map: Record<string, { tone: PillTone; label: string; pulse?: boolean }> = {
+    SUCCESS: { tone: 'green', label: '已完成' },
+    RUNNING: { tone: 'blue', label: '执行中', pulse: true },
+    PENDING: { tone: 'neutral', label: '待执行' },
+    PAUSED: { tone: 'amber', label: '已暂停' },
+    PARTIAL_FAIL: { tone: 'amber', label: '部分失败' },
+    FAILED: { tone: 'red', label: '失败' },
+    FUSED: { tone: 'red', label: '异常过多已停' },
+    CANCELLED: { tone: 'neutral', label: '已取消' },
+  };
+  const cfg = map[status || ''] || { tone: 'neutral', label: status || '-' };
+  return (
+    <StatusPill tone={cfg.tone} dot pulse={cfg.pulse}>
+      {cfg.label}
+    </StatusPill>
+  );
+};
+
+function parseTimestampMs(ts?: string): number | null {
+  if (!ts) return null;
+  const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T');
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function formatDuration(startTime?: string, endTime?: string, nowMs?: number): string {
+  const start = parseTimestampMs(startTime);
+  if (start === null) return '-';
+  const end = endTime ? parseTimestampMs(endTime) : (nowMs ?? Date.now());
+  if (end === null) return '-';
+  const diffSec = Math.max(0, Math.floor((end - start) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  const s = diffSec % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function formatPrettyJson(raw?: string): string {
+  if (!raw) return '-';
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function parseJobDependsOn(job: MigMappingJob): string[] {
+  if (job.dependsOnJson) {
+    try {
+      const parsed = JSON.parse(job.dependsOnJson);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+      }
+    } catch {
+      // fallback
+    }
+  }
+  return [];
+}
+
+function getPrimaryTargetTable(job?: MigMappingJob): string | undefined {
+  if (!job) return undefined;
+  if (Array.isArray(job.targetTables) && job.targetTables.length > 0) {
+    return job.targetTables[0];
+  }
+  if (job.jobName) {
+    const arrowMatch = job.jobName.match(/^.+?\s*(?:->|→)\s*(.+)$/);
+    if (arrowMatch) {
+      const first = arrowMatch[1]
+        .split(/[,，/]/)
+        .map((s) => s.trim())
+        .filter(Boolean)[0];
+      if (first) return first;
+    }
+  }
+  return undefined;
+}
+
+function getJobRunDurationMs(jr: MigExecJobRun): number {
+  const start = parseTimestampMs(jr.startTime);
+  if (start === null) return -1;
+  const end = jr.endTime ? parseTimestampMs(jr.endTime) : Date.now();
+  if (end === null) return -1;
+  return Math.max(0, end - start);
+}
+
+function getJobRunFailRank(status: string): number {
+  if (status === 'FAILED' || status === 'FUSED') return 0;
+  if (status === 'PARTIAL_FAIL' || status === 'CANCELLED') return 1;
+  if (status === 'RUNNING' || status === 'PENDING') return 2;
+  if (status === 'PAUSED') return 3;
+  return 4;
+}
+
+// Shared 1-second clock so 20-100+ running job timers use ONE single setInterval instead of N timers
+const secondClockListeners = new Set<() => void>();
+let secondClockTimer: number | null = null;
+let sharedNowMs = Date.now();
+
+function subscribeSharedSecondClock(cb: () => void): () => void {
+  secondClockListeners.add(cb);
+  if (secondClockTimer === null) {
+    sharedNowMs = Date.now();
+    secondClockTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        sharedNowMs = Date.now();
+        secondClockListeners.forEach((fn) => fn());
+      }
+    }, 1000);
+  }
+  return () => {
+    secondClockListeners.delete(cb);
+    if (secondClockListeners.size === 0 && secondClockTimer !== null) {
+      window.clearInterval(secondClockTimer);
+      secondClockTimer = null;
+    }
+  };
+}
+
+const ElapsedTimer = React.memo(function ElapsedTimer({
+  startTime,
+  endTime,
+  running,
+}: {
+  startTime?: string;
+  endTime?: string;
+  running: boolean;
+}) {
+  const [nowMs, setNowMs] = useState<number>(() => sharedNowMs);
+
+  useEffect(() => {
+    if (!running) return;
+    setNowMs(Date.now());
+    return subscribeSharedSecondClock(() => setNowMs(sharedNowMs));
+  }, [running]);
+
+  return <>{formatDuration(startTime, endTime, running ? nowMs : undefined)}</>;
+});
+
+export default function ExecutionMonitorTab({
+  project,
+  targetDsName,
+  selectedBatchId,
+  onSelectBatch,
+  onOpenDirtyAndVerify,
+}: Props) {
+  const navigate = useNavigate();
+  const [batches, setBatches] = useState<MigExecBatch[]>([]);
+  const [projectJobs, setProjectJobs] = useState<MigMappingJob[]>([]);
+  const [jobNameMap, setJobNameMap] = useState<Record<string, string>>({});
+  const [truncateHits, setTruncateHits] = useState<TruncateTargetHit[]>([]);
+  const [pendingStartJobIds, setPendingStartJobIds] = useState<string[] | undefined>(undefined);
+  const [startingNew, setStartingNew] = useState(false);
+  const [activeId, setActiveId] = useState<string | undefined>(selectedBatchId);
+  const [detail, setDetail] = useState<BatchDetailPayload | null>(null);
+  const [live, setLive] = useState<LiveBatchMetrics | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [actionLoading, setActionLoading] = useState<'pause' | 'resume' | 'cancel' | null>(null);
+
+  // Auto-refresh & SSE connection state
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [sseConnected, setSseConnected] = useState(false);
+  const pollingInFlightRef = useRef(false);
+
+  // Guard refs to prevent redundant double-fetch when clicking a batch in sidebar
+  const loadedProjectIdRef = useRef<string | undefined>(undefined);
+  const loadedBatchIdRef = useRef<string | undefined>(undefined);
+
+  // JobRun filtering, sorting & pagination
+  const [jobRunFilter, setJobRunFilter] = useState<'ALL' | 'RUNNING' | 'FAILED' | 'SUCCESS'>('ALL');
+  const [jobRunSort, setJobRunSort] = useState<'DEFAULT' | 'FAILED_FIRST' | 'SLOWEST' | 'MOST_DIRTY'>('DEFAULT');
+  const [jobRunKeyword, setJobRunKeyword] = useState('');
+  const [jobRunPage, setJobRunPage] = useState(1);
+  const [jobRunPageSize, setJobRunPageSize] = useState(20);
+
+  // Shard matrix inspection & per-jobRun UI toggles
+  const [inspectShard, setInspectShard] = useState<{
+    shard: MigExecShard & { idBlockJson?: string };
+    jobDisplayName: string;
+    siblings: MigExecShard[];
+    targetTable?: string;
+  } | null>(null);
+  const [shardDetailLoading, setShardDetailLoading] = useState(false);
+  const shardReqSeqRef = useRef(0);
+  const [copiedError, setCopiedError] = useState(false);
+  const [failedShardsOnlyMap, setFailedShardsOnlyMap] = useState<Record<string, boolean>>({});
+  const [expandedShardsMap, setExpandedShardsMap] = useState<Record<string, boolean>>({});
+
+  // Cache projectJobs & jobNameMap once per project.id (avoid re-fetching listJobs on every batch refresh / SSE done)
+  useEffect(() => {
+    let active = true;
+    api
+      .listJobs(project.id)
+      .then((jobsList) => {
+        if (!active) return;
+        setProjectJobs(jobsList);
+        const nameMap: Record<string, string> = {};
+        jobsList.forEach((j) => {
+          nameMap[j.jobCode] = j.jobName;
+        });
+        setJobNameMap(nameMap);
+      })
+      .catch(() => {
+        if (active) {
+          setProjectJobs([]);
+          setJobNameMap({});
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [project.id]);
+
+  const jobByIdOrCode = useMemo(() => {
+    const byId = new Map<string, MigMappingJob>();
+    const byCode = new Map<string, MigMappingJob>();
+    projectJobs.forEach((j) => {
+      byId.set(j.id, j);
+      byCode.set(j.jobCode, j);
+    });
+    return { byId, byCode };
+  }, [projectJobs]);
+
+  const syncBatchRowFromDetail = useCallback((det: BatchDetailPayload) => {
+    const b = det.batch;
+    const lm = det.liveMetrics;
+    setBatches((prev) =>
+      prev.map((row) =>
+        row.id === b.id
+          ? {
+              ...row,
+              status: lm?.status || b.status,
+              finishedJobs: lm?.finishedJobs ?? b.finishedJobs,
+              totalRead: lm?.totalRead ?? b.totalRead,
+              totalWrite: lm?.totalWrite ?? b.totalWrite,
+              totalDirty: lm?.totalDirty ?? b.totalDirty,
+              endTime: b.endTime,
+            }
+          : row
+      )
+    );
+  }, []);
+
+  const syncBatchRowFromLive = useCallback((lm: LiveBatchMetrics) => {
+    setBatches((prev) =>
+      prev.map((row) =>
+        row.id === lm.batchId
+          ? {
+              ...row,
+              status: lm.status || row.status,
+              finishedJobs: lm.finishedJobs ?? row.finishedJobs,
+              totalRead: lm.totalRead ?? row.totalRead,
+              totalWrite: lm.totalWrite ?? row.totalWrite,
+              totalDirty: lm.totalDirty ?? row.totalDirty,
+            }
+          : row
+      )
+    );
+  }, []);
+
+  const fetchBatchDetail = useCallback(
+    async (bid: string, showSpinner = false) => {
+      if (showSpinner) setDetailLoading(true);
+      try {
+        const det = await api.getBatchDetail(bid);
+        setDetail(det);
+        setLive(det.liveMetrics);
+        syncBatchRowFromDetail(det);
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '查询执行记录详情失败');
+      } finally {
+        if (showSpinner) setDetailLoading(false);
+      }
+    },
+    [syncBatchRowFromDetail]
+  );
+
+  const loadBatches = useCallback(
+    async (preferredBatchId?: string) => {
+      setLoading(true);
+      try {
+        const list = await api.listBatches(project.id);
+        setBatches(list);
+        loadedProjectIdRef.current = project.id;
+
+        const targetId =
+          preferredBatchId ||
+          (loadedBatchIdRef.current && list.some((b) => b.id === loadedBatchIdRef.current)
+            ? loadedBatchIdRef.current
+            : undefined) ||
+          list[0]?.id;
+
+        if (targetId) {
+          loadedBatchIdRef.current = targetId;
+          setActiveId(targetId);
+          onSelectBatch(targetId);
+          const det = await api.getBatchDetail(targetId);
+          setDetail(det);
+          setLive(det.liveMetrics);
+          syncBatchRowFromDetail(det);
+        } else {
+          loadedBatchIdRef.current = undefined;
+          setActiveId(undefined);
+          setDetail(null);
+          setLive(null);
+        }
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '加载执行记录失败');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [project.id, onSelectBatch, syncBatchRowFromDetail]
+  );
+
+  useEffect(() => {
+    if (loadedProjectIdRef.current !== project.id) {
+      loadedBatchIdRef.current = undefined;
+      setJobRunFilter('ALL');
+      setJobRunSort('DEFAULT');
+      setJobRunKeyword('');
+      setFailedShardsOnlyMap({});
+      setExpandedShardsMap({});
+      loadBatches(selectedBatchId);
+      return;
+    }
+    if (selectedBatchId && selectedBatchId !== loadedBatchIdRef.current) {
+      loadedBatchIdRef.current = selectedBatchId;
+      setActiveId(selectedBatchId);
+      setJobRunPage(1);
+      setJobRunFilter('ALL');
+      setJobRunSort('DEFAULT');
+      setJobRunKeyword('');
+      setFailedShardsOnlyMap({});
+      setExpandedShardsMap({});
+      // If the newly selected batch isn't in sidebar list yet (e.g. just started from DAG tab), refresh list too
+      if (!batches.some((b) => b.id === selectedBatchId)) {
+        loadBatches(selectedBatchId);
+      } else {
+        fetchBatchDetail(selectedBatchId, true);
+      }
+    }
+  }, [project.id, selectedBatchId, batches, loadBatches, fetchBatchDetail]);
+
+  const batch = detail?.batch;
+  const effectiveStatus = live?.status || batch?.status;
+  const isRunning = effectiveStatus === 'RUNNING' || effectiveStatus === 'PENDING';
+
+  // SSE subscription & guarded polling (3000ms, paused while tab is hidden)
+  useEffect(() => {
+    if (!activeId || !detail) {
+      setSseConnected(false);
+      return;
+    }
+    const st = detail.batch.status;
+    if ((st !== 'RUNNING' && st !== 'PENDING') || !autoRefresh) {
+      setSseConnected(false);
+      return;
+    }
+
+    let sseHealthy = false;
+    let pollTickCount = 0;
+    const es = new EventSource(`/api/batches/${activeId}/metrics/stream`);
+    es.onopen = () => {
+      sseHealthy = true;
+      setSseConnected(true);
+    };
+    es.addEventListener('metrics', (ev) => {
+      sseHealthy = true;
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as LiveBatchMetrics;
+        setLive(parsed);
+        syncBatchRowFromLive(parsed);
+      } catch {
+        // ignore malformed payload
+      }
+    });
+    es.addEventListener('done', () => {
+      sseHealthy = false;
+      setSseConnected(false);
+      es.close();
+      loadBatches(activeId);
+    });
+    es.onerror = () => {
+      sseHealthy = false;
+      setSseConnected(false);
+      es.close();
+    };
+
+    const pollOnce = (force = false) => {
+      if (document.hidden || pollingInFlightRef.current) return;
+      // While SSE is streaming live metrics smoothly, only reconcile full shard/jobRun detail every 12s (4x less load);
+      // immediately fall back to 3s polling if SSE is disconnected.
+      pollTickCount += 1;
+      if (!force && sseHealthy && pollTickCount % 4 !== 0) return;
+      pollingInFlightRef.current = true;
+      api
+        .getBatchDetail(activeId)
+        .then((det) => {
+          setDetail(det);
+          setLive(det.liveMetrics);
+          syncBatchRowFromDetail(det);
+        })
+        .catch(() => {
+          // non-blocking poll failure
+        })
+        .finally(() => {
+          pollingInFlightRef.current = false;
+        });
+    };
+
+    const poll = window.setInterval(() => pollOnce(false), 3000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollOnce(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      setSseConnected(false);
+      es.close();
+      window.clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      pollingInFlightRef.current = false;
+    };
+  }, [activeId, detail?.batch.status, autoRefresh, loadBatches, syncBatchRowFromDetail, syncBatchRowFromLive]);
+
+  const handleSelectBatch = async (bid: string) => {
+    if (bid === activeId && detail?.batch.id === bid) return;
+    loadedBatchIdRef.current = bid;
+    setActiveId(bid);
+    setJobRunPage(1);
+    onSelectBatch(bid);
+    await fetchBatchDetail(bid, true);
+  };
+
+  const handleAction = async (action: 'pause' | 'resume' | 'cancel') => {
+    if (!activeId) return;
+    setActionLoading(action);
+    try {
+      if (action === 'pause') await api.pauseBatch(activeId);
+      else if (action === 'resume') await api.resumeBatch(activeId);
+      else await api.cancelBatch(activeId);
+      message.success(
+        action === 'resume'
+          ? '已从断点继续执行未完成分片'
+          : action === 'pause'
+            ? '暂停指令已下发'
+            : '取消指令已下发'
+      );
+      await loadBatches(activeId);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const launchNewBatchConfirmed = async (jobIds?: string[]) => {
+    const targetIds = jobIds ?? pendingStartJobIds;
+    setStartingNew(true);
+    try {
+      const isPartial = Array.isArray(targetIds) && targetIds.length > 0;
+      const b = await api.startBatch(project.id, isPartial ? targetIds : undefined);
+      message.success(
+        isPartial
+          ? `已按最新配置重跑 ${targetIds.length} 个任务（新批次 ${b.batchNo}）`
+          : `执行记录 ${b.batchNo} 已启动`
+      );
+      setTruncateHits([]);
+      setPendingStartJobIds(undefined);
+      loadedBatchIdRef.current = b.id;
+      setActiveId(b.id);
+      onSelectBatch(b.id);
+      await loadBatches(b.id);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '发起执行失败');
+    } finally {
+      setStartingNew(false);
+    }
+  };
+
+  const handleStartWithJobs = async (jobIds?: string[]) => {
+    const isPartial = Array.isArray(jobIds) && jobIds.length > 0;
+    setStartingNew(true);
+    try {
+      const hits = await api.checkTruncateTargets(project.id, isPartial ? jobIds : undefined);
+      if (hits.length > 0) {
+        setPendingStartJobIds(isPartial ? jobIds : undefined);
+        setTruncateHits(hits);
+        setStartingNew(false);
+        return;
+      }
+    } catch (e: unknown) {
+      setStartingNew(false);
+      message.error(
+        `安全预检失败，已拦截本次启动以防止误清目标表：${e instanceof Error ? e.message : '请检查服务连接后重试'}`
+      );
+      return;
+    }
+    await launchNewBatchConfirmed(isPartial ? jobIds : undefined);
+  };
+
+  const handleStartNew = async () => {
+    await handleStartWithJobs(undefined);
+  };
+
+  const { failedJobIds, failedWithDownstreamIds } = useMemo(() => {
+    const runs = detail?.jobRuns || [];
+    const failedRuns = runs.filter((jr) =>
+      ['FAILED', 'PARTIAL_FAIL', 'FUSED', 'CANCELLED'].includes(jr.status)
+    );
+    const directIds = Array.from(new Set(failedRuns.map((jr) => jr.jobId).filter(Boolean)));
+    if (directIds.length === 0) {
+      return { failedJobIds: [] as string[], failedWithDownstreamIds: [] as string[] };
+    }
+    const dependentsByCode = new Map<string, MigMappingJob[]>();
+    projectJobs.forEach((j) => {
+      parseJobDependsOn(j).forEach((prereq) => {
+        if (prereq === j.jobCode) return;
+        const arr = dependentsByCode.get(prereq) || [];
+        arr.push(j);
+        dependentsByCode.set(prereq, arr);
+      });
+    });
+    const allIds = new Set<string>(directIds);
+    const visitedCodes = new Set<string>(failedRuns.map((jr) => jr.jobCode));
+    const queue = [...visitedCodes];
+    while (queue.length > 0) {
+      const code = queue.shift()!;
+      const deps = dependentsByCode.get(code) || [];
+      for (const child of deps) {
+        if (visitedCodes.has(child.jobCode)) continue;
+        visitedCodes.add(child.jobCode);
+        if (child.enabled === 1) {
+          allIds.add(child.id);
+        }
+        queue.push(child.jobCode);
+      }
+    }
+    return {
+      failedJobIds: directIds,
+      failedWithDownstreamIds: Array.from(allIds),
+    };
+  }, [detail?.jobRuns, projectJobs]);
+
+  const jobRunCounts = useMemo(() => {
+    const runs = detail?.jobRuns || [];
+    let running = 0;
+    let failed = 0;
+    let success = 0;
+    for (const jr of runs) {
+      if (jr.status === 'RUNNING' || jr.status === 'PENDING') running += 1;
+      else if (['FAILED', 'PARTIAL_FAIL', 'FUSED', 'CANCELLED'].includes(jr.status)) failed += 1;
+      else if (jr.status === 'SUCCESS') success += 1;
+    }
+    return { all: runs.length, running, failed, success };
+  }, [detail?.jobRuns]);
+
+  const filteredJobRuns = useMemo(() => {
+    const runs = detail?.jobRuns || [];
+    const kw = jobRunKeyword.trim().toLowerCase();
+    const list = runs.filter((jr) => {
+      if (jobRunFilter === 'RUNNING' && jr.status !== 'RUNNING' && jr.status !== 'PENDING') return false;
+      if (
+        jobRunFilter === 'FAILED' &&
+        !['FAILED', 'PARTIAL_FAIL', 'FUSED', 'CANCELLED'].includes(jr.status)
+      ) {
+        return false;
+      }
+      if (jobRunFilter === 'SUCCESS' && jr.status !== 'SUCCESS') return false;
+      if (kw) {
+        const display = (jobNameMap[jr.jobCode] || '').toLowerCase();
+        if (!jr.jobCode.toLowerCase().includes(kw) && !display.includes(kw)) return false;
+      }
+      return true;
+    });
+    if (jobRunSort === 'DEFAULT') return list;
+    return [...list].sort((a, b) => {
+      if (jobRunSort === 'FAILED_FIRST') {
+        const rankDiff = getJobRunFailRank(a.status) - getJobRunFailRank(b.status);
+        if (rankDiff !== 0) return rankDiff;
+        return (b.dirtyRows || 0) - (a.dirtyRows || 0);
+      }
+      if (jobRunSort === 'SLOWEST') {
+        return getJobRunDurationMs(b) - getJobRunDurationMs(a);
+      }
+      if (jobRunSort === 'MOST_DIRTY') {
+        const dirtyDiff = (b.dirtyRows || 0) - (a.dirtyRows || 0);
+        if (dirtyDiff !== 0) return dirtyDiff;
+        return getJobRunFailRank(a.status) - getJobRunFailRank(b.status);
+      }
+      return 0;
+    });
+  }, [detail?.jobRuns, jobNameMap, jobRunFilter, jobRunKeyword, jobRunSort]);
+
+  const pagedJobRuns = useMemo(() => {
+    const start = (jobRunPage - 1) * jobRunPageSize;
+    return filteredJobRuns.slice(start, start + jobRunPageSize);
+  }, [filteredJobRuns, jobRunPage, jobRunPageSize]);
+
+  const handleCopyShardError = async (text: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedError(true);
+      message.success('已复制错误信息');
+      window.setTimeout(() => setCopiedError(false), 1800);
+    } catch {
+      message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const openShardModal = useCallback(
+    async (
+      sh: MigExecShard,
+      jobDisplayName: string,
+      siblings: MigExecShard[],
+      targetTable?: string
+    ) => {
+      const seq = ++shardReqSeqRef.current;
+      setCopiedError(false);
+      setInspectShard({ shard: sh, jobDisplayName, siblings, targetTable });
+      setShardDetailLoading(true);
+      try {
+        const full = await api.getShardDetail(sh.id);
+        if (seq !== shardReqSeqRef.current) return;
+        setInspectShard((prev) =>
+          prev && prev.shard.id === full.id ? { ...prev, shard: full } : prev
+        );
+      } catch (e: unknown) {
+        if (seq === shardReqSeqRef.current) {
+          message.error(e instanceof Error ? e.message : '加载分片详情失败');
+        }
+      } finally {
+        if (seq === shardReqSeqRef.current) {
+          setShardDetailLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const stepInspectShard = useCallback(
+    (delta: number) => {
+      if (!inspectShard || inspectShard.siblings.length <= 1) return;
+      const idx = inspectShard.siblings.findIndex((s) => s.id === inspectShard.shard.id);
+      if (idx < 0) return;
+      const nextIdx = (idx + delta + inspectShard.siblings.length) % inspectShard.siblings.length;
+      const nextShard = inspectShard.siblings[nextIdx];
+      void openShardModal(
+        nextShard,
+        inspectShard.jobDisplayName,
+        inspectShard.siblings,
+        inspectShard.targetTable
+      );
+    },
+    [inspectShard, openShardModal]
+  );
+
+  const closeShardModal = useCallback(() => {
+    shardReqSeqRef.current += 1;
+    setShardDetailLoading(false);
+    setInspectShard(null);
+  }, []);
+
+  const canResume =
+    batch && ['PAUSED', 'FAILED', 'PARTIAL_FAIL', 'CANCELLED'].includes(batch.status);
+  const heapPct =
+    live && live.heapMaxMb > 0 ? Math.round((live.heapUsedMb / live.heapMaxMb) * 100) : 0;
+
+  const totalRead = live?.totalRead ?? batch?.totalRead ?? 0;
+  const totalWrite = live?.totalWrite ?? batch?.totalWrite ?? 0;
+  const totalDirty = live?.totalDirty ?? batch?.totalDirty ?? 0;
+  const currentTps = Math.round(live?.currentTps || 0);
+  const finishedJobs = live?.finishedJobs ?? batch?.finishedJobs ?? 0;
+  const totalJobs = batch?.totalJobs ?? 0;
+  const batchProgressPct = totalJobs > 0 ? Math.round((finishedJobs / totalJobs) * 100) : 0;
+
+  const batchProgressColor =
+    effectiveStatus === 'FAILED' || effectiveStatus === 'FUSED'
+      ? 'var(--status-red)'
+      : effectiveStatus === 'PARTIAL_FAIL' || effectiveStatus === 'PAUSED'
+        ? 'var(--status-amber)'
+        : effectiveStatus === 'SUCCESS'
+          ? 'var(--status-green)'
+          : 'var(--brand-primary)';
+
+  return (
+    <div className="monitor-split">
+      <div className="monitor-split-sidebar">
+        <Card
+          title="执行记录历史"
+          size="small"
+          styles={{ body: { padding: 0 } }}
+          extra={
+            <Space size={6}>
+              <Tooltip title="刷新执行记录与详情">
+                <Button
+                  size="small"
+                  loading={loading}
+                  aria-label="刷新执行记录与详情"
+                  icon={<RefreshCw size={12} strokeWidth={1.8} />}
+                  onClick={() => loadBatches(activeId)}
+                />
+              </Tooltip>
+              <Tooltip title="发起全量迁移执行（如需仅执行部分任务，请在「配置表映射」勾选后运行）">
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={startingNew}
+                  icon={<Play size={12} strokeWidth={2} />}
+                  onClick={handleStartNew}
+                >
+                  发起执行
+                </Button>
+              </Tooltip>
+            </Space>
+          }
+        >
+          <Table
+            size="small"
+            rowKey="id"
+            loading={loading}
+            scroll={{ x: 'max-content' }}
+            pagination={{ pageSize: 8 }}
+            dataSource={batches}
+            rowClassName={(r) => (r.id === activeId ? 'geist-row-selected' : '')}
+            onRow={(r) => ({
+              onClick: () => handleSelectBatch(r.id),
+              style: { cursor: 'pointer' },
+            })}
+            columns={[
+              {
+                title: '执行编号',
+                dataIndex: 'batchNo',
+                render: (v: string, r: MigExecBatch) => {
+                  const isActiveRow = r.id === activeId;
+                  const rowRead = isActiveRow ? totalRead : r.totalRead;
+                  const rowWrite = isActiveRow ? totalWrite : r.totalWrite;
+                  const rowDirty = isActiveRow ? totalDirty : r.totalDirty;
+                  return (
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="code-inline" style={{ fontSize: 'var(--fs-xs)' }}>
+                          {v}
+                        </span>
+                        <StatusPill tone={r.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
+                          {r.triggerType === 'SELECTED' ? `自选·${r.totalJobs}任务` : '全量'}
+                        </StatusPill>
+                      </div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 4 }}
+                      >
+                        读 {rowRead.toLocaleString()} · 写 {rowWrite.toLocaleString()} · 失败{' '}
+                        {rowDirty.toLocaleString()}
+                      </div>
+                    </div>
+                  );
+                },
+              },
+              {
+                title: '状态',
+                dataIndex: 'status',
+                width: 112,
+                fixed: 'right',
+                align: 'right',
+                render: (s: string, r: MigExecBatch) =>
+                  renderStatusPill(r.id === activeId ? effectiveStatus : s),
+              },
+            ]}
+          />
+        </Card>
+      </div>
+
+      <div className="monitor-split-main">
+        {!detail || !batch ? (
+          <Card loading={detailLoading}>
+            <Empty description="暂无执行记录，请先在「配置表映射 & 执行顺序」中点击「开始全量迁移」" />
+          </Card>
+        ) : (
+          <Space direction="vertical" style={{ width: '100%' }} size={14}>
+            <Card
+              size="small"
+              loading={detailLoading}
+              className="monitor-wrap-header-card"
+              title={
+                <Space size={8} wrap>
+                  <span className="mono" style={{ fontWeight: 650 }}>
+                    {batch.batchNo}
+                  </span>
+                  <StatusPill tone={batch.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
+                    {batch.triggerType === 'SELECTED' ? `自选 (${batch.totalJobs}个任务)` : '全量'}
+                  </StatusPill>
+                  {renderStatusPill(effectiveStatus)}
+                  {isRunning && (
+                    <Tooltip
+                      title={
+                        autoRefresh
+                          ? '仅控制当前页面画面实时刷新，不影响后台迁移任务运行；点击可冻结画面便于排查'
+                          : '当前画面已冻结（后台任务仍在正常运行），点击恢复实时推送'
+                      }
+                    >
+                      <button
+                        type="button"
+                        className={`live-stream-btn${autoRefresh ? '' : ' is-paused'}`}
+                        onClick={() => setAutoRefresh((v) => !v)}
+                      >
+                        <span
+                          className={`geist-pill-dot${autoRefresh ? ' is-pulse' : ''}`}
+                          style={{
+                            color: autoRefresh
+                              ? sseConnected
+                                ? 'var(--status-green)'
+                                : 'var(--accent-blue)'
+                              : 'var(--text-subtle)',
+                          }}
+                        />
+                        <span>
+                          {!autoRefresh
+                            ? '画面已冻结 · 点击恢复'
+                            : sseConnected
+                              ? 'LIVE 实时推送 · 点击冻结'
+                              : '自动轮询中 · 点击冻结'}
+                        </span>
+                      </button>
+                    </Tooltip>
+                  )}
+                </Space>
+              }
+              extra={
+                <Space size={6} wrap>
+                  {isRunning && (
+                    <>
+                      <Popconfirm
+                        title="确认暂停正在运行的迁移任务？"
+                        description="当前分片完成后将安全挂起，后续可随时从中断处继续迁移。"
+                        okText="确认暂停"
+                        cancelText="取消"
+                        onConfirm={() => handleAction('pause')}
+                      >
+                        <Button
+                          size="small"
+                          loading={actionLoading === 'pause'}
+                          disabled={actionLoading !== null && actionLoading !== 'pause'}
+                          icon={<Pause size={12} strokeWidth={2} />}
+                        >
+                          暂停任务
+                        </Button>
+                      </Popconfirm>
+                      <Popconfirm
+                        title="确认取消当前迁移执行？"
+                        description="取消后将中止所有运行中的任务分片，已写入目标库的数据不会自动回滚。"
+                        okText="确认取消"
+                        cancelText="暂不"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => handleAction('cancel')}
+                      >
+                        <Button
+                          size="small"
+                          danger
+                          loading={actionLoading === 'cancel'}
+                          disabled={actionLoading !== null && actionLoading !== 'cancel'}
+                          icon={<Square size={12} strokeWidth={2} />}
+                        >
+                          取消执行
+                        </Button>
+                      </Popconfirm>
+                    </>
+                  )}
+                  {canResume && (
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={actionLoading === 'resume'}
+                      disabled={actionLoading !== null && actionLoading !== 'resume'}
+                      icon={<RotateCw size={12} strokeWidth={2} />}
+                      onClick={() => handleAction('resume')}
+                    >
+                      从中断处继续迁移
+                    </Button>
+                  )}
+                  {!isRunning && failedJobIds.length > 0 && (
+                    failedWithDownstreamIds.length > failedJobIds.length ? (
+                      <Dropdown.Button
+                        size="small"
+                        loading={startingNew}
+                        icon={<ChevronDown size={12} strokeWidth={2} />}
+                        onClick={() => void handleStartWithJobs(failedJobIds)}
+                        menu={{
+                          items: [
+                            {
+                              key: 'only_failed',
+                              label: `仅按最新配置重跑失败任务 (${failedJobIds.length} 个)`,
+                            },
+                            {
+                              key: 'with_downstream',
+                              label: `按最新配置重跑失败任务 + 含下游子树 (${failedWithDownstreamIds.length} 个)`,
+                            },
+                          ],
+                          onClick: ({ key }) => {
+                            void handleStartWithJobs(
+                              key === 'with_downstream' ? failedWithDownstreamIds : failedJobIds
+                            );
+                          },
+                        }}
+                      >
+                        <Space size={4}>
+                          <Play size={12} strokeWidth={2} />
+                          <span>
+                            按最新配置重跑失败任务{' '}
+                            <span className="mono">({failedJobIds.length})</span>
+                          </span>
+                        </Space>
+                      </Dropdown.Button>
+                    ) : (
+                      <Tooltip title="修改完映射规则后，使用最新配置发起新批次重跑本次失败/熔断的任务">
+                        <Button
+                          size="small"
+                          loading={startingNew}
+                          icon={<Play size={12} strokeWidth={2} />}
+                          onClick={() => void handleStartWithJobs(failedJobIds)}
+                        >
+                          按最新配置重跑失败任务{' '}
+                          <span className="mono">({failedJobIds.length})</span>
+                        </Button>
+                      </Tooltip>
+                    )
+                  )}
+                  <Button
+                    size="small"
+                    icon={<Bug size={13} strokeWidth={1.8} />}
+                    onClick={() => onOpenDirtyAndVerify(batch.id)}
+                  >
+                    失败记录 <span className="mono">({totalDirty.toLocaleString()})</span> & 核对
+                  </Button>
+                </Space>
+              }
+            >
+              {/* Timing metadata strip */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 12,
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <Space size={14} wrap>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <Clock size={12} />
+                    开始时间：
+                    <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                      {batch.startTime || batch.createdAt || '-'}
+                    </span>
+                  </span>
+                  {batch.endTime && (
+                    <span>
+                      结束时间：
+                      <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                        {batch.endTime}
+                      </span>
+                    </span>
+                  )}
+                  <span>
+                    {isRunning ? '已耗时' : '总耗时'}：
+                    <b className="mono" style={{ color: 'var(--text-primary)' }}>
+                      <ElapsedTimer startTime={batch.startTime} endTime={batch.endTime} running={isRunning} />
+                    </b>
+                  </span>
+                </Space>
+              </div>
+
+              <div className="geist-kpi-grid monitor-kpi-grid" style={{ marginBottom: 12 }}>
+                <KpiCard
+                  label="已读取老库行数"
+                  value={totalRead.toLocaleString()}
+                  sub={`已完成任务 ${finishedJobs.toLocaleString()}/${totalJobs.toLocaleString()}`}
+                  dotTone="neutral"
+                />
+                <KpiCard
+                  label="成功写入新库行数"
+                  value={totalWrite.toLocaleString()}
+                  sub="已提交入库"
+                  dotTone="green"
+                  valueTone="green"
+                />
+                <KpiCard
+                  label="失败待处理记录"
+                  value={totalDirty.toLocaleString()}
+                  sub={totalDirty > 0 ? '可前往下一步在线修改并重传' : '全部正常，无失败记录'}
+                  dotTone={totalDirty > 0 ? 'red' : 'green'}
+                  valueTone={totalDirty > 0 ? 'red' : 'green'}
+                />
+                <KpiCard
+                  label="当前迁移速度"
+                  value={
+                    <>
+                      {currentTps.toLocaleString()}{' '}
+                      <span
+                        style={{
+                          fontSize: 'var(--fs-sm)',
+                          fontWeight: 500,
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        条/秒
+                      </span>
+                    </>
+                  }
+                  sub={
+                    <>
+                      {isRunning ? '已耗时' : '总耗时'}{' '}
+                      <ElapsedTimer startTime={batch.startTime} endTime={batch.endTime} running={isRunning} />
+                    </>
+                  }
+                  dotTone="blue"
+                  valueTone="blue"
+                />
+              </div>
+
+              {/* Overall Batch Progress + JVM Memory Gauges (non-redundant) */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    padding: '8px 12px',
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-default)',
+                    borderRadius: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', flexShrink: 0 }}>
+                    本次执行总进度
+                  </span>
+                  <div style={{ flex: 1 }}>
+                    <Progress
+                      percent={batchProgressPct}
+                      size="small"
+                      showInfo={false}
+                      status={isRunning ? 'active' : undefined}
+                      strokeColor={batchProgressColor}
+                    />
+                  </div>
+                  <span className="mono" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                    {finishedJobs}/{totalJobs} ({batchProgressPct}%)
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    padding: '8px 12px',
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-default)',
+                    borderRadius: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', flexShrink: 0 }}>
+                    程序内存占用
+                  </span>
+                  <div style={{ flex: 1 }}>
+                    <Progress
+                      percent={heapPct}
+                      size="small"
+                      showInfo={false}
+                      strokeColor={heapPct > 80 ? 'var(--status-red)' : 'var(--brand-primary)'}
+                    />
+                  </div>
+                  <span className="mono" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                    {(live?.heapUsedMb ?? 0).toLocaleString()} / {(live?.heapMaxMb ?? 0).toLocaleString()} MB ({heapPct}%)
+                  </span>
+                </div>
+              </div>
+            </Card>
+
+            {detail.jobRuns.length > 0 && (
+              <div
+                className="geist-card"
+                style={{
+                  padding: '8px 12px',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <Space size={8} wrap>
+                  <Segmented
+                    size="small"
+                    value={jobRunFilter}
+                    onChange={(v) => {
+                      setJobRunFilter(v as 'ALL' | 'RUNNING' | 'FAILED' | 'SUCCESS');
+                      setJobRunPage(1);
+                    }}
+                    options={[
+                      { value: 'ALL', label: `全部 (${jobRunCounts.all})` },
+                      { value: 'RUNNING', label: `进行中 (${jobRunCounts.running})` },
+                      { value: 'FAILED', label: `异常 (${jobRunCounts.failed})` },
+                      { value: 'SUCCESS', label: `已完成 (${jobRunCounts.success})` },
+                    ]}
+                  />
+                  <Input
+                    size="small"
+                    allowClear
+                    style={{ width: 200 }}
+                    prefix={<Search size={12} color="var(--text-subtle)" />}
+                    placeholder="搜索任务名 / 编码..."
+                    value={jobRunKeyword}
+                    onChange={(e) => {
+                      setJobRunKeyword(e.target.value);
+                      setJobRunPage(1);
+                    }}
+                  />
+                  <Select
+                    size="small"
+                    style={{ width: 136 }}
+                    value={jobRunSort}
+                    onChange={(v) => {
+                      setJobRunSort(v);
+                      setJobRunPage(1);
+                    }}
+                    suffixIcon={<ArrowUpDown size={12} color="var(--text-subtle)" />}
+                    options={[
+                      { value: 'DEFAULT', label: '默认顺序' },
+                      { value: 'FAILED_FIRST', label: '失败优先' },
+                      { value: 'SLOWEST', label: '耗时最慢' },
+                      { value: 'MOST_DIRTY', label: '脏数据最多' },
+                    ]}
+                  />
+                </Space>
+                <Space size={10} wrap>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 10,
+                      fontSize: 'var(--fs-xs)',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    {[
+                      { label: '已完成', color: 'var(--status-green)' },
+                      { label: '进行中', color: 'var(--accent-blue)' },
+                      { label: '已暂停', color: 'var(--status-amber)' },
+                      { label: '失败', color: 'var(--status-red)' },
+                      { label: '等待中', color: 'var(--text-subtle)' },
+                    ].map((item) => (
+                      <span
+                        key={item.label}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      >
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: '50%',
+                            background: item.color,
+                            display: 'inline-block',
+                          }}
+                        />
+                        {item.label}
+                      </span>
+                    ))}
+                  </span>
+                  {filteredJobRuns.length > jobRunPageSize && (
+                    <Pagination
+                      size="small"
+                      current={jobRunPage}
+                      pageSize={jobRunPageSize}
+                      total={filteredJobRuns.length}
+                      showSizeChanger
+                      pageSizeOptions={[10, 20, 50, 100]}
+                      showTotal={(t) => `共 ${t.toLocaleString()} 个任务`}
+                      onChange={(p, ps) => {
+                        setJobRunPage(p);
+                        setJobRunPageSize(ps);
+                      }}
+                    />
+                  )}
+                </Space>
+              </div>
+            )}
+
+            {detail.jobRuns.length > 0 && filteredJobRuns.length === 0 && (
+              <Card size="small">
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="当前筛选条件下没有匹配的任务执行记录"
+                >
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setJobRunFilter('ALL');
+                      setJobRunKeyword('');
+                      setJobRunPage(1);
+                    }}
+                  >
+                    重置筛选条件
+                  </Button>
+                </Empty>
+              </Card>
+            )}
+
+            {pagedJobRuns.map((jr: MigExecJobRun) => {
+              const shards: MigExecShard[] = detail.shardsByJobRun[jr.id] || [];
+              const pct =
+                jr.totalShards > 0 ? Math.round((jr.finishedShards / jr.totalShards) * 100) : 0;
+              const matchedJob = jobByIdOrCode.byId.get(jr.jobId) || jobByIdOrCode.byCode.get(jr.jobCode);
+              const jobDisplayName = matchedJob?.jobName || jobNameMap[jr.jobCode] || jr.jobCode;
+              const primaryTargetTable = getPrimaryTargetTable(matchedJob);
+              const isJobRunning = jr.status === 'RUNNING' || jr.status === 'PENDING';
+              const isSingleStreamRunning =
+                jr.status === 'RUNNING' &&
+                pct === 0 &&
+                (shards.some((s) => s.splitStrategy === 'SINGLE_STREAM') || jr.totalShards <= 1);
+
+              const failedShardCount = shards.filter((s) => s.status === 'FAILED').length;
+              const onlyFailedShards = Boolean(failedShardsOnlyMap[jr.id]);
+              const visibleShardPool = onlyFailedShards
+                ? shards.filter((s) => s.status === 'FAILED')
+                : shards;
+              const isShardsExpanded = Boolean(expandedShardsMap[jr.id]);
+              const displayedShards =
+                isShardsExpanded || visibleShardPool.length <= SHARD_COLLAPSE_LIMIT
+                  ? visibleShardPool
+                  : visibleShardPool.slice(0, SHARD_COLLAPSE_LIMIT);
+
+              const progressColor =
+                jr.status === 'FAILED' || jr.status === 'FUSED'
+                  ? 'var(--status-red)'
+                  : jr.status === 'PARTIAL_FAIL' || jr.status === 'PAUSED'
+                    ? 'var(--status-amber)'
+                    : jr.status === 'SUCCESS'
+                      ? 'var(--status-green)'
+                      : isSingleStreamRunning
+                        ? 'var(--accent-blue)'
+                        : 'var(--brand-primary)';
+
+              const progressStatus =
+                jr.status === 'FAILED' || jr.status === 'FUSED'
+                  ? 'exception'
+                  : isJobRunning
+                    ? 'active'
+                    : undefined;
+
+              return (
+                <Card
+                  key={jr.id}
+                  size="small"
+                  className="monitor-wrap-header-card"
+                  title={
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        minWidth: 0,
+                      }}
+                    >
+                      <Tooltip title={`${jobDisplayName} (${jr.jobCode})`}>
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            maxWidth: 260,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            display: 'inline-block',
+                          }}
+                        >
+                          {jobDisplayName}
+                        </span>
+                      </Tooltip>
+                      <span style={{ flexShrink: 0 }}>{renderStatusPill(jr.status)}</span>
+                      {isSingleStreamRunning && (
+                        <StatusPill tone="blue" dot pulse style={{ flexShrink: 0 }}>
+                          流式迁移中
+                        </StatusPill>
+                      )}
+                      {jr.seqSyncStatus && (
+                        <StatusPill
+                          tone={jr.seqSyncStatus === 'SUCCESS' ? 'blue' : 'amber'}
+                          mono
+                          style={{ flexShrink: 0 }}
+                        >
+                          序列同步: {jr.seqSyncStatus}
+                        </StatusPill>
+                      )}
+                    </div>
+                  }
+                  extra={
+                    <Space
+                      size={10}
+                      wrap
+                      className="mono"
+                      style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}
+                    >
+                      <span>
+                        读 <b style={{ color: 'var(--text-primary)' }}>{jr.readRows.toLocaleString()}</b>
+                      </span>
+                      <span>
+                        写{' '}
+                        <b style={{ color: 'var(--status-green-text)' }}>
+                          {jr.writeRows.toLocaleString()}
+                        </b>
+                      </span>
+                      <span>
+                        失败{' '}
+                        {jr.dirtyRows > 0 ? (
+                          <Tooltip
+                            title={`点击直达第 4 步「异常修复 & 数量核对」${primaryTargetTable ? `（自动定位目标表 ${primaryTargetTable}）` : '排查本次执行失败记录'}`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onOpenDirtyAndVerify(batch.id, primaryTargetTable)}
+                              style={{
+                                border: 'none',
+                                background: 'var(--status-red-soft)',
+                                color: 'var(--status-red-text)',
+                                fontWeight: 700,
+                                padding: '0 6px',
+                                borderRadius: 999,
+                                cursor: 'pointer',
+                                fontFamily: 'inherit',
+                                fontSize: 'inherit',
+                              }}
+                            >
+                              {jr.dirtyRows.toLocaleString()} ↗
+                            </button>
+                          </Tooltip>
+                        ) : (
+                          <b style={{ color: 'var(--text-secondary)' }}>0</b>
+                        )}
+                      </span>
+                      <span>
+                        均速{' '}
+                        <b style={{ color: 'var(--text-primary)' }}>
+                          {Math.round(jr.avgTps || 0).toLocaleString()}/s
+                        </b>
+                      </span>
+                      {jr.startTime && (
+                        <Tooltip title={`开始: ${jr.startTime}${jr.endTime ? ` · 结束: ${jr.endTime}` : ''}`}>
+                          <span>
+                            {isJobRunning ? '已耗时' : '耗时'}{' '}
+                            <b style={{ color: 'var(--text-primary)' }}>
+                              <ElapsedTimer startTime={jr.startTime} endTime={jr.endTime} running={isJobRunning} />
+                            </b>
+                          </span>
+                        </Tooltip>
+                      )}
+                      {jr.jobId && (
+                        <Tooltip title="直达该任务的字段映射编辑器调整规则">
+                          <Button
+                            size="small"
+                            icon={<ExternalLink size={12} strokeWidth={1.8} />}
+                            onClick={() => navigate(`/projects/${project.id}/jobs/${jr.jobId}/editor`)}
+                          >
+                            映射编辑器
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </Space>
+                  }
+                >
+                  {isSingleStreamRunning ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <div className="stream-progress-track" style={{ flex: 1 }}>
+                        <div className="stream-progress-runner" />
+                      </div>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--accent-blue-text)',
+                          fontWeight: 550,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        流式迁移中 · 已写 {jr.writeRows.toLocaleString()} 行
+                      </span>
+                    </div>
+                  ) : (
+                    <Progress
+                      percent={pct}
+                      size="small"
+                      strokeColor={progressColor}
+                      status={progressStatus}
+                    />
+                  )}
+                  {jr.errorMsg && (
+                    <Alert type="error" message={jr.errorMsg} style={{ marginTop: 10 }} showIcon />
+                  )}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      fontSize: 'var(--fs-sm)',
+                      color: 'var(--text-muted)',
+                      marginTop: 10,
+                    }}
+                  >
+                    <Space size={10} wrap>
+                      <span>
+                        并行任务分段进度（共 <span className="mono">{shards.length.toLocaleString()}</span> 段，点击分段查看详情）
+                      </span>
+                      {failedShardCount > 0 && (
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontSize: 'var(--fs-xs)',
+                            cursor: 'pointer',
+                            color: 'var(--status-red-text)',
+                          }}
+                        >
+                          <Switch
+                            size="small"
+                            checked={onlyFailedShards}
+                            onChange={(checked) =>
+                              setFailedShardsOnlyMap((prev) => ({ ...prev, [jr.id]: checked }))
+                            }
+                          />
+                          <span>仅看失败分片 ({failedShardCount})</span>
+                        </label>
+                      )}
+                    </Space>
+                  </div>
+                  <div className="shard-matrix">
+                    {displayedShards.map((sh) => (
+                      <Tooltip
+                        key={sh.id}
+                        title={`点击查看详情 · 拆分: ${sh.splitStrategy} | 读 ${sh.readRows.toLocaleString()} / 写 ${sh.writeRows.toLocaleString()} / 失败 ${sh.dirtyRows.toLocaleString()}${sh.errorMsg ? ' | 错误: ' + sh.errorMsg : ''}`}
+                      >
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          className={`shard-cell shard-${sh.status}`}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable);
+                            }
+                          }}
+                        >
+                          <span>第{sh.shardIndex + 1}段</span>
+                          <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 450, opacity: 0.9 }}>
+                            {sh.writeRows.toLocaleString()}行
+                            {sh.dirtyRows > 0 ? `/${sh.dirtyRows.toLocaleString()}失败` : ''}
+                          </span>
+                        </div>
+                      </Tooltip>
+                    ))}
+                  </div>
+                  {visibleShardPool.length > SHARD_COLLAPSE_LIMIT && (
+                    <div style={{ marginTop: 8, textAlign: 'center' }}>
+                      <Button
+                        type="link"
+                        size="small"
+                        icon={isShardsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        onClick={() =>
+                          setExpandedShardsMap((prev) => ({
+                            ...prev,
+                            [jr.id]: !isShardsExpanded,
+                          }))
+                        }
+                      >
+                        {isShardsExpanded
+                          ? `收起至前 ${SHARD_COLLAPSE_LIMIT} 段`
+                          : `展开全部 ${visibleShardPool.length.toLocaleString()} 段分片`}
+                      </Button>
+                    </div>
+                  )}
+                </Card>
+              );
+            })}
+
+            {filteredJobRuns.length > jobRunPageSize && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 4 }}>
+                <Pagination
+                  size="small"
+                  current={jobRunPage}
+                  pageSize={jobRunPageSize}
+                  total={filteredJobRuns.length}
+                  showSizeChanger
+                  pageSizeOptions={[10, 20, 50, 100]}
+                  showTotal={(t) => `共 ${t.toLocaleString()} 个任务`}
+                  onChange={(p, ps) => {
+                    setJobRunPage(p);
+                    setJobRunPageSize(ps);
+                  }}
+                />
+              </div>
+            )}
+          </Space>
+        )}
+      </div>
+
+      {/* Shard detail inspection modal */}
+      <Modal
+        open={!!inspectShard}
+        onCancel={closeShardModal}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <Space size={6}>
+              {inspectShard && inspectShard.siblings.length > 1 && (
+                <>
+                  <Button
+                    size="small"
+                    icon={<ChevronLeft size={13} />}
+                    onClick={() => stepInspectShard(-1)}
+                  >
+                    上一段
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<ChevronRight size={13} />}
+                    onClick={() => stepInspectShard(1)}
+                  >
+                    下一段
+                  </Button>
+                </>
+              )}
+              {inspectShard && inspectShard.shard.dirtyRows > 0 && batch && (
+                <Button
+                  size="small"
+                  danger
+                  icon={<Bug size={13} />}
+                  onClick={() => {
+                    const tbl = inspectShard.targetTable;
+                    closeShardModal();
+                    onOpenDirtyAndVerify(batch.id, tbl);
+                  }}
+                >
+                  查看失败记录 ({inspectShard.shard.dirtyRows})
+                </Button>
+              )}
+            </Space>
+            <Button type="primary" size="small" onClick={closeShardModal}>
+              关闭
+            </Button>
+          </div>
+        }
+        width="min(640px, 94vw)"
+        title={
+          inspectShard ? (
+            <Space size={8} wrap>
+              <span>{inspectShard.jobDisplayName}</span>
+              <span className="code-inline">第 {inspectShard.shard.shardIndex + 1} 段</span>
+              {renderStatusPill(inspectShard.shard.status)}
+            </Space>
+          ) : (
+            '分片详情'
+          )
+        }
+      >
+        {inspectShard && (
+          <Spin spinning={shardDetailLoading}>
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <Descriptions size="small" bordered column={2}>
+                <Descriptions.Item label="拆分策略">
+                  <span className="mono">{inspectShard.shard.splitStrategy || '-'}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="重试次数">
+                  <span className="mono">{(inspectShard.shard.retryCount ?? 0).toLocaleString()}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="读 / 写 / 失败">
+                  <span className="mono">
+                    {inspectShard.shard.readRows.toLocaleString()} /{' '}
+                    {inspectShard.shard.writeRows.toLocaleString()} /{' '}
+                    <span
+                      style={{
+                        color:
+                          inspectShard.shard.dirtyRows > 0
+                            ? 'var(--status-red-text)'
+                            : 'var(--text-secondary)',
+                      }}
+                    >
+                      {inspectShard.shard.dirtyRows.toLocaleString()}
+                    </span>
+                  </span>
+                </Descriptions.Item>
+                <Descriptions.Item label="耗时">
+                  <span className="mono">
+                    <ElapsedTimer
+                      startTime={inspectShard.shard.startTime}
+                      endTime={inspectShard.shard.endTime}
+                      running={inspectShard.shard.status === 'RUNNING'}
+                    />
+                  </span>
+                </Descriptions.Item>
+                <Descriptions.Item label="开始时间">
+                  <span className="mono">{inspectShard.shard.startTime || '-'}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="结束时间">
+                  <span className="mono">{inspectShard.shard.endTime || '-'}</span>
+                </Descriptions.Item>
+              </Descriptions>
+
+              <div>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                  分片范围定义 (splitRangeJson)：
+                </div>
+                <pre
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-default)',
+                    fontSize: 'var(--fs-xs)',
+                    maxHeight: 160,
+                    overflow: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {formatPrettyJson(inspectShard.shard.splitRangeJson)}
+                </pre>
+              </div>
+
+              {inspectShard.shard.idBlockJson && (
+                <div>
+                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                    ID 号段分配 (idBlockJson)：
+                  </div>
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'var(--bg-canvas)',
+                      border: '1px solid var(--border-default)',
+                      fontSize: 'var(--fs-xs)',
+                      maxHeight: 140,
+                      overflow: 'auto',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {formatPrettyJson(inspectShard.shard.idBlockJson)}
+                  </pre>
+                </div>
+              )}
+
+              {inspectShard.shard.errorMsg && (
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 6,
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 'var(--fs-xs)',
+                        fontWeight: 600,
+                        color: 'var(--status-red-text)',
+                      }}
+                    >
+                      分片异常堆栈 / 错误信息：
+                    </span>
+                    <Button
+                      size="small"
+                      icon={copiedError ? <Check size={12} /> : <Copy size={12} />}
+                      onClick={() => handleCopyShardError(inspectShard.shard.errorMsg || '')}
+                    >
+                      {copiedError ? '已复制' : '复制错误信息'}
+                    </Button>
+                  </div>
+                  <div className="terminal-box" style={{ maxHeight: 200 }}>
+                    {inspectShard.shard.errorMsg}
+                  </div>
+                </div>
+              )}
+            </Space>
+          </Spin>
+        )}
+      </Modal>
+
+      <TruncateConfirmModal
+        open={truncateHits.length > 0}
+        hits={truncateHits}
+        loading={startingNew}
+        projectName={project.name}
+        targetDsName={targetDsName}
+        targetSchema={project.targetSchema}
+        onCancel={() => {
+          setTruncateHits([]);
+          setPendingStartJobIds(undefined);
+        }}
+        onConfirm={() => void launchNewBatchConfirmed()}
+      />
+    </div>
+  );
+}

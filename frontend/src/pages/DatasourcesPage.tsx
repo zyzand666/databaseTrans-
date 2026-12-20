@@ -1,0 +1,1722 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Descriptions,
+  Drawer,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tooltip,
+  message,
+} from 'antd';
+import {
+  Check,
+  Copy,
+  Database,
+  Eye,
+  FolderCog,
+  FolderPlus,
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  ColumnMeta,
+  DialectDescriptor,
+  DriverListPayload,
+  MigDatasource,
+  TableMeta,
+  TableSummary,
+} from '../types/migrator';
+import { PageHeader, StatusPill } from '../components/ui/GeistUI';
+import { copyTextToClipboard } from '../utils/clipboard';
+
+function formatNativeType(c: ColumnMeta): string {
+  const v = c.nativeType || '';
+  if (v.includes('(')) return v;
+  if (c.precision > 0) {
+    return c.scale > 0 ? `${v}(${c.precision},${c.scale})` : `${v}(${c.precision})`;
+  }
+  if (c.length > 0) {
+    return `${v}(${c.length})`;
+  }
+  return v;
+}
+
+export default function DatasourcesPage() {
+  const navigate = useNavigate();
+  const [datasources, setDatasources] = useState<MigDatasource[]>([]);
+  const [drivers, setDrivers] = useState<DriverListPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [reloadingDrivers, setReloadingDrivers] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<MigDatasource | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testingRowId, setTestingRowId] = useState<string | null>(null);
+  const [batchTesting, setBatchTesting] = useState(false);
+  const [batchTestProgress, setBatchTestProgress] = useState<{ done: number; total: number } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
+  const [form] = Form.useForm();
+  const sshEnabled = Form.useWatch('sshEnabled', form) as boolean | undefined;
+  const sshAuthType = Form.useWatch('sshAuthType', form) as string | undefined;
+
+  // Table toolbar filters
+  const [keyword, setKeyword] = useState('');
+  const [roleFilter, setRoleFilter] = useState<string | undefined>(undefined);
+  const [dbTypeFilter, setDbTypeFilter] = useState<string | undefined>(undefined);
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
+
+  // Track last auto-generated JDBC URL so manual edits are never silently overwritten on blur
+  const lastAutoUrlRef = useRef<string>('');
+
+  // Metadata explorer drawer
+  const [metaDrawerDs, setMetaDrawerDs] = useState<MigDatasource | null>(null);
+  const [schemas, setSchemas] = useState<string[]>([]);
+  const [selectedSchema, setSelectedSchema] = useState<string>('');
+  const [tables, setTables] = useState<TableSummary[]>([]);
+  const [tableKeyword, setTableKeyword] = useState('');
+  const [tableLoading, setTableLoading] = useState(false);
+  const [inspectedTable, setInspectedTable] = useState<TableMeta | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const inspectReqSeqRef = useRef(0);
+  const testedStateRef = useRef<{ fingerprint: string; status: 'SUCCESS' | 'FAILED' } | null>(null);
+
+  const buildConnFingerprint = (payload: Partial<MigDatasource>) =>
+    JSON.stringify([
+      payload.dbType || '',
+      payload.jdbcUrl || '',
+      payload.driverClass || '',
+      payload.driverJar || '',
+      payload.username || '',
+      payload.password || '',
+      payload.extParamsJson || '',
+    ]);
+
+  const loadAll = async (forceRefresh = false) => {
+    setLoading(true);
+    try {
+      const [dsList, drv] = await Promise.all([api.listDatasources(forceRefresh), api.listDrivers()]);
+      setDatasources(dsList);
+      setDrivers(drv);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载数据库连接失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const reloadDatasourcesOnly = async () => {
+    try {
+      setDatasources(await api.listDatasources(true));
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '刷新数据库连接列表失败');
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const sshSummaryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    datasources.forEach((ds) => {
+      if (!ds.extParamsJson) return;
+      try {
+        const ext = JSON.parse(ds.extParamsJson);
+        if (ext?.sshEnabled) {
+          map.set(ds.id, `SSH ${ext.sshHost}:${ext.sshPort || 22}`);
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    });
+    return map;
+  }, [datasources]);
+
+  const dialectMap = useMemo(() => {
+    const m = new Map<string, DialectDescriptor>();
+    (drivers?.dialects || []).forEach((d) => m.set(d.dbType, d));
+    return m;
+  }, [drivers]);
+
+  const formatDbTypeLabel = (dbType: string) => {
+    const desc = dialectMap.get(dbType);
+    return desc?.displayName ? `${dbType} · ${desc.displayName}` : dbType;
+  };
+
+  const dbTypeFilterOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const opts: Array<{ value: string; label: string }> = [];
+    (drivers?.dialects || []).forEach((d) => {
+      seen.add(d.dbType);
+      opts.push({ value: d.dbType, label: `${d.dbType} · ${d.displayName}` });
+    });
+    datasources.forEach((ds) => {
+      if (!seen.has(ds.dbType)) {
+        seen.add(ds.dbType);
+        opts.push({ value: ds.dbType, label: ds.dbType });
+      }
+    });
+    return opts;
+  }, [drivers, datasources]);
+
+  const filteredDatasources = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    return datasources.filter((ds) => {
+      if (roleFilter && ds.role !== roleFilter) return false;
+      if (dbTypeFilter && ds.dbType !== dbTypeFilter) return false;
+      if (statusFilter) {
+        if (statusFilter === 'UNTESTED' && ds.lastTestStatus) return false;
+        if (statusFilter !== 'UNTESTED' && ds.lastTestStatus !== statusFilter) return false;
+      }
+      if (q) {
+        const hay = `${ds.name} ${ds.host || ''} ${ds.jdbcUrl || ''} ${ds.dbType} ${ds.defaultSchema || ''} ${ds.remark || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [datasources, keyword, roleFilter, dbTypeFilter, statusFilter]);
+
+  const hasActiveFilter = Boolean(keyword.trim() || roleFilter || dbTypeFilter || statusFilter);
+
+  const filteredTables = useMemo(() => {
+    const q = tableKeyword.trim().toLowerCase();
+    if (!q) return tables;
+    return tables.filter(
+      (t) =>
+        t.tableName.toLowerCase().includes(q) ||
+        (t.comment || '').toLowerCase().includes(q)
+    );
+  }, [tables, tableKeyword]);
+
+  const computeUrlFromValues = (
+    dbType: string,
+    hostVal?: string,
+    portVal?: number,
+    databaseNameVal?: string,
+    defaultSchemaVal?: string
+  ): string | null => {
+    const desc = drivers?.dialects.find((d) => d.dbType === dbType);
+    if (!desc) return null;
+    const host = (hostVal || '').trim() || '127.0.0.1';
+    const port = portVal ?? desc.defaultPort;
+    const defaultDb =
+      dbType === 'ORACLE' ? 'orcl' : dbType === 'DM8' ? 'SYSDBA' : 'postgres';
+    const db = (databaseNameVal || '').trim() || defaultDb;
+    const schema = (defaultSchemaVal || '').trim() || db;
+    return desc.jdbcUrlTemplate
+      .replace('{host}', host)
+      .replace('{port}', String(port))
+      .replace('{database}', db)
+      .replace('{schema}', schema);
+  };
+
+  const handleReloadDrivers = async () => {
+    setReloadingDrivers(true);
+    try {
+      const res = await api.reloadDrivers();
+      setDrivers(res);
+      message.success(`已重新扫描外置驱动目录，发现 ${res.externalDrivers.length} 个外置驱动 JAR`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '刷新驱动失败');
+    } finally {
+      setReloadingDrivers(false);
+    }
+  };
+
+  const openCreate = () => {
+    setEditing(null);
+    testedStateRef.current = null;
+    form.resetFields();
+    const defaultDialect =
+      drivers?.dialects.find((d) => d.dbType === 'ORACLE') || drivers?.dialects[0];
+    const dbType = defaultDialect?.dbType || 'ORACLE';
+    const initialUrl =
+      computeUrlFromValues(dbType, '127.0.0.1', defaultDialect?.defaultPort || 1521, 'orcl', '') || '';
+    lastAutoUrlRef.current = initialUrl;
+    form.setFieldsValue({
+      role: 'SOURCE',
+      dbType,
+      host: '127.0.0.1',
+      port: defaultDialect?.defaultPort || 1521,
+      driverClass: defaultDialect?.defaultDriverClass || '',
+      jdbcUrl: initialUrl,
+      sshEnabled: false,
+      sshPort: 22,
+      sshAuthType: 'PRIVATE_KEY',
+      sshRemoteHost: '127.0.0.1',
+      sshRemotePort: defaultDialect?.defaultPort || 5432,
+    });
+    setModalOpen(true);
+  };
+
+  const openEdit = (record: MigDatasource) => {
+    setEditing(record);
+    testedStateRef.current = null;
+    let sshObj: Record<string, unknown> = {};
+    if (record.extParamsJson) {
+      try {
+        sshObj = JSON.parse(record.extParamsJson);
+      } catch {
+        sshObj = {};
+      }
+    }
+    const autoUrl = computeUrlFromValues(
+      record.dbType,
+      record.host,
+      record.port,
+      record.databaseName,
+      record.defaultSchema
+    );
+    lastAutoUrlRef.current = autoUrl && autoUrl === (record.jdbcUrl || '').trim() ? autoUrl : '';
+    const existingSshPassword =
+      typeof sshObj.sshPassword === 'string' && sshObj.sshPassword.length > 0
+        ? sshObj.sshPassword
+        : sshObj.sshEnabled && sshObj.sshAuthType === 'PASSWORD'
+          ? '******'
+          : '';
+    form.setFieldsValue({
+      ...record,
+      password: '******',
+      sshEnabled: !!sshObj.sshEnabled,
+      sshHost: (sshObj.sshHost as string) || '',
+      sshPort: (sshObj.sshPort as number) || 22,
+      sshUsername: (sshObj.sshUsername as string) || '',
+      sshAuthType: (sshObj.sshAuthType as string) || 'PRIVATE_KEY',
+      sshPrivateKeyPath: (sshObj.sshPrivateKeyPath as string) || '',
+      sshPassword: existingSshPassword,
+      sshRemoteHost: (sshObj.sshRemoteHost as string) || '127.0.0.1',
+      sshRemotePort: (sshObj.sshRemotePort as number) || record.port || 5432,
+    });
+    setModalOpen(true);
+  };
+
+  const buildPayloadWithSsh = (vals: Record<string, unknown>) => {
+    const {
+      sshEnabled: se,
+      sshHost,
+      sshPort,
+      sshUsername,
+      sshAuthType: sat,
+      sshPrivateKeyPath,
+      sshPassword,
+      sshRemoteHost,
+      sshRemotePort,
+      ...rest
+    } = vals;
+    const extParamsJson = se
+      ? JSON.stringify({
+          sshEnabled: true,
+          sshHost,
+          sshPort: sshPort || 22,
+          sshUsername,
+          sshAuthType: sat || 'PRIVATE_KEY',
+          sshPrivateKeyPath,
+          sshPassword,
+          sshRemoteHost: sshRemoteHost || '127.0.0.1',
+          sshRemotePort: sshRemotePort || rest.port || 5432,
+        })
+      : JSON.stringify({ sshEnabled: false });
+    return { ...rest, extParamsJson };
+  };
+
+  const handleDialectChange = (dbType: string) => {
+    const desc: DialectDescriptor | undefined = drivers?.dialects.find(
+      (d) => d.dbType === dbType
+    );
+    if (!desc) return;
+    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
+    const shouldUpdateUrl = !currentUrl || currentUrl === lastAutoUrlRef.current;
+    const nextUrl = computeUrlFromValues(
+      dbType,
+      form.getFieldValue('host'),
+      desc.defaultPort,
+      form.getFieldValue('databaseName'),
+      form.getFieldValue('defaultSchema')
+    );
+    const patch: Record<string, unknown> = {
+      port: desc.defaultPort,
+      driverClass: desc.defaultDriverClass,
+    };
+    if (shouldUpdateUrl && nextUrl) {
+      patch.jdbcUrl = nextUrl;
+      lastAutoUrlRef.current = nextUrl;
+    }
+    form.setFieldsValue(patch);
+  };
+
+  const maybeRebuildUrlFromFields = () => {
+    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
+    if (currentUrl && currentUrl !== lastAutoUrlRef.current) {
+      return;
+    }
+    const nextUrl = computeUrlFromValues(
+      form.getFieldValue('dbType'),
+      form.getFieldValue('host'),
+      form.getFieldValue('port'),
+      form.getFieldValue('databaseName'),
+      form.getFieldValue('defaultSchema')
+    );
+    if (nextUrl) {
+      lastAutoUrlRef.current = nextUrl;
+      form.setFieldValue('jdbcUrl', nextUrl);
+    }
+  };
+
+  const forceRebuildUrlFromFields = () => {
+    const nextUrl = computeUrlFromValues(
+      form.getFieldValue('dbType'),
+      form.getFieldValue('host'),
+      form.getFieldValue('port'),
+      form.getFieldValue('databaseName'),
+      form.getFieldValue('defaultSchema')
+    );
+    if (nextUrl) {
+      lastAutoUrlRef.current = nextUrl;
+      form.setFieldValue('jdbcUrl', nextUrl);
+      message.success('已根据上方连接参数重新生成 JDBC URL');
+    }
+  };
+
+  const handleTest = async () => {
+    let vals: Record<string, unknown>;
+    try {
+      vals = await form.validateFields();
+    } catch {
+      return;
+    }
+    setTesting(true);
+    try {
+      const payload = buildPayloadWithSsh(vals);
+      const res = await api.testDatasource({ ...payload, id: editing?.id });
+      const nextStatus: 'SUCCESS' | 'FAILED' = res.success ? 'SUCCESS' : 'FAILED';
+      testedStateRef.current = {
+        fingerprint: buildConnFingerprint(payload),
+        status: nextStatus,
+      };
+      if (res.success) {
+        const product = res.databaseProduct || res.dbProduct || '数据库';
+        const rawVer = res.databaseVersion || res.dbVersion || '';
+        const shortVer = rawVer.split('\n')[0].slice(0, 64);
+        message.success(
+          `${res.message || '连接成功'}！${product}${shortVer ? ` · ${shortVer}` : ''} (${res.elapsedMs}ms)`
+        );
+      } else {
+        message.error(`连接失败：${res.message}`);
+      }
+      if (editing?.id) {
+        const nowIso = new Date().toISOString();
+        setDatasources((prev) =>
+          prev.map((d) =>
+            d.id === editing.id ? { ...d, lastTestStatus: nextStatus, lastTestTime: nowIso } : d
+          )
+        );
+        await reloadDatasourcesOnly();
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '测试失败');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleTestRow = async (record: MigDatasource) => {
+    setTestingRowId(record.id);
+    try {
+      const res = await api.testDatasource({
+        ...record,
+        id: record.id,
+        password: '******',
+      });
+      const nextStatus: 'SUCCESS' | 'FAILED' = res.success ? 'SUCCESS' : 'FAILED';
+      const nowIso = new Date().toISOString();
+      setDatasources((prev) =>
+        prev.map((d) =>
+          d.id === record.id ? { ...d, lastTestStatus: nextStatus, lastTestTime: nowIso } : d
+        )
+      );
+      if (res.success) {
+        const product = res.databaseProduct || res.dbProduct || record.dbType;
+        message.success(`「${record.name}」连通成功！${product} (${res.elapsedMs}ms)`);
+      } else {
+        message.error(`「${record.name}」连接失败：${res.message}`);
+      }
+      await reloadDatasourcesOnly();
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '测试连通性失败');
+    } finally {
+      setTestingRowId(null);
+    }
+  };
+
+  const handleBatchTestAll = async () => {
+    const targets = datasources;
+    if (targets.length === 0 || batchTesting) return;
+    setBatchTesting(true);
+    setBatchTestProgress({ done: 0, total: targets.length });
+    let passed = 0;
+    const failedNames: string[] = [];
+    let completed = 0;
+    const queue = [...targets];
+    const concurrency = Math.min(3, queue.length);
+
+    const worker = async () => {
+      while (queue.length > 0) {
+        const ds = queue.shift();
+        if (!ds) break;
+        let nextStatus: 'SUCCESS' | 'FAILED' = 'FAILED';
+        try {
+          const res = await api.testDatasource({
+            ...ds,
+            id: ds.id,
+            password: '******',
+          });
+          if (res.success) {
+            nextStatus = 'SUCCESS';
+            passed += 1;
+          } else {
+            failedNames.push(ds.name);
+          }
+        } catch {
+          failedNames.push(ds.name);
+        } finally {
+          const nowIso = new Date().toISOString();
+          completed += 1;
+          setBatchTestProgress({ done: completed, total: targets.length });
+          setDatasources((prev) =>
+            prev.map((d) =>
+              d.id === ds.id ? { ...d, lastTestStatus: nextStatus, lastTestTime: nowIso } : d
+            )
+          );
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      await reloadDatasourcesOnly();
+      if (failedNames.length === 0) {
+        message.success(`批量测试完成：全部 ${targets.length} 个数据库连接均已连通`);
+      } else {
+        const preview = failedNames.slice(0, 3).join('、');
+        const suffix = failedNames.length > 3 ? ` 等 ${failedNames.length} 个` : '';
+        message.warning(
+          `批量测试完成：成功 ${passed} 个，失败 ${failedNames.length} 个（${preview}${suffix}）`
+        );
+      }
+    } finally {
+      setBatchTesting(false);
+      setBatchTestProgress(null);
+    }
+  };
+
+  const handleCopyJdbcUrl = async (url: string, id: string) => {
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedUrlId(id);
+      message.success('已复制 JDBC URL');
+      setTimeout(() => {
+        setCopiedUrlId((prev) => (prev === id ? null : prev));
+      }, 2000);
+    } else {
+      message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const handleSave = async () => {
+    let vals: Record<string, unknown>;
+    try {
+      vals = await form.validateFields();
+    } catch {
+      return;
+    }
+    setSaving(true);
+    try {
+      if (typeof vals.defaultSchema === 'string') {
+        vals.defaultSchema = vals.defaultSchema.trim();
+      }
+      const payload = buildPayloadWithSsh(vals);
+      const fp = buildConnFingerprint(payload);
+      const payloadWithTestStatus: Partial<MigDatasource> =
+        testedStateRef.current && testedStateRef.current.fingerprint === fp
+          ? { ...payload, lastTestStatus: testedStateRef.current.status }
+          : payload;
+      if (editing) {
+        const saved = await api.updateDatasource(editing.id, payloadWithTestStatus);
+        setDatasources((prev) => prev.map((d) => (d.id === saved.id ? saved : d)));
+        message.success('数据库连接已更新，连接池已热刷新');
+      } else {
+        const saved = await api.createDatasource(payloadWithTestStatus);
+        setDatasources((prev) => [saved, ...prev]);
+        message.success('数据库连接已创建（密码已 AES-GCM 加密落库）');
+      }
+      setModalOpen(false);
+      await reloadDatasourcesOnly();
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resolvePreferredSchema = (preferredRaw: string | undefined, scList: string[]): {
+    schema: string;
+    options: string[];
+  } => {
+    const preferred = (preferredRaw || '').trim();
+    if (!preferred) {
+      return { schema: scList[0] || '', options: scList };
+    }
+    const exact = scList.find((s) => s === preferred);
+    if (exact) {
+      return { schema: exact, options: scList };
+    }
+    const ciMatch = scList.find((s) => s.toLowerCase() === preferred.toLowerCase());
+    if (ciMatch) {
+      return { schema: ciMatch, options: scList };
+    }
+    return { schema: preferred, options: [preferred, ...scList] };
+  };
+
+  const openMetadataExplorer = async (ds: MigDatasource) => {
+    const reqSeq = ++inspectReqSeqRef.current;
+    const initialDefault = (ds.defaultSchema || '').trim();
+    setMetaDrawerDs(ds);
+    setSchemas(initialDefault ? [initialDefault] : []);
+    setSelectedSchema(initialDefault);
+    setInspectedTable(null);
+    setInspectLoading(false);
+    setTables([]);
+    setTableKeyword('');
+    setTableLoading(true);
+    try {
+      if (initialDefault) {
+        const [scList, initialTbls] = await Promise.all([
+          api.listSchemas(ds.id),
+          api.listTables(ds.id, initialDefault).catch(() => null),
+        ]);
+        if (reqSeq !== inspectReqSeqRef.current) return;
+        const { schema: initSchema, options: mergedSchemas } = resolvePreferredSchema(ds.defaultSchema, scList);
+        setSchemas(mergedSchemas);
+        setSelectedSchema(initSchema);
+        if (initSchema === initialDefault && initialTbls !== null) {
+          setTables(initialTbls);
+        } else if (initSchema) {
+          const tbls = await api.listTables(ds.id, initSchema);
+          if (reqSeq !== inspectReqSeqRef.current) return;
+          setTables(tbls);
+        }
+      } else {
+        const scList = await api.listSchemas(ds.id);
+        if (reqSeq !== inspectReqSeqRef.current) return;
+        const { schema: initSchema, options: mergedSchemas } = resolvePreferredSchema(ds.defaultSchema, scList);
+        setSchemas(mergedSchemas);
+        setSelectedSchema(initSchema);
+        if (initSchema) {
+          const tbls = await api.listTables(ds.id, initSchema);
+          if (reqSeq !== inspectReqSeqRef.current) return;
+          setTables(tbls);
+        }
+      }
+    } catch (e: unknown) {
+      if (reqSeq === inspectReqSeqRef.current) {
+        message.error(e instanceof Error ? e.message : '采集元数据失败');
+      }
+    } finally {
+      if (reqSeq === inspectReqSeqRef.current) {
+        setTableLoading(false);
+      }
+    }
+  };
+
+  const handleSchemaSelect = async (schema: string) => {
+    if (!metaDrawerDs) return;
+    inspectReqSeqRef.current += 1;
+    setSelectedSchema(schema);
+    setInspectedTable(null);
+    setInspectLoading(false);
+    setTableLoading(true);
+    try {
+      const tbls = await api.listTables(metaDrawerDs.id, schema);
+      setTables(tbls);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '查询表列表失败');
+    } finally {
+      setTableLoading(false);
+    }
+  };
+
+  const handleRefreshMetadataDrawer = async () => {
+    if (!metaDrawerDs) return;
+    const reqSeq = ++inspectReqSeqRef.current;
+    setTableLoading(true);
+    try {
+      const scList = await api.listSchemas(metaDrawerDs.id, true);
+      if (reqSeq !== inspectReqSeqRef.current) return;
+      const { schema: targetSc, options: mergedSchemas } = resolvePreferredSchema(
+        selectedSchema || metaDrawerDs.defaultSchema,
+        scList
+      );
+      setSchemas(mergedSchemas);
+      setSelectedSchema(targetSc);
+      if (targetSc) {
+        const inspectTargetName = inspectedTable?.tableName;
+        if (inspectTargetName) {
+          setInspectLoading(true);
+          const [tbls, metaRes] = await Promise.all([
+            api.listTables(metaDrawerDs.id, targetSc, true),
+            api.inspectTable(metaDrawerDs.id, inspectTargetName, targetSc, true).catch(() => null),
+          ]);
+          if (reqSeq !== inspectReqSeqRef.current) return;
+          setTables(tbls);
+          if (metaRes && tbls.some((t) => t.tableName === inspectTargetName)) {
+            setInspectedTable(metaRes);
+          }
+          setInspectLoading(false);
+        } else {
+          const tbls = await api.listTables(metaDrawerDs.id, targetSc, true);
+          if (reqSeq !== inspectReqSeqRef.current) return;
+          setTables(tbls);
+        }
+      }
+      message.success('已刷新最新模式与表结构');
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '刷新表结构失败');
+    } finally {
+      setTableLoading(false);
+    }
+  };
+
+  const handleInspectTable = async (tableName: string) => {
+    if (!metaDrawerDs) return;
+    const reqSeq = ++inspectReqSeqRef.current;
+    setInspectLoading(true);
+    try {
+      const meta = await api.inspectTable(metaDrawerDs.id, tableName, selectedSchema);
+      if (reqSeq !== inspectReqSeqRef.current) return;
+      setInspectedTable(meta);
+    } catch (e: unknown) {
+      if (reqSeq !== inspectReqSeqRef.current) return;
+      message.error(e instanceof Error ? e.message : '读取表结构失败');
+    } finally {
+      if (reqSeq === inspectReqSeqRef.current) {
+        setInspectLoading(false);
+      }
+    }
+  };
+
+  return (
+    <div>
+      <PageHeader
+        title="数据库连接管理"
+        subtitle={
+          <>
+            统一维护来源库（老库）与目标库（新库）连接，已内置 Oracle 10g/11g/19c、openGauss / GaussDB、达梦 DM8 驱动；如需接入其他数据库可将驱动 JAR 放入{' '}
+            <span className="code-inline">./drivers/</span> 目录后点刷新
+          </>
+        }
+        extra={
+          <>
+            <Button
+              icon={<PlugZap size={14} strokeWidth={1.8} />}
+              loading={batchTesting}
+              disabled={datasources.length === 0}
+              onClick={() => void handleBatchTestAll()}
+            >
+              {batchTesting && batchTestProgress
+                ? `测试中 (${batchTestProgress.done}/${batchTestProgress.total})`
+                : '批量测试全部连接'}
+            </Button>
+            <Button
+              icon={<FolderCog size={14} strokeWidth={1.8} />}
+              loading={reloadingDrivers}
+              onClick={handleReloadDrivers}
+            >
+              扫描扩展驱动
+            </Button>
+            <Button
+              icon={<RefreshCw size={14} strokeWidth={1.8} />}
+              onClick={() => loadAll(true)}
+            >
+              刷新
+            </Button>
+            <Button
+              type="primary"
+              icon={<Plus size={14} strokeWidth={2} />}
+              onClick={openCreate}
+            >
+              新增数据库连接
+            </Button>
+          </>
+        }
+      />
+
+      {drivers && (
+        <div
+          className="geist-card"
+          style={{
+            padding: '12px 16px',
+            marginBottom: 16,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)' }}>
+              已支持的数据库类型
+            </span>
+            {drivers.dialects.map((d) => (
+              <StatusPill key={d.dbType} tone={d.builtInDriver ? 'blue' : 'neutral'} mono>
+                {d.dbType} · {d.displayName}
+              </StatusPill>
+            ))}
+          </div>
+          <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
+            扩展驱动目录 <span className="code-inline">{drivers.driversDir.replace(/\\/g, '/')}</span> · 已发现{' '}
+            <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+              {drivers.externalDrivers.length}
+            </span>{' '}
+            个驱动包
+          </div>
+        </div>
+      )}
+
+      {datasources.length === 0 && !loading ? (
+        <div className="geist-empty-hero">
+          <div
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 10,
+              background: 'var(--bg-subtle)',
+              border: '1px solid var(--border-default)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 14,
+              color: 'var(--text-primary)',
+            }}
+          >
+            <Database size={20} strokeWidth={1.75} />
+          </div>
+          <div style={{ fontSize: 'var(--fs-md)', fontWeight: 600, color: 'var(--text-primary)' }}>
+            暂无数据库连接
+          </div>
+          <p
+            style={{
+              fontSize: 'var(--fs-sm)',
+              color: 'var(--text-muted)',
+              maxWidth: 540,
+              margin: '6px auto 20px',
+              lineHeight: 1.65,
+            }}
+          >
+            添加您的来源库（如 Oracle / MySQL）与目标库（如 达梦 DM8 / openGauss）连接后，即可在线浏览表结构并创建可视化迁移批次。支持直连与 SSH 隧道转发。
+          </p>
+          <Button
+            type="primary"
+            size="large"
+            icon={<Plus size={15} strokeWidth={1.8} />}
+            onClick={openCreate}
+          >
+            新增数据库连接
+          </Button>
+        </div>
+      ) : (
+        <Card
+          styles={{ body: { padding: 0 } }}
+          title={
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>全部数据库连接</span>
+              <StatusPill tone="neutral" mono>
+                {hasActiveFilter
+                  ? `${filteredDatasources.length} / ${datasources.length}`
+                  : datasources.length}
+              </StatusPill>
+            </div>
+          }
+          extra={
+            <Space size={8} wrap>
+              <Input
+                allowClear
+                size="small"
+                style={{ width: 210 }}
+                prefix={<Search size={13} color="var(--text-subtle)" />}
+                placeholder="搜索名称、主机、URL 或类型..."
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+              />
+              <Select
+                allowClear
+                size="small"
+                style={{ width: 112 }}
+                placeholder="用途"
+                value={roleFilter}
+                onChange={setRoleFilter}
+                options={[
+                  { value: 'SOURCE', label: '来源库' },
+                  { value: 'TARGET', label: '目标库' },
+                  { value: 'BOTH', label: '通用库' },
+                ]}
+              />
+              <Select
+                allowClear
+                size="small"
+                style={{ width: 150 }}
+                placeholder="数据库类型"
+                value={dbTypeFilter}
+                onChange={setDbTypeFilter}
+                options={dbTypeFilterOptions}
+              />
+              <Select
+                allowClear
+                size="small"
+                style={{ width: 116 }}
+                placeholder="连通状态"
+                value={statusFilter}
+                onChange={setStatusFilter}
+                options={[
+                  { value: 'SUCCESS', label: '已连通' },
+                  { value: 'FAILED', label: '连接失败' },
+                  { value: 'UNTESTED', label: '未测试' },
+                ]}
+              />
+            </Space>
+          }
+        >
+          <Table
+            rowKey="id"
+            loading={loading}
+            scroll={{ x: 1260 }}
+            dataSource={filteredDatasources}
+            pagination={{
+              defaultPageSize: 10,
+              showSizeChanger: true,
+              pageSizeOptions: ['10', '20', '50'],
+              showTotal: (t) => `共 ${t.toLocaleString()} 个数据库连接`,
+            }}
+            columns={[
+              {
+                title: '连接名称',
+                dataIndex: 'name',
+                width: 190,
+                render: (v: string, r: MigDatasource) => (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <div
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 7,
+                        background: 'var(--bg-subtle)',
+                        border: '1px solid var(--border-default)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: 'var(--text-primary)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Database size={13} strokeWidth={1.8} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, color: 'var(--text-primary)', wordBreak: 'break-word' }}>
+                        {v}
+                      </div>
+                      {r.remark && (
+                        <div
+                          style={{
+                            fontSize: 'var(--fs-xs)',
+                            color: 'var(--text-muted)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={r.remark}
+                        >
+                          {r.remark}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                title: '用途',
+                dataIndex: 'role',
+                width: 108,
+                render: (role: string) => (
+                  <StatusPill
+                    tone={role === 'SOURCE' ? 'amber' : role === 'TARGET' ? 'green' : 'violet'}
+                  >
+                    {role === 'SOURCE' ? '来源库' : role === 'TARGET' ? '目标库' : '通用库'}
+                  </StatusPill>
+                ),
+              },
+              {
+                title: '类型',
+                dataIndex: 'dbType',
+                width: 148,
+                render: (t: string) => {
+                  const label = formatDbTypeLabel(t);
+                  return (
+                    <Tooltip title={label}>
+                      <StatusPill
+                        tone="neutral"
+                        mono
+                        style={{
+                          maxWidth: 132,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          display: 'inline-block',
+                          verticalAlign: 'middle',
+                        }}
+                      >
+                        {label}
+                      </StatusPill>
+                    </Tooltip>
+                  );
+                },
+              },
+              {
+                title: 'JDBC 连接信息',
+                dataIndex: 'jdbcUrl',
+                render: (url: string, r: MigDatasource) => (
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Tooltip title={url} placement="topLeft">
+                        <span
+                          className="code-inline"
+                          style={{
+                            display: 'inline-block',
+                            maxWidth: 'calc(100% - 28px)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            verticalAlign: 'bottom',
+                          }}
+                        >
+                          {url}
+                        </span>
+                      </Tooltip>
+                      <Tooltip title={copiedUrlId === r.id ? '已复制' : '复制 JDBC URL'}>
+                        <Button
+                          type="text"
+                          size="small"
+                          aria-label="复制 JDBC URL"
+                          style={{ flexShrink: 0, width: 22, height: 22, padding: 0 }}
+                          icon={
+                            copiedUrlId === r.id ? (
+                              <Check size={12} color="var(--status-green)" />
+                            ) : (
+                              <Copy size={12} color="var(--text-subtle)" />
+                            )
+                          }
+                          onClick={() => handleCopyJdbcUrl(url, r.id)}
+                        />
+                      </Tooltip>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        marginTop: 4,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span>
+                        账号: <span className="mono">{r.username}</span> · Schema:{' '}
+                        <span className="mono">{r.defaultSchema || '-'}</span>
+                      </span>
+                      {sshSummaryMap.has(r.id) && (
+                        <StatusPill tone="blue" mono>
+                          {sshSummaryMap.get(r.id)}
+                        </StatusPill>
+                      )}
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                title: '连通状态',
+                dataIndex: 'lastTestStatus',
+                width: 124,
+                render: (st: string | undefined, r: MigDatasource) => {
+                  const testTip = r.lastTestTime
+                    ? `最近测试：${r.lastTestTime.replace('T', ' ').slice(0, 19)}`
+                    : '尚未执行连通性测试';
+                  const pill =
+                    st === 'SUCCESS' ? (
+                      <StatusPill tone="green" dot>
+                        已连通
+                      </StatusPill>
+                    ) : st === 'FAILED' ? (
+                      <StatusPill tone="red" dot>
+                        连接失败
+                      </StatusPill>
+                    ) : (
+                      <StatusPill tone="neutral" dot>
+                        未测试
+                      </StatusPill>
+                    );
+                  return <Tooltip title={testTip}>{pill}</Tooltip>;
+                },
+              },
+              {
+                title: '操作',
+                width: 348,
+                fixed: 'right',
+                align: 'right',
+                render: (_: unknown, r: MigDatasource) => (
+                  <Space size={4}>
+                    <Tooltip title="测试连通性">
+                      <Button
+                        size="small"
+                        aria-label="测试连通性"
+                        loading={testingRowId === r.id}
+                        icon={<PlugZap size={13} strokeWidth={1.8} />}
+                        onClick={() => handleTestRow(r)}
+                      >
+                        测试
+                      </Button>
+                    </Tooltip>
+                    <Button
+                      size="small"
+                      icon={<Eye size={13} strokeWidth={1.8} />}
+                      onClick={() => openMetadataExplorer(r)}
+                    >
+                      表结构
+                    </Button>
+                    <Tooltip title="以此库为默认来源/目标快速新建迁移批次">
+                      <Button
+                        size="small"
+                        icon={<FolderPlus size={13} strokeWidth={1.8} />}
+                        onClick={() =>
+                          navigate(
+                            `/projects?createFromDs=${encodeURIComponent(r.id)}&role=${encodeURIComponent(r.role)}`
+                          )
+                        }
+                      >
+                        建批次
+                      </Button>
+                    </Tooltip>
+                    <Tooltip title="编辑数据库连接">
+                      <Button
+                        size="small"
+                        aria-label="编辑数据库连接"
+                        icon={<Pencil size={13} strokeWidth={1.8} />}
+                        onClick={() => openEdit(r)}
+                      />
+                    </Tooltip>
+                    <Popconfirm
+                      title={`确认删除数据库连接「${r.name}」？`}
+                      description="如该连接已被迁移批次引用，将阻止删除；否则立即移除该连接配置。"
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={async () => {
+                        try {
+                          await api.deleteDatasource(r.id);
+                          message.success(`已删除数据库连接「${r.name}」`);
+                          reloadDatasourcesOnly();
+                        } catch (e: unknown) {
+                          message.error(e instanceof Error ? e.message : '删除失败');
+                        }
+                      }}
+                    >
+                      <Tooltip title="删除数据库连接">
+                        <Button
+                          size="small"
+                          danger
+                          aria-label="删除数据库连接"
+                          icon={<Trash2 size={13} strokeWidth={1.8} />}
+                        />
+                      </Tooltip>
+                    </Popconfirm>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
+      <Modal
+        title={editing ? '编辑数据库连接' : '新增数据库连接'}
+        open={modalOpen}
+        destroyOnHidden
+        onCancel={() => setModalOpen(false)}
+        width={740}
+        footer={[
+          <Button
+            key="test"
+            icon={<PlugZap size={14} strokeWidth={1.8} />}
+            loading={testing}
+            onClick={handleTest}
+          >
+            一键测试连通性
+          </Button>,
+          <Button key="cancel" onClick={() => setModalOpen(false)}>
+            取消
+          </Button>,
+          <Button key="save" type="primary" loading={saving} onClick={handleSave}>
+            保存
+          </Button>,
+        ]}
+      >
+        <Form form={form} layout="vertical">
+          <Row gutter={16}>
+            <Col span={10}>
+              <Form.Item
+                name="name"
+                label="连接名称"
+                rules={[{ required: true, whitespace: true, message: '请输入连接名称' }]}
+              >
+                <Input placeholder="如：生产老库 Oracle / 测试目标达梦8" />
+              </Form.Item>
+            </Col>
+            <Col span={6}>
+              <Form.Item name="role" label="用途" rules={[{ required: true }]}>
+                <Select
+                  options={[
+                    { value: 'SOURCE', label: '来源库（老库）' },
+                    { value: 'TARGET', label: '目标库（新库）' },
+                    { value: 'BOTH', label: '通用库' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
+                <Select
+                  onChange={handleDialectChange}
+                  options={(drivers?.dialects || []).map((d) => ({
+                    value: d.dbType,
+                    label: `${d.dbType} · ${d.displayName}`,
+                  }))}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Row gutter={16}>
+            <Col span={9}>
+              <Form.Item name="host" label="主机 IP / 域名">
+                <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrlFromFields} />
+              </Form.Item>
+            </Col>
+            <Col span={4}>
+              <Form.Item name="port" label="端口">
+                <InputNumber
+                  className="mono"
+                  min={1}
+                  max={65535}
+                  style={{ width: '100%' }}
+                  onBlur={maybeRebuildUrlFromFields}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={6}>
+              <Form.Item name="databaseName" label="库名 / Service">
+                <Input className="mono" placeholder="orcl / postgres" onBlur={maybeRebuildUrlFromFields} />
+              </Form.Item>
+            </Col>
+            <Col span={5}>
+              <Form.Item name="defaultSchema" label="默认 Schema">
+                <Input className="mono" placeholder="如 LEGACY" onBlur={maybeRebuildUrlFromFields} />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Form.Item
+            name="jdbcUrl"
+            label={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span>JDBC URL</span>
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                  icon={<Wand2 size={12} strokeWidth={1.8} />}
+                  onClick={forceRebuildUrlFromFields}
+                >
+                  按上方参数生成 URL
+                </Button>
+              </div>
+            }
+            tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义参数；如需重新拼装请点击「按上方参数生成 URL」"
+            rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
+          >
+            <Input className="mono" placeholder="jdbc:oracle:thin:@//host:1521/orcl" />
+          </Form.Item>
+
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="username"
+                label="用户名"
+                rules={[{ required: true, whitespace: true, message: '请输入用户名' }]}
+              >
+                <Input className="mono" placeholder="数据库登录账号" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="password"
+                label="密码"
+                tooltip="密码将通过 AES-256-GCM 加密后持久化存储"
+              >
+                <Input.Password
+                  placeholder={editing ? '留 ****** 或留空表示不修改原密码' : '请输入数据库登录密码'}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="driverClass"
+                label="JDBC 驱动类名"
+                tooltip="可选，默认按所选方言自动匹配"
+              >
+                <Input className="mono" placeholder="oracle.jdbc.OracleDriver（可选）" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="driverJar"
+                label="外置驱动 JAR"
+                tooltip="放在 ./drivers/ 目录下的外置驱动文件名，内置驱动留空"
+              >
+                <Select
+                  allowClear
+                  placeholder="内置驱动留空"
+                  options={(drivers?.externalDrivers || []).map((e) => ({
+                    value: e.jarName,
+                    label: `${e.jarName} (${e.driverClasses.join(', ')})`,
+                  }))}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <div
+            style={{
+              padding: '10px 12px',
+              marginBottom: 14,
+              borderRadius: 8,
+              border: '1px solid var(--border-default)',
+              background: 'var(--bg-canvas)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                marginBottom: sshEnabled ? 12 : 0,
+              }}
+            >
+              <Space size={8} wrap>
+                <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>SSH 隧道转发（可选）</span>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                  适用于云端/跳板机隔离数据库，自动建立本地加密转发端口
+                </span>
+              </Space>
+              <Form.Item name="sshEnabled" valuePropName="checked" style={{ marginBottom: 0, flexShrink: 0 }}>
+                <Switch size="small" />
+              </Form.Item>
+            </div>
+
+            {sshEnabled && (
+              <>
+                <Row gutter={16}>
+                  <Col span={10}>
+                    <Form.Item
+                      name="sshHost"
+                      label="SSH 主机"
+                      rules={[{ required: true, whitespace: true, message: '请输入 SSH 主机' }]}
+                    >
+                      <Input className="mono" placeholder="如 10.0.0.10" />
+                    </Form.Item>
+                  </Col>
+                  <Col span={6}>
+                    <Form.Item name="sshPort" label="SSH 端口">
+                      <InputNumber className="mono" min={1} max={65535} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col span={8}>
+                    <Form.Item
+                      name="sshUsername"
+                      label="SSH 账号"
+                      rules={[{ required: true, whitespace: true, message: '请输入 SSH 账号' }]}
+                    >
+                      <Input className="mono" placeholder="root" />
+                    </Form.Item>
+                  </Col>
+                </Row>
+                <Row gutter={16}>
+                  <Col span={8}>
+                    <Form.Item name="sshAuthType" label="认证方式">
+                      <Select
+                        options={[
+                          { value: 'PRIVATE_KEY', label: '私钥文件 (.pem)' },
+                          { value: 'PASSWORD', label: 'SSH 密码' },
+                        ]}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col span={16}>
+                    {sshAuthType === 'PASSWORD' ? (
+                      <Form.Item name="sshPassword" label="SSH 密码">
+                        <Input.Password
+                          placeholder={editing ? '留 ****** 或留空表示不修改原 SSH 密码' : '请输入 SSH 登录密码'}
+                        />
+                      </Form.Item>
+                    ) : (
+                      <Form.Item
+                        name="sshPrivateKeyPath"
+                        label="私钥文件路径"
+                        rules={[{ required: true, whitespace: true, message: '请输入私钥文件路径' }]}
+                      >
+                        <Input className="mono" placeholder="如 /path/to/id_rsa.pem" />
+                      </Form.Item>
+                    )}
+                  </Col>
+                </Row>
+                <Row gutter={16}>
+                  <Col span={12}>
+                    <Form.Item name="sshRemoteHost" label="远端数据库内网地址" style={{ marginBottom: 0 }}>
+                      <Input className="mono" placeholder="127.0.0.1" />
+                    </Form.Item>
+                  </Col>
+                  <Col span={12}>
+                    <Form.Item name="sshRemotePort" label="远端数据库端口" style={{ marginBottom: 0 }}>
+                      <InputNumber className="mono" min={1} max={65535} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </>
+            )}
+          </div>
+
+          <Form.Item name="remark" label="备注" style={{ marginBottom: 4 }}>
+            <Input placeholder="可选备注说明" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Drawer
+        title={
+          metaDrawerDs
+            ? `表结构浏览器 · ${metaDrawerDs.name} (${formatDbTypeLabel(metaDrawerDs.dbType)})`
+            : '表结构浏览器'
+        }
+        open={!!metaDrawerDs}
+        destroyOnHidden
+        onClose={() => {
+          inspectReqSeqRef.current += 1;
+          setMetaDrawerDs(null);
+          setInspectLoading(false);
+        }}
+        width="min(1440px, 92vw)"
+      >
+        <div
+          className="editor-sub-panel"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            marginBottom: 16,
+            padding: '10px 14px',
+            background: 'var(--bg-canvas)',
+            border: '1px solid var(--border-default)',
+            borderRadius: 8,
+          }}
+        >
+          <Space size={10} wrap>
+            <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600 }}>Schema</span>
+            <Select
+              size="small"
+              showSearch
+              style={{ width: 220 }}
+              value={selectedSchema}
+              onChange={handleSchemaSelect}
+              onOpenChange={(open) => {
+                if (open && metaDrawerDs && schemas.length === 0) {
+                  api
+                    .listSchemas(metaDrawerDs.id)
+                    .then((scList) => {
+                      const { options } = resolvePreferredSchema(selectedSchema || metaDrawerDs.defaultSchema, scList);
+                      setSchemas(options);
+                    })
+                    .catch(() => {});
+                }
+              }}
+              options={schemas.map((s) => ({ value: s, label: s }))}
+            />
+            <Button
+              size="small"
+              icon={<RefreshCw size={13} strokeWidth={1.8} />}
+              loading={tableLoading}
+              onClick={handleRefreshMetadataDrawer}
+            >
+              刷新表结构
+            </Button>
+            <StatusPill tone="neutral" mono>
+              {tableKeyword.trim()
+                ? `匹配 ${filteredTables.length.toLocaleString()} / ${tables.length.toLocaleString()} 张表`
+                : `共 ${tables.length.toLocaleString()} 张表`}
+            </StatusPill>
+          </Space>
+          <Input
+            allowClear
+            size="small"
+            style={{ width: 260 }}
+            prefix={<Search size={13} color="var(--text-subtle)" />}
+            placeholder="快速筛选表名或表注释..."
+            value={tableKeyword}
+            onChange={(e) => setTableKeyword(e.target.value)}
+          />
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16 }}>
+          <div style={{ width: 'clamp(260px, 32%, 380px)', flexShrink: 0, minWidth: 0 }}>
+            <Table
+              size="small"
+              rowKey="tableName"
+              loading={tableLoading}
+              scroll={{ y: 'calc(100vh - 290px)' }}
+              dataSource={filteredTables}
+              pagination={{ pageSize: 15, showSizeChanger: false }}
+              rowClassName={(record) =>
+                inspectedTable?.tableName === record.tableName ? 'geist-row-selected' : ''
+              }
+              onRow={(record) => ({
+                onClick: () => handleInspectTable(record.tableName),
+                style: { cursor: 'pointer' },
+              })}
+              columns={[
+                {
+                  title: '表名 / 注释',
+                  dataIndex: 'tableName',
+                  render: (v: string, r: TableSummary) => (
+                    <div>
+                      <div
+                        className="mono"
+                        style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', wordBreak: 'break-all' }}
+                      >
+                        {v}
+                      </div>
+                      {r.comment && (
+                        <div
+                          style={{
+                            fontSize: 'var(--fs-xs)',
+                            color: 'var(--text-muted)',
+                            marginTop: 2,
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          {r.comment}
+                        </div>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  title: '估算行数',
+                  dataIndex: 'estimatedRows',
+                  width: 96,
+                  align: 'right',
+                  sorter: (a, b) => (a.estimatedRows ?? -1) - (b.estimatedRows ?? -1),
+                  render: (v?: number) => (
+                    <span className="mono">{v != null ? v.toLocaleString() : '-'}</span>
+                  ),
+                },
+              ]}
+            />
+          </div>
+
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Spin spinning={inspectLoading} tip="正在读取表结构...">
+              {inspectedTable ? (
+                <div>
+                  <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
+                    <Descriptions.Item label="表名">
+                      <span className="code-inline">
+                        {inspectedTable.schema}.{inspectedTable.tableName}
+                      </span>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="主键">
+                      <span className="mono">
+                        {inspectedTable.primaryKeys.length > 0
+                          ? inspectedTable.primaryKeys.join(', ')
+                          : '无主键'}
+                      </span>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="字段数">
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        {inspectedTable.columns.length} 列
+                      </span>
+                    </Descriptions.Item>
+                    {inspectedTable.comment && (
+                      <Descriptions.Item label="表注释" span={3}>
+                        <span style={{ color: 'var(--text-primary)' }}>{inspectedTable.comment}</span>
+                      </Descriptions.Item>
+                    )}
+                  </Descriptions>
+                  <Table
+                    size="small"
+                    rowKey="name"
+                    pagination={
+                      inspectedTable.columns.length > 50
+                        ? {
+                            pageSize: 50,
+                            showSizeChanger: true,
+                            pageSizeOptions: ['30', '50', '100'],
+                            size: 'small',
+                            showTotal: (t) => `共 ${t.toLocaleString()} 列`,
+                          }
+                        : false
+                    }
+                    scroll={{ x: 'max-content', y: 'calc(100vh - 320px)' }}
+                    dataSource={inspectedTable.columns}
+                    columns={[
+                      {
+                        title: '列名',
+                        dataIndex: 'name',
+                        width: 220,
+                        render: (v: string, c: ColumnMeta) => (
+                          <Space size={5} wrap>
+                            <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
+                              {v}
+                            </span>
+                            {c.primaryKey && (
+                              <StatusPill tone="amber" mono>
+                                PK
+                              </StatusPill>
+                            )}
+                            {c.autoIncrement && (
+                              <StatusPill tone="green" mono>
+                                自增
+                              </StatusPill>
+                            )}
+                          </Space>
+                        ),
+                      },
+                      {
+                        title: '原生类型',
+                        dataIndex: 'nativeType',
+                        width: 156,
+                        render: (_: string, c: ColumnMeta) => (
+                          <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                            {formatNativeType(c)}
+                          </span>
+                        ),
+                      },
+                      {
+                        title: '通用类型',
+                        dataIndex: 'canonicalType',
+                        width: 124,
+                        render: (t: string) => (
+                          <StatusPill tone="blue" mono>
+                            {t}
+                          </StatusPill>
+                        ),
+                      },
+                      {
+                        title: '可空',
+                        dataIndex: 'nullable',
+                        width: 68,
+                        align: 'center',
+                        render: (n: boolean) =>
+                          n ? (
+                            <Check size={14} color="var(--text-subtle)" />
+                          ) : (
+                            <X size={14} color="var(--status-red)" />
+                          ),
+                      },
+                      {
+                        title: '默认值',
+                        dataIndex: 'defaultValue',
+                        width: 128,
+                        ellipsis: true,
+                        render: (v?: string) =>
+                          v ? (
+                            <Tooltip title={v} placement="topLeft">
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                {v}
+                              </span>
+                            </Tooltip>
+                          ) : (
+                            <span style={{ color: 'var(--text-subtle)' }}>-</span>
+                          ),
+                      },
+                      {
+                        title: '注释',
+                        dataIndex: 'comment',
+                        width: 200,
+                        render: (v?: string) => (
+                          <span
+                            style={{
+                              color: v ? 'var(--text-secondary)' : 'var(--text-subtle)',
+                              fontSize: 'var(--fs-xs)',
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {v || '-'}
+                          </span>
+                        ),
+                      },
+                    ]}
+                  />
+                </div>
+              ) : (
+                <Alert
+                  type="info"
+                  showIcon
+                  message="点击左侧任意数据表，查看完整字段列表、主键、自增属性、数据类型、默认值与注释"
+                />
+              )}
+            </Spin>
+          </div>
+        </div>
+      </Drawer>
+    </div>
+  );
+}
