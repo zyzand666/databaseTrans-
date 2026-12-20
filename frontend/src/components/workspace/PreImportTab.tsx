@@ -31,12 +31,22 @@ import {
   Copy,
   Database,
   Flame,
+  Maximize2,
+  RefreshCw,
   Search,
   ShieldCheck,
   Square,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import {
+  chaosScanApi,
+  type ChaosRiskItem,
+  type ChaosRiskType,
+  type ChaosScanMode,
+  type ChaosScanReport,
+} from '../../api/chaosScanApi';
 import type {
   MigDatasource,
   MigPreimportJob,
@@ -95,6 +105,41 @@ function writePersistedPrecheck(projectId: string, report: PrecheckReport) {
   }
 }
 
+function getChaosStorageKey(projectId: string) {
+  return `db_migrator_chaos_scan_${projectId}`;
+}
+
+function readPersistedChaos(projectId: string): ChaosScanReport | null {
+  try {
+    const raw = sessionStorage.getItem(getChaosStorageKey(projectId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ChaosScanReport;
+    if (parsed && typeof parsed.scannedTables === 'number' && Array.isArray(parsed.risks)) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writePersistedChaos(projectId: string, report: ChaosScanReport) {
+  try {
+    sessionStorage.setItem(getChaosStorageKey(projectId), JSON.stringify(report));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+const CHAOS_RISK_LABELS: Record<ChaosRiskType, { label: string; tone: 'red' | 'amber' }> = {
+  BYTE_LENGTH_OVERFLOW: { label: '字节超长', tone: 'red' },
+  CHAR_LENGTH_OVERFLOW: { label: '字符超长', tone: 'red' },
+  NUL_BYTE_DETECTED: { label: 'NUL 字符', tone: 'red' },
+  NOT_NULL_VIOLATION: { label: '非空违规', tone: 'red' },
+  NUMERIC_PRECISION_OVERFLOW: { label: '数值溢出', tone: 'red' },
+  TRAILING_SPACE_RISK: { label: '首尾空格', tone: 'amber' },
+};
+
 export default function PreImportTab({ project, sourceDs, active = true, onGoToDag }: Props) {
   const [form] = Form.useForm();
   const [importType, setImportType] = useState<'BYPASS' | 'ORACLE_IMPDP_LOCAL' | 'ORACLE_IMPDP_SSH'>(
@@ -116,7 +161,10 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const [starting, setStarting] = useState(false);
 
   const [precheck, setPrecheck] = useState<PrecheckReport | null>(() => readPersistedPrecheck(project.id));
+  const [chaosReport, setChaosReport] = useState<ChaosScanReport | null>(() => readPersistedChaos(project.id));
   const [prechecking, setPrechecking] = useState(false);
+  const [chaosRescanning, setChaosRescanning] = useState(false);
+  const [precheckViewTab, setPrecheckViewTab] = useState<'structure' | 'chaos'>('structure');
   const [riskSeverityFilter, setRiskSeverityFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO'>('ALL');
   const [riskKeyword, setRiskKeyword] = useState('');
   const [ddlOpen, setDdlOpen] = useState(false);
@@ -199,6 +247,8 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     setImportType('BYPASS');
     setSchemas([]);
     setPrecheck(readPersistedPrecheck(project.id));
+    setChaosReport(readPersistedChaos(project.id));
+    setPrecheckViewTab('structure');
     setRiskSeverityFilter('ALL');
     setRiskKeyword('');
     setCleanupTargetJob(null);
@@ -404,18 +454,62 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const handleRunPrecheck = async () => {
     setPrechecking(true);
     try {
-      const rep = await api.runPrecheck(project.id);
-      setPrecheck(rep);
-      writePersistedPrecheck(project.id, rep);
-      setRiskSeverityFilter('ALL');
-      setRiskKeyword('');
-      message.success(
-        `迁前检查完成：来源库 ${rep.sourceTableCount.toLocaleString()} 张表，目标库 ${rep.targetTableCount.toLocaleString()} 张表`
-      );
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '预检失败');
+      const [preRes, chaosRes] = await Promise.allSettled([
+        api.runPrecheck(project.id),
+        chaosScanApi.runChaosScan(project.id, { mode: 'FAST_SAMPLE', sampleLimit: 5000 }),
+      ]);
+
+      let nextPrecheck: PrecheckReport | null = null;
+      if (preRes.status === 'fulfilled') {
+        nextPrecheck = preRes.value;
+        setPrecheck(nextPrecheck);
+        writePersistedPrecheck(project.id, nextPrecheck);
+        setRiskSeverityFilter('ALL');
+        setRiskKeyword('');
+      } else {
+        message.error(preRes.reason instanceof Error ? preRes.reason.message : '表结构预检失败');
+      }
+
+      let nextChaos: ChaosScanReport | null = null;
+      if (chaosRes.status === 'fulfilled') {
+        nextChaos = chaosRes.value;
+        setChaosReport(nextChaos);
+        writePersistedChaos(project.id, nextChaos);
+      }
+
+      if (nextPrecheck) {
+        const chaosSummary =
+          nextChaos && nextChaos.scannedTables > 0
+            ? `，数据极值雷区 ${nextChaos.totalRisks} 条（高危 ${nextChaos.highRiskCount} 条，${nextChaos.elapsedMs}ms）`
+            : '';
+        message.success(
+          `迁前检查完成：结构风险 ${nextPrecheck.risks.length} 条${chaosSummary}`
+        );
+        if (nextPrecheck.risks.length === 0 && nextChaos && nextChaos.totalRisks > 0) {
+          setPrecheckViewTab('chaos');
+        }
+      }
     } finally {
       setPrechecking(false);
+    }
+  };
+
+  const handleRunChaosOnly = async (mode: ChaosScanMode) => {
+    setChaosRescanning(true);
+    try {
+      const rep = await chaosScanApi.runChaosScan(project.id, {
+        mode,
+        sampleLimit: mode === 'FAST_SAMPLE' ? 5000 : undefined,
+      });
+      setChaosReport(rep);
+      writePersistedChaos(project.id, rep);
+      message.success(
+        `${mode === 'FULL_SCAN' ? '全表极值深扫' : '极速采样扫描'}完成：扫描 ${rep.scannedTables} 表 / ${rep.scannedColumns} 列，发现 ${rep.totalRisks} 条雷区（${rep.elapsedMs}ms）`
+      );
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '数据极值扫描失败');
+    } finally {
+      setChaosRescanning(false);
     }
   };
 
@@ -942,25 +1036,10 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
 
       <Col xs={24} lg={12}>
         <Card
-          title="2. 迁移前风险检查（自动扫描表结构差异）"
+          title="2. 迁移前风险检查（表结构差异 + 数据极值雷区）"
           size="small"
           extra={
             <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
-              <Tooltip title="单 SQL 聚合极值扫描：精准捕获 UTF-8 字节膨胀超长、NUL 字节、非空冲突与数值溢出，支持一键扩容 DDL 与加固规则">
-                <Button
-                  size="small"
-                  icon={<Flame size={13} strokeWidth={1.9} />}
-                  onClick={() => setChaosOpen(true)}
-                  style={{
-                    borderColor: 'var(--status-amber-border)',
-                    background: 'var(--status-amber-soft)',
-                    color: 'var(--status-amber-text)',
-                    fontWeight: 550,
-                  }}
-                >
-                  极值雷区体检
-                </Button>
-              </Tooltip>
               <Button
                 size="small"
                 icon={<Database size={13} strokeWidth={1.8} />}
@@ -982,58 +1061,144 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
         >
           {precheck ? (
             <>
-              <Row gutter={[12, 12]} style={{ marginBottom: 14 }}>
-                <Col xs={24} sm={8}>
+              <Row gutter={[10, 10]} style={{ marginBottom: 14 }}>
+                <Col xs={12} sm={6}>
                   <KpiCard
-                    label="来源库表总数"
+                    label="来源库表数"
                     value={precheck.sourceTableCount.toLocaleString()}
                     dotTone="neutral"
                   />
                 </Col>
-                <Col xs={24} sm={8}>
+                <Col xs={12} sm={6}>
                   <KpiCard
-                    label="目标库已建表数"
+                    label="目标已建表"
                     value={precheck.targetTableCount.toLocaleString()}
                     dotTone="green"
                   />
                 </Col>
-                <Col xs={24} sm={8}>
-                  <KpiCard
-                    label="需关注的风险项"
-                    value={precheck.risks.length.toLocaleString()}
-                    dotTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
-                    valueTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
-                  />
+                <Col xs={12} sm={6}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setPrecheckViewTab('structure')}
+                    onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('structure')}
+                  >
+                    <KpiCard
+                      label="表结构风险"
+                      value={precheck.risks.length.toLocaleString()}
+                      dotTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
+                      valueTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
+                    />
+                  </div>
+                </Col>
+                <Col xs={12} sm={6}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setPrecheckViewTab('chaos')}
+                    onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('chaos')}
+                  >
+                    <KpiCard
+                      label="数据极值雷区"
+                      value={
+                        chaosReport
+                          ? chaosReport.scannedTables === 0
+                            ? '待建任务'
+                            : chaosReport.totalRisks.toLocaleString()
+                          : '-'
+                      }
+                      dotTone={
+                        !chaosReport || chaosReport.scannedTables === 0
+                          ? 'neutral'
+                          : chaosReport.highRiskCount > 0
+                            ? 'red'
+                            : chaosReport.totalRisks > 0
+                              ? 'amber'
+                              : 'green'
+                      }
+                      valueTone={
+                        !chaosReport || chaosReport.scannedTables === 0
+                          ? 'default'
+                          : chaosReport.highRiskCount > 0
+                            ? 'red'
+                            : chaosReport.totalRisks > 0
+                              ? 'amber'
+                              : 'green'
+                      }
+                    />
+                  </div>
                 </Col>
               </Row>
 
-              {precheck.risks.length === 0 ? (
-                <Alert
-                  type="success"
-                  showIcon
-                  message="未发现高危结构风险！老库与新库表结构均已通过检查，可进入下一步「配置表映射 & 执行顺序」。"
-                  action={
-                    onGoToDag ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 12,
+                }}
+              >
+                <Segmented
+                  size="small"
+                  value={precheckViewTab}
+                  onChange={(v) => setPrecheckViewTab(v as 'structure' | 'chaos')}
+                  options={[
+                    {
+                      value: 'structure',
+                      label: `表结构差异 (${precheck.risks.length})`,
+                    },
+                    {
+                      value: 'chaos',
+                      label: `数据极值雷区 (${chaosReport?.totalRisks ?? 0})`,
+                    },
+                  ]}
+                />
+                {precheckViewTab === 'chaos' && chaosReport && chaosReport.scannedTables > 0 && (
+                  <Space size={6} wrap>
+                    <Tooltip title="库内全表聚合扫描所有行极值（O(1) 内存），捕获抽样漏网的长尾超长/NUL 数据">
                       <Button
                         size="small"
-                        type="primary"
-                        icon={<ArrowRight size={13} strokeWidth={2} />}
-                        onClick={onGoToDag}
+                        loading={chaosRescanning}
+                        icon={<RefreshCw size={12} strokeWidth={1.8} />}
+                        onClick={() =>
+                          void handleRunChaosOnly(
+                            chaosReport.scanMode === 'FULL_SCAN' ? 'FAST_SAMPLE' : 'FULL_SCAN'
+                          )
+                        }
                       >
-                        进入步骤 02：配置表映射
+                        {chaosReport.scanMode === 'FULL_SCAN' ? '切回极速采样' : '全表深扫'}
                       </Button>
-                    ) : undefined
-                  }
-                />
-              ) : (
-                <>
-                  {onGoToDag && (
-                    <Alert
-                      type={riskCounts.error > 0 ? 'warning' : 'info'}
-                      showIcon
-                      style={{ marginBottom: 12 }}
-                      message={`检测到 ${precheck.risks.length} 条风险提醒（${riskCounts.error} 条 ERROR / ${riskCounts.warn} 条 WARN），可在建表或后续映射编辑器中逐项处理。`}
-                      action={
+                    </Tooltip>
+                    <Button
+                      size="small"
+                      type={chaosReport.totalRisks > 0 ? 'primary' : 'default'}
+                      icon={
+                        chaosReport.totalRisks > 0 ? (
+                          <Wrench size={12} strokeWidth={1.9} />
+                        ) : (
+                          <Maximize2 size={12} strokeWidth={1.8} />
+                        )
+                      }
+                      onClick={() => setChaosOpen(true)}
+                    >
+                      {chaosReport.totalRisks > 0 ? '一键加固 / 生成扩容 DDL' : '展开详情'}
+                    </Button>
+                  </Space>
+                )}
+              </div>
+
+              {precheckViewTab === 'structure' ? (
+                precheck.risks.length === 0 ? (
+                  <Alert
+                    type="success"
+                    showIcon
+                    message="未发现高危表结构风险！老库与新库表结构均已通过检查，可进入下一步「配置表映射 & 执行顺序」。"
+                    action={
+                      onGoToDag ? (
                         <Button
                           size="small"
                           type="primary"
@@ -1042,82 +1207,190 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                         >
                           进入步骤 02：配置表映射
                         </Button>
-                      }
-                    />
-                  )}
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      marginBottom: 10,
-                    }}
-                  >
-                    <Segmented
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <>
+                    {onGoToDag && (
+                      <Alert
+                        type={riskCounts.error > 0 ? 'warning' : 'info'}
+                        showIcon
+                        style={{ marginBottom: 12 }}
+                        message={`检测到 ${precheck.risks.length} 条表结构风险（${riskCounts.error} 条 ERROR / ${riskCounts.warn} 条 WARN），可在建表或后续映射编辑器中逐项处理。`}
+                        action={
+                          <Button
+                            size="small"
+                            type="primary"
+                            icon={<ArrowRight size={13} strokeWidth={2} />}
+                            onClick={onGoToDag}
+                          >
+                            进入步骤 02：配置表映射
+                          </Button>
+                        }
+                      />
+                    )}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <Segmented
+                        size="small"
+                        value={riskSeverityFilter}
+                        onChange={(v) => setRiskSeverityFilter(v as 'ALL' | 'ERROR' | 'WARN' | 'INFO')}
+                        options={[
+                          { value: 'ALL', label: `全部 (${riskCounts.all})` },
+                          { value: 'ERROR', label: `ERROR (${riskCounts.error})` },
+                          { value: 'WARN', label: `WARN (${riskCounts.warn})` },
+                          { value: 'INFO', label: `INFO (${riskCounts.info})` },
+                        ]}
+                      />
+                      <Input
+                        size="small"
+                        allowClear
+                        style={{ width: 200 }}
+                        prefix={<Search size={12} color="var(--text-subtle)" />}
+                        placeholder="搜索表名 / 列名 / 说明..."
+                        value={riskKeyword}
+                        onChange={(e) => setRiskKeyword(e.target.value)}
+                      />
+                    </div>
+
+                    <Table
                       size="small"
-                      value={riskSeverityFilter}
-                      onChange={(v) => setRiskSeverityFilter(v as 'ALL' | 'ERROR' | 'WARN' | 'INFO')}
-                      options={[
-                        { value: 'ALL', label: `全部 (${riskCounts.all})` },
-                        { value: 'ERROR', label: `ERROR (${riskCounts.error})` },
-                        { value: 'WARN', label: `WARN (${riskCounts.warn})` },
-                        { value: 'INFO', label: `INFO (${riskCounts.info})` },
+                      rowKey="_rowKey"
+                      scroll={{ x: 'max-content' }}
+                      pagination={{ pageSize: 8, showTotal: (t) => `共 ${t.toLocaleString()} 条` }}
+                      locale={{
+                        emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前筛选条件下无匹配风险项" />,
+                      }}
+                      dataSource={filteredRisks}
+                      columns={[
+                        {
+                          title: '级别',
+                          dataIndex: 'level',
+                          width: 106,
+                          render: (lvl: string) => (
+                            <StatusPill
+                              tone={lvl === 'ERROR' ? 'red' : lvl === 'WARN' ? 'amber' : 'blue'}
+                              dot
+                              mono
+                            >
+                              {lvl}
+                            </StatusPill>
+                          ),
+                        },
+                        {
+                          title: '表名',
+                          dataIndex: 'tableName',
+                          width: 170,
+                          render: (v: string) => (
+                            <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
+                              {v}
+                            </span>
+                          ),
+                        },
+                        {
+                          title: '列名',
+                          dataIndex: 'columnName',
+                          width: 135,
+                          render: (v?: string) => <span className="mono">{v || '-'}</span>,
+                        },
+                        { title: '风险说明与处理建议', dataIndex: 'message' },
                       ]}
                     />
-                    <Input
-                      size="small"
-                      allowClear
-                      style={{ width: 200 }}
-                      prefix={<Search size={12} color="var(--text-subtle)" />}
-                      placeholder="搜索表名 / 列名 / 说明..."
-                      value={riskKeyword}
-                      onChange={(e) => setRiskKeyword(e.target.value)}
-                    />
-                  </div>
-
-                  <Table
+                  </>
+                )
+              ) : !chaosReport || chaosReport.scannedTables === 0 ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  message="尚未配置启用的表映射任务，暂无法执行字段级数据极值雷区体检"
+                  description="请先在步骤 02 配置或批量生成映射任务，之后再次点击「一键执行迁前检查」，系统将自动对全部映射列执行单 SQL 聚合扫描（捕获 UTF-8 字节膨胀超长、NUL 空字符、非空冲突、首尾空格与数值精度溢出）。"
+                  action={
+                    onGoToDag ? (
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<ArrowRight size={13} strokeWidth={2} />}
+                        onClick={onGoToDag}
+                      >
+                        去配置映射任务
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : chaosReport.totalRisks === 0 ? (
+                <Alert
+                  type="success"
+                  showIcon
+                  message={`数据极值体检全部通过！已扫描 ${chaosReport.scannedTables} 张源表 / ${chaosReport.scannedColumns} 个映射列（${chaosReport.scanMode === 'FULL_SCAN' ? '全表深扫' : `采样 ${chaosReport.sampleLimit.toLocaleString()} 行/表`}，耗时 ${chaosReport.elapsedMs}ms），未发现字节超长、NUL 字符或非空冲突雷区。`}
+                />
+              ) : (
+                <>
+                  <Alert
+                    type={chaosReport.highRiskCount > 0 ? 'warning' : 'info'}
+                    showIcon
+                    style={{ marginBottom: 10 }}
+                    icon={<Flame size={15} strokeWidth={2} />}
+                    message={`已扫描 ${chaosReport.scannedTables} 表 / ${chaosReport.scannedColumns} 列（${chaosReport.scanMode === 'FULL_SCAN' ? '全表深扫' : `极速采样 ${chaosReport.sampleLimit.toLocaleString()} 行/表`}，${chaosReport.elapsedMs}ms），检出 ${chaosReport.highRiskCount} 条高危 / ${chaosReport.mediumRiskCount} 条中危数据雷区。`}
+                  />
+                  <Table<ChaosRiskItem>
                     size="small"
-                    rowKey="_rowKey"
+                    rowKey="riskId"
                     scroll={{ x: 'max-content' }}
                     pagination={{ pageSize: 8, showTotal: (t) => `共 ${t.toLocaleString()} 条` }}
-                    locale={{
-                      emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前筛选条件下无匹配风险项" />,
-                    }}
-                    dataSource={filteredRisks}
+                    dataSource={chaosReport.risks}
                     columns={[
                       {
-                        title: '级别',
-                        dataIndex: 'level',
-                        width: 106,
-                        render: (lvl: string) => (
-                          <StatusPill
-                            tone={lvl === 'ERROR' ? 'red' : lvl === 'WARN' ? 'amber' : 'blue'}
-                            dot
-                            mono
-                          >
-                            {lvl}
-                          </StatusPill>
+                        title: '雷区类型',
+                        dataIndex: 'riskType',
+                        width: 112,
+                        render: (rt: ChaosRiskType) => {
+                          const meta = CHAOS_RISK_LABELS[rt] || { label: rt, tone: 'amber' as const };
+                          return (
+                            <StatusPill tone={meta.tone} dot>
+                              {meta.label}
+                            </StatusPill>
+                          );
+                        },
+                      },
+                      {
+                        title: '目标表.列',
+                        width: 200,
+                        render: (_: unknown, r: ChaosRiskItem) => (
+                          <div style={{ minWidth: 0 }}>
+                            <div className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
+                              {r.targetTable}.{r.targetColumn}
+                            </div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                              源：{r.sourceTable}.{r.sourceColumn}
+                            </div>
+                          </div>
                         ),
                       },
                       {
-                        title: '表名',
-                        dataIndex: 'tableName',
-                        width: 170,
-                        render: (v: string) => (
-                          <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
-                            {v}
+                        title: '实测极值 / 容量',
+                        width: 155,
+                        render: (_: unknown, r: ChaosRiskItem) => (
+                          <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                            <span style={{ color: r.severity === 'HIGH' ? 'var(--status-red-text)' : 'var(--status-amber-text)', fontWeight: 600 }}>
+                              {r.measuredValue}
+                            </span>
+                            <span style={{ color: 'var(--text-subtle)' }}> / {r.targetLimit}</span>
                           </span>
                         ),
                       },
                       {
-                        title: '列名',
-                        dataIndex: 'columnName',
-                        width: 135,
-                        render: (v?: string) => <span className="mono">{v || '-'}</span>,
+                        title: '风险说明',
+                        dataIndex: 'message',
                       },
-                      { title: '风险说明与处理建议', dataIndex: 'message' },
                     ]}
                   />
                 </>
@@ -1127,7 +1400,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
             <Alert
               type="info"
               showIcon
-              message="点击右上角「一键执行迁前检查」，自动对比老库和新库表结构，提前排查中文字符超长、大字段（CLOB/BLOB）及缺少主键等常见迁移隐患。"
+              message="点击右上角「一键执行迁前检查」，自动并发完成老/新库表结构差异检查与全库数据极值雷区体检（UTF-8 字节膨胀超长、NUL 空字符、非空冲突、大字段与数值溢出），并支持一键生成扩容 DDL 与加固清洗规则。"
               action={
                 onGoToDag ? (
                   <Button
@@ -1148,11 +1421,14 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
           <ChaosScannerDrawer
             open={chaosOpen}
             projectId={project.id}
+            initialReport={chaosReport}
+            onReportUpdated={(rep) => {
+              setChaosReport(rep);
+              writePersistedChaos(project.id, rep);
+            }}
             onClose={() => setChaosOpen(false)}
             onFixesApplied={() => {
-              if (precheck) {
-                void handleRunPrecheck();
-              }
+              void handleRunPrecheck();
             }}
           />
         </Suspense>

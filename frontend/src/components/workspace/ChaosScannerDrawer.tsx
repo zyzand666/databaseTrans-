@@ -50,6 +50,8 @@ import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
 export interface ChaosScannerDrawerProps {
   open: boolean;
   projectId: string;
+  initialReport?: ChaosScanReport | null;
+  onReportUpdated?: (report: ChaosScanReport) => void;
   onClose: () => void;
   onFixesApplied?: () => void;
 }
@@ -80,6 +82,8 @@ const SAMPLE_LIMIT_OPTIONS = [
 export function ChaosScannerDrawer({
   open,
   projectId,
+  initialReport,
+  onReportUpdated,
   onClose,
   onFixesApplied,
 }: ChaosScannerDrawerProps) {
@@ -112,6 +116,7 @@ export function ChaosScannerDrawer({
       });
       if (seq !== scanSeqRef.current) return;
       setReport(res);
+      onReportUpdated?.(res);
       setSelectedRiskIds([]);
       if (res.totalRisks === 0) {
         message.success(`全库预体检通过：扫描 ${res.scannedTables} 表 / ${res.scannedColumns} 列，未发现长尾雷区`);
@@ -138,7 +143,14 @@ export function ChaosScannerDrawer({
       setShowWarnings(false);
     }
     if (open && projectId) {
-      executeScan('FAST_SAMPLE', sampleLimit);
+      if (initialReport && initialReport.projectId === projectId) {
+        setReport(initialReport);
+        setScanMode(initialReport.scanMode);
+        setSampleLimit(initialReport.sampleLimit || 5000);
+        setSelectedRiskIds([]);
+      } else {
+        executeScan('FAST_SAMPLE', sampleLimit);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, projectId]);
