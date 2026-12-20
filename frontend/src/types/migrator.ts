@@ -787,6 +787,19 @@ export interface MigDdlHistory {
   executedAt?: string;
 }
 
+export type BrandBadgeTone = 'zinc' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
+
+export interface SystemBranding {
+  projectName: string;
+  subtitle: string;
+  logoMark: string;
+  badgeTone: BrandBadgeTone;
+  displayProjectName: string;
+  displaySubtitle: string;
+  displayLogoMark: string;
+  customized: boolean;
+}
+
 export interface SystemInfo {
   appName: string;
   version: string;
@@ -804,6 +817,7 @@ export interface SystemInfo {
   metaStoreDbType?: string;
   metaStoreSchema?: string;
   metaStoreTablePrefix?: string;
+  branding?: SystemBranding;
 }
 
 export interface MetaStoreConfig {

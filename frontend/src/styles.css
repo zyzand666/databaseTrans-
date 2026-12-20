@@ -191,12 +191,17 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 16px;
+  padding: 0 12px 0 16px;
   border-bottom: 1px solid var(--border-default);
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
   transition: background 0.15s ease;
+}
+
+.geist-logo.is-collapsed {
+  justify-content: center;
+  padding: 0;
 }
 
 .geist-logo:hover {
@@ -219,12 +224,21 @@ body,
   box-shadow: 0 1px 2px rgba(9, 9, 11, 0.2);
 }
 
+.geist-logo-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .geist-logo-title {
   font-size: var(--fs-base);
   font-weight: 650;
   color: var(--text-primary);
   letter-spacing: -0.02em;
   line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .geist-logo-sub {
@@ -232,6 +246,35 @@ body,
   color: var(--text-muted);
   margin-top: 1px;
   line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.geist-logo-edit-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.geist-logo:hover .geist-logo-edit-btn {
+  color: var(--text-secondary);
+}
+
+.geist-logo-edit-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+  color: var(--text-primary) !important;
 }
 
 .geist-nav-section {
@@ -365,6 +408,7 @@ body,
 
 /* Unified Keyboard Focus-Visible Ring across custom interactive controls */
 .geist-logo:focus-visible,
+.geist-logo-edit-btn:focus-visible,
 .geist-nav-item:focus-visible,
 .geist-collapse-btn:focus-visible,
 .geist-breadcrumb-btn:focus-visible,

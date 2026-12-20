@@ -10,6 +10,7 @@ import type {
   BatchPreviewResult,
   BatchUpdateJobConfigRequest,
   BatchUpdateJobConfigResult,
+  BrandBadgeTone,
   CloneProjectRequest,
   ColumnCoverageDetail,
   ColumnMeta,
@@ -61,6 +62,7 @@ import type {
   RetransformReplayRequest,
   ServerLintResult,
   SourceProfileResult,
+  SystemBranding,
   SystemInfo,
   TableCoverageReport,
   TableMeta,
@@ -183,6 +185,14 @@ export const api = {
     unwrap<SystemInfo>(
       http.get('/system/info', { params: includeCounts ? {} : { includeCounts: false } })
     ),
+  getSystemBranding: () => unwrap<SystemBranding>(http.get('/system/branding')),
+  updateSystemBranding: (payload: {
+    projectName?: string;
+    subtitle?: string;
+    logoMark?: string;
+    badgeTone?: BrandBadgeTone;
+  }) => unwrap<SystemBranding>(http.put('/system/branding', payload)),
+  resetSystemBranding: () => unwrap<SystemBranding>(http.post('/system/branding/reset')),
   getOverviewBatchesProgress: () =>
     unwrap<OverviewProgressPayload>(http.get('/overview/batches-progress')),
   getEngineTuning: () => unwrap<EngineTuningView>(http.get('/system/tuning')),

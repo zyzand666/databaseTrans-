@@ -12,12 +12,17 @@ import {
   HardDrive,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from './api/client';
-import type { SystemInfo } from './types/migrator';
+import type { SystemBranding, SystemInfo } from './types/migrator';
 import { StatusPill } from './components/ui/GeistUI';
 import { FontScaleSwitcher } from './theme/FontScaleContext';
+import SystemBrandingModal, {
+  resolveBrandToneColor,
+  resolveLogoMarkFontSize,
+} from './components/SystemBrandingModal';
 
 const OverviewMonitorPage = lazy(() => import('./pages/OverviewMonitorPage'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -61,6 +66,256 @@ function RouteFallback() {
   );
 }
 
+const BRANDING_CACHE_KEY = 'db_migrator_system_branding_v1';
+
+const DEFAULT_BRANDING: SystemBranding = {
+  projectName: '',
+  subtitle: '',
+  logoMark: '',
+  badgeTone: 'zinc',
+  displayProjectName: 'DB Migrator',
+  displaySubtitle: '异构数据库可视化迁移平台',
+  displayLogoMark: 'DM',
+  customized: false,
+};
+
+function loadCachedBranding(): SystemBranding {
+  try {
+    const raw = window.localStorage.getItem(BRANDING_CACHE_KEY);
+    if (!raw) return DEFAULT_BRANDING;
+    const parsed = JSON.parse(raw) as Partial<SystemBranding>;
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_BRANDING;
+    return {
+      projectName: parsed.projectName || '',
+      subtitle: parsed.subtitle || '',
+      logoMark: parsed.logoMark || '',
+      badgeTone: parsed.badgeTone || 'zinc',
+      displayProjectName: parsed.displayProjectName || parsed.projectName || DEFAULT_BRANDING.displayProjectName,
+      displaySubtitle: parsed.displaySubtitle || parsed.subtitle || DEFAULT_BRANDING.displaySubtitle,
+      displayLogoMark: parsed.displayLogoMark || parsed.logoMark || DEFAULT_BRANDING.displayLogoMark,
+      customized: Boolean(parsed.customized),
+    };
+  } catch {
+    return DEFAULT_BRANDING;
+  }
+}
+
+function isSameBranding(a: SystemBranding, b: SystemBranding): boolean {
+  return (
+    a.projectName === b.projectName &&
+    a.subtitle === b.subtitle &&
+    a.logoMark === b.logoMark &&
+    a.badgeTone === b.badgeTone &&
+    a.displayProjectName === b.displayProjectName &&
+    a.displaySubtitle === b.displaySubtitle &&
+    a.displayLogoMark === b.displayLogoMark &&
+    a.customized === b.customized
+  );
+}
+
+let latestBranding: SystemBranding = loadCachedBranding();
+const brandingListeners = new Set<() => void>();
+
+function applyBrandingUpdate(next?: SystemBranding | null) {
+  if (!next) return;
+  const normalized: SystemBranding = {
+    projectName: next.projectName || '',
+    subtitle: next.subtitle || '',
+    logoMark: next.logoMark || '',
+    badgeTone: next.badgeTone || 'zinc',
+    displayProjectName: next.displayProjectName || next.projectName || DEFAULT_BRANDING.displayProjectName,
+    displaySubtitle: next.displaySubtitle || next.subtitle || DEFAULT_BRANDING.displaySubtitle,
+    displayLogoMark: next.displayLogoMark || next.logoMark || DEFAULT_BRANDING.displayLogoMark,
+    customized: Boolean(next.customized),
+  };
+  if (isSameBranding(latestBranding, normalized)) return;
+  latestBranding = normalized;
+  try {
+    window.localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore storage quota errors
+  }
+  brandingListeners.forEach((fn) => fn());
+}
+
+function useSystemBranding(): SystemBranding {
+  const [branding, setBranding] = useState<SystemBranding>(latestBranding);
+  useEffect(() => {
+    const onUpdate = () => setBranding(latestBranding);
+    brandingListeners.add(onUpdate);
+    return () => {
+      brandingListeners.delete(onUpdate);
+    };
+  }, []);
+  return branding;
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+const DocumentBrandingEffect = React.memo(function DocumentBrandingEffect() {
+  const branding = useSystemBranding();
+
+  useEffect(() => {
+    if (!latestSysSnapshot.info) {
+      api
+        .getSystemBranding()
+        .then((b) => applyBrandingUpdate(b))
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    const title = branding.projectName
+      ? `${branding.displayProjectName} · DB Migrator`
+      : `${branding.displayProjectName} · ${branding.displaySubtitle}`;
+    document.title = title;
+
+    const bg = resolveBrandToneColor(branding.badgeTone);
+    const mark = branding.displayLogoMark || 'DM';
+    const fontSize = resolveLogoMarkFontSize(mark) + 1;
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='${bg}'/><text x='16' y='21' text-anchor='middle' font-family='Inter,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif' font-weight='700' font-size='${fontSize}' fill='#ffffff'>${escapeXml(mark)}</text></svg>`;
+    const href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    let iconLink = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+    if (!iconLink) {
+      iconLink = document.createElement('link');
+      iconLink.rel = 'icon';
+      iconLink.type = 'image/svg+xml';
+      document.head.appendChild(iconLink);
+    }
+    iconLink.href = href;
+  }, [branding]);
+
+  return null;
+});
+
+const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
+  collapsed,
+  onNavigateOverview,
+  onOpenEdit,
+}: {
+  collapsed: boolean;
+  onNavigateOverview: () => void;
+  onOpenEdit: () => void;
+}) {
+  const branding = useSystemBranding();
+  const badgeColor = resolveBrandToneColor(branding.badgeTone);
+  const markFontSize = resolveLogoMarkFontSize(branding.displayLogoMark);
+
+  const logoContent = (
+    <div
+      className={`geist-logo${collapsed ? ' is-collapsed' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-label={`返回迁移总览监控（当前：${branding.displayProjectName}）`}
+      onClick={onNavigateOverview}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onNavigateOverview();
+        }
+      }}
+    >
+      <span
+        className="geist-logo-mark"
+        style={{ background: badgeColor, fontSize: markFontSize }}
+      >
+        {branding.displayLogoMark}
+      </span>
+      {!collapsed && (
+        <>
+          <div className="geist-logo-text">
+            <div className="geist-logo-title" title={branding.displayProjectName}>
+              {branding.displayProjectName}
+            </div>
+            <div className="geist-logo-sub" title={branding.displaySubtitle}>
+              {branding.displaySubtitle}
+            </div>
+          </div>
+          <Tooltip title="配置左上角项目名称">
+            <button
+              type="button"
+              className="geist-logo-edit-btn"
+              aria-label="配置左上角项目名称"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenEdit();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.stopPropagation();
+                }
+              }}
+            >
+              <Pencil size={13} strokeWidth={1.8} />
+            </button>
+          </Tooltip>
+        </>
+      )}
+    </div>
+  );
+
+  if (collapsed) {
+    return (
+      <Tooltip
+        placement="right"
+        title={`${branding.displayProjectName} · ${branding.displaySubtitle}`}
+      >
+        {logoContent}
+      </Tooltip>
+    );
+  }
+  return logoContent;
+});
+
+const HeaderBrandCrumb = React.memo(function HeaderBrandCrumb({
+  onNavigateOverview,
+}: {
+  onNavigateOverview: () => void;
+}) {
+  const branding = useSystemBranding();
+  return (
+    <button
+      type="button"
+      className="geist-breadcrumb-btn"
+      style={{
+        maxWidth: 200,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      }}
+      title={branding.displayProjectName}
+      onClick={onNavigateOverview}
+    >
+      {branding.displayProjectName}
+    </button>
+  );
+});
+
+const BrandingModalHost = React.memo(function BrandingModalHost({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  const branding = useSystemBranding();
+  return (
+    <SystemBrandingModal
+      open={open}
+      branding={branding}
+      onClose={onClose}
+      onSaved={(next) => applyBrandingUpdate(next)}
+    />
+  );
+});
+
 /**
  * Isolated leaf engine-status store & widget so 15s system-info polling NEVER re-renders App / Routes / active pages.
  */
@@ -81,6 +336,9 @@ function triggerRefreshSysInfo(force = false, isFullscreenEditor = false) {
     .getSystemInfo(false)
     .then((info) => {
       latestSysSnapshot = { info, online: true };
+      if (info?.branding) {
+        applyBrandingUpdate(info.branding);
+      }
       notifySysListeners();
     })
     .catch(() => {
@@ -211,6 +469,19 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
   const [workspaceProjectName, setWorkspaceProjectName] = useState<string>('');
+  const [brandingModalOpen, setBrandingModalOpen] = useState(false);
+
+  const handleNavigateOverview = useCallback(() => {
+    navigate('/overview');
+  }, [navigate]);
+
+  const handleOpenBrandingModal = useCallback(() => {
+    setBrandingModalOpen(true);
+  }, []);
+
+  const handleCloseBrandingModal = useCallback(() => {
+    setBrandingModalOpen(false);
+  }, []);
 
   const isFullscreenEditor = location.pathname.includes('/editor');
   const isWorkspaceRoute = location.pathname.includes('/workspace');
@@ -262,16 +533,21 @@ export default function App() {
 
   if (isFullscreenEditor) {
     return (
-      <Suspense fallback={<RouteFallback />}>
-        <Routes>
-          <Route path="/projects/:projectId/jobs/:jobId/editor" element={<MappingEditorPage />} />
-        </Routes>
-      </Suspense>
+      <>
+        <DocumentBrandingEffect />
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/projects/:projectId/jobs/:jobId/editor" element={<MappingEditorPage />} />
+          </Routes>
+        </Suspense>
+      </>
     );
   }
 
   return (
     <Layout className="geist-shell">
+      <DocumentBrandingEffect />
+      <BrandingModalHost open={brandingModalOpen} onClose={handleCloseBrandingModal} />
       <Sider
         className="geist-sider"
         collapsible
@@ -281,27 +557,11 @@ export default function App() {
         collapsedWidth={64}
       >
         <div>
-          <div
-            className="geist-logo"
-            role="button"
-            tabIndex={0}
-            aria-label="返回迁移总览监控"
-            onClick={() => navigate('/overview')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                navigate('/overview');
-              }
-            }}
-          >
-            <span className="geist-logo-mark">DM</span>
-            {!collapsed && (
-              <div style={{ minWidth: 0 }}>
-                <div className="geist-logo-title">DB Migrator</div>
-                <div className="geist-logo-sub">异构数据库可视化迁移平台</div>
-              </div>
-            )}
-          </div>
+          <SidebarBrandLogo
+            collapsed={collapsed}
+            onNavigateOverview={handleNavigateOverview}
+            onOpenEdit={handleOpenBrandingModal}
+          />
 
           <div className="geist-nav-section">
             {!collapsed && <div className="geist-nav-label">功能菜单</div>}
@@ -359,13 +619,7 @@ export default function App() {
       <Layout style={{ background: 'var(--bg-canvas)' }}>
         <Header className="geist-header">
           <div className="geist-header-crumb">
-            <button
-              type="button"
-              className="geist-breadcrumb-btn"
-              onClick={() => navigate('/overview')}
-            >
-              DB Migrator
-            </button>
+            <HeaderBrandCrumb onNavigateOverview={handleNavigateOverview} />
             {isWorkspaceRoute && (
               <>
                 <span className="geist-header-sep">/</span>

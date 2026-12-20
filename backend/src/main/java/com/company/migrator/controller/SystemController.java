@@ -16,6 +16,7 @@ import com.company.migrator.mapper.MigProjectMapper;
 import com.company.migrator.service.AuditLogService;
 import com.company.migrator.service.DemoSandboxService;
 import com.company.migrator.service.EngineTuningService;
+import com.company.migrator.service.SystemBrandingService;
 import com.company.migrator.spi.DialectRegistry;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -41,6 +42,7 @@ public class SystemController {
     private final MigExecBatchMapper batchMapper;
     private final HotSwappableControlDataSource controlDs;
     private final EngineTuningService engineTuningService;
+    private final SystemBrandingService systemBrandingService;
     private final AuditLogService auditLogService;
     private final Object countsLock = new Object();
     private volatile CountsSnapshot cachedCounts;
@@ -54,6 +56,7 @@ public class SystemController {
                             MigExecBatchMapper batchMapper,
                             HotSwappableControlDataSource controlDs,
                             EngineTuningService engineTuningService,
+                            SystemBrandingService systemBrandingService,
                             AuditLogService auditLogService) {
         this.demoSandboxService = demoSandboxService;
         this.workDirManager = workDirManager;
@@ -64,7 +67,32 @@ public class SystemController {
         this.batchMapper = batchMapper;
         this.controlDs = controlDs;
         this.engineTuningService = engineTuningService;
+        this.systemBrandingService = systemBrandingService;
         this.auditLogService = auditLogService;
+    }
+
+    @GetMapping("/api/system/branding")
+    public Result<SystemBrandingService.SystemBrandingConfig> getBranding() {
+        return Result.ok(systemBrandingService.getBranding());
+    }
+
+    @PutMapping("/api/system/branding")
+    public Result<SystemBrandingService.SystemBrandingConfig> updateBranding(
+            @RequestBody SystemBrandingService.SystemBrandingUpdateRequest req) {
+        SystemBrandingService.SystemBrandingConfig res = systemBrandingService.updateBranding(req);
+        auditLogService.recordSuccess("SYSTEM", "UPDATE_BRANDING", "system-branding", null,
+                String.format("更新左上角项目显示名称: name=%s, subtitle=%s, mark=%s, tone=%s",
+                        res.getDisplayProjectName(), res.getDisplaySubtitle(),
+                        res.getDisplayLogoMark(), res.getBadgeTone()));
+        return Result.ok(res);
+    }
+
+    @PostMapping("/api/system/branding/reset")
+    public Result<SystemBrandingService.SystemBrandingConfig> resetBranding() {
+        SystemBrandingService.SystemBrandingConfig res = systemBrandingService.resetBranding();
+        auditLogService.recordSuccess("SYSTEM", "RESET_BRANDING", "system-branding", null,
+                "恢复左上角项目显示名称为默认配置");
+        return Result.ok(res);
     }
 
     @GetMapping("/api/system/tuning")
@@ -141,6 +169,7 @@ public class SystemController {
         info.put("metaStoreDbType", ms != null ? ms.getDbType() : "H2");
         info.put("metaStoreSchema", ms != null ? ms.getSchema() : "");
         info.put("metaStoreTablePrefix", MetaStoreSchemaInitializer.TABLE_PREFIX);
+        info.put("branding", systemBrandingService.getBranding());
         return Result.ok(info);
     }
 
