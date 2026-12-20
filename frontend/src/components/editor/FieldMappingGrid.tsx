@@ -152,12 +152,12 @@ export interface FieldMappingGridProps {
   resolveQuickFixMeta?: (issue: MappingValidationIssue) => { label: string; description: string } | null;
 }
 
-const MODE_DISPLAY: Record<string, { label: string; tone: 'neutral' | 'blue' | 'violet' | 'amber' }> = {
+const MODE_DISPLAY: Record<string, { label: string; tone: 'neutral' | 'blue' | 'violet' | 'slate' }> = {
   DIRECT: { label: '字段映射', tone: 'neutral' },
   TRANSFORM: { label: '字段映射', tone: 'neutral' },
   DICT: { label: '字典翻译', tone: 'blue' },
   EXPR: { label: '公式计算', tone: 'violet' },
-  CONST: { label: '固定常量', tone: 'amber' },
+  CONST: { label: '固定常量', tone: 'slate' },
 };
 
 const EMPTY_ISSUES: MappingValidationIssue[] = [];
@@ -588,6 +588,19 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
             <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
               {origIdx + 1}
             </span>
+            {hasErr ? (
+              <Tooltip title="本行存在阻塞错误">
+                <span className="fm-row-status-dot is-error" aria-label="本行存在错误">
+                  <AlertCircle size={10} strokeWidth={2.4} />
+                </span>
+              </Tooltip>
+            ) : hasWarn ? (
+              <Tooltip title="本行存在校验警告">
+                <span className="fm-row-status-dot is-warning" aria-label="本行存在警告">
+                  <AlertTriangle size={10} strokeWidth={2.4} />
+                </span>
+              </Tooltip>
+            ) : null}
             {isNewlyMatched && (
               <StatusPill tone="blue" style={{ padding: '0 4px', fontSize: 10 }}>
                 新
@@ -597,7 +610,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
         </div>
       </div>
 
-      {/* 3. Source / Expr / Const (Click-to-Edit · Amber Source Zone) */}
+      {/* 3. Source / Expr / Const (Click-to-Edit · Neutral Slate Source Zone) */}
       <div className="fm-vcell fm-vcell-src">
         {normalizedMode === 'EXPR' ? (
           <div style={{ width: '100%' }}>
@@ -963,9 +976,9 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                         <span
                           className="fm-light-tag mono"
                           style={{
-                            background: 'var(--status-amber-soft)',
-                            borderColor: 'var(--status-amber-border)',
-                            color: 'var(--status-amber-text)',
+                            background: '#f1f5f9',
+                            borderColor: '#cbd5e1',
+                            color: '#334155',
                             maxWidth: 140,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',

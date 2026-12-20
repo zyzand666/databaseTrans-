@@ -5579,9 +5579,9 @@ body,
 
 .fm-vh-band-src {
   justify-content: space-between;
-  border-top: 2px solid var(--status-amber);
-  background: var(--status-amber-soft) !important;
-  color: #92400e !important;
+  border-top: 2px solid #64748b;
+  background: var(--bg-subtle) !important;
+  color: var(--text-primary) !important;
   font-weight: 600 !important;
 }
 
@@ -5630,8 +5630,8 @@ body,
 }
 
 .fm-vg-table-badge.is-src {
-  border: 1px solid var(--status-amber-border);
-  color: var(--status-amber-text);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
 }
 
 .fm-vg-table-badge.is-tgt {
@@ -5658,7 +5658,7 @@ body,
 .fm-vhcell-src {
   padding-left: 10px;
   border-left: 1px solid var(--border-default);
-  background: rgba(255, 251, 235, 0.48);
+  background: var(--bg-subtle);
 }
 
 .fm-vhcell-bridge {
@@ -5696,10 +5696,12 @@ body,
 
 .fm-vrow.fm-row-error {
   background: var(--status-red-soft);
+  box-shadow: inset 3px 0 0 0 var(--status-red);
 }
 
 .fm-vrow.fm-row-warning {
   background: var(--status-amber-soft);
+  box-shadow: inset 3px 0 0 0 var(--status-amber);
 }
 
 .fm-vrow.fm-row-flash {
@@ -5729,7 +5731,7 @@ body,
 .fm-vcell-src {
   padding-left: 10px;
   border-left: 1px solid var(--border-default);
-  background: rgba(255, 251, 235, 0.44);
+  background: transparent;
 }
 
 .fm-vcell-bridge {
@@ -5743,7 +5745,7 @@ body,
 .fm-vcell-tgt {
   padding-left: 10px;
   border-right: 1px solid var(--border-default);
-  background: rgba(236, 253, 245, 0.44);
+  background: transparent;
 }
 
 .fm-vrow:hover .fm-vcell-src,
@@ -5764,7 +5766,7 @@ body,
   background: transparent;
 }
 
-/* Role micro-dot (Source = Amber, Target = Emerald) */
+/* Role micro-dot (Source = Neutral Slate, Target = Emerald; Amber reserved exclusively for warnings) */
 .fm-role-dot {
   width: 7px;
   height: 7px;
@@ -5773,11 +5775,33 @@ body,
 }
 
 .fm-role-dot.is-src {
-  background: var(--status-amber);
+  background: #64748b;
 }
 
 .fm-role-dot.is-tgt {
   background: var(--status-green);
+}
+
+.fm-row-status-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.fm-row-status-dot.is-warning {
+  background: #fef3c7;
+  color: var(--status-amber-text);
+  border: 1px solid var(--status-amber-border);
+}
+
+.fm-row-status-dot.is-error {
+  background: #fee2e2;
+  color: var(--status-red-text);
+  border: 1px solid var(--status-red-border);
 }
 
 /* Center Mode Bridge (Plan C) */
@@ -5812,6 +5836,10 @@ body,
   background: #fcd34d;
 }
 
+.fm-bridge-line.is-slate {
+  background: #cbd5e1;
+}
+
 .fm-bridge-arrow {
   position: absolute;
   right: 0;
@@ -5833,6 +5861,10 @@ body,
 
 .fm-bridge-arrow.is-amber {
   color: #f59e0b;
+}
+
+.fm-bridge-arrow.is-slate {
+  color: #64748b;
 }
 
 .fm-bridge-chip {
@@ -5879,8 +5911,14 @@ body,
   color: var(--status-amber-text);
 }
 
+.fm-bridge-chip.is-slate {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
 .fm-light-src {
-  border-left: 2.5px solid var(--status-amber);
+  border-left: 2.5px solid #94a3b8;
 }
 
 .fm-light-tgt {
@@ -5888,13 +5926,13 @@ body,
 }
 
 .fm-light-const {
-  background: #fffdf5;
-  border-color: #f3e4b2;
+  background: #f8fafc;
+  border-color: #cbd5e1;
 }
 
 .fm-light-const:hover {
-  background: #fffbeb;
-  border-color: var(--status-amber-border);
+  background: #f1f5f9;
+  border-color: #94a3b8;
 }
 
 .fm-vcell > div {
@@ -5974,11 +6012,13 @@ body,
 .fm-light-box.is-error {
   border-color: var(--status-red);
   background: var(--status-red-soft);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.14);
 }
 
 .fm-light-box.is-warning {
   border-color: var(--status-amber);
   background: var(--status-amber-soft);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.14);
 }
 
 .fm-light-expr {
