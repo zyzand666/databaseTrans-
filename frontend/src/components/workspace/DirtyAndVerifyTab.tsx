@@ -36,7 +36,8 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FileText,
-  Layers,
+  GitBranch,
+  HelpCircle,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -49,6 +50,11 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import {
+  bucketVerifyApi,
+  type BucketVerifyBatchResult,
+  type TableBucketVerifyResult,
+} from '../../api/bucketVerifyApi';
 import type {
   BatchPatchReplayRequest,
   DirtyErrorSummaryItem,
@@ -174,6 +180,8 @@ export default function DirtyAndVerifyTab({
 }: Props) {
   const navigate = useNavigate();
   const [bucketVerifyOpen, setBucketVerifyOpen] = useState(false);
+  const [bucketVerifyResult, setBucketVerifyResult] = useState<BucketVerifyBatchResult | null>(null);
+  const [bucketDrawerTableKey, setBucketDrawerTableKey] = useState<string | undefined>(undefined);
   const [batches, setBatches] = useState<MigExecBatch[]>([]);
   const [batchId, setBatchId] = useState<string | undefined>(selectedBatchId);
   const [dirtyRecords, setDirtyRecords] = useState<MigDirtyRecord[]>([]);
@@ -195,7 +203,7 @@ export default function DirtyAndVerifyTab({
 
   // Verification report triage filters & selective table verify
   const [onlyFailedVerify, setOnlyFailedVerify] = useState(false);
-  const [verifyLevelFilter, setVerifyLevelFilter] = useState<'ALL' | 'L1' | 'L2' | 'L3'>('ALL');
+  const [verifyLevelFilter, setVerifyLevelFilter] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'BUCKET'>('ALL');
   const [verifyTableKeyword, setVerifyTableKeyword] = useState('');
   const [selectedVerifyRowIds, setSelectedVerifyRowIds] = useState<string[]>([]);
 
@@ -441,6 +449,8 @@ export default function DirtyAndVerifyTab({
       setVerifyLevelFilter('ALL');
       setVerifyTableKeyword('');
       setOnlyFailedVerify(false);
+      setBucketVerifyResult(null);
+      setBucketDrawerTableKey(undefined);
       if (initialTableFilter) {
         onConsumeInitialTableFilter?.();
       }
@@ -532,6 +542,11 @@ export default function DirtyAndVerifyTab({
     setKnownErrorTypes([]);
     setTargetTableFilter(undefined);
     setErrorTypeFilter(undefined);
+    setBucketVerifyResult(null);
+    setBucketDrawerTableKey(undefined);
+    if (verifyLevelFilter === 'BUCKET') {
+      setVerifyLevelFilter('ALL');
+    }
     loadForBatch(bid, {
       fixStatus: statusFilter,
       targetTable: undefined,
@@ -860,20 +875,45 @@ export default function DirtyAndVerifyTab({
     setVerifying(true);
     try {
       const hasSubset = Array.isArray(targetTables) && targetTables.length > 0;
-      const reps = await api.runVerify(batchId, hasSubset ? targetTables : undefined);
-      setVerifyReports(reps);
-      setSelectedVerifyRowIds([]);
-      setKnownTables((prev) =>
-        Array.from(new Set([...prev, ...reps.map((v) => v.targetTable).filter(Boolean)]))
-      );
-      const passedCount = reps.filter((r) => r.passed === 1).length;
-      message.success(
-        hasSubset
-          ? `局部复核完成（${targetTables.length} 张表）：当前共 ${passedCount}/${reps.length} 项校验通过`
-          : `深度核验完成（L1/L2/L3）：${passedCount}/${reps.length} 项校验通过`
-      );
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '执行对账失败');
+      const [verifyRes, bucketRes] = await Promise.allSettled([
+        api.runVerify(batchId, hasSubset ? targetTables : undefined),
+        hasSubset && targetTables.length === 1
+          ? bucketVerifyApi.runBucketVerify(batchId, { targetTable: targetTables[0], bucketCount: 16 })
+          : bucketVerifyApi.runBucketVerify(batchId, { bucketCount: 16 }),
+      ]);
+
+      let reps: MigVerifyReport[] | null = null;
+      if (verifyRes.status === 'fulfilled') {
+        reps = verifyRes.value;
+        setVerifyReports(reps);
+        setSelectedVerifyRowIds([]);
+        setKnownTables((prev) =>
+          Array.from(new Set([...prev, ...reps!.map((v) => v.targetTable).filter(Boolean)]))
+        );
+      } else {
+        message.error(verifyRes.reason instanceof Error ? verifyRes.reason.message : '执行数据核验失败');
+      }
+
+      let nextBucket: BucketVerifyBatchResult | null = null;
+      if (bucketRes.status === 'fulfilled') {
+        nextBucket = bucketRes.value;
+        setBucketVerifyResult(nextBucket);
+      }
+
+      if (reps) {
+        const passedCount = reps.filter((r) => r.passed === 1).length;
+        const bucketHint =
+          nextBucket && nextBucket.verifiedTableCount > 0
+            ? nextBucket.mismatchBucketCount > 0
+              ? `，分桶指纹检出 ${nextBucket.mismatchBucketCount} 个差异桶（可二分定位修复）`
+              : `，分桶指纹 ${nextBucket.verifiedTableCount} 表全部一致（${nextBucket.elapsedMs}ms）`
+            : '';
+        message.success(
+          hasSubset
+            ? `局部复核完成（${targetTables.length} 张表）：${passedCount}/${reps.length} 项通过${bucketHint}`
+            : `深度核验完成：${passedCount}/${reps.length} 项通过${bucketHint}`
+        );
+      }
     } finally {
       setVerifying(false);
     }
@@ -951,7 +991,11 @@ export default function DirtyAndVerifyTab({
     const kw = verifyTableKeyword.trim().toLowerCase();
     return verifyReports.filter((r) => {
       if (onlyFailedVerify && r.passed === 1) return false;
-      if (verifyLevelFilter !== 'ALL' && getVerifyLevelGroup(r.verifyType) !== verifyLevelFilter) {
+      if (
+        verifyLevelFilter !== 'ALL' &&
+        verifyLevelFilter !== 'BUCKET' &&
+        getVerifyLevelGroup(r.verifyType) !== verifyLevelFilter
+      ) {
         return false;
       }
       if (kw) {
@@ -1178,32 +1222,46 @@ export default function DirtyAndVerifyTab({
               )}
             </Button>
           )}
-          <Tooltip title="千万级 O(1) 内存分桶指纹核对 + Merkle 二分精准捞差异行 + 一键补写修复">
-            <span>
-              <Button
-                icon={<Layers size={14} strokeWidth={1.8} />}
-                disabled={!batchId}
-                onClick={() => setBucketVerifyOpen(true)}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Button
+              type="primary"
+              icon={<ShieldCheck size={14} strokeWidth={1.8} />}
+              loading={verifying}
+              disabled={!batchId}
+              onClick={() => void handleRunVerify()}
+            >
+              一键深度核验
+            </Button>
+            <Tooltip
+              placement="bottomRight"
+              title={
+                <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>一键深度核验包含以下 4 项全面体检：</div>
+                  <div>• <b>行数核对</b>：比对源表与目标表总迁入行数（自动扣除已重放修复的脏数据）</div>
+                  <div>• <b>数值汇总</b>：比对金额/数量等数值列的合计值（SUM）、极值与空值数</div>
+                  <div>• <b>抽样比对</b>：抽取主键记录逐行逐字段比对转换结果精度</div>
+                  <div>• <b>分桶指纹</b>：按主键切分分桶在库内并行算指纹，发现差异桶可一键二分定位具体差异行并精准修复</div>
+                </div>
+              }
+            >
+              <span
+                role="img"
+                aria-label="查看深度核验具体项目"
                 style={{
-                  borderColor: 'var(--status-violet-border)',
-                  background: 'var(--status-violet-soft)',
-                  color: 'var(--status-violet-text)',
-                  fontWeight: 550,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 24,
+                  height: 24,
+                  borderRadius: '50%',
+                  color: 'var(--text-muted)',
+                  cursor: 'help',
                 }}
               >
-                分桶指纹 / 二分核对
-              </Button>
-            </span>
-          </Tooltip>
-          <Button
-            type="primary"
-            icon={<ShieldCheck size={14} strokeWidth={1.8} />}
-            loading={verifying}
-            disabled={!batchId}
-            onClick={() => void handleRunVerify()}
-          >
-            一键深度核验 (L1/L2/L3)
-          </Button>
+                <HelpCircle size={15} strokeWidth={1.9} />
+              </span>
+            </Tooltip>
+          </span>
         </Space>
       </div>
 
@@ -1217,16 +1275,46 @@ export default function DirtyAndVerifyTab({
             <KpiCard
               label="深度核验通过项"
               value={verifyReports.length > 0 ? `${passedVerifyCount}/${verifyReports.length}` : '未核验'}
-              sub={verifyReports.length > 0 ? (allPassed ? 'L1/L2/L3 全部一致' : `${failedVerifyCount} 项待排查`) : '点击右上角执行深度核验'}
-              dotTone={verifyReports.length === 0 ? 'neutral' : allPassed ? 'green' : 'amber'}
-              valueTone={verifyReports.length === 0 ? 'default' : allPassed ? 'green' : 'amber'}
+              sub={
+                verifyReports.length > 0
+                  ? allPassed && !(bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0)
+                    ? '行数、汇总、抽样与分桶指纹均一致'
+                    : `${failedVerifyCount} 项常规差异${
+                        bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0
+                          ? ` · ${bucketVerifyResult.mismatchBucketCount} 个差异桶`
+                          : ''
+                      }`
+                  : '点击右上角执行深度核验'
+              }
+              dotTone={
+                verifyReports.length === 0
+                  ? 'neutral'
+                  : allPassed && !(bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0)
+                    ? 'green'
+                    : 'amber'
+              }
+              valueTone={
+                verifyReports.length === 0
+                  ? 'default'
+                  : allPassed && !(bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0)
+                    ? 'green'
+                    : 'amber'
+              }
             />
             <KpiCard
               label="核验差异项"
               value={failedVerifyCount.toLocaleString()}
-              sub="含行数偏差、聚合差异及抽样字段不一致"
-              dotTone={failedVerifyCount > 0 ? 'red' : 'green'}
-              valueTone={failedVerifyCount > 0 ? 'red' : 'green'}
+              sub={
+                bucketVerifyResult && bucketVerifyResult.verifiedTableCount > 0
+                  ? `分桶指纹：${bucketVerifyResult.passedTableCount}/${bucketVerifyResult.verifiedTableCount} 表一致（${bucketVerifyResult.mismatchBucketCount} 差异桶）`
+                  : '含行数偏差、数值汇总差异及抽样字段不一致'
+              }
+              dotTone={
+                failedVerifyCount > 0 || (bucketVerifyResult?.mismatchBucketCount ?? 0) > 0 ? 'red' : 'green'
+              }
+              valueTone={
+                failedVerifyCount > 0 || (bucketVerifyResult?.mismatchBucketCount ?? 0) > 0 ? 'red' : 'green'
+              }
             />
             <KpiCard
               label="本次执行失败记录总数"
@@ -1245,25 +1333,58 @@ export default function DirtyAndVerifyTab({
 
           <Card
             size="small"
-            title="1. 深度数据核验报告（L1 行数 / L2 聚合 SUM·极值·空值 / L3 抽样逐字段比对）"
+            title="1. 深度数据核验报告"
             extra={
-              verifyReports.length > 0 && (
-                <StatusPill tone={allPassed ? 'green' : 'red'} dot>
-                  {allPassed
-                    ? `全部 ${verifyReports.length.toLocaleString()} 项深度核验通过`
-                    : `${failedVerifyCount.toLocaleString()} 项存在差异，请排查`}
-                </StatusPill>
+              (verifyReports.length > 0 || bucketVerifyResult) && (
+                <Space size={6} wrap>
+                  {bucketVerifyResult && bucketVerifyResult.verifiedTableCount > 0 && (
+                    <StatusPill
+                      tone={bucketVerifyResult.mismatchBucketCount > 0 ? 'red' : 'green'}
+                      dot
+                      mono
+                    >
+                      {bucketVerifyResult.mismatchBucketCount > 0
+                        ? `分桶 ${bucketVerifyResult.mismatchBucketCount} 桶差异`
+                        : `分桶 ${bucketVerifyResult.verifiedTableCount} 表一致`}
+                    </StatusPill>
+                  )}
+                  {verifyReports.length > 0 && (
+                    <StatusPill tone={allPassed ? 'green' : 'red'} dot>
+                      {allPassed
+                        ? `全部 ${verifyReports.length.toLocaleString()} 项核验通过`
+                        : `${failedVerifyCount.toLocaleString()} 项存在差异，请排查`}
+                    </StatusPill>
+                  )}
+                </Space>
               )
             }
           >
-            {verifyReports.length === 0 ? (
+            {verifyReports.length === 0 && !bucketVerifyResult ? (
               <Alert
                 type="info"
                 showIcon
-                message="尚未执行深度核验，点击右上角「一键深度核验 (L1/L2/L3)」自动对账行数、数值列 SUM/MIN/MAX/NULL 及主键抽样逐字段比对，并支持导出可打印的 HTML 验收报告。"
+                message="尚未执行深度核验，点击右上角「一键深度核验」将同步执行行数核对、数值汇总对账、抽样逐字段比对与全表分桶指纹校验，并支持二分定位差异行修复及导出 HTML 验收报告。"
               />
             ) : (
               <>
+                {bucketVerifyResult && bucketVerifyResult.mismatchBucketCount > 0 && verifyLevelFilter !== 'BUCKET' && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 10 }}
+                    message={`分桶指纹校验发现 ${bucketVerifyResult.mismatchTableCount} 张表存在 ${bucketVerifyResult.mismatchBucketCount} 个差异分片桶（耗时 ${bucketVerifyResult.elapsedMs}ms），可快速二分定位具体差异行并一键补写修复。`}
+                    action={
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<GitBranch size={12} strokeWidth={1.9} />}
+                        onClick={() => setVerifyLevelFilter('BUCKET')}
+                      >
+                        查看差异分桶
+                      </Button>
+                    }
+                  />
+                )}
                 <div
                   style={{
                     display: 'flex',
@@ -1278,43 +1399,189 @@ export default function DirtyAndVerifyTab({
                     <Segmented
                       size="small"
                       value={verifyLevelFilter}
-                      onChange={(v) => setVerifyLevelFilter(v as 'ALL' | 'L1' | 'L2' | 'L3')}
+                      onChange={(v) => setVerifyLevelFilter(v as 'ALL' | 'L1' | 'L2' | 'L3' | 'BUCKET')}
                       options={[
-                        { value: 'ALL', label: `全部层级 (${verifyReports.length})` },
-                        { value: 'L1', label: 'L1 行数' },
-                        { value: 'L2', label: 'L2 聚合' },
-                        { value: 'L3', label: 'L3 抽样' },
+                        { value: 'ALL', label: `全部项目 (${verifyReports.length})` },
+                        { value: 'L1', label: '行数核对' },
+                        { value: 'L2', label: '数值汇总' },
+                        { value: 'L3', label: '抽样比对' },
+                        {
+                          value: 'BUCKET',
+                          label: bucketVerifyResult
+                            ? `分桶指纹 (${bucketVerifyResult.mismatchBucketCount > 0 ? `${bucketVerifyResult.mismatchBucketCount} 差异` : `${bucketVerifyResult.verifiedTableCount} 表`})`
+                            : '分桶指纹',
+                        },
                       ]}
                     />
-                    <Input
-                      size="small"
-                      allowClear
-                      style={{ width: 200 }}
-                      prefix={<Search size={12} color="var(--text-subtle)" />}
-                      placeholder="搜索目标表 / 核验列..."
-                      value={verifyTableKeyword}
-                      onChange={(e) => setVerifyTableKeyword(e.target.value)}
-                    />
+                    {verifyLevelFilter !== 'BUCKET' && (
+                      <Input
+                        size="small"
+                        allowClear
+                        style={{ width: 200 }}
+                        prefix={<Search size={12} color="var(--text-subtle)" />}
+                        placeholder="搜索目标表 / 核验列..."
+                        value={verifyTableKeyword}
+                        onChange={(e) => setVerifyTableKeyword(e.target.value)}
+                      />
+                    )}
                   </Space>
-                  <label
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      fontSize: 'var(--fs-xs)',
-                      color: failedVerifyCount > 0 ? 'var(--status-red-text)' : 'var(--text-muted)',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Switch
+                  {verifyLevelFilter === 'BUCKET' ? (
+                    <Button
                       size="small"
-                      checked={onlyFailedVerify}
-                      onChange={setOnlyFailedVerify}
-                    />
-                    <span>仅看未通过 (不一致)</span>
-                  </label>
+                      type="primary"
+                      icon={<GitBranch size={13} strokeWidth={1.9} />}
+                      disabled={!batchId}
+                      onClick={() => {
+                        setBucketDrawerTableKey(undefined);
+                        setBucketVerifyOpen(true);
+                      }}
+                    >
+                      打开二分定位 & 一键修复工作台
+                    </Button>
+                  ) : (
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 'var(--fs-xs)',
+                        color: failedVerifyCount > 0 ? 'var(--status-red-text)' : 'var(--text-muted)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Switch
+                        size="small"
+                        checked={onlyFailedVerify}
+                        onChange={setOnlyFailedVerify}
+                      />
+                      <span>仅看未通过 (不一致)</span>
+                    </label>
+                  )}
                 </div>
 
+                {verifyLevelFilter === 'BUCKET' ? (
+                  !bucketVerifyResult ? (
+                    <Alert
+                      type="info"
+                      showIcon
+                      message="点击右上角「一键深度核验」将自动执行分桶指纹核对；也可以直接点击右侧按钮进入分桶二分工作台按自定义桶数（8/16/32/64 桶）扫描。"
+                    />
+                  ) : bucketVerifyResult.tables.length === 0 ? (
+                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前批次暂无可分桶核对的表" />
+                  ) : (
+                    <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                      {bucketVerifyResult.tables.map((tbl: TableBucketVerifyResult) => {
+                        const tblKey = `${tbl.jobCode}::${tbl.targetTable}`;
+                        const isSkipped = tbl.status === 'SKIPPED';
+                        const isMismatch = tbl.status === 'MISMATCH';
+                        return (
+                          <div
+                            key={tblKey}
+                            style={{
+                              border: `1px solid ${isMismatch ? 'var(--status-red-border)' : 'var(--border-default)'}`,
+                              borderRadius: 8,
+                              padding: '10px 12px',
+                              background: isMismatch ? 'rgba(254, 242, 242, 0.35)' : 'var(--bg-surface)',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: 8,
+                                marginBottom: isSkipped ? 0 : 8,
+                              }}
+                            >
+                              <Space size={8} wrap>
+                                <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
+                                  {tbl.targetTable}
+                                </span>
+                                {tbl.pkColumn && (
+                                  <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
+                                    PK: {tbl.pkColumn}
+                                  </span>
+                                )}
+                                <StatusPill
+                                  tone={isSkipped ? 'neutral' : isMismatch ? 'red' : 'green'}
+                                  dot
+                                  mono
+                                >
+                                  {isSkipped
+                                    ? '已跳过'
+                                    : isMismatch
+                                      ? `${tbl.mismatchBucketCount}/${tbl.buckets.length} 桶有差异`
+                                      : `${tbl.buckets.length} 桶全部一致`}
+                                </StatusPill>
+                                {!isSkipped && (
+                                  <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                    源 {tbl.sourceTotalRows.toLocaleString()} / 目 {tbl.targetTotalRows.toLocaleString()} · {tbl.elapsedMs}ms
+                                  </span>
+                                )}
+                              </Space>
+                              {isSkipped ? (
+                                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                  {tbl.skipReason || '暂不支持分桶'}
+                                </span>
+                              ) : (
+                                <Button
+                                  size="small"
+                                  type={isMismatch ? 'primary' : 'default'}
+                                  danger={isMismatch}
+                                  icon={<GitBranch size={12} strokeWidth={1.9} />}
+                                  onClick={() => {
+                                    setBucketDrawerTableKey(tblKey);
+                                    setBucketVerifyOpen(true);
+                                  }}
+                                >
+                                  {isMismatch ? '二分定位差异行 / 修复' : '查看分桶详情'}
+                                </Button>
+                              )}
+                            </div>
+                            {!isSkipped && tbl.buckets.length > 0 && (
+                              <div className="shard-matrix">
+                                {tbl.buckets.map((b) => {
+                                  const isEmpty = b.status === 'EMPTY';
+                                  const isMatch = b.status === 'MATCH';
+                                  const cellTone = isEmpty
+                                    ? 'is-pending'
+                                    : isMatch
+                                      ? 'is-success'
+                                      : 'is-failed';
+                                  return (
+                                    <Tooltip
+                                      key={b.bucketIndex}
+                                      title={
+                                        <div className="mono" style={{ fontSize: 12 }}>
+                                          <div>分桶 #{b.bucketIndex + 1}（{isEmpty ? '空桶' : isMatch ? '指纹一致' : '存在差异'}）</div>
+                                          <div>区间：{b.rangeLabel || `${b.minPk} ~ ${b.maxPk}`}</div>
+                                          <div>行数：源 {b.sourceCount.toLocaleString()} / 目 {b.targetCount.toLocaleString()}</div>
+                                          {!isMatch && !isEmpty && b.mismatchSummary && <div>差异：{b.mismatchSummary}</div>}
+                                        </div>
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        className={`shard-cell ${cellTone} mono`}
+                                        onClick={() => {
+                                          setBucketDrawerTableKey(tblKey);
+                                          setBucketVerifyOpen(true);
+                                        }}
+                                      >
+                                        #{b.bucketIndex + 1}
+                                      </button>
+                                    </Tooltip>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </Space>
+                  )
+                ) : (
                 <Table
                   size="small"
                   rowKey="id"
@@ -1486,22 +1753,22 @@ export default function DirtyAndVerifyTab({
                       render: (v: string) => <span className="code-inline">{v}</span>,
                     },
                     {
-                      title: '核验层级',
+                      title: '核验项目',
                       dataIndex: 'verifyType',
-                      width: 136,
+                      width: 120,
                       render: (v: string) => {
                         const map: Record<
                           string,
                           { label: string; tone: 'neutral' | 'blue' | 'violet' | 'green' }
                         > = {
-                          COUNT: { label: 'L1 行数 COUNT', tone: 'neutral' },
-                          SUM: { label: 'L2 求和 SUM', tone: 'blue' },
-                          MIN_MAX: { label: 'L2 极值/NULL', tone: 'violet' },
-                          SAMPLE: { label: 'L3 抽样比对', tone: 'green' },
+                          COUNT: { label: '行数核对', tone: 'neutral' },
+                          SUM: { label: '数值求和', tone: 'blue' },
+                          MIN_MAX: { label: '极值/空值', tone: 'violet' },
+                          SAMPLE: { label: '抽样比对', tone: 'green' },
                         };
                         const cfg = map[v] || { label: v, tone: 'neutral' as const };
                         return (
-                          <StatusPill tone={cfg.tone} mono>
+                          <StatusPill tone={cfg.tone}>
                             {cfg.label}
                           </StatusPill>
                         );
@@ -1596,6 +1863,7 @@ export default function DirtyAndVerifyTab({
                     },
                   ]}
                 />
+                )}
               </>
             )}
           </Card>
@@ -2656,6 +2924,9 @@ export default function DirtyAndVerifyTab({
             open={bucketVerifyOpen}
             batchId={batchId || null}
             batchNo={batches.find((b) => b.id === batchId)?.batchNo}
+            initialResult={bucketVerifyResult}
+            initialTableKey={bucketDrawerTableKey}
+            onResultUpdated={(nextRes) => setBucketVerifyResult(nextRes)}
             onClose={() => setBucketVerifyOpen(false)}
             onOpenRowXRay={
               onOpenRowXRay

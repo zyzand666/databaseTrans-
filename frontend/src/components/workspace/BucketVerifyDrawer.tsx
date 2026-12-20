@@ -41,6 +41,9 @@ export interface BucketVerifyDrawerProps {
   open: boolean;
   batchId: string | null;
   batchNo?: string;
+  initialResult?: BucketVerifyBatchResult | null;
+  initialTableKey?: string;
+  onResultUpdated?: (result: BucketVerifyBatchResult) => void;
   onClose: () => void;
   onOpenRowXRay?: (targetTable: string, pkValue: string) => void;
 }
@@ -80,6 +83,9 @@ export function BucketVerifyDrawer({
   open,
   batchId,
   batchNo,
+  initialResult,
+  initialTableKey,
+  onResultUpdated,
   onClose,
   onOpenRowXRay,
 }: BucketVerifyDrawerProps) {
@@ -105,6 +111,7 @@ export function BucketVerifyDrawer({
         const data = await bucketVerifyApi.runBucketVerify(targetBatchId, { bucketCount: count });
         if (seq !== reqSeqRef.current) return;
         setResult(data);
+        onResultUpdated?.(data);
         setSelectedBucket(null);
         setBisectResult(null);
         setSelectedDiffPks([]);
@@ -131,11 +138,28 @@ export function BucketVerifyDrawer({
 
   useEffect(() => {
     if (!open || !batchId) return;
+    if (initialResult && String(initialResult.batchId) === String(batchId)) {
+      lastLoadedBatchRef.current = batchId;
+      setResult(initialResult);
+      setBucketCount(initialResult.bucketCount || 16);
+      setSelectedBucket(null);
+      setBisectResult(null);
+      setSelectedDiffPks([]);
+      const verified = (initialResult.tables || []).filter((t) => t.status !== 'SKIPPED');
+      if (initialTableKey && verified.some((t) => `${t.jobCode}::${t.targetTable}` === initialTableKey)) {
+        setActiveTableKey(initialTableKey);
+      } else {
+        const firstMismatch = verified.find((t) => t.status === 'MISMATCH');
+        const pick = firstMismatch || verified[0] || initialResult.tables?.[0];
+        setActiveTableKey(pick ? `${pick.jobCode}::${pick.targetTable}` : '');
+      }
+      return;
+    }
     if (lastLoadedBatchRef.current !== batchId) {
       lastLoadedBatchRef.current = batchId;
       void runVerify(batchId, bucketCount);
     }
-  }, [open, batchId, bucketCount, runVerify]);
+  }, [open, batchId, bucketCount, initialResult, initialTableKey, runVerify]);
 
   const verifiedTables = useMemo(
     () => (result?.tables || []).filter((t) => t.status !== 'SKIPPED'),
