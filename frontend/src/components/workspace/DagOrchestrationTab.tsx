@@ -100,6 +100,7 @@ const BatchGenerateModal = lazy(() => import('./BatchGenerateModal'));
 const CoverageAuditDrawer = lazy(() => import('./CoverageAuditDrawer'));
 const DdlMigrationModal = lazy(() => import('./DdlMigrationModal'));
 const JobImportModal = lazy(() => import('./JobImportModal'));
+const ImplicitFkDrawer = lazy(() => import('./ImplicitFkDrawer'));
 const ProjectLineageDrawer = lazy(() => import('./ProjectLineageDrawer'));
 const TruncateConfirmModal = lazy(() => import('./TruncateConfirmModal'));
 const SqlCodeEditor = lazy(() => import('../editor/SqlCodeEditor'));
@@ -1033,6 +1034,7 @@ export default function DagOrchestrationTab({
   const [ddlOpen, setDdlOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [lineageOpen, setLineageOpen] = useState(false);
+  const [implicitFkOpen, setImplicitFkOpen] = useState(false);
   const [coverageSummary, setCoverageSummary] = useState<Pick<
     TableCoverageReport,
     'mappedCount' | 'totalSourceTables' | 'ignoredCount' | 'unmappedNonEmptyCount'
@@ -2498,6 +2500,22 @@ export default function DagOrchestrationTab({
               </Button>
             </Tooltip>
 
+            <Tooltip title="无物理外键也能自动嗅探隐藏逻辑主外键与历史孤儿数据，支持防环一键补齐 DAG 依赖">
+              <Button
+                size="small"
+                icon={<Link2 size={13} strokeWidth={1.9} />}
+                onClick={() => setImplicitFkOpen(true)}
+                style={{
+                  borderColor: 'var(--status-violet-border)',
+                  background: 'var(--status-violet-soft)',
+                  color: 'var(--status-violet-text)',
+                  fontWeight: 550,
+                }}
+              >
+                隐式外键嗅探
+              </Button>
+            </Tooltip>
+
             <Tooltip title="全链路字段血缘 X-Ray：可视化追踪本批次老表→任务→新表及跨任务 idLookup/targetLookup 依赖">
               <Button
                 size="small"
@@ -3657,6 +3675,20 @@ export default function DagOrchestrationTab({
                 .filter((t) => t.status === 'IGNORED')
                 .map((t) => t.tableName);
               setIgnoredSourceTables(ignored);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {implicitFkOpen && (
+        <Suspense fallback={null}>
+          <ImplicitFkDrawer
+            open={implicitFkOpen}
+            projectId={project.id}
+            onClose={() => setImplicitFkOpen(false)}
+            onAppliedDeps={() => {
+              void loadJobs();
+              onJobsChanged?.();
             }}
           />
         </Suspense>

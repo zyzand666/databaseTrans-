@@ -30,6 +30,7 @@ import {
   CloudUpload,
   Copy,
   Database,
+  Flame,
   Search,
   ShieldCheck,
   Square,
@@ -46,6 +47,7 @@ import type {
 import { KpiCard, StatusPill } from '../ui/GeistUI';
 
 const DdlMigrationModal = lazy(() => import('./DdlMigrationModal'));
+const ChaosScannerDrawer = lazy(() => import('./ChaosScannerDrawer'));
 
 const { Text } = Typography;
 
@@ -118,6 +120,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const [riskSeverityFilter, setRiskSeverityFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO'>('ALL');
   const [riskKeyword, setRiskKeyword] = useState('');
   const [ddlOpen, setDdlOpen] = useState(false);
+  const [chaosOpen, setChaosOpen] = useState(false);
 
   // Cleanup preimport staging tables modal state
   const [cleanupTargetJob, setCleanupTargetJob] = useState<MigPreimportJob | null>(null);
@@ -942,7 +945,22 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
           title="2. 迁移前风险检查（自动扫描表结构差异）"
           size="small"
           extra={
-            <div style={{ display: 'inline-flex', gap: 6 }}>
+            <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+              <Tooltip title="单 SQL 聚合极值扫描：精准捕获 UTF-8 字节膨胀超长、NUL 字节、非空冲突与数值溢出，支持一键扩容 DDL 与加固规则">
+                <Button
+                  size="small"
+                  icon={<Flame size={13} strokeWidth={1.9} />}
+                  onClick={() => setChaosOpen(true)}
+                  style={{
+                    borderColor: 'var(--status-amber-border)',
+                    background: 'var(--status-amber-soft)',
+                    color: 'var(--status-amber-text)',
+                    fontWeight: 550,
+                  }}
+                >
+                  极值雷区体检
+                </Button>
+              </Tooltip>
               <Button
                 size="small"
                 icon={<Database size={13} strokeWidth={1.8} />}
@@ -1125,6 +1143,21 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
           )}
         </Card>
       </Col>
+      {chaosOpen && (
+        <Suspense fallback={null}>
+          <ChaosScannerDrawer
+            open={chaosOpen}
+            projectId={project.id}
+            onClose={() => setChaosOpen(false)}
+            onFixesApplied={() => {
+              if (precheck) {
+                void handleRunPrecheck();
+              }
+            }}
+          />
+        </Suspense>
+      )}
+
       {ddlOpen && (
         <Suspense fallback={null}>
           <DdlMigrationModal

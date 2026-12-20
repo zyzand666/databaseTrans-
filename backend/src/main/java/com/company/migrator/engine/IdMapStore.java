@@ -129,6 +129,63 @@ public class IdMapStore implements AutoCloseable {
         return strMap != null ? strMap.get(oldKey) : null;
     }
 
+    /**
+     * Bounded reverse lookup (newKey -> oldKey) for Row X-Ray diagnostics without adding write-path overhead.
+     */
+    public String findOldKeyByNewValue(String domain, String newKeyStr, int maxScanEntries) {
+        if (domain == null || newKeyStr == null || newKeyStr.trim().isEmpty()) {
+            return null;
+        }
+        String target = newKeyStr.trim();
+        int limit = maxScanEntries > 0 ? maxScanEntries : 200_000;
+        String numKey = "idmap_" + domain.trim().toUpperCase();
+        int scanned = 0;
+        if (domainMaps.containsKey(numKey) || db.exists(numKey)) {
+            Long parsedLong = null;
+            try {
+                parsedLong = Long.valueOf(target);
+            } catch (NumberFormatException ignored) {
+            }
+            if (parsedLong != null) {
+                HTreeMap<String, Long> map = domainMap(domain);
+                for (Map.Entry<String, Long> e : map.entrySet()) {
+                    if (++scanned > limit) {
+                        break;
+                    }
+                    if (parsedLong.equals(e.getValue())) {
+                        return e.getKey();
+                    }
+                }
+            }
+        }
+        HTreeMap<String, String> strMap = findExistingStringDomainMap(domain);
+        if (strMap != null) {
+            for (Map.Entry<String, String> e : strMap.entrySet()) {
+                if (++scanned > limit) {
+                    break;
+                }
+                if (target.equals(e.getValue())) {
+                    return e.getKey();
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Lists domain names currently persisted in this IdMapStore (upper-case). */
+    public java.util.List<String> listDomains() {
+        java.util.LinkedHashSet<String> domains = new java.util.LinkedHashSet<String>();
+        for (String name : db.getAllNames()) {
+            if (name == null) continue;
+            if (name.startsWith("idmap_str_")) {
+                domains.add(name.substring("idmap_str_".length()));
+            } else if (name.startsWith("idmap_")) {
+                domains.add(name.substring("idmap_".length()));
+            }
+        }
+        return new java.util.ArrayList<String>(domains);
+    }
+
     public void flush() {
         db.commit();
     }

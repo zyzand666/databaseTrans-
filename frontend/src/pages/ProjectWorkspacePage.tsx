@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Drawer, Empty, Input, Popconfirm, Result, Space, Spin, Table, Tooltip, message } from 'antd';
-import { ArrowLeft, ArrowRight, Check, Gauge, Pencil, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Gauge, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { MigDatasource, MigExecBatch, MigJobWatermark, MigMappingJob, MigProject } from '../types/migrator';
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
@@ -10,6 +10,7 @@ const PreImportTab = lazy(() => import('../components/workspace/PreImportTab'));
 const DagOrchestrationTab = lazy(() => import('../components/workspace/DagOrchestrationTab'));
 const ExecutionMonitorTab = lazy(() => import('../components/workspace/ExecutionMonitorTab'));
 const DirtyAndVerifyTab = lazy(() => import('../components/workspace/DirtyAndVerifyTab'));
+const RowXRayDrawer = lazy(() => import('../components/workspace/RowXRayDrawer'));
 
 function TabLoadingFallback() {
   return (
@@ -75,6 +76,22 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const [watermarks, setWatermarks] = useState<MigJobWatermark[]>([]);
   const [watermarksLoading, setWatermarksLoading] = useState(false);
   const [resettingWatermarkId, setResettingWatermarkId] = useState<string | null>(null);
+
+  // Workspace-level Row-Level X-Ray Tracer drawer
+  const [rowXRayOpen, setRowXRayOpen] = useState(false);
+  const [rowXRayInit, setRowXRayInit] = useState<{
+    targetTable?: string;
+    pkValue?: string;
+    lookupBy?: 'SOURCE_PK' | 'TARGET_PK';
+  }>({});
+
+  const handleOpenRowXRay = useCallback(
+    (targetTable?: string, pkValue?: string, lookupBy?: 'SOURCE_PK' | 'TARGET_PK') => {
+      setRowXRayInit({ targetTable, pkValue, lookupBy });
+      setRowXRayOpen(true);
+    },
+    []
+  );
 
   const loadWatermarks = useCallback(async () => {
     if (!projectId) return;
@@ -398,6 +415,21 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           <StatusPill tone="green" mono>
             目标库 · {tgtMetaLabel}
           </StatusPill>
+          <Tooltip title="输入任意老表或新表主键，毫秒级点查全链路清洗/字典/公式变换轨迹与理论值/实际值 Diff">
+            <Button
+              size="small"
+              icon={<ScanSearch size={13} strokeWidth={1.9} />}
+              onClick={() => handleOpenRowXRay()}
+              style={{
+                borderColor: 'var(--accent-blue-border)',
+                background: 'var(--accent-blue-soft)',
+                color: 'var(--accent-blue-text)',
+                fontWeight: 550,
+              }}
+            >
+              单条数据 X 光
+            </Button>
+          </Tooltip>
           <Tooltip title="查看并管理当前批次下所有任务的增量同步水位线，支持一键重置重跑">
             <Button
               size="small"
@@ -527,10 +559,24 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               onSelectBatch={handleSelectVerifyBatch}
               initialTableFilter={dirtyTargetTableHint}
               onConsumeInitialTableFilter={() => setDirtyTargetTableHint(undefined)}
+              onOpenRowXRay={handleOpenRowXRay}
             />
           )}
         </Suspense>
       </div>
+
+      {rowXRayOpen && (
+        <Suspense fallback={null}>
+          <RowXRayDrawer
+            open={rowXRayOpen}
+            projectId={project.id}
+            initialTargetTable={rowXRayInit.targetTable}
+            initialPkValue={rowXRayInit.pkValue}
+            initialLookupBy={rowXRayInit.lookupBy}
+            onClose={() => setRowXRayOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Workspace-level Incremental Watermark Quick Drawer */}
       <Drawer

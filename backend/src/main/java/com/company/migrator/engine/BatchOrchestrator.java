@@ -131,6 +131,39 @@ public class BatchOrchestrator {
         }
     }
 
+    /**
+     * Safely borrows the reference-counted project IdMapStore if an active batch holds it or idmap.db already exists on disk.
+     * Prevents MapDB file lock contention with running migration batches and never creates empty db files.
+     */
+    public <T> T withProjectIdMapIfExists(Long projectId, java.util.function.Function<IdMapStore, T> fn) {
+        if (projectId == null || fn == null) {
+            return null;
+        }
+        Path dir = getProjectIdMapDir(projectId);
+        IdMapStore store = null;
+        boolean acquired = false;
+        synchronized (idMapPoolLock) {
+            SharedIdMapHolder h = projectIdMapPool.get(projectId);
+            if (h != null) {
+                h.refCount++;
+                store = h.store;
+                acquired = true;
+            } else if (Files.exists(dir.resolve("idmap.db"))) {
+                store = new IdMapStore(dir);
+                projectIdMapPool.put(projectId, new SharedIdMapHolder(store));
+                acquired = true;
+            }
+        }
+        if (!acquired || store == null) {
+            return fn.apply(null);
+        }
+        try {
+            return fn.apply(store);
+        } finally {
+            releaseProjectIdMapStore(projectId);
+        }
+    }
+
     private IdMapStore acquireProjectIdMapStore(Long projectId, Path idMapDir) {
         synchronized (idMapPoolLock) {
             SharedIdMapHolder h = projectIdMapPool.get(projectId);

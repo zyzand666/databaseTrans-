@@ -72,7 +72,7 @@ import type {
   WidenDdlResult,
 } from '../types/migrator';
 
-const http = axios.create({
+export const http = axios.create({
   baseURL: '/api',
   timeout: 60000,
 });
@@ -112,7 +112,7 @@ http.interceptors.response.use(
   }
 );
 
-const HEAVY_TIMEOUT = { timeout: 300000 };
+export const HEAVY_TIMEOUT = { timeout: 300000 };
 
 /**
  * In-flight GET coalescing + short-TTL memory cache to eliminate duplicate burst requests across workspace/modals.
@@ -124,7 +124,7 @@ interface ApiCacheEntry<T = unknown> {
 const apiReadCache = new Map<string, ApiCacheEntry>();
 const apiInFlight = new Map<string, Promise<unknown>>();
 
-function invalidateApiCache(prefix?: string) {
+export function invalidateApiCache(prefix?: string) {
   if (!prefix) {
     apiReadCache.clear();
     return;
@@ -169,7 +169,7 @@ function dedupedGet<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, fo
   return p;
 }
 
-async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promise<T> {
+export async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promise<T> {
   const res = await promise;
   if (res.data.code !== 0) {
     throw new Error(res.data.message || '请求失败');

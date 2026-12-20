@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Alert,
@@ -36,10 +36,12 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Layers,
   Pencil,
   RefreshCw,
   RotateCcw,
   RotateCw,
+  ScanSearch,
   Search,
   ShieldCheck,
   Sparkles,
@@ -58,6 +60,7 @@ import type {
 import { KpiCard, StatusPill } from '../ui/GeistUI';
 
 const { Text } = Typography;
+const BucketVerifyDrawer = lazy(() => import('./BucketVerifyDrawer'));
 
 interface Props {
   project: MigProject;
@@ -65,6 +68,7 @@ interface Props {
   onSelectBatch: (batchId: string) => void;
   initialTableFilter?: string;
   onConsumeInitialTableFilter?: () => void;
+  onOpenRowXRay?: (targetTable?: string, pkValue?: string, lookupBy?: 'SOURCE_PK' | 'TARGET_PK') => void;
 }
 
 const BATCH_STATUS_LABEL: Record<string, string> = {
@@ -166,8 +170,10 @@ export default function DirtyAndVerifyTab({
   onSelectBatch,
   initialTableFilter,
   onConsumeInitialTableFilter,
+  onOpenRowXRay,
 }: Props) {
   const navigate = useNavigate();
+  const [bucketVerifyOpen, setBucketVerifyOpen] = useState(false);
   const [batches, setBatches] = useState<MigExecBatch[]>([]);
   const [batchId, setBatchId] = useState<string | undefined>(selectedBatchId);
   const [dirtyRecords, setDirtyRecords] = useState<MigDirtyRecord[]>([]);
@@ -1172,6 +1178,23 @@ export default function DirtyAndVerifyTab({
               )}
             </Button>
           )}
+          <Tooltip title="千万级 O(1) 内存分桶指纹核对 + Merkle 二分精准捞差异行 + 一键补写修复">
+            <span>
+              <Button
+                icon={<Layers size={14} strokeWidth={1.8} />}
+                disabled={!batchId}
+                onClick={() => setBucketVerifyOpen(true)}
+                style={{
+                  borderColor: 'var(--status-violet-border)',
+                  background: 'var(--status-violet-soft)',
+                  color: 'var(--status-violet-text)',
+                  fontWeight: 550,
+                }}
+              >
+                分桶指纹 / 二分核对
+              </Button>
+            </span>
+          </Tooltip>
           <Button
             type="primary"
             icon={<ShieldCheck size={14} strokeWidth={1.8} />}
@@ -1996,6 +2019,19 @@ export default function DirtyAndVerifyTab({
                   align: 'right',
                   render: (_: unknown, r: MigDirtyRecord) => (
                     <Space size={4}>
+                      {onOpenRowXRay && r.sourcePk?.trim() && (
+                        <Tooltip title="单条数据 X 光穿透：查看老库原始值与逐字段清洗/字典/公式变换轨迹">
+                          <Button
+                            size="small"
+                            icon={<ScanSearch size={12} strokeWidth={1.9} />}
+                            onClick={() =>
+                              onOpenRowXRay(r.targetTable, r.sourcePk?.trim(), 'SOURCE_PK')
+                            }
+                          >
+                            X光
+                          </Button>
+                        </Tooltip>
+                      )}
                       <Tooltip
                         title={
                           r.fixStatus === 'FIXED_RETRY_OK'
@@ -2613,6 +2649,22 @@ export default function DirtyAndVerifyTab({
           </Form>
         </Space>
       </Modal>
+
+      {bucketVerifyOpen && (
+        <Suspense fallback={null}>
+          <BucketVerifyDrawer
+            open={bucketVerifyOpen}
+            batchId={batchId || null}
+            batchNo={batches.find((b) => b.id === batchId)?.batchNo}
+            onClose={() => setBucketVerifyOpen(false)}
+            onOpenRowXRay={
+              onOpenRowXRay
+                ? (targetTable, pkValue) => onOpenRowXRay(targetTable, pkValue, 'SOURCE_PK')
+                : undefined
+            }
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
