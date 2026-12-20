@@ -429,31 +429,37 @@ export default function OverviewMonitorPage() {
     {
       title: '下钻查看',
       key: 'actions',
-      width: 175,
+      width: 195,
       align: 'right' as const,
       render: (_: unknown, r: BatchProgressItem) => (
         <Space size={4}>
           {r.latestRunId ? (
-            <Button size="small" type={isRunningStatus(r.status) ? 'primary' : 'default'} onClick={() => goMonitor(r)}>
-              实时监控
-            </Button>
+            <>
+              <Button size="small" type={isRunningStatus(r.status) ? 'primary' : 'default'} onClick={() => goMonitor(r)}>
+                实时监控
+              </Button>
+              {r.pendingDirtyRows > 0 && (
+                <Button size="small" danger onClick={() => goVerify(r)}>
+                  修异常
+                </Button>
+              )}
+              <Tooltip title="进入该批次表映射配置">
+                <Button
+                  size="small"
+                  icon={<Settings2 size={13} strokeWidth={1.75} />}
+                  onClick={() => goConfig(r)}
+                />
+              </Tooltip>
+            </>
           ) : (
-            <Button size="small" type="primary" onClick={() => goConfig(r)}>
+            <Button
+              size="small"
+              type="primary"
+              icon={<Settings2 size={13} strokeWidth={1.75} />}
+              onClick={() => goConfig(r)}
+            >
               去配置
             </Button>
-          )}
-          {r.pendingDirtyRows > 0 ? (
-            <Button size="small" danger onClick={() => goVerify(r)}>
-              修异常
-            </Button>
-          ) : (
-            <Tooltip title="进入该批次表映射配置">
-              <Button
-                size="small"
-                icon={<Settings2 size={13} strokeWidth={1.75} />}
-                onClick={() => goConfig(r)}
-              />
-            </Tooltip>
           )}
         </Space>
       ),
@@ -711,7 +717,7 @@ export default function OverviewMonitorPage() {
                 columns={columns}
                 dataSource={filteredItems}
                 pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 个迁移批次` }}
-                scroll={{ x: 1080 }}
+                scroll={{ x: 1100 }}
               />
             ) : (
               <Row gutter={[14, 14]}>
