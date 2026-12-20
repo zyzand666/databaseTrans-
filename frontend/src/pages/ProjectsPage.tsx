@@ -920,13 +920,13 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <Tooltip title={srcLabel}>
-                            <StatusPill tone="neutral" mono style={{ maxWidth: 230, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <StatusPill tone="neutral" mono style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                               {srcLabel}
                             </StatusPill>
                           </Tooltip>
                           <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
                           <Tooltip title={tgtLabel}>
-                            <StatusPill tone="green" mono style={{ maxWidth: 230, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <StatusPill tone="green" mono style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                               {tgtLabel}
                             </StatusPill>
                           </Tooltip>
@@ -985,7 +985,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           <Table
             rowKey="id"
             loading={loading}
-            scroll={{ x: 860 }}
+            scroll={{ x: 1120 }}
             dataSource={filteredProjects}
             pagination={{
               current: page,
@@ -1003,7 +1003,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               {
                 title: '批次名称',
                 dataIndex: 'name',
-                width: 240,
+                width: 380,
                 render: (v: string, r: MigProject) => {
                   const workspaceUrl = `/projects/${r.id}/workspace`;
                   return (
@@ -1013,7 +1013,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                           <Input
                             size="small"
                             autoFocus
-                            style={{ flex: 1, minWidth: 140 }}
+                            style={{ flex: 1, minWidth: 200 }}
                             value={renameDraft}
                             disabled={renamingSaving}
                             maxLength={128}
@@ -1119,7 +1119,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
                   const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
                   const pillStyle: React.CSSProperties = {
-                    maxWidth: 220,
+                    maxWidth: 'min(420px, 100%)',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
@@ -1127,7 +1127,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                     verticalAlign: 'middle',
                   };
                   return (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
                       <Tooltip title={srcLabel}>
                         <StatusPill tone="neutral" mono style={pillStyle}>
                           {srcLabel}
