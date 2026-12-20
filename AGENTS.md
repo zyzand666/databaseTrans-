@@ -128,8 +128,9 @@ Windows PowerShell 5.1 的 `Invoke-RestMethod` / `Invoke-WebRequest` 在服务�
    - 执行 `git status --short` 核对变更清单，确认 `.gitignore` 生效，**严禁提交** `data/`（含 `.secret.key`、`meta-store.json`、H2/MapDB 库与日志）、`backend/target/`、`frontend/dist/`、`frontend/node_modules/`、`drivers/*.jar` 或任何临时调试文件与明文密码。
 2. **仅在构建与校验通过后提交**：
    - 前端改动需通过 `npx.cmd tsc --noEmit` 与 `npm.cmd run build`，后端改动需通过 `mvn.cmd clean package` 并完成 `8899` 服务健康校验后，再执行 `git add` 与 `git commit`（纯文档/配置变更可直接提交）。
-3. **规范化提交信息（Conventional Commits）**：
-   - 提交信息简明扼要、准确概括本次改动，使用标准前缀：`feat:`、`fix:`、`refactor:`、`perf:`、`style:`、`docs:`、`chore:`（例如 `fix: support forceSave flag for mapping job snapshots`）。
+3. **规范化中文提交信息（Conventional Commits + 必须使用中文）**：
+   - **每次提交都必须编写清晰的中文 Commit Message**（严禁留空或纯英文），格式为 `<前缀>: <中文改动说明>`，前缀使用 `feat:`、`fix:`、`refactor:`、`perf:`、`style:`、`docs:`、`chore:`（例如 `fix: 映射任务保存支持强制保存草稿版本`、`feat: 新增批量改配置与全项目批量体检`）。
+   - 在 Windows PowerShell 5.1 下执行提交时，建议通过 UTF-8 无 BOM 文件传参（`git commit -F <msgFile>`）并在提交后用 `git log -1 --oneline` 回读确认中文无乱码。
 4. **自动推送到远端 `origin/main`**：
    - 提交后立即执行 `git push origin main`，并在最终回复中给出本次 Commit Hash 与推送状态。
    - 若旧终端进程尚未刷新 `PATH`，可回退调用 `C:\Program Files\Git\cmd\git.exe`。
