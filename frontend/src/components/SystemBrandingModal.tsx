@@ -39,7 +39,6 @@ interface Props {
 export default function SystemBrandingModal({ open, branding, onClose, onSaved }: Props) {
   const [form] = Form.useForm<{
     projectName: string;
-    subtitle: string;
     logoMark: string;
     badgeTone: BrandBadgeTone;
   }>();
@@ -47,7 +46,6 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
   const [resetting, setResetting] = useState(false);
 
   const watchedProjectName = Form.useWatch('projectName', form) ?? '';
-  const watchedSubtitle = Form.useWatch('subtitle', form) ?? '';
   const watchedLogoMark = Form.useWatch('logoMark', form) ?? '';
   const watchedBadgeTone = (Form.useWatch('badgeTone', form) || 'zinc') as BrandBadgeTone;
 
@@ -55,7 +53,6 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
     if (open) {
       form.setFieldsValue({
         projectName: branding.projectName || '',
-        subtitle: branding.subtitle || '',
         logoMark: branding.logoMark || '',
         badgeTone: branding.badgeTone || 'zinc',
       });
@@ -63,7 +60,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
   }, [open, branding, form]);
 
   const previewTitle = watchedProjectName.trim() || 'DB Migrator';
-  const previewSub = watchedSubtitle.trim() || '异构数据库可视化迁移平台';
+  const previewSub = '异构数据库可视化迁移平台';
   const previewMark = watchedLogoMark.trim() || 'DM';
   const previewColor = resolveBrandToneColor(watchedBadgeTone);
 
@@ -73,7 +70,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
       setSaving(true);
       const updated = await api.updateSystemBranding({
         projectName: values.projectName?.trim() || '',
-        subtitle: values.subtitle?.trim() || '',
+        subtitle: '',
         logoMark: values.logoMark?.trim() || '',
         badgeTone: values.badgeTone || 'zinc',
       });
@@ -198,24 +195,8 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
               <Input
                 allowClear
                 maxLength={40}
-                placeholder="例如：医保核心系统迁移、华东ERP割接（留空默认 DB Migrator）"
-              />
-            </Form.Item>
-          </Col>
-        </Row>
-
-        <Row gutter={16}>
-          <Col span={24}>
-            <Form.Item
-              name="subtitle"
-              label="副标题说明"
-              tooltip="可填写环境、目标库或阶段说明，留空默认显示「异构数据库可视化迁移平台」"
-              rules={[{ max: 60, message: '最多输入 60 个字符' }]}
-            >
-              <Input
-                allowClear
-                maxLength={60}
-                placeholder="例如：生产割接环境 · 达梦8（留空默认 异构数据库可视化迁移平台）"
+                placeholder="例如：中开财司迁移，淮矿迁移（留空默认 DB Migrator）"
+                onPressEnter={handleSave}
               />
             </Form.Item>
           </Col>
