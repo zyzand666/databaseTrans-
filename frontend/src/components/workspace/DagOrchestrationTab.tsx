@@ -104,6 +104,14 @@ const ImplicitFkDrawer = lazy(() => import('./ImplicitFkDrawer'));
 const ProjectLineageDrawer = lazy(() => import('./ProjectLineageDrawer'));
 const TruncateConfirmModal = lazy(() => import('./TruncateConfirmModal'));
 const SqlCodeEditor = lazy(() => import('../editor/SqlCodeEditor'));
+
+function LazySqlCodeEditorField(props: React.ComponentProps<typeof SqlCodeEditor>) {
+  return (
+    <Suspense fallback={<div style={{ height: 280, padding: 16, color: 'var(--text-muted)' }}>加载 SQL 编辑器...</div>}>
+      <SqlCodeEditor {...props} />
+    </Suspense>
+  );
+}
 import {
   buildTableSelectOptions,
   filterDualOption,
@@ -3504,17 +3512,15 @@ export default function DagOrchestrationTab({
               name="customSql"
               label="只读汇聚 SELECT SQL"
               tooltip="支持多表 JOIN / UNION / GROUP BY 统计汇总（仅限单条 SELECT 语句）"
-              rules={[{ required: true, message: '请输入只读 SELECT SQL' }]}
+              rules={[{ required: true, whitespace: true, message: '请输入只读 SELECT SQL' }]}
             >
-              <Suspense fallback={<div style={{ height: 280, padding: 16, color: 'var(--text-muted)' }}>加载 SQL 编辑器...</div>}>
-                <SqlCodeEditor
-                  sourceTables={srcTables}
-                  height={280}
-                  minHeight={280}
-                  maxHeight={560}
-                  placeholder="如 SELECT a.CUST_ID, a.NAME, COUNT(b.ORD_ID) AS ORD_CNT FROM OLD_CUST a LEFT JOIN OLD_ORD b ON a.CUST_ID = b.CUST_ID GROUP BY a.CUST_ID, a.NAME"
-                />
-              </Suspense>
+              <LazySqlCodeEditorField
+                sourceTables={srcTables}
+                height={280}
+                minHeight={280}
+                maxHeight={560}
+                placeholder="如 SELECT a.CUST_ID, a.NAME, COUNT(b.ORD_ID) AS ORD_CNT FROM OLD_CUST a LEFT JOIN OLD_ORD b ON a.CUST_ID = b.CUST_ID GROUP BY a.CUST_ID, a.NAME"
+              />
             </Form.Item>
           )}
 
