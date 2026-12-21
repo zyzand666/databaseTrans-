@@ -1,6 +1,7 @@
 package com.company.migrator.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.company.migrator.common.AesGcmCryptoUtil;
 import com.company.migrator.common.Result;
 import com.company.migrator.config.HotSwappableControlDataSource;
 import com.company.migrator.config.MetaStoreConfig;
@@ -46,6 +47,7 @@ public class SystemController {
     private final EngineTuningService engineTuningService;
     private final SystemBrandingService systemBrandingService;
     private final AuditLogService auditLogService;
+    private final AesGcmCryptoUtil cryptoUtil;
     private final Object countsLock = new Object();
     private volatile CountsSnapshot cachedCounts;
 
@@ -59,7 +61,8 @@ public class SystemController {
                             HotSwappableControlDataSource controlDs,
                             EngineTuningService engineTuningService,
                             SystemBrandingService systemBrandingService,
-                            AuditLogService auditLogService) {
+                            AuditLogService auditLogService,
+                            AesGcmCryptoUtil cryptoUtil) {
         this.demoSandboxService = demoSandboxService;
         this.workDirManager = workDirManager;
         this.dialectRegistry = dialectRegistry;
@@ -71,6 +74,7 @@ public class SystemController {
         this.engineTuningService = engineTuningService;
         this.systemBrandingService = systemBrandingService;
         this.auditLogService = auditLogService;
+        this.cryptoUtil = cryptoUtil;
     }
 
     @GetMapping("/api/system/branding")
@@ -172,6 +176,7 @@ public class SystemController {
         info.put("metaStoreSchema", ms != null ? ms.getSchema() : "");
         info.put("metaStoreTablePrefix", MetaStoreSchemaInitializer.TABLE_PREFIX);
         info.put("branding", systemBrandingService.getBranding());
+        info.put("crypto", cryptoUtil.getDiagnostics());
         return Result.ok(info);
     }
 
