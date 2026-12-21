@@ -174,6 +174,9 @@ public class ControlPlaneDataSourceConfig {
         } else if ("ORACLE".equals(dbType)) {
             connProps.setProperty("oracle.net.CONNECT_TIMEOUT", "5000");
             connProps.setProperty("oracle.jdbc.fanEnabled", "false");
+            connProps.setProperty("oracle.net.disableOob", "true");
+            com.company.migrator.datasource.DynamicDataSourceManager.applySafeOracleClientIdentity(
+                    connProps, effectiveUrl != null ? effectiveUrl.toLowerCase() : "");
         } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType)) {
             connProps.setProperty("connectTimeout", "5");
         }

@@ -390,6 +390,11 @@ public class DynamicDataSourceManager {
         if ("ORACLE".equals(dt) || urlLower.startsWith("jdbc:oracle:")) {
             setPropIfAbsentInUrl(props, urlLower, "oracle.net.CONNECT_TIMEOUT", sshEnabled ? sshMsStr : "5000");
             setPropIfAbsentInUrl(props, urlLower, "oracle.jdbc.fanEnabled", "false");
+            // Always disable TCP OOB on both quick test and pooled connections to prevent VPN/firewall handshake resets
+            setPropIfAbsentInUrl(props, urlLower, "oracle.net.disableOob", "true");
+            // Sanitize OS user / hostname to pure ASCII so Chinese Windows usernames/hostnames never trigger
+            // Oracle Thin TNS "IO Error: Undefined Error"
+            applySafeOracleClientIdentity(props, urlLower);
             int readMs = isQuickTest
                     ? (int) Math.max(30000L, sshEnabled ? sshTimeoutMs : 30000L)
                     : (properties != null && properties.getOracleReadTimeoutMs() > 0
@@ -398,7 +403,6 @@ public class DynamicDataSourceManager {
             if (!isQuickTest) {
                 // Prevent Oracle JDBC from silently falling back to fetchSize=1 on tables with LONG/RAW columns
                 setPropIfAbsentInUrl(props, urlLower, "oracle.jdbc.useFetchSizeWithLongColumn", "true");
-                setPropIfAbsentInUrl(props, urlLower, "oracle.net.disableOob", "true");
             }
         } else if ("DM8".equals(dt) || "DM".equals(dt) || "DAMENG".equals(dt) || urlLower.startsWith("jdbc:dm:")) {
             setPropIfAbsentInUrl(props, urlLower, "connectTimeout", sshEnabled ? sshMsStr : "5000");
@@ -433,6 +437,58 @@ public class DynamicDataSourceManager {
         if (urlLower == null || !urlLower.contains(key.toLowerCase() + "=")) {
             props.setProperty(key, value);
         }
+    }
+
+    /**
+     * Ensures Oracle Thin TNS client identity properties ({@code v$session.osuser}, {@code v$session.machine})
+     * are pure TNS-safe ASCII identifiers so Chinese/space/parenthesis OS usernames or hostnames never trigger
+     * {@code IO Error: Undefined Error} during TNS Connect Data handshake.
+     */
+    public static void applySafeOracleClientIdentity(Properties props, String urlLower) {
+        String safeUser = sanitizeOracleTnsIdentifier(System.getProperty("user.name"), "migrator");
+        setPropIfAbsentInUrl(props, urlLower, "v$session.osuser", safeUser);
+        setPropIfAbsentInUrl(props, urlLower, "v$session.program", "DBMigrator");
+        try {
+            String host = java.net.InetAddress.getLocalHost().getHostName();
+            String safeHost = sanitizeOracleTnsIdentifier(host, "migrator-host");
+            if (!safeHost.equals(host)) {
+                setPropIfAbsentInUrl(props, urlLower, "v$session.machine", safeHost);
+            }
+        } catch (Throwable ignored) {
+            setPropIfAbsentInUrl(props, urlLower, "v$session.machine", "migrator-host");
+        }
+    }
+
+    static String sanitizeOracleTnsIdentifier(String raw, String fallback) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return fallback;
+        }
+        String trimmed = raw.trim();
+        boolean allSafeAscii = true;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (!((c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.')) {
+                allSafeAscii = false;
+                break;
+            }
+        }
+        if (allSafeAscii) {
+            return trimmed.length() > 30 ? trimmed.substring(0, 30) : trimmed;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < trimmed.length() && sb.length() < 30; i++) {
+            char c = trimmed.charAt(i);
+            if ((c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.') {
+                sb.append(c);
+            }
+        }
+        return sb.length() >= 2 ? sb.toString() : fallback;
     }
 
     private String resolveDefaultDriverClass(String dbType, String jdbcUrl, String explicit) {
