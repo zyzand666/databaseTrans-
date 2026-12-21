@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -31,6 +32,7 @@ public class SourceSqlBuilder {
     private static final Logger log = LoggerFactory.getLogger(SourceSqlBuilder.class);
     private static final int MAX_SAFE_ALIAS_BYTES = 30;
     private static final Pattern SAFE_ALIAS_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,30}$");
+    private static final Pattern SAFE_SCHEMA_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
     private static final Pattern FORBIDDEN_SQL = Pattern.compile(
             "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|EXECUTE|CALL|CREATE|COPY|DO|PREPARE)\\b"
             + "|\\bFOR\\s+UPDATE\\b"
@@ -113,6 +115,7 @@ public class SourceSqlBuilder {
                 throw new BizException(ErrorCode.DSL_INVALID, "CUSTOM_SQL mode requires source.customSql");
             }
             validateReadOnlySql(custom, "CUSTOM_SQL", "CUSTOM_SQL must be a single read-only SELECT statement");
+            applySessionSchema(conn, null, defaultSchema);
             return new CompiledSourceSql(custom.trim(), new ArrayList<String>(), new ArrayList<ColumnMeta>(), new ArrayList<String>());
         }
 
@@ -934,6 +937,101 @@ public class SourceSqlBuilder {
             }
         }
         return null;
+    }
+
+    /**
+     * Switches the JDBC session's default schema to the project's configured source schema before executing
+     * CUSTOM_SQL so unqualified table references (e.g. {@code FROM FB_CONTRACTS}) resolve against the project
+     * schema even when the JDBC login user (e.g. Oracle {@code sys as sysdba}) owns a different default schema.
+     * Explicit {@code OTHER_SCHEMA.TABLE} references inside the SQL continue to work unaffected.
+     */
+    public static void applySessionSchema(Connection conn, String dbType, String schema) {
+        if (conn == null || schema == null) {
+            return;
+        }
+        String trimmed = schema.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        if (trimmed.isEmpty() || !SAFE_SCHEMA_PATTERN.matcher(trimmed).matches()) {
+            return;
+        }
+        String dialect = detectSessionDialect(conn, dbType);
+        if (dialect == null) {
+            return;
+        }
+        try (Statement st = conn.createStatement()) {
+            if ("ORACLE".equals(dialect)) {
+                st.execute("ALTER SESSION SET CURRENT_SCHEMA = \"" + trimmed.toUpperCase() + "\"");
+            } else if ("DM8".equals(dialect)) {
+                st.execute("SET SCHEMA \"" + trimmed.toUpperCase() + "\"");
+            } else if ("OPENGAUSS".equals(dialect) || "POSTGRESQL".equals(dialect)) {
+                st.execute("SET search_path TO \"" + trimmed + "\", public");
+            } else if ("MYSQL".equals(dialect)) {
+                st.execute("USE `" + trimmed + "`");
+            } else if ("H2".equals(dialect)) {
+                try {
+                    st.execute("SET SCHEMA \"" + trimmed + "\"");
+                } catch (SQLException first) {
+                    if (!trimmed.equals(trimmed.toUpperCase())) {
+                        st.execute("SET SCHEMA \"" + trimmed.toUpperCase() + "\"");
+                    } else {
+                        throw first;
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            log.debug("Apply session schema skipped for {} (schema={}): {}", dialect, trimmed, e.getMessage());
+        }
+    }
+
+    private static String detectSessionDialect(Connection conn, String explicitDbType) {
+        if (explicitDbType != null && !explicitDbType.trim().isEmpty()) {
+            String t = explicitDbType.trim().toUpperCase();
+            if (t.contains("ORACLE")) return "ORACLE";
+            if ("DM8".equals(t) || "DM".equals(t) || t.contains("DAMENG")) return "DM8";
+            if (t.contains("OPENGAUSS") || t.contains("GAUSS")) return "OPENGAUSS";
+            if (t.contains("POSTGRES") || "PG".equals(t)) return "POSTGRESQL";
+            if (t.contains("MYSQL") || t.contains("MARIADB")) return "MYSQL";
+            if ("H2".equals(t)) return "H2";
+        }
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            if (md != null) {
+                String prod = md.getDatabaseProductName() != null ? md.getDatabaseProductName().toLowerCase() : "";
+                String url = md.getURL() != null ? md.getURL().toLowerCase() : "";
+                if (url.startsWith("jdbc:oracle:") || prod.contains("oracle")) return "ORACLE";
+                if (url.startsWith("jdbc:dm:") || prod.contains("dm ") || prod.contains("dameng")) return "DM8";
+                if (url.startsWith("jdbc:opengauss:") || prod.contains("opengauss")) return "OPENGAUSS";
+                if (url.startsWith("jdbc:postgresql:") || prod.contains("postgres")) return "POSTGRESQL";
+                if (url.startsWith("jdbc:mysql:") || url.startsWith("jdbc:mariadb:")
+                        || prod.contains("mysql") || prod.contains("mariadb")) return "MYSQL";
+                if (url.startsWith("jdbc:h2:") || prod.contains("h2")) return "H2";
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * Appends actionable Chinese guidance for common CUSTOM_SQL execution errors (e.g., ORA-00918 duplicate
+     * columns from JOIN + SELECT *, or ORA-00942 table/view not found across schemas).
+     */
+    public static String formatCustomSqlErrorHint(Throwable ex, String sourceSchema) {
+        String raw = ex != null && ex.getMessage() != null ? ex.getMessage().trim() : "未知 SQL 执行异常";
+        String lower = raw.toLowerCase();
+        if (lower.contains("ora-00918")
+                || lower.contains("column ambiguously defined")
+                || lower.contains("未明确定义列")
+                || lower.contains("specified more than once")
+                || lower.contains("duplicate column")) {
+            return raw + "（提示：自定义 SQL 输出存在重名列，如多表 JOIN 使用 SELECT * 导致同名字段冲突；请显式指定列名并为重名列起不同 AS 别名，例如 SELECT fs.*, fb.COL_X AS FB_COL_X ...）";
+        }
+        if (lower.contains("ora-00942") || lower.contains("表或视图不存在") || lower.contains("table or view does not exist")) {
+            String sc = (sourceSchema != null && !sourceSchema.trim().isEmpty()) ? sourceSchema.trim() : "默认 Schema";
+            return raw + "（提示：系统已自动按项目来源 Schema「" + sc + "」解析无前缀表名；请确认表名拼写、登录账号对该表的查询权限，跨 Schema 表请显式写 SCHEMA.表名）";
+        }
+        return raw;
     }
 
     private static ColumnMeta findCol(TableMeta tm, String colName) {

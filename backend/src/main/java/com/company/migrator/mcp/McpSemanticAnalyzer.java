@@ -101,6 +101,7 @@ public class McpSemanticAnalyzer {
         DbDialect srcDialect = dialectRegistry.get(srcDs.getDbType());
         List<ColumnMeta> cols = new ArrayList<ColumnMeta>();
         try (Connection conn = dsManager.getConnection(srcDs)) {
+            SourceSqlBuilder.applySessionSchema(conn, srcDs.getDbType(), project.getSourceSchema());
             boolean origRo = false;
             try { origRo = conn.isReadOnly(); conn.setReadOnly(true); } catch (Throwable ignored) {}
             try {

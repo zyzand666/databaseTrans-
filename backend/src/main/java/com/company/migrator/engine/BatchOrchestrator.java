@@ -1039,6 +1039,9 @@ public class BatchOrchestrator {
 
                             try (Connection sConn = borrowConnectionWithRetry(sourceDs, handle);
                                  Connection tConn = borrowConnectionWithRetry(targetDs, handle)) {
+                                if (dsl.getSource() != null && "CUSTOM_SQL".equalsIgnoreCase(dsl.getSource().getMode())) {
+                                    SourceSqlBuilder.applySessionSchema(sConn, sourceDs.getDbType(), project.getSourceSchema());
+                                }
                                 ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
                                 TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
                                         seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache);

@@ -570,7 +570,8 @@ public class MappingJobController {
         } catch (BizException be) {
             throw be;
         } catch (Exception e) {
-            throw new BizException(ErrorCode.ENGINE_ERR, "自定义 SQL 列元数据探测失败: " + e.getMessage(), e);
+            throw new BizException(ErrorCode.ENGINE_ERR,
+                    "自定义 SQL 列元数据探测失败: " + SourceSqlBuilder.formatCustomSqlErrorHint(e, project.getSourceSchema()), e);
         }
     }
 
@@ -898,7 +899,8 @@ public class MappingJobController {
         } catch (BizException be) {
             throw be;
         } catch (Exception e) {
-            throw new BizException(ErrorCode.ENGINE_ERR, "源端 SQL 预览失败: " + e.getMessage(), e);
+            throw new BizException(ErrorCode.ENGINE_ERR,
+                    "源端 SQL 预览失败: " + SourceSqlBuilder.formatCustomSqlErrorHint(e, project.getSourceSchema()), e);
         }
     }
 

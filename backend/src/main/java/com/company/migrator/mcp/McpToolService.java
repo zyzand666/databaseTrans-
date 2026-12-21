@@ -1946,6 +1946,9 @@ public class McpToolService {
             MigDatasource srcDs = datasourceService.getEntityRaw(project.getSourceDsId());
             DbDialect srcDialect = dialectRegistry.get(srcDs.getDbType());
             try (Connection conn = dsManager.getConnection(srcDs)) {
+                if ("CUSTOM_SQL".equalsIgnoreCase(srcSpec.getMode())) {
+                    SourceSqlBuilder.applySessionSchema(conn, srcDs.getDbType(), project.getSourceSchema());
+                }
                 boolean origRo = false;
                 try { origRo = conn.isReadOnly(); conn.setReadOnly(true); } catch (Throwable ignored) {}
                 try {
