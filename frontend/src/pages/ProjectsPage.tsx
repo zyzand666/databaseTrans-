@@ -1409,197 +1409,203 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         width={640}
       >
         <Form form={form} layout="vertical">
-          <Form.Item
-            name="name"
-            label="批次名称"
-            rules={[
-              { required: true, whitespace: true, message: '请输入批次名称' },
-              {
-                validator: (_, value?: string) => {
-                  const trimmed = (value || '').trim().toLowerCase();
-                  if (!trimmed) return Promise.resolve();
-                  const dup = projects.some(
-                    (p) => p.id !== editing?.id && p.name.trim().toLowerCase() === trimmed
-                  );
-                  return dup
-                    ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
-                    : Promise.resolve();
+          <div className="form-section-group">
+            <div className="form-section-title">批次基本信息</div>
+            <Form.Item
+              name="name"
+              label="批次名称"
+              rules={[
+                { required: true, whitespace: true, message: '请输入批次名称' },
+                {
+                  validator: (_, value?: string) => {
+                    const trimmed = (value || '').trim().toLowerCase();
+                    if (!trimmed) return Promise.resolve();
+                    const dup = projects.some(
+                      (p) => p.id !== editing?.id && p.name.trim().toLowerCase() === trimmed
+                    );
+                    return dup
+                      ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
+                      : Promise.resolve();
+                  },
                 },
-              },
-            ]}
-          >
-            <Input placeholder="如 第一批-核心基础档案（Oracle 迁达梦 DM8，不可重名）" />
-          </Form.Item>
-
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="sourceDsId"
-                label="来源库（老库）"
-                tooltip="仅筛选数据库连接管理中用途为「来源库」或「通用库」的连接"
-                rules={[{ required: true, message: '请选择来源库' }]}
-              >
-                <Select
-                  showSearch
-                  placeholder="请选择要迁出数据的老库"
-                  onChange={(id) => loadSchemasFor(id, 'source', false, true)}
-                  options={modalSourceDsOptions}
-                  filterOption={filterDsOption}
-                  optionRender={renderDsOption}
-                  notFoundContent={
-                    <div
-                      style={{
-                        padding: '8px 4px',
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-muted)',
-                        textAlign: 'center',
-                      }}
-                    >
-                      暂无「来源库」或「通用库」，请先在数据库连接管理中配置
-                    </div>
-                  }
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="sourceSchema"
-                label="来源模式 (Schema)"
-                tooltip="可从下拉列表中选择，也可直接手动输入目标库未连通时的 Schema 名称"
-                rules={[{ required: true, whitespace: true, message: '请指定来源 Schema' }]}
-              >
-                <AutoComplete
-                  allowClear
-                  options={srcSchemas.map((s) => ({ value: s }))}
-                  filterOption={(inputValue, option) =>
-                    String(option?.value || '')
-                      .toUpperCase()
-                      .includes(inputValue.trim().toUpperCase())
-                  }
-                  notFoundContent={srcSchemaLoading ? <Spin size="small" /> : undefined}
-                  onOpenChange={(open) => {
-                    const dsId = form.getFieldValue('sourceDsId');
-                    if (open && dsId && srcSchemas.length === 0 && !srcSchemaLoading) {
-                      loadSchemasFor(dsId, 'source', true, false);
-                    }
-                  }}
-                >
-                  <Input
-                    className="mono"
-                    placeholder={srcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 LEGACY'}
-                    suffix={srcSchemaLoading ? <Spin size="small" /> : undefined}
-                  />
-                </AutoComplete>
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="targetDsId"
-                label="目标库（新库）"
-                tooltip="仅筛选数据库连接管理中用途为「目标库」或「通用库」的连接"
-                rules={[{ required: true, message: '请选择目标库' }]}
-              >
-                <Select
-                  showSearch
-                  placeholder="请选择要写入数据的新库"
-                  onChange={(id) => loadSchemasFor(id, 'target', false, true)}
-                  options={modalTargetDsOptions}
-                  filterOption={filterDsOption}
-                  optionRender={renderDsOption}
-                  notFoundContent={
-                    <div
-                      style={{
-                        padding: '8px 4px',
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-muted)',
-                        textAlign: 'center',
-                      }}
-                    >
-                      暂无「目标库」或「通用库」，请先在数据库连接管理中配置
-                    </div>
-                  }
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="targetSchema"
-                label="目标模式 (Schema)"
-                tooltip="可从下拉列表中选择，也可直接手动输入自定义 Schema 名称"
-                rules={[{ required: true, whitespace: true, message: '请指定目标 Schema' }]}
-              >
-                <AutoComplete
-                  allowClear
-                  options={tgtSchemas.map((s) => ({ value: s }))}
-                  filterOption={(inputValue, option) =>
-                    String(option?.value || '')
-                      .toUpperCase()
-                      .includes(inputValue.trim().toUpperCase())
-                  }
-                  notFoundContent={tgtSchemaLoading ? <Spin size="small" /> : undefined}
-                  onOpenChange={(open) => {
-                    const dsId = form.getFieldValue('targetDsId');
-                    if (open && dsId && tgtSchemas.length === 0 && !tgtSchemaLoading) {
-                      loadSchemasFor(dsId, 'target', true, false);
-                    }
-                  }}
-                >
-                  <Input
-                    className="mono"
-                    placeholder={tgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 new_app'}
-                    suffix={tgtSchemaLoading ? <Spin size="small" /> : undefined}
-                  />
-                </AutoComplete>
-              </Form.Item>
-            </Col>
-          </Row>
-
-          {(watchedSourceDsId || watchedTargetDsId) && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
-                padding: '8px 12px',
-                marginBottom: 14,
-                borderRadius: 8,
-                background: 'var(--bg-canvas)',
-                border: '1px solid var(--border-default)',
-                fontSize: 'var(--fs-xs)',
-              }}
+              ]}
             >
-              <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>迁移链路预览</span>
-              <StatusPill tone="neutral" mono>
-                {watchedSourceDsId
-                  ? `${dsMap.get(watchedSourceDsId)?.name || watchedSourceDsId} · ${watchedSourceSchema || '未选 Schema'}`
-                  : '待选来源库'}
-              </StatusPill>
-              <ArrowRight size={13} color="var(--text-subtle)" />
-              <StatusPill tone="green" mono>
-                {watchedTargetDsId
-                  ? `${dsMap.get(watchedTargetDsId)?.name || watchedTargetDsId} · ${watchedTargetSchema || '未选 Schema'}`
-                  : '待选目标库'}
-              </StatusPill>
-            </div>
-          )}
+              <Input placeholder="如 第一批-核心基础档案（Oracle 迁达梦 DM8，不可重名）" />
+            </Form.Item>
+
+            <Form.Item name="remark" label="批次说明" style={{ marginBottom: 0 }}>
+              <Input.TextArea rows={2} placeholder="记录业务背景、源库字符集或注意事项" />
+            </Form.Item>
+          </div>
+
+          <div className="form-section-group" style={{ marginBottom: editing ? 14 : 0 }}>
+            <div className="form-section-title">来源库 / 目标库迁移链路配置</div>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="sourceDsId"
+                  label="来源库（老库）"
+                  tooltip="仅筛选数据库连接管理中用途为「来源库」或「通用库」的连接"
+                  rules={[{ required: true, message: '请选择来源库' }]}
+                >
+                  <Select
+                    showSearch
+                    placeholder="请选择要迁出数据的老库"
+                    onChange={(id) => loadSchemasFor(id, 'source', false, true)}
+                    options={modalSourceDsOptions}
+                    filterOption={filterDsOption}
+                    optionRender={renderDsOption}
+                    notFoundContent={
+                      <div
+                        style={{
+                          padding: '8px 4px',
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--text-muted)',
+                          textAlign: 'center',
+                        }}
+                      >
+                        暂无「来源库」或「通用库」，请先在数据库连接管理中配置
+                      </div>
+                    }
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="sourceSchema"
+                  label="来源模式 (Schema)"
+                  tooltip="可从下拉列表中选择，也可直接手动输入目标库未连通时的 Schema 名称"
+                  rules={[{ required: true, whitespace: true, message: '请指定来源 Schema' }]}
+                >
+                  <AutoComplete
+                    allowClear
+                    options={srcSchemas.map((s) => ({ value: s }))}
+                    filterOption={(inputValue, option) =>
+                      String(option?.value || '')
+                        .toUpperCase()
+                        .includes(inputValue.trim().toUpperCase())
+                    }
+                    notFoundContent={srcSchemaLoading ? <Spin size="small" /> : undefined}
+                    onOpenChange={(open) => {
+                      const dsId = form.getFieldValue('sourceDsId');
+                      if (open && dsId && srcSchemas.length === 0 && !srcSchemaLoading) {
+                        loadSchemasFor(dsId, 'source', true, false);
+                      }
+                    }}
+                  >
+                    <Input
+                      className="mono"
+                      placeholder={srcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 LEGACY'}
+                      suffix={srcSchemaLoading ? <Spin size="small" /> : undefined}
+                    />
+                  </AutoComplete>
+                </Form.Item>
+              </Col>
+            </Row>
+
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="targetDsId"
+                  label="目标库（新库）"
+                  tooltip="仅筛选数据库连接管理中用途为「目标库」或「通用库」的连接"
+                  rules={[{ required: true, message: '请选择目标库' }]}
+                  style={{ marginBottom: 0 }}
+                >
+                  <Select
+                    showSearch
+                    placeholder="请选择要写入数据的新库"
+                    onChange={(id) => loadSchemasFor(id, 'target', false, true)}
+                    options={modalTargetDsOptions}
+                    filterOption={filterDsOption}
+                    optionRender={renderDsOption}
+                    notFoundContent={
+                      <div
+                        style={{
+                          padding: '8px 4px',
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--text-muted)',
+                          textAlign: 'center',
+                        }}
+                      >
+                        暂无「目标库」或「通用库」，请先在数据库连接管理中配置
+                      </div>
+                    }
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="targetSchema"
+                  label="目标模式 (Schema)"
+                  tooltip="可从下拉列表中选择，也可直接手动输入自定义 Schema 名称"
+                  rules={[{ required: true, whitespace: true, message: '请指定目标 Schema' }]}
+                  style={{ marginBottom: 0 }}
+                >
+                  <AutoComplete
+                    allowClear
+                    options={tgtSchemas.map((s) => ({ value: s }))}
+                    filterOption={(inputValue, option) =>
+                      String(option?.value || '')
+                        .toUpperCase()
+                        .includes(inputValue.trim().toUpperCase())
+                    }
+                    notFoundContent={tgtSchemaLoading ? <Spin size="small" /> : undefined}
+                    onOpenChange={(open) => {
+                      const dsId = form.getFieldValue('targetDsId');
+                      if (open && dsId && tgtSchemas.length === 0 && !tgtSchemaLoading) {
+                        loadSchemasFor(dsId, 'target', true, false);
+                      }
+                    }}
+                  >
+                    <Input
+                      className="mono"
+                      placeholder={tgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 new_app'}
+                      suffix={tgtSchemaLoading ? <Spin size="small" /> : undefined}
+                    />
+                  </AutoComplete>
+                </Form.Item>
+              </Col>
+            </Row>
+
+            {(watchedSourceDsId || watchedTargetDsId) && (
+              <div
+                className="readonly-field-box"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  padding: '8px 12px',
+                  marginTop: 12,
+                  fontSize: 'var(--fs-xs)',
+                }}
+              >
+                <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>迁移链路预览</span>
+                <StatusPill tone="neutral" mono>
+                  {watchedSourceDsId
+                    ? `${dsMap.get(watchedSourceDsId)?.name || watchedSourceDsId} · ${watchedSourceSchema || '未选 Schema'}`
+                    : '待选来源库'}
+                </StatusPill>
+                <ArrowRight size={13} color="var(--text-subtle)" />
+                <StatusPill tone="green" mono>
+                  {watchedTargetDsId
+                    ? `${dsMap.get(watchedTargetDsId)?.name || watchedTargetDsId} · ${watchedTargetSchema || '未选 Schema'}`
+                    : '待选目标库'}
+                </StatusPill>
+              </div>
+            )}
+          </div>
 
           {editing && (
             <Alert
               type="info"
               showIcon
               icon={<Info size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-              style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+              style={{ marginBottom: 0, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
               message="修改来源或目标 Schema 并保存后，系统将自动批量同步本批次下所有使用旧 Schema 的映射任务（跨 Schema 关联的表不受影响）。"
             />
           )}
-
-          <Form.Item name="remark" label="批次说明" style={{ marginBottom: 4 }}>
-            <Input.TextArea rows={2} placeholder="记录业务背景、源库字符集或注意事项" />
-          </Form.Item>
         </Form>
       </Modal>
       <Modal
@@ -1643,215 +1649,222 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           />
         )}
         <Form form={cloneForm} layout="vertical">
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="projectName"
-                label="新批次名称"
-                rules={[
-                  { required: true, whitespace: true, message: '请输入新批次名称' },
-                  {
-                    validator: (_, value?: string) => {
-                      const trimmed = (value || '').trim().toLowerCase();
-                      if (!trimmed) return Promise.resolve();
-                      const dup = projects.some((p) => p.name.trim().toLowerCase() === trimmed);
-                      return dup
-                        ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
-                        : Promise.resolve();
+          <div className="form-section-group">
+            <div className="form-section-title">新批次基本信息</div>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="projectName"
+                  label="新批次名称"
+                  rules={[
+                    { required: true, whitespace: true, message: '请输入新批次名称' },
+                    {
+                      validator: (_, value?: string) => {
+                        const trimmed = (value || '').trim().toLowerCase();
+                        if (!trimmed) return Promise.resolve();
+                        const dup = projects.some((p) => p.name.trim().toLowerCase() === trimmed);
+                        return dup
+                          ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
+                          : Promise.resolve();
+                      },
                     },
-                  },
-                ]}
-              >
-                <Input placeholder="输入新批次名称" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="projectCode"
-                label="新批次编码"
-                tooltip="唯一标识该迁移批次的编码，建议使用字母、数字与下划线"
-                rules={[{ required: true, whitespace: true, message: '请输入新批次编码' }]}
-              >
-                <Input className="mono" placeholder="如 BATCH_02_COPY" />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="sourceDsId"
-                label="来源库（可选替换）"
-                tooltip="默认沿用原批次来源库，也可切换为其他「来源库」或「通用库」"
-              >
-                <Select
-                  showSearch
-                  placeholder="沿用原来源库"
-                  onChange={(id) => void loadCloneSchemasFor(id, 'source', false, true)}
-                  options={cloneSourceDsOptions}
-                  filterOption={filterDsOption}
-                  optionRender={renderDsOption}
-                  notFoundContent={
-                    <div
-                      style={{
-                        padding: '8px 4px',
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-muted)',
-                        textAlign: 'center',
-                      }}
-                    >
-                      暂无「来源库」或「通用库」，请先在数据库连接管理中配置
-                    </div>
-                  }
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="sourceSchema"
-                label="来源模式 (Schema)"
-                tooltip="可选择或手动输入新批次的来源 Schema"
-              >
-                <AutoComplete
-                  allowClear
-                  options={cloneSrcSchemas.map((s) => ({ value: s }))}
-                  filterOption={(inputValue, option) =>
-                    String(option?.value || '')
-                      .toUpperCase()
-                      .includes(inputValue.trim().toUpperCase())
-                  }
-                  notFoundContent={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
-                  onOpenChange={(open) => {
-                    const dsId = cloneForm.getFieldValue('sourceDsId');
-                    if (open && dsId && cloneSrcSchemas.length === 0 && !cloneSrcSchemaLoading) {
-                      void loadCloneSchemasFor(dsId, 'source', true, false);
-                    }
-                  }}
+                  ]}
+                  style={{ marginBottom: 0 }}
                 >
-                  <Input
-                    className="mono"
-                    placeholder={cloneSrcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
-                    suffix={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
-                  />
-                </AutoComplete>
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="targetDsId"
-                label="目标库（可选替换）"
-                tooltip="默认沿用原批次目标库，也可切换为其他「目标库」或「通用库」"
-              >
-                <Select
-                  showSearch
-                  placeholder="沿用原目标库"
-                  onChange={(id) => void loadCloneSchemasFor(id, 'target', false, true)}
-                  options={cloneTargetDsOptions}
-                  filterOption={filterDsOption}
-                  optionRender={renderDsOption}
-                  notFoundContent={
-                    <div
-                      style={{
-                        padding: '8px 4px',
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-muted)',
-                        textAlign: 'center',
-                      }}
-                    >
-                      暂无「目标库」或「通用库」，请先在数据库连接管理中配置
-                    </div>
-                  }
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="targetSchema"
-                label="目标模式 (Schema)"
-                tooltip="可选择或手动输入新批次的目标 Schema"
-              >
-                <AutoComplete
-                  allowClear
-                  options={cloneTgtSchemas.map((s) => ({ value: s }))}
-                  filterOption={(inputValue, option) =>
-                    String(option?.value || '')
-                      .toUpperCase()
-                      .includes(inputValue.trim().toUpperCase())
-                  }
-                  notFoundContent={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
-                  onOpenChange={(open) => {
-                    const dsId = cloneForm.getFieldValue('targetDsId');
-                    if (open && dsId && cloneTgtSchemas.length === 0 && !cloneTgtSchemaLoading) {
-                      void loadCloneSchemasFor(dsId, 'target', true, false);
-                    }
-                  }}
+                  <Input placeholder="输入新批次名称" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="projectCode"
+                  label="新批次编码"
+                  tooltip="唯一标识该迁移批次的编码，建议使用字母、数字与下划线"
+                  rules={[{ required: true, whitespace: true, message: '请输入新批次编码' }]}
+                  style={{ marginBottom: 0 }}
                 >
-                  <Input
-                    className="mono"
-                    placeholder={cloneTgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
-                    suffix={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
-                  />
-                </AutoComplete>
-              </Form.Item>
-            </Col>
-          </Row>
+                  <Input className="mono" placeholder="如 BATCH_02_COPY" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
 
-          {(watchedCloneSourceDsId || watchedCloneTargetDsId) && (
+          <div className="form-section-group">
+            <div className="form-section-title">来源库 / 目标库迁移链路配置</div>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="sourceDsId"
+                  label="来源库（可选替换）"
+                  tooltip="默认沿用原批次来源库，也可切换为其他「来源库」或「通用库」"
+                >
+                  <Select
+                    showSearch
+                    placeholder="沿用原来源库"
+                    onChange={(id) => void loadCloneSchemasFor(id, 'source', false, true)}
+                    options={cloneSourceDsOptions}
+                    filterOption={filterDsOption}
+                    optionRender={renderDsOption}
+                    notFoundContent={
+                      <div
+                        style={{
+                          padding: '8px 4px',
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--text-muted)',
+                          textAlign: 'center',
+                        }}
+                      >
+                        暂无「来源库」或「通用库」，请先在数据库连接管理中配置
+                      </div>
+                    }
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="sourceSchema"
+                  label="来源模式 (Schema)"
+                  tooltip="可选择或手动输入新批次的来源 Schema"
+                >
+                  <AutoComplete
+                    allowClear
+                    options={cloneSrcSchemas.map((s) => ({ value: s }))}
+                    filterOption={(inputValue, option) =>
+                      String(option?.value || '')
+                        .toUpperCase()
+                        .includes(inputValue.trim().toUpperCase())
+                    }
+                    notFoundContent={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
+                    onOpenChange={(open) => {
+                      const dsId = cloneForm.getFieldValue('sourceDsId');
+                      if (open && dsId && cloneSrcSchemas.length === 0 && !cloneSrcSchemaLoading) {
+                        void loadCloneSchemasFor(dsId, 'source', true, false);
+                      }
+                    }}
+                  >
+                    <Input
+                      className="mono"
+                      placeholder={cloneSrcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
+                      suffix={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
+                    />
+                  </AutoComplete>
+                </Form.Item>
+              </Col>
+            </Row>
+
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="targetDsId"
+                  label="目标库（可选替换）"
+                  tooltip="默认沿用原批次目标库，也可切换为其他「目标库」或「通用库」"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Select
+                    showSearch
+                    placeholder="沿用原目标库"
+                    onChange={(id) => void loadCloneSchemasFor(id, 'target', false, true)}
+                    options={cloneTargetDsOptions}
+                    filterOption={filterDsOption}
+                    optionRender={renderDsOption}
+                    notFoundContent={
+                      <div
+                        style={{
+                          padding: '8px 4px',
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--text-muted)',
+                          textAlign: 'center',
+                        }}
+                      >
+                        暂无「目标库」或「通用库」，请先在数据库连接管理中配置
+                      </div>
+                    }
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="targetSchema"
+                  label="目标模式 (Schema)"
+                  tooltip="可选择或手动输入新批次的目标 Schema"
+                  style={{ marginBottom: 0 }}
+                >
+                  <AutoComplete
+                    allowClear
+                    options={cloneTgtSchemas.map((s) => ({ value: s }))}
+                    filterOption={(inputValue, option) =>
+                      String(option?.value || '')
+                        .toUpperCase()
+                        .includes(inputValue.trim().toUpperCase())
+                    }
+                    notFoundContent={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
+                    onOpenChange={(open) => {
+                      const dsId = cloneForm.getFieldValue('targetDsId');
+                      if (open && dsId && cloneTgtSchemas.length === 0 && !cloneTgtSchemaLoading) {
+                        void loadCloneSchemasFor(dsId, 'target', true, false);
+                      }
+                    }}
+                  >
+                    <Input
+                      className="mono"
+                      placeholder={cloneTgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
+                      suffix={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
+                    />
+                  </AutoComplete>
+                </Form.Item>
+              </Col>
+            </Row>
+
+            {(watchedCloneSourceDsId || watchedCloneTargetDsId) && (
+              <div
+                className="readonly-field-box"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  padding: '8px 12px',
+                  marginTop: 12,
+                  fontSize: 'var(--fs-xs)',
+                }}
+              >
+                <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>目标链路预览</span>
+                <StatusPill tone="neutral" mono>
+                  {watchedCloneSourceDsId
+                    ? `${dsMap.get(watchedCloneSourceDsId)?.name || watchedCloneSourceDsId} · ${watchedCloneSourceSchema || '沿用原 Schema'}`
+                    : '沿用原来源库'}
+                </StatusPill>
+                <ArrowRight size={13} color="var(--text-subtle)" />
+                <StatusPill tone="green" mono>
+                  {watchedCloneTargetDsId
+                    ? `${dsMap.get(watchedCloneTargetDsId)?.name || watchedCloneTargetDsId} · ${watchedCloneTargetSchema || '沿用原 Schema'}`
+                    : '沿用原目标库'}
+                </StatusPill>
+              </div>
+            )}
+          </div>
+
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">克隆选项</div>
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
-                padding: '8px 12px',
-                marginBottom: 14,
-                borderRadius: 8,
-                background: 'var(--bg-canvas)',
-                border: '1px solid var(--border-default)',
-                fontSize: 'var(--fs-xs)',
+                justifyContent: 'space-between',
+                gap: 12,
               }}
             >
-              <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>目标链路预览</span>
-              <StatusPill tone="neutral" mono>
-                {watchedCloneSourceDsId
-                  ? `${dsMap.get(watchedCloneSourceDsId)?.name || watchedCloneSourceDsId} · ${watchedCloneSourceSchema || '沿用原 Schema'}`
-                  : '沿用原来源库'}
-              </StatusPill>
-              <ArrowRight size={13} color="var(--text-subtle)" />
-              <StatusPill tone="green" mono>
-                {watchedCloneTargetDsId
-                  ? `${dsMap.get(watchedCloneTargetDsId)?.name || watchedCloneTargetDsId} · ${watchedCloneTargetSchema || '沿用原 Schema'}`
-                  : '沿用原目标库'}
-              </StatusPill>
-            </div>
-          )}
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              padding: '10px 12px',
-              borderRadius: 8,
-              background: 'var(--bg-canvas)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-                包含已禁用任务
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                  包含已禁用任务
+                </div>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                  开启后将同时复制原批次中处于禁用状态的映射任务；关闭则仅克隆已启用的任务
+                </div>
               </div>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                开启后将同时复制原批次中处于禁用状态的映射任务；关闭则仅克隆已启用的任务
-              </div>
+              <Form.Item name="includeDisabled" valuePropName="checked" style={{ marginBottom: 0, flexShrink: 0 }}>
+                <Switch size="small" />
+              </Form.Item>
             </div>
-            <Form.Item name="includeDisabled" valuePropName="checked" style={{ marginBottom: 0, flexShrink: 0 }}>
-              <Switch size="small" />
-            </Form.Item>
           </div>
         </Form>
       </Modal>

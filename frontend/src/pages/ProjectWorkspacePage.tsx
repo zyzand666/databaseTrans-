@@ -421,9 +421,9 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               icon={<ScanSearch size={13} strokeWidth={1.9} />}
               onClick={() => handleOpenRowXRay()}
               style={{
-                borderColor: 'var(--accent-blue-border)',
-                background: 'var(--accent-blue-soft)',
-                color: 'var(--accent-blue-text)',
+                borderColor: 'var(--brand-border, #c7d2fe)',
+                background: 'var(--brand-soft, #eef2ff)',
+                color: 'var(--brand-text, #4338ca)',
                 fontWeight: 550,
               }}
             >

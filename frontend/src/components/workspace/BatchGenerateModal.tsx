@@ -475,68 +475,71 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
           message="已启用多维智能匹配（表名规范化 + 缩写/编辑距离模糊 + 中文表注释相似度，1:1 防冲突分配）：高置信（≥85%）已自动勾选，疑似推荐（60–84%）已填入候选但需核对后勾选；未匹配源表也可直接勾选生成「停用态待配骨架任务」，字段 0 匹配的表对同样会创建为停用骨架任务而非报错失败，后续进入映射编辑器补选目标表或配置字段即可。"
         />
 
-        <Row gutter={12} align="middle">
-          <Col span={6}>
-            <Input
-              allowClear
-              placeholder="搜索源表名 / 注释 / 目标表名"
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-            />
-          </Col>
-          <Col span={5}>
-            <Select
-              style={{ width: '100%' }}
-              value={writeMode}
-              onChange={setWriteMode}
-              options={[
-                { value: 'AUTO', label: '写入模式：自动最优' },
-                { value: 'UPSERT', label: '写入模式：主键冲突覆盖 (UPSERT)' },
-                { value: 'SKIP_DUPLICATE', label: '写入模式：主键冲突跳过 (SKIP)' },
-                { value: 'JDBC_BATCH', label: '写入模式：标准 JDBC 批量写' },
-              ]}
-            />
-          </Col>
-          <Col span={4}>
-            <Select
-              style={{ width: '100%' }}
-              value={preCleanMode}
-              onChange={setPreCleanMode}
-              options={[
-                { value: 'NONE', label: '写入前：保留追加' },
-                { value: 'TRUNCATE', label: '写入前：清空目标表 (TRUNCATE)' },
-              ]}
-            />
-          </Col>
-          <Col span={9} style={{ textAlign: 'right' }}>
-            <Space size={10} wrap>
-              <Tooltip title="开启后，目标表所有非空（非主键）列自动附带「空值按类型兜底」清洗规则：文本→空格、数值→0、布尔→false、日期→1970-01-01">
+        <div className="form-section-group" style={{ marginBottom: 0, padding: '12px 14px' }}>
+          <div className="form-section-title">批量生成策略与筛选</div>
+          <Row gutter={12} align="middle">
+            <Col span={6}>
+              <Input
+                allowClear
+                placeholder="搜索源表名 / 注释 / 目标表名"
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+              />
+            </Col>
+            <Col span={5}>
+              <Select
+                style={{ width: '100%' }}
+                value={writeMode}
+                onChange={setWriteMode}
+                options={[
+                  { value: 'AUTO', label: '写入模式：自动最优' },
+                  { value: 'UPSERT', label: '写入模式：主键冲突覆盖 (UPSERT)' },
+                  { value: 'SKIP_DUPLICATE', label: '写入模式：主键冲突跳过 (SKIP)' },
+                  { value: 'JDBC_BATCH', label: '写入模式：标准 JDBC 批量写' },
+                ]}
+              />
+            </Col>
+            <Col span={4}>
+              <Select
+                style={{ width: '100%' }}
+                value={preCleanMode}
+                onChange={setPreCleanMode}
+                options={[
+                  { value: 'NONE', label: '写入前：保留追加' },
+                  { value: 'TRUNCATE', label: '写入前：清空目标表 (TRUNCATE)' },
+                ]}
+              />
+            </Col>
+            <Col span={9} style={{ textAlign: 'right' }}>
+              <Space size={10} wrap>
+                <Tooltip title="开启后，目标表所有非空（非主键）列自动附带「空值按类型兜底」清洗规则：文本→空格、数值→0、布尔→false、日期→1970-01-01">
+                  <Space size={5}>
+                    <Switch size="small" checked={defaultNullFallback} onChange={setDefaultNullFallback} />
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      非空列兜底
+                    </span>
+                  </Space>
+                </Tooltip>
                 <Space size={5}>
-                  <Switch size="small" checked={defaultNullFallback} onChange={setDefaultNullFallback} />
+                  <Switch size="small" checked={onlyUnmapped} onChange={setOnlyUnmapped} />
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                    非空列兜底
+                    仅看未建
                   </span>
                 </Space>
-              </Tooltip>
-              <Space size={5}>
-                <Switch size="small" checked={onlyUnmapped} onChange={setOnlyUnmapped} />
-                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                  仅看未建
-                </span>
+                <Tooltip title="强制清空元数据缓存并重新扫描源库与目标库最新表清单">
+                  <Button
+                    size="small"
+                    loading={loading}
+                    icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                    onClick={() => void loadPreview(true)}
+                  >
+                    刷新库表
+                  </Button>
+                </Tooltip>
               </Space>
-              <Tooltip title="强制清空元数据缓存并重新扫描源库与目标库最新表清单">
-                <Button
-                  size="small"
-                  loading={loading}
-                  icon={<RefreshCw size={13} strokeWidth={1.8} />}
-                  onClick={() => void loadPreview(true)}
-                >
-                  刷新库表
-                </Button>
-              </Tooltip>
-            </Space>
-          </Col>
-        </Row>
+            </Col>
+          </Row>
+        </div>
 
         {preCleanMode === 'TRUNCATE' && (
           <Alert
@@ -553,7 +556,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
             alignItems: 'center',
             padding: '6px 10px',
             borderRadius: 8,
-            background: 'var(--bg-canvas)',
+            background: 'var(--bg-group, #f7f8fb)',
             border: '1px solid var(--border-default)',
             flexWrap: 'wrap',
             gap: 8,

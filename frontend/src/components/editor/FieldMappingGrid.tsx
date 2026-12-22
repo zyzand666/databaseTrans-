@@ -440,7 +440,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   );
 
   const focusedRingStyle = (col: GridEditCol): React.CSSProperties | undefined =>
-    focusedCol === col ? { boxShadow: '0 0 0 2px rgba(37, 99, 235, 0.25)', borderColor: 'var(--accent-blue)' } : undefined;
+    focusedCol === col ? { boxShadow: '0 0 0 3px rgba(79, 70, 229, 0.16)', borderColor: 'var(--brand-primary)' } : undefined;
 
   const { sourceIssues, targetIssues, cleanIssues, exceedIssues, hasErr, hasWarn } = useMemo(() => {
     const s: MappingValidationIssue[] = [];
@@ -1043,9 +1043,11 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
           </div>
         ) : normalizedMode === 'CONST' ? (
           <span
+            className="readonly-field-box"
             style={{
-              display: 'inline-block',
-              color: 'var(--text-subtle)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              padding: '2px 8px',
               fontSize: 'var(--fs-xs)',
             }}
           >

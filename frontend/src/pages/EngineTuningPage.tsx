@@ -484,7 +484,11 @@ export default function EngineTuningPage() {
       const isDeviatingDefault = recVal !== undefined && !valueEquals(val, recVal);
 
       return (
-        <div key={item.key} className={`settings-row${isModified ? ' is-modified' : ''}`}>
+        <div
+          key={item.key}
+          className={`settings-row${isModified ? ' is-modified' : ''}`}
+          style={{ padding: '12px 4px' }}
+        >
           <div style={{ minWidth: 0 }}>
             <div className="settings-row-label">
               {isModified && <span className="settings-dirty-dot" title="已修改（未保存）" />}
@@ -551,6 +555,7 @@ export default function EngineTuningPage() {
         <div
           key={item.key}
           className={`settings-row settings-row-toggle${isModified ? ' is-modified' : ''}`}
+          style={{ padding: '12px 4px' }}
         >
           <div style={{ minWidth: 0 }}>
             <div className="settings-row-label">
@@ -769,15 +774,14 @@ export default function EngineTuningPage() {
               </div>
               {view?.configFilePath && (
                 <div
+                  className="readonly-field-box"
                   style={{
-                    paddingTop: 8,
+                    padding: '6px 9px',
                     marginTop: 2,
-                    borderTop: '1px solid var(--border-muted)',
                     fontSize: 12,
-                    color: 'var(--text-subtle)',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 5,
+                    gap: 6,
                   }}
                 >
                   <FileText size={12} strokeWidth={1.8} style={{ flexShrink: 0 }} />
@@ -815,11 +819,49 @@ export default function EngineTuningPage() {
             </Space>
           </div>
 
-          <div>
-            {activeSection === 'concurrency' && renderNumericList(CONCURRENCY_PARAMS)}
-            {activeSection === 'pipeline' && renderNumericList(PIPELINE_PARAMS)}
-            {activeSection === 'features' && renderFeatureList()}
-            {activeSection === 'pool' && renderNumericList(POOL_PARAMS)}
+          <div style={{ padding: '16px 20px' }}>
+            {activeSection === 'concurrency' && (
+              <>
+                <div className="form-section-group">
+                  <div className="form-section-title">全局与 SSH 并发上限</div>
+                  {renderNumericList(CONCURRENCY_PARAMS.slice(0, 3))}
+                </div>
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div className="form-section-title">单表自动分片默认策略</div>
+                  {renderNumericList(CONCURRENCY_PARAMS.slice(3))}
+                </div>
+              </>
+            )}
+            {activeSection === 'pipeline' && (
+              <>
+                <div className="form-section-group">
+                  <div className="form-section-title">读写流式吞吐与背压队列</div>
+                  {renderNumericList(PIPELINE_PARAMS.slice(0, 4))}
+                </div>
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div className="form-section-title">脏数据熔断阈值</div>
+                  {renderNumericList(PIPELINE_PARAMS.slice(4))}
+                </div>
+              </>
+            )}
+            {activeSection === 'features' && (
+              <div className="form-section-group" style={{ marginBottom: 0 }}>
+                <div className="form-section-title">架构级零侵入优化特性</div>
+                {renderFeatureList()}
+              </div>
+            )}
+            {activeSection === 'pool' && (
+              <>
+                <div className="form-section-group">
+                  <div className="form-section-title">HikariCP 连接池规模</div>
+                  {renderNumericList(POOL_PARAMS.slice(0, 2))}
+                </div>
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div className="form-section-title">链路与 Socket 超时保护</div>
+                  {renderNumericList(POOL_PARAMS.slice(2))}
+                </div>
+              </>
+            )}
           </div>
         </section>
       </div>
@@ -842,7 +884,7 @@ export default function EngineTuningPage() {
                       {formatParamValue(d.from, d.unit)}
                     </span>
                     <ArrowRight size={11} color="var(--text-subtle)" />
-                    <span style={{ fontWeight: 650, color: 'var(--accent-blue-text)' }}>
+                    <span style={{ fontWeight: 650, color: 'var(--brand-text, var(--accent-blue-text))' }}>
                       {formatParamValue(d.to, d.unit)}
                     </span>
                   </span>

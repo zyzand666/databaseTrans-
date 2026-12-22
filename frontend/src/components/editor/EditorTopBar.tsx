@@ -199,7 +199,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
       ? 'var(--status-amber)'
       : mappingProgress.percent >= 100
         ? 'var(--status-green)'
-        : 'var(--accent-blue)';
+        : 'var(--brand-primary)';
 
   const jobSwitcherContent = (
     <div style={{ width: 340, display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -458,7 +458,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                       ? `1px solid ${enabledHover ? 'var(--status-green)' : 'var(--status-green-border)'}`
                       : `1px dashed ${enabledHover ? 'var(--text-muted)' : 'var(--border-strong)'}`,
                   color: job.enabled === 1 ? 'var(--status-green-text)' : 'var(--text-secondary)',
-                  boxShadow: enabledHover ? '0 1px 3px rgba(9, 9, 11, 0.08)' : 'none',
+                  boxShadow: enabledHover ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
                 }}
               >
                 <Power size={11} strokeWidth={2.2} style={{ flexShrink: 0 }} />

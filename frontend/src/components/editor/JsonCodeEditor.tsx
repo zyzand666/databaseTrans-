@@ -74,7 +74,7 @@ const geistJsonHighlightStyle = HighlightStyle.define([
   { tag: t.number, color: '#b45309' },
   { tag: t.bool, color: '#7c3aed', fontWeight: '600' },
   { tag: t.null, color: '#dc2626', fontStyle: 'italic' },
-  { tag: t.punctuation, color: '#71717a' },
+  { tag: t.punctuation, color: '#64748b' },
 ]);
 
 /** Simple bounded brace/bracket fold service for indented JSON (caps lookahead to prevent O(L^2) stalls on huge DSLs) */
@@ -118,18 +118,21 @@ const jsonBraceFoldService = foldService.of((state, lineStart, lineEnd) => {
 
 const geistJsonTheme = EditorView.theme({
   '&': {
-    backgroundColor: '#fafafa',
-    color: '#09090b',
+    backgroundColor: 'var(--bg-surface)',
+    color: 'var(--text-primary)',
     fontFamily: 'var(--font-mono)',
     fontSize: '12.5px',
     lineHeight: '1.6',
-    border: '1px solid var(--border-default)',
+    border: '1px solid var(--border-strong)',
     borderRadius: '8px',
+    boxShadow: '0 1px 2px rgba(15, 23, 42, 0.05)',
     overflow: 'hidden',
+    transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
   },
   '&.cm-focused': {
     outline: 'none',
-    borderColor: '#18181b',
+    borderColor: 'var(--brand-primary)',
+    boxShadow: '0 0 0 3.5px rgba(79, 70, 229, 0.16)',
   },
   '.cm-scroller': {
     minHeight: '460px',
@@ -139,30 +142,30 @@ const geistJsonTheme = EditorView.theme({
   },
   '.cm-content': {
     padding: '10px 8px',
-    caretColor: '#09090b',
+    caretColor: 'var(--brand-primary)',
   },
   '.cm-gutters': {
-    backgroundColor: '#f4f4f5',
-    color: '#a1a1aa',
-    borderRight: '1px solid #e4e4e7',
+    backgroundColor: 'var(--bg-subtle)',
+    color: 'var(--text-subtle)',
+    borderRight: '1px solid var(--border-default)',
     userSelect: 'none',
   },
   '.cm-activeLineGutter': {
-    backgroundColor: '#e4e4e7',
-    color: '#18181b',
+    backgroundColor: 'var(--brand-soft, #eef2ff)',
+    color: 'var(--brand-text, #4338ca)',
   },
   '.cm-activeLine': {
-    backgroundColor: 'rgba(24, 24, 27, 0.035)',
+    backgroundColor: 'rgba(79, 70, 229, 0.045)',
   },
   '.cm-matchingBracket': {
-    backgroundColor: 'rgba(37, 99, 235, 0.14)',
-    outline: '1px solid rgba(37, 99, 235, 0.45)',
+    backgroundColor: 'rgba(79, 70, 229, 0.14)',
+    outline: '1px solid rgba(79, 70, 229, 0.45)',
     borderRadius: '2px',
   },
   '.cm-foldPlaceholder': {
-    backgroundColor: '#eff6ff',
-    border: '1px solid #bfdbfe',
-    color: '#1d4ed8',
+    backgroundColor: 'var(--brand-soft, #eef2ff)',
+    border: '1px solid var(--brand-border, #c7d2fe)',
+    color: 'var(--brand-text, #4338ca)',
     borderRadius: '4px',
     padding: '0 6px',
     margin: '0 4px',
@@ -264,7 +267,7 @@ const JsonCodeEditor = React.memo(function JsonCodeEditor({
           gap: 8,
           padding: '6px 10px',
           borderRadius: 8,
-          background: 'var(--bg-subtle)',
+          background: 'var(--bg-group, #f7f8fb)',
           border: '1px solid var(--border-default)',
         }}
       >

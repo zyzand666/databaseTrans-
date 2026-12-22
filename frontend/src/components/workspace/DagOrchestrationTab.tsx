@@ -3126,7 +3126,7 @@ export default function DagOrchestrationTab({
               style={{
                 padding: '8px 12px',
                 borderBottom: '1px solid var(--border-default)',
-                background: 'var(--bg-canvas)',
+                background: 'var(--bg-group, #f7f8fb)',
                 display: 'flex',
                 flexWrap: 'wrap',
                 gap: 8,
@@ -3824,7 +3824,7 @@ export default function DagOrchestrationTab({
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               connectionLineStyle={{
-                stroke: 'var(--accent-blue)',
+                stroke: 'var(--brand-primary)',
                 strokeWidth: 2,
                 strokeDasharray: '5 4',
               }}
@@ -3860,27 +3860,33 @@ export default function DagOrchestrationTab({
         width={720}
       >
         <Form form={form} layout="vertical">
-          <Form.Item
-            name="jobName"
-            label="任务名称"
-            rules={[
-              { required: true, whitespace: true, message: '请输入任务名称' },
-              {
-                validator: (_, value?: string) => {
-                  const trimmed = (value || '').trim().toLowerCase();
-                  if (!trimmed) return Promise.resolve();
-                  const dup = jobs.some((j) => j.jobName.trim().toLowerCase() === trimmed);
-                  return dup
-                    ? Promise.reject(new Error('当前批次下已存在同名迁移任务，请更换其他名称'))
-                    : Promise.resolve();
+          <div className="form-section-group">
+            <div className="form-section-title">任务基础标识</div>
+            <Form.Item
+              name="jobName"
+              label="任务名称"
+              style={{ marginBottom: 0 }}
+              rules={[
+                { required: true, whitespace: true, message: '请输入任务名称' },
+                {
+                  validator: (_, value?: string) => {
+                    const trimmed = (value || '').trim().toLowerCase();
+                    if (!trimmed) return Promise.resolve();
+                    const dup = jobs.some((j) => j.jobName.trim().toLowerCase() === trimmed);
+                    return dup
+                      ? Promise.reject(new Error('当前批次下已存在同名迁移任务，请更换其他名称'))
+                      : Promise.resolve();
+                  },
                 },
-              },
-            ]}
-          >
-            <Input placeholder="如 节假日表迁移 或 客户信息多表合并（批次内不可重名）" />
-          </Form.Item>
+              ]}
+            >
+              <Input placeholder="如 节假日表迁移 或 客户信息多表合并（批次内不可重名）" />
+            </Form.Item>
+          </div>
 
-          <Form.Item
+          <div className="form-section-group">
+            <div className="form-section-title">老表数据来源</div>
+            <Form.Item
             label={
               <div
                 style={{
@@ -4033,6 +4039,7 @@ export default function DagOrchestrationTab({
               label="只读汇聚 SELECT SQL"
               tooltip="支持多表 JOIN / UNION / GROUP BY 统计汇总（仅限单条 SELECT 语句）"
               rules={[{ required: true, whitespace: true, message: '请输入只读 SELECT SQL' }]}
+              style={{ marginBottom: 0 }}
             >
               <LazySqlCodeEditorField
                 sourceTables={srcTables}
@@ -4043,13 +4050,16 @@ export default function DagOrchestrationTab({
               />
             </Form.Item>
           )}
+          </div>
 
-          <Form.Item
-            name="targetTables"
-            label="目标表"
-            tooltip="选 1 张新表为 N:1 聚表，选多张新表为 1:N / M:N 拆表"
-            rules={[{ required: true, message: '至少选择一张目标表' }]}
-          >
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">新表目标与前置执行顺序</div>
+            <Form.Item
+              name="targetTables"
+              label="目标表"
+              tooltip="选 1 张新表为 N:1 聚表，选多张新表为 1:N / M:N 拆表"
+              rules={[{ required: true, message: '至少选择一张目标表' }]}
+            >
             <Select
               mode="multiple"
               showSearch
@@ -4091,16 +4101,14 @@ export default function DagOrchestrationTab({
                     : { code: '1 : 1', desc: '单表迁移', tone: 'neutral' as PillTone };
             return (
               <div
+                className="readonly-field-box"
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 10,
                   padding: '8px 12px',
-                  marginBottom: 16,
-                  borderRadius: 8,
-                  background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
+                  marginBottom: 14,
                   fontSize: 'var(--fs-xs)',
                 }}
               >
@@ -4119,24 +4127,25 @@ export default function DagOrchestrationTab({
             );
           })()}
 
-          <Form.Item
-            name="dependsOn"
-            label="前置依赖任务"
-            tooltip="可选；选择后本任务会等所选任务全部跑完再开始（例如：订单表依赖客户表先迁完）"
-            style={{ marginBottom: 4 }}
-          >
-            <Select
-              mode="multiple"
-              showSearch
-              allowClear
-              filterOption={(input, opt) => matchesFuzzyFields([opt?.label, opt?.value], input)}
-              placeholder="可选，搜索并选择需先执行完的任务"
-              options={jobs.map((j) => ({
-                value: j.jobCode,
-                label: `${j.jobName} (${j.jobCode})`,
-              }))}
-            />
-          </Form.Item>
+            <Form.Item
+              name="dependsOn"
+              label="前置依赖任务"
+              tooltip="可选；选择后本任务会等所选任务全部跑完再开始（例如：订单表依赖客户表先迁完）"
+              style={{ marginBottom: 0 }}
+            >
+              <Select
+                mode="multiple"
+                showSearch
+                allowClear
+                filterOption={(input, opt) => matchesFuzzyFields([opt?.label, opt?.value], input)}
+                placeholder="可选，搜索并选择需先执行完的任务"
+                options={jobs.map((j) => ({
+                  value: j.jobCode,
+                  label: `${j.jobName} (${j.jobCode})`,
+                }))}
+              />
+            </Form.Item>
+          </div>
         </Form>
       </Modal>
 
@@ -4775,99 +4784,108 @@ export default function DagOrchestrationTab({
             />
           )}
           <Form form={batchConfigForm} layout="vertical">
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item name="writeMode" label="写入模式" tooltip="留空保持不变">
-                  <Select
-                    allowClear
-                    placeholder="保持原配置不变"
-                    options={[
-                      { value: 'AUTO', label: '自动优选 (AUTO)' },
-                      { value: 'COPY', label: '高速流式导入 (COPY)' },
-                      { value: 'JDBC_BATCH', label: '标准批量写入 (JDBC_BATCH)' },
-                      { value: 'UPSERT', label: '主键覆盖更新 (UPSERT)' },
-                      { value: 'SKIP_DUPLICATE', label: '跳过重复主键 (SKIP_DUPLICATE)' },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item name="preCleanMode" label="迁前清理策略" tooltip="留空保持不变">
-                  <Select
-                    allowClear
-                    placeholder="保持原配置不变"
-                    options={[
-                      { value: 'NONE', label: '保留目标表数据 (NONE)' },
-                      { value: 'TRUNCATE', label: '迁前清空目标表 (TRUNCATE)' },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
+            <div className="form-section-group">
+              <div className="form-section-title">写入与迁前清理策略</div>
+              <Row gutter={16}>
+                <Col span={12}>
+                  <Form.Item name="writeMode" label="写入模式" tooltip="留空保持不变" style={{ marginBottom: 0 }}>
+                    <Select
+                      allowClear
+                      placeholder="保持原配置不变"
+                      options={[
+                        { value: 'AUTO', label: '自动优选 (AUTO)' },
+                        { value: 'COPY', label: '高速流式导入 (COPY)' },
+                        { value: 'JDBC_BATCH', label: '标准批量写入 (JDBC_BATCH)' },
+                        { value: 'UPSERT', label: '主键覆盖更新 (UPSERT)' },
+                        { value: 'SKIP_DUPLICATE', label: '跳过重复主键 (SKIP_DUPLICATE)' },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col span={12}>
+                  <Form.Item name="preCleanMode" label="迁前清理策略" tooltip="留空保持不变" style={{ marginBottom: 0 }}>
+                    <Select
+                      allowClear
+                      placeholder="保持原配置不变"
+                      options={[
+                        { value: 'NONE', label: '保留目标表数据 (NONE)' },
+                        { value: 'TRUNCATE', label: '迁前清空目标表 (TRUNCATE)' },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </div>
 
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item name="batchSize" label="批写行数" tooltip="每次提交批次大小，如 5000">
-                  <InputNumber min={100} max={100000} step={500} className="mono" style={{ width: '100%' }} placeholder="不变" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="fetchSize" label="游标抓取数" tooltip="JDBC FetchSize，如 2000">
-                  <InputNumber min={100} max={50000} step={500} className="mono" style={{ width: '100%' }} placeholder="不变" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="parallelShards" label="并行分片数" tooltip="每张表同时执行的分片并发度">
-                  <InputNumber min={1} max={32} className="mono" style={{ width: '100%' }} placeholder="不变" />
-                </Form.Item>
-              </Col>
-            </Row>
+            <div className="form-section-group">
+              <div className="form-section-title">吞吐并发与脏数据容错</div>
+              <Row gutter={16}>
+                <Col span={8}>
+                  <Form.Item name="batchSize" label="批写行数" tooltip="每次提交批次大小，如 5000">
+                    <InputNumber min={100} max={100000} step={500} className="mono" style={{ width: '100%' }} placeholder="不变" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="fetchSize" label="游标抓取数" tooltip="JDBC FetchSize，如 2000">
+                    <InputNumber min={100} max={50000} step={500} className="mono" style={{ width: '100%' }} placeholder="不变" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="parallelShards" label="并行分片数" tooltip="每张表同时执行的分片并发度">
+                    <InputNumber min={1} max={32} className="mono" style={{ width: '100%' }} placeholder="不变" />
+                  </Form.Item>
+                </Col>
+              </Row>
 
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item name="maxDirtyRows" label="最大容忍脏行数" tooltip="超过该阈值触发熔断保护">
-                  <InputNumber min={0} max={10000000} step={1000} className="mono" style={{ width: '100%' }} placeholder="不变" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="maxDirtyRatio" label="最大脏行比例" tooltip="0~1 之间，如 0.05 表示 5%">
-                  <InputNumber min={0} max={1} step={0.01} className="mono" style={{ width: '100%' }} placeholder="不变" />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item name="onExceedLen" label="超长处理策略" tooltip="批量设置字段映射的 onExceedLen">
-                  <Select
-                    allowClear
-                    placeholder="保持原配置"
-                    options={[
-                      { value: 'ERROR', label: '报错进脏表 (ERROR)' },
-                      { value: 'TRUNCATE', label: '自动截断 (TRUNCATE)' },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
+              <Row gutter={16}>
+                <Col span={8}>
+                  <Form.Item name="maxDirtyRows" label="最大容忍脏行数" tooltip="超过该阈值触发熔断保护" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} max={10000000} step={1000} className="mono" style={{ width: '100%' }} placeholder="不变" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="maxDirtyRatio" label="最大脏行比例" tooltip="0~1 之间，如 0.05 表示 5%" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} max={1} step={0.01} className="mono" style={{ width: '100%' }} placeholder="不变" />
+                  </Form.Item>
+                </Col>
+                <Col span={8}>
+                  <Form.Item name="onExceedLen" label="超长处理策略" tooltip="批量设置字段映射的 onExceedLen" style={{ marginBottom: 0 }}>
+                    <Select
+                      allowClear
+                      placeholder="保持原配置"
+                      options={[
+                        { value: 'ERROR', label: '报错进脏表 (ERROR)' },
+                        { value: 'TRUNCATE', label: '自动截断 (TRUNCATE)' },
+                      ]}
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </div>
 
-            <Row gutter={16}>
-              <Col span={24}>
-                <Form.Item
-                  name="whereClause"
-                  label="源端过滤条件 (WHERE)"
-                  tooltip="不带 WHERE 关键字，如 UPDATE_TIME >= DATE '2025-01-01'"
-                  style={{ marginBottom: 8 }}
-                >
-                  <Input.TextArea
-                    className="mono"
-                    rows={2}
-                    disabled={Boolean(watchedClearWhere)}
-                    placeholder="留空保持不变；输入后将统一覆盖所选任务的 WHERE 过滤条件"
-                  />
-                </Form.Item>
-                <Form.Item name="clearWhereClause" valuePropName="checked" style={{ marginBottom: 0 }}>
-                  <Checkbox>清空所选任务原有的 WHERE 过滤条件</Checkbox>
-                </Form.Item>
-              </Col>
-            </Row>
+            <div className="form-section-group" style={{ marginBottom: 0 }}>
+              <div className="form-section-title">源端过滤条件覆写</div>
+              <Row gutter={16}>
+                <Col span={24}>
+                  <Form.Item
+                    name="whereClause"
+                    label="源端过滤条件 (WHERE)"
+                    tooltip="不带 WHERE 关键字，如 UPDATE_TIME >= DATE '2025-01-01'"
+                    style={{ marginBottom: 8 }}
+                  >
+                    <Input.TextArea
+                      className="mono"
+                      rows={2}
+                      disabled={Boolean(watchedClearWhere)}
+                      placeholder="留空保持不变；输入后将统一覆盖所选任务的 WHERE 过滤条件"
+                    />
+                  </Form.Item>
+                  <Form.Item name="clearWhereClause" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>清空所选任务原有的 WHERE 过滤条件</Checkbox>
+                  </Form.Item>
+                </Col>
+              </Row>
+            </div>
           </Form>
         </Space>
       </Modal>

@@ -1,5 +1,5 @@
 ---
-description: DB Migrator 项目前端设计开发规范（Vercel Geist / shadcn Zinc 极简工程风）、代码变更后的强制重新打包重启流程以及自动 Git 提交推送规范。
+description: DB Migrator 项目前端设计开发规范（Linear / Catalyst · Cool Slate + 靛蓝主色锚点）、代码变更后的强制重新打包重启流程以及自动 Git 提交推送规范。
 ---
 
 # DB Migrator 项目开发与交付规范
@@ -8,16 +8,20 @@ description: DB Migrator 项目前端设计开发规范（Vercel Geist / shadcn 
 
 ---
 
-## 1. 前端视觉与 UI 设计规范（Vercel Geist / shadcn Zinc 极简工程风）
+## 1. 前端视觉与 UI 设计规范（Linear / Catalyst · Cool Slate + 靛蓝主色锚点）
 
-本项目全站采用 **Vercel Geist / shadcn (New York · Zinc)** 浅色单主题风格，保持轻简纯粹，**不添加深浅色切换开关**。
+本项目全站采用 **Linear / Catalyst（Cool Slate + Indigo 靛蓝主色锚点）** 浅色单主题风格，保持轻简纯粹与高辨识度的四层表面景深，**不添加深浅色切换开关**。
 
 ### 1.1 色彩与表面令牌（严禁硬编码杂色）
 所有样式优先使用 `frontend/src/styles.css` 中定义的 CSS 变量与 `frontend/src/theme/geistTheme.ts` 中的 Ant Design 5 Token：
-- **画布与表面**：页面画布 `--bg-canvas: #fafafa`；卡片/容器 `--bg-surface: #ffffff`；次级浅底 `--bg-subtle: #f4f4f5`。
-- **边框与层次**：统一使用 `1px solid #e4e4e7`（`--border-default`）及极轻微阴影 `--shadow-xs`，悬浮时加深至 `#d4d4d8`（`--border-strong`）。
-- **文字层级**：主文字 `#09090b`（`--text-primary`），次级 `#52525b`（`--text-secondary`），弱化说明 `#71717a`（`--text-muted`），占位/极弱 `#a1a1aa`（`--text-subtle`）。
-- **主操作色**：主按钮与核心激活态统一使用 Zinc 极深灰 `#18181b`（悬停 `#27272a`），配纯白文字 `#fafafa`。
+- **画布与表面（四层景深）**：页面画布 `--bg-canvas: #f2f4f8`；卡片/容器 `--bg-surface: #ffffff`；分组表单容器 `--bg-group: #f7f8fb`（`.form-section-group`）；次级/只读浅底 `--bg-subtle: #f1f3f8`；悬停底色 `--bg-hover: #f4f6fa`；激活浅底 `--bg-active: #eef2ff`。
+- **边框与层次**：默认容器边框 `1px solid #dde2eb`（`--border-default`），弱分割线 `#e8ecf4`（`--border-muted`），悬浮/强边框 `#c2cad8`（`--border-strong`），输入控件清晰边框 `#c5cedd`（`--border-input`），配合极轻微阴影 `--shadow-xs` / `--shadow-input`。
+- **文字层级**：主文字 `#0f172a`（`--text-primary`），次级 `#334155`（`--text-secondary`），弱化说明 `#475569`（`--text-muted`），占位/极弱 `#64748b`（`--text-subtle`）。
+- **主操作色（Indigo 靛蓝锚点）**：主按钮、Switch 开启态、Tabs 指示条、Progress 默认色、侧边栏/四步流水线激活态统一使用 `--brand-primary: #4f46e5`（悬停 `--brand-primary-hover: #4338ca`，激活 `--brand-active: #3730a3`，柔和激活底 `--brand-soft: #eef2ff`，浅边框 `--brand-border: #c7d2fe`，强调文字 `--brand-text: #4338ca`），配纯白文字 `#ffffff`。
+- **输入控件表面层级与防迷失规范**：
+  - 所有可编辑输入控件（`Input` / `InputNumber` / `DatePicker` / `Select` 触发器 / `.fm-light-box` / 表达式与 SQL 输入槽）默认采用**纯白底 `#ffffff` + `1px solid #c5cedd` 高对比边框 + 微质感阴影 `0 1px 2px rgba(15, 23, 42, 0.05)`**；鼠标悬停边框即时高亮至 `#6366f1`；聚焦/展开态呈现 `#4f46e5` 边框与 `0 0 0 3.5px rgba(79, 70, 229, 0.16)` 柔和靛蓝焦点环。
+  - 禁用/只读控件及 `.readonly-field-box` 统一使用浅灰底 `#f1f3f8` + 淡边框 `#e2e8f0`（或虚线框）+ 无阴影 + `#64748b` 文字，一眼区分“可编辑输入”与“只读/禁用”。
+  - 密集表单弹窗/设置页应使用 `.form-section-group`（`#f7f8fb` 微冷灰分组块）+ `.form-section-title`（`3px × 12px` 靛蓝左竖标）托起纯白输入槽；下拉菜单弹层（`.ant-select-dropdown` / `.ant-cascader-dropdown`）及多选标签保持既有清爽样式与交互不变。
 - **克制语义色**：仅用于状态胶囊、数据指示点与校验结论：
   - 蓝（进行中 / 链接 / 1:N）：`#2563eb` / 浅底 `#eff6ff` / 边框 `#bfdbfe`
   - 绿（成功 / 目标库 / 在线）：`#10b981` / 浅底 `#ecfdf5` / 边框 `#a7f3d0`

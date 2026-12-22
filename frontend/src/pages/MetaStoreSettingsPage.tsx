@@ -802,12 +802,11 @@ export default function MetaStoreSettingsPage() {
               <span className="mono settings-footprint-val">{totalRows.toLocaleString()}</span>
             </div>
             <div
+              className="readonly-field-box"
               style={{
-                paddingTop: 8,
+                padding: '6px 9px',
                 marginTop: 2,
-                borderTop: '1px solid var(--border-muted)',
                 fontSize: 12,
-                color: 'var(--text-subtle)',
               }}
             >
               <Tooltip title={status?.configFilePath || './data/meta-store.json'}>
@@ -883,11 +882,9 @@ export default function MetaStoreSettingsPage() {
                 <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 16 }}>
                   {cur?.jdbcUrl && (
                     <div
+                      className="readonly-field-box"
                       style={{
                         padding: '10px 12px',
-                        borderRadius: 8,
-                        background: 'var(--bg-canvas)',
-                        border: '1px solid var(--border-default)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
@@ -933,9 +930,9 @@ export default function MetaStoreSettingsPage() {
                       <div
                         style={{
                           padding: '12px 14px',
-                          borderRadius: 8,
+                          borderRadius: 10,
                           border: '1px solid var(--border-default)',
-                          background: 'var(--bg-canvas)',
+                          background: 'var(--bg-group, #f7f8fb)',
                         }}
                       >
                         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -956,9 +953,9 @@ export default function MetaStoreSettingsPage() {
                       <div
                         style={{
                           padding: '12px 14px',
-                          borderRadius: 8,
+                          borderRadius: 10,
                           border: '1px solid var(--border-default)',
-                          background: 'var(--bg-canvas)',
+                          background: 'var(--bg-group, #f7f8fb)',
                         }}
                       >
                         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -979,9 +976,9 @@ export default function MetaStoreSettingsPage() {
                       <div
                         style={{
                           padding: '12px 14px',
-                          borderRadius: 8,
+                          borderRadius: 10,
                           border: '1px solid var(--border-default)',
-                          background: 'var(--bg-canvas)',
+                          background: 'var(--bg-group, #f7f8fb)',
                         }}
                       >
                         <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -1060,9 +1057,9 @@ export default function MetaStoreSettingsPage() {
                           }}
                           style={{
                             padding: '14px 15px',
-                            borderRadius: 8,
+                            borderRadius: 10,
                             border: '1px solid var(--border-default)',
-                            background: 'var(--bg-canvas)',
+                            background: 'var(--bg-group, #f7f8fb)',
                             cursor: 'pointer',
                             transition: 'border-color 0.15s ease',
                           }}
@@ -1142,10 +1139,8 @@ export default function MetaStoreSettingsPage() {
                     }
                   />
 
-                  <div style={{ marginBottom: 16 }}>
-                    <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                      目标存储模式
-                    </div>
+                  <div className="form-section-group">
+                    <div className="form-section-title">目标存储模式</div>
                     <Segmented
                       block
                       value={storageType}
@@ -1162,11 +1157,9 @@ export default function MetaStoreSettingsPage() {
 
                   {storageType === 'EMBEDDED_H2' ? (
                     <div
+                      className="readonly-field-box"
                       style={{
                         padding: '14px 16px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border-default)',
-                        background: 'var(--bg-canvas)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 10,
@@ -1206,17 +1199,10 @@ export default function MetaStoreSettingsPage() {
                     </div>
                   ) : (
                     <>
-                      <div
-                        style={{
-                          padding: '12px 14px',
-                          marginBottom: 16,
-                          borderRadius: 8,
-                          border: '1px solid var(--border-default)',
-                          background: 'var(--bg-canvas)',
-                        }}
-                      >
-                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                          快捷复用：从已配置的数据源一键填入连接信息（自动继承加密密码与 SSH 隧道）
+                      <div className="form-section-group">
+                        <div className="form-section-title">快捷复用已有数据源（可选）</div>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
+                          从已配置的数据源一键填入连接信息（自动继承加密密码与 SSH 隧道）
                         </div>
                         <Select
                           allowClear
@@ -1295,109 +1281,117 @@ export default function MetaStoreSettingsPage() {
                           }
                         }}
                       >
-                        <Row gutter={16}>
-                          <Col xs={24} sm={8}>
-                            <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
-                              <Select
-                                onChange={handleDbTypeChange}
-                                options={[
-                                  { value: 'DM8', label: 'DM8 · 达梦 DM8' },
-                                  { value: 'OPENGAUSS', label: 'OPENGAUSS · openGauss / GaussDB' },
-                                  { value: 'POSTGRESQL', label: 'POSTGRESQL · PostgreSQL' },
-                                  { value: 'MYSQL', label: 'MYSQL · MySQL' },
-                                  { value: 'ORACLE', label: 'ORACLE · Oracle' },
-                                ]}
-                              />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={10}>
-                            <Form.Item name="host" label="主机地址">
-                              <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrl} />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={6}>
-                            <Form.Item name="port" label="端口">
-                              <InputNumber
-                                className="mono"
-                                min={1}
-                                max={65535}
-                                style={{ width: '100%' }}
-                                onBlur={maybeRebuildUrl}
-                              />
-                            </Form.Item>
-                          </Col>
-                        </Row>
+                        <div className="form-section-group">
+                          <div className="form-section-title">目标数据库与网络参数</div>
+                          <Row gutter={16}>
+                            <Col xs={24} sm={8}>
+                              <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
+                                <Select
+                                  onChange={handleDbTypeChange}
+                                  options={[
+                                    { value: 'DM8', label: 'DM8 · 达梦 DM8' },
+                                    { value: 'OPENGAUSS', label: 'OPENGAUSS · openGauss / GaussDB' },
+                                    { value: 'POSTGRESQL', label: 'POSTGRESQL · PostgreSQL' },
+                                    { value: 'MYSQL', label: 'MYSQL · MySQL' },
+                                    { value: 'ORACLE', label: 'ORACLE · Oracle' },
+                                  ]}
+                                />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={10}>
+                              <Form.Item name="host" label="主机地址">
+                                <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrl} />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={6}>
+                              <Form.Item name="port" label="端口">
+                                <InputNumber
+                                  className="mono"
+                                  min={1}
+                                  max={65535}
+                                  style={{ width: '100%' }}
+                                  onBlur={maybeRebuildUrl}
+                                />
+                              </Form.Item>
+                            </Col>
+                          </Row>
 
-                        <Row gutter={16}>
-                          <Col xs={24} sm={12}>
-                            <Form.Item name="databaseName" label="库名 / Service">
-                              <Input className="mono" placeholder="DAMENG / ora_test" onBlur={maybeRebuildUrl} />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12}>
-                            <Form.Item name="schema" label="保存 Schema">
-                              <Input className="mono" placeholder="如 MIG_TEST / mig_test" onBlur={maybeRebuildUrl} />
-                            </Form.Item>
-                          </Col>
-                        </Row>
+                          <Row gutter={16}>
+                            <Col xs={24} sm={12}>
+                              <Form.Item name="databaseName" label="库名 / Service">
+                                <Input className="mono" placeholder="DAMENG / ora_test" onBlur={maybeRebuildUrl} />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                              <Form.Item name="schema" label="保存 Schema">
+                                <Input className="mono" placeholder="如 MIG_TEST / mig_test" onBlur={maybeRebuildUrl} />
+                              </Form.Item>
+                            </Col>
+                          </Row>
 
-                        <Form.Item
-                          name="jdbcUrl"
-                          label={
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                              <span>JDBC URL</span>
-                              <Button
-                                type="link"
-                                size="small"
-                                style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
-                                icon={<Wand2 size={12} strokeWidth={1.8} />}
-                                onClick={forceRebuildUrl}
+                          <Form.Item
+                            name="jdbcUrl"
+                            label={
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                <span>JDBC URL</span>
+                                <Button
+                                  type="link"
+                                  size="small"
+                                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                  icon={<Wand2 size={12} strokeWidth={1.8} />}
+                                  onClick={forceRebuildUrl}
+                                >
+                                  按上方参数生成 URL
+                                </Button>
+                              </div>
+                            }
+                            tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义连接串；如需按模板重生成请点击「按上方参数生成 URL」"
+                            rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
+                          >
+                            <Input className="mono" placeholder="jdbc:dm://127.0.0.1:5236?schema=MIG_TEST" />
+                          </Form.Item>
+
+                          <Form.Item
+                            name="driverClass"
+                            label="驱动类名"
+                            tooltip="选填，留空将按所选数据库类型自动匹配默认驱动类"
+                            style={{ marginBottom: 0 }}
+                          >
+                            <Input className="mono" placeholder="留空自动按数据库类型匹配" />
+                          </Form.Item>
+                        </div>
+
+                        <div className="form-section-group" style={{ marginBottom: 0 }}>
+                          <div className="form-section-title">目标库认证凭据</div>
+                          <Row gutter={16}>
+                            <Col xs={24} sm={12}>
+                              <Form.Item
+                                name="username"
+                                label="账号"
+                                rules={[{ required: true, whitespace: true, message: '请输入账号' }]}
+                                style={{ marginBottom: 0 }}
                               >
-                                按上方参数生成 URL
-                              </Button>
-                            </div>
-                          }
-                          tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义连接串；如需按模板重生成请点击「按上方参数生成 URL」"
-                          rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
-                        >
-                          <Input className="mono" placeholder="jdbc:dm://127.0.0.1:5236?schema=MIG_TEST" />
-                        </Form.Item>
-
-                        <Row gutter={16}>
-                          <Col xs={24} sm={12}>
-                            <Form.Item
-                              name="username"
-                              label="账号"
-                              rules={[{ required: true, whitespace: true, message: '请输入账号' }]}
-                            >
-                              <Input className="mono" placeholder="数据库登录账号" />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12}>
-                            <Form.Item
-                              name="password"
-                              label="密码"
-                              tooltip="若已从已有数据源一键填充或保持当前外部库连接，留 ****** 自动复用其加密密码"
-                            >
-                              <Input.Password
-                                placeholder={
-                                  copyFromDsId || isExternal
-                                    ? '留 ****** 表示复用已加密密码'
-                                    : '请输入目标库密码'
-                                }
-                              />
-                            </Form.Item>
-                          </Col>
-                        </Row>
-
-                        <Form.Item
-                          name="driverClass"
-                          label="驱动类名"
-                          tooltip="选填，留空将按所选数据库类型自动匹配默认驱动类"
-                          style={{ marginBottom: 4 }}
-                        >
-                          <Input className="mono" placeholder="留空自动按数据库类型匹配" />
-                        </Form.Item>
+                                <Input className="mono" placeholder="数据库登录账号" />
+                              </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                              <Form.Item
+                                name="password"
+                                label="密码"
+                                tooltip="若已从已有数据源一键填充或保持当前外部库连接，留 ****** 自动复用其加密密码"
+                                style={{ marginBottom: 0 }}
+                              >
+                                <Input.Password
+                                  placeholder={
+                                    copyFromDsId || isExternal
+                                      ? '留 ****** 表示复用已加密密码'
+                                      : '请输入目标库密码'
+                                  }
+                                />
+                              </Form.Item>
+                            </Col>
+                          </Row>
+                        </div>
                         <Form.Item name="extParamsJson" hidden>
                           <Input />
                         </Form.Item>
@@ -1498,7 +1492,7 @@ export default function MetaStoreSettingsPage() {
                   style={{
                     padding: '14px 20px',
                     borderTop: '1px solid var(--border-default)',
-                    background: 'var(--bg-canvas)',
+                    background: 'var(--bg-group, #f7f8fb)',
                     display: 'flex',
                     justifyContent: 'flex-end',
                     flexWrap: 'wrap',
@@ -1624,7 +1618,7 @@ export default function MetaStoreSettingsPage() {
                 style={{
                   padding: '10px 20px',
                   borderBottom: '1px solid var(--border-default)',
-                  background: 'var(--bg-canvas)',
+                  background: 'var(--bg-group, #f7f8fb)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
@@ -1751,73 +1745,78 @@ export default function MetaStoreSettingsPage() {
               </div>
 
               <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div>
-                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                    数据库方言版本
-                  </div>
-                  <Segmented
-                    value={ddlDbType}
-                    onChange={(val) => {
-                      const next = String(val);
-                      setDdlDbType(next);
-                      const nextSc = DB_TYPE_TEMPLATES[next]?.defaultSchema ?? '';
-                      setDdlSchema(nextSc);
-                      void fetchDdlPreview(next, nextSc);
-                    }}
-                    options={[
-                      { value: 'DM8', label: '达梦 DM8 版' },
-                      { value: 'OPENGAUSS', label: 'openGauss / GaussDB 版' },
-                      { value: 'POSTGRESQL', label: 'PostgreSQL' },
-                      { value: 'MYSQL', label: 'MySQL' },
-                      { value: 'ORACLE', label: 'Oracle' },
-                      { value: 'H2', label: 'H2' },
-                    ]}
-                  />
-                </div>
-
-                <Row gutter={16} align="bottom">
-                  <Col xs={16} sm={10}>
-                    <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-                      目标 Schema（留空则不加前缀）
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div className="form-section-title">方言与 Schema 参数</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                        数据库方言版本
+                      </div>
+                      <Segmented
+                        value={ddlDbType}
+                        onChange={(val) => {
+                          const next = String(val);
+                          setDdlDbType(next);
+                          const nextSc = DB_TYPE_TEMPLATES[next]?.defaultSchema ?? '';
+                          setDdlSchema(nextSc);
+                          void fetchDdlPreview(next, nextSc);
+                        }}
+                        options={[
+                          { value: 'DM8', label: '达梦 DM8 版' },
+                          { value: 'OPENGAUSS', label: 'openGauss / GaussDB 版' },
+                          { value: 'POSTGRESQL', label: 'PostgreSQL' },
+                          { value: 'MYSQL', label: 'MySQL' },
+                          { value: 'ORACLE', label: 'Oracle' },
+                          { value: 'H2', label: 'H2' },
+                        ]}
+                      />
                     </div>
-                    <Input
-                      className="mono"
-                      allowClear
-                      placeholder="如 MIG_TEST 或留空"
-                      value={ddlSchema}
-                      onChange={(e) => setDdlSchema(e.target.value)}
-                      onPressEnter={() => void fetchDdlPreview(ddlDbType, ddlSchema)}
-                    />
-                  </Col>
-                  <Col xs={8} sm={5}>
-                    <Button
-                      loading={ddlLoading}
-                      icon={<RefreshCw size={13} strokeWidth={1.8} />}
-                      onClick={() => void fetchDdlPreview(ddlDbType, ddlSchema)}
-                    >
-                      刷新脚本
-                    </Button>
-                  </Col>
-                  <Col
-                    xs={24}
-                    sm={9}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'flex-end',
-                      minHeight: 'var(--ctrl-h)',
-                    }}
-                  >
-                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                      含索引、注释及 V2+ 增量脚本
-                      {ddlData?.fileName ? (
-                        <>
-                          {' '}· <span className="mono">{ddlData.fileName}</span>
-                        </>
-                      ) : null}
-                    </span>
-                  </Col>
-                </Row>
+
+                    <Row gutter={16} align="bottom">
+                      <Col xs={16} sm={10}>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                          目标 Schema（留空则不加前缀）
+                        </div>
+                        <Input
+                          className="mono"
+                          allowClear
+                          placeholder="如 MIG_TEST 或留空"
+                          value={ddlSchema}
+                          onChange={(e) => setDdlSchema(e.target.value)}
+                          onPressEnter={() => void fetchDdlPreview(ddlDbType, ddlSchema)}
+                        />
+                      </Col>
+                      <Col xs={8} sm={5}>
+                        <Button
+                          loading={ddlLoading}
+                          icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                          onClick={() => void fetchDdlPreview(ddlDbType, ddlSchema)}
+                        >
+                          刷新脚本
+                        </Button>
+                      </Col>
+                      <Col
+                        xs={24}
+                        sm={9}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          minHeight: 'var(--ctrl-h)',
+                        }}
+                      >
+                        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                          含索引、注释及 V2+ 增量脚本
+                          {ddlData?.fileName ? (
+                            <>
+                              {' '}· <span className="mono">{ddlData.fileName}</span>
+                            </>
+                          ) : null}
+                        </span>
+                      </Col>
+                    </Row>
+                  </div>
+                </div>
 
                 <div
                   className="terminal-box"

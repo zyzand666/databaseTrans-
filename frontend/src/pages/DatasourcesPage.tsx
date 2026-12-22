@@ -1263,151 +1263,159 @@ export default function DatasourcesPage() {
         ]}
       >
         <Form form={form} layout="vertical">
-          <Row gutter={16}>
-            <Col span={10}>
-              <Form.Item
-                name="name"
-                label="连接名称"
-                rules={[{ required: true, whitespace: true, message: '请输入连接名称' }]}
-              >
-                <Input placeholder="如：生产老库 Oracle / 测试目标达梦8" />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="role" label="用途" rules={[{ required: true }]}>
-                <Select
-                  options={[
-                    { value: 'SOURCE', label: '来源库（老库）' },
-                    { value: 'TARGET', label: '目标库（新库）' },
-                    { value: 'BOTH', label: '通用库' },
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
-                <Select
-                  onChange={handleDialectChange}
-                  options={(drivers?.dialects || []).map((d) => ({
-                    value: d.dbType,
-                    label: `${d.dbType} · ${d.displayName}`,
-                  }))}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col span={9}>
-              <Form.Item name="host" label="主机 IP / 域名">
-                <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrlFromFields} />
-              </Form.Item>
-            </Col>
-            <Col span={4}>
-              <Form.Item name="port" label="端口">
-                <InputNumber
-                  className="mono"
-                  min={1}
-                  max={65535}
-                  style={{ width: '100%' }}
-                  onBlur={maybeRebuildUrlFromFields}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={6}>
-              <Form.Item name="databaseName" label="库名 / Service">
-                <Input className="mono" placeholder="orcl / postgres" onBlur={maybeRebuildUrlFromFields} />
-              </Form.Item>
-            </Col>
-            <Col span={5}>
-              <Form.Item name="defaultSchema" label="默认 Schema">
-                <Input className="mono" placeholder="如 LEGACY" onBlur={maybeRebuildUrlFromFields} />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Form.Item
-            name="jdbcUrl"
-            label={
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span>JDBC URL</span>
-                <Button
-                  type="link"
-                  size="small"
-                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
-                  icon={<Wand2 size={12} strokeWidth={1.8} />}
-                  onClick={forceRebuildUrlFromFields}
+          <div className="form-section-group">
+            <div className="form-section-title">基础标识与用途</div>
+            <Row gutter={16}>
+              <Col span={10}>
+                <Form.Item
+                  name="name"
+                  label="连接名称"
+                  rules={[{ required: true, whitespace: true, message: '请输入连接名称' }]}
                 >
-                  按上方参数生成 URL
-                </Button>
-              </div>
-            }
-            tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义参数；如需重新拼装请点击「按上方参数生成 URL」"
-            rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
-          >
-            <Input className="mono" placeholder="jdbc:oracle:thin:@//host:1521/orcl" />
-          </Form.Item>
+                  <Input placeholder="如：生产老库 Oracle / 测试目标达梦8" />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="role" label="用途" rules={[{ required: true }]}>
+                  <Select
+                    options={[
+                      { value: 'SOURCE', label: '来源库（老库）' },
+                      { value: 'TARGET', label: '目标库（新库）' },
+                      { value: 'BOTH', label: '通用库' },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
+                  <Select
+                    onChange={handleDialectChange}
+                    options={(drivers?.dialects || []).map((d) => ({
+                      value: d.dbType,
+                      label: `${d.dbType} · ${d.displayName}`,
+                    }))}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+            <Form.Item name="remark" label="备注" style={{ marginBottom: 0 }}>
+              <Input placeholder="可选备注说明" />
+            </Form.Item>
+          </div>
 
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="username"
-                label="用户名"
-                rules={[{ required: true, whitespace: true, message: '请输入用户名' }]}
-              >
-                <Input className="mono" placeholder="数据库登录账号" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="password"
-                label="密码"
-                tooltip="密码将通过 AES-256-GCM 加密后持久化存储"
-              >
-                <Input.Password
-                  placeholder={editing ? '留 ****** 或留空表示不修改原密码' : '请输入数据库登录密码'}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
+          <div className="form-section-group">
+            <div className="form-section-title">网络地址与 JDBC 参数</div>
+            <Row gutter={16}>
+              <Col span={9}>
+                <Form.Item name="host" label="主机 IP / 域名">
+                  <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrlFromFields} />
+                </Form.Item>
+              </Col>
+              <Col span={4}>
+                <Form.Item name="port" label="端口">
+                  <InputNumber
+                    className="mono"
+                    min={1}
+                    max={65535}
+                    style={{ width: '100%' }}
+                    onBlur={maybeRebuildUrlFromFields}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={6}>
+                <Form.Item name="databaseName" label="库名 / Service">
+                  <Input className="mono" placeholder="orcl / postgres" onBlur={maybeRebuildUrlFromFields} />
+                </Form.Item>
+              </Col>
+              <Col span={5}>
+                <Form.Item name="defaultSchema" label="默认 Schema">
+                  <Input className="mono" placeholder="如 LEGACY" onBlur={maybeRebuildUrlFromFields} />
+                </Form.Item>
+              </Col>
+            </Row>
 
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="driverClass"
-                label="JDBC 驱动类名"
-                tooltip="可选，默认按所选方言自动匹配"
-              >
-                <Input className="mono" placeholder="oracle.jdbc.OracleDriver（可选）" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="driverJar"
-                label="外置驱动 JAR"
-                tooltip="放在 ./drivers/ 目录下的外置驱动文件名，内置驱动留空"
-              >
-                <Select
-                  allowClear
-                  placeholder="内置驱动留空"
-                  options={(drivers?.externalDrivers || []).map((e) => ({
-                    value: e.jarName,
-                    label: `${e.jarName} (${e.driverClasses.join(', ')})`,
-                  }))}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
+            <Form.Item
+              name="jdbcUrl"
+              label={
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span>JDBC URL</span>
+                  <Button
+                    type="link"
+                    size="small"
+                    style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                    icon={<Wand2 size={12} strokeWidth={1.8} />}
+                    onClick={forceRebuildUrlFromFields}
+                  >
+                    按上方参数生成 URL
+                  </Button>
+                </div>
+              }
+              tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义参数；如需重新拼装请点击「按上方参数生成 URL」"
+              rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
+            >
+              <Input className="mono" placeholder="jdbc:oracle:thin:@//host:1521/orcl" />
+            </Form.Item>
 
-          <div
-            style={{
-              padding: '10px 12px',
-              marginBottom: 14,
-              borderRadius: 8,
-              border: '1px solid var(--border-default)',
-              background: 'var(--bg-canvas)',
-            }}
-          >
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="driverClass"
+                  label="JDBC 驱动类名"
+                  tooltip="可选，默认按所选方言自动匹配"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input className="mono" placeholder="oracle.jdbc.OracleDriver（可选）" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="driverJar"
+                  label="外置驱动 JAR"
+                  tooltip="放在 ./drivers/ 目录下的外置驱动文件名，内置驱动留空"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Select
+                    allowClear
+                    placeholder="内置驱动留空"
+                    options={(drivers?.externalDrivers || []).map((e) => ({
+                      value: e.jarName,
+                      label: `${e.jarName} (${e.driverClasses.join(', ')})`,
+                    }))}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+
+          <div className="form-section-group">
+            <div className="form-section-title">数据库认证凭据</div>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="username"
+                  label="用户名"
+                  rules={[{ required: true, whitespace: true, message: '请输入用户名' }]}
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input className="mono" placeholder="数据库登录账号" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item
+                  name="password"
+                  label="密码"
+                  tooltip="密码将通过 AES-256-GCM 加密后持久化存储"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input.Password
+                    placeholder={editing ? '留 ****** 或留空表示不修改原密码' : '请输入数据库登录密码'}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
+
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
             <div
               style={{
                 display: 'flex',
@@ -1417,12 +1425,14 @@ export default function DatasourcesPage() {
                 marginBottom: sshEnabled ? 12 : 0,
               }}
             >
-              <Space size={8} wrap>
-                <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>SSH 隧道转发（可选）</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>
+                <div className="form-section-title" style={{ marginBottom: 0 }}>
+                  SSH 跳板机隧道（可选）
+                </div>
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                   适用于云端/跳板机隔离数据库，自动建立本地加密转发端口
                 </span>
-              </Space>
+              </div>
               <Form.Item name="sshEnabled" valuePropName="checked" style={{ marginBottom: 0, flexShrink: 0 }}>
                 <Switch size="small" />
               </Form.Item>
@@ -1514,10 +1524,6 @@ export default function DatasourcesPage() {
               </>
             )}
           </div>
-
-          <Form.Item name="remark" label="备注" style={{ marginBottom: 4 }}>
-            <Input placeholder="可选备注说明" />
-          </Form.Item>
         </Form>
       </Modal>
 
@@ -1546,9 +1552,9 @@ export default function DatasourcesPage() {
             gap: 10,
             marginBottom: 16,
             padding: '10px 14px',
-            background: 'var(--bg-canvas)',
+            background: 'var(--bg-group, #f7f8fb)',
             border: '1px solid var(--border-default)',
-            borderRadius: 8,
+            borderRadius: 10,
           }}
         >
           <Space size={10} wrap>

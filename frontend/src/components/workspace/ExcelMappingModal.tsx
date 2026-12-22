@@ -1404,14 +1404,8 @@ export default function ExcelMappingModal({
           />
 
           {/* Bottom import options bar (AntD 24-grid) */}
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: 8,
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">导入冲突策略与容错选项</div>
             <Row gutter={16} align="top">
               <Col span={preview.parsedDictCount > 0 ? 10 : 12}>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
@@ -1608,14 +1602,7 @@ export default function ExcelMappingModal({
       </div>
 
       {/* Section 2: External AI Prompt & Desensitized Schema Generator */}
-      <div
-        style={{
-          padding: '14px 16px',
-          borderRadius: 10,
-          background: 'var(--bg-surface)',
-          border: '1px solid var(--border-default)',
-        }}
-      >
+      <div className="form-section-group" style={{ marginBottom: 0 }}>
         <div
           style={{
             display: 'flex',

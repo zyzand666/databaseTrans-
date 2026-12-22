@@ -164,17 +164,20 @@ function MultilineAviatorCm({
 
     const multiTheme = EditorView.theme({
       '&': {
-        backgroundColor: 'var(--bg-canvas)',
+        backgroundColor: 'var(--bg-surface)',
         fontSize: 'var(--fs-sm)',
         fontFamily: 'var(--font-mono)',
         color: 'var(--text-primary)',
-        border: '1px solid var(--border-default)',
+        border: '1px solid var(--border-strong)',
         borderRadius: '8px',
+        boxShadow: '0 1px 2px rgba(15, 23, 42, 0.05)',
         overflow: 'hidden',
+        transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
       },
       '&.cm-focused': {
         outline: 'none',
         borderColor: 'var(--brand-primary)',
+        boxShadow: '0 0 0 3.5px rgba(79, 70, 229, 0.16)',
       },
       '.cm-scroller': {
         minHeight: '160px',
@@ -185,7 +188,7 @@ function MultilineAviatorCm({
       },
       '.cm-content': {
         padding: '8px 10px',
-        caretColor: 'var(--text-primary)',
+        caretColor: 'var(--brand-primary)',
       },
       '.cm-gutters': {
         backgroundColor: 'var(--bg-subtle)',
@@ -194,11 +197,11 @@ function MultilineAviatorCm({
         userSelect: 'none',
       },
       '.cm-activeLineGutter': {
-        backgroundColor: 'var(--border-default)',
-        color: 'var(--brand-primary)',
+        backgroundColor: 'var(--brand-soft, #eef2ff)',
+        color: 'var(--brand-text, #4338ca)',
       },
       '.cm-activeLine': {
-        backgroundColor: 'rgba(24, 24, 27, 0.03)',
+        backgroundColor: 'rgba(79, 70, 229, 0.045)',
       },
       '.cm-placeholder': {
         color: 'var(--text-subtle)',

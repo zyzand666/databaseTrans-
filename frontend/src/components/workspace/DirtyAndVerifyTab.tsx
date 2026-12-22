@@ -2690,41 +2690,44 @@ export default function DirtyAndVerifyTab({
                 </div>
               )}
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: 8,
-                marginBottom: 10,
-              }}
-            >
-              <div>
-                <Text strong>修改目标字段值</Text>
-                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginLeft: 8 }}>
-                  疑似报错字段已自动置顶标红；点右侧 NULL 胶囊切换空值
-                </span>
+            <div className="form-section-group" style={{ marginBottom: 0 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  marginBottom: 12,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div className="form-section-title" style={{ marginBottom: 0 }}>
+                    修改目标字段值
+                  </div>
+                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                    疑似报错字段已自动置顶标红；点右侧 NULL 胶囊切换空值
+                  </span>
+                </div>
+                <Input
+                  size="small"
+                  allowClear
+                  style={{ width: 220 }}
+                  prefix={<Search size={12} color="var(--text-subtle)" />}
+                  placeholder={`搜索列名 (${Object.keys(editFields).length} 列)...`}
+                  value={fieldSearch}
+                  onChange={(e) => setFieldSearch(e.target.value)}
+                />
               </div>
-              <Input
-                size="small"
-                allowClear
-                style={{ width: 220 }}
-                prefix={<Search size={12} color="var(--text-subtle)" />}
-                placeholder={`搜索列名 (${Object.keys(editFields).length} 列)...`}
-                value={fieldSearch}
-                onChange={(e) => setFieldSearch(e.target.value)}
-              />
-            </div>
 
-            {filteredModalEntries.length === 0 ? (
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="未匹配到相关字段"
-                style={{ margin: '18px 0' }}
-              />
-            ) : (
-              <Row gutter={[16, 12]}>
+              {filteredModalEntries.length === 0 ? (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="未匹配到相关字段"
+                  style={{ margin: '18px 0' }}
+                />
+              ) : (
+                <Row gutter={[16, 12]}>
                 {filteredModalEntries.map(([col, val]) => {
                   const isNull = Boolean(nullFlags[col]);
                   const isOffending = offendingColSet.has(col);
@@ -2857,8 +2860,9 @@ export default function DirtyAndVerifyTab({
                     </Col>
                   );
                 })}
-              </Row>
-            )}
+                </Row>
+              )}
+            </div>
 
             <Divider style={{ margin: '14px 0 10px' }} />
             <div>
@@ -2925,7 +2929,9 @@ export default function DirtyAndVerifyTab({
             }
           />
           <Form form={patchForm} layout="vertical">
-            <Row gutter={16}>
+            <div className="form-section-group" style={{ marginBottom: 0 }}>
+              <div className="form-section-title">补丁目标列与执行规则</div>
+              <Row gutter={16}>
               <Col span={12}>
                 <Form.Item
                   name="targetColumn"
@@ -2993,12 +2999,14 @@ export default function DirtyAndVerifyTab({
                     name="limit"
                     label="单次处理上限"
                     tooltip="按筛选范围执行时单次最多处理的待修复记录条数"
+                    style={{ marginBottom: 0 }}
                   >
                     <InputNumber min={1} max={20000} step={500} className="mono" style={{ width: '100%' }} />
                   </Form.Item>
                 </Col>
               )}
             </Row>
+            </div>
           </Form>
         </Space>
       </Modal>

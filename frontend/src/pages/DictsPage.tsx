@@ -402,12 +402,10 @@ export default function DictsPage() {
                 description="删除后，以下任务在执行字典翻译时将找不到对应码表，可能导致翻译失败或写入空值。"
               />
               <div
+                className="readonly-field-box"
                 style={{
                   maxHeight: 220,
                   overflowY: 'auto',
-                  border: '1px solid var(--border-default)',
-                  borderRadius: 8,
-                  background: 'var(--bg-canvas)',
                   padding: '6px 10px',
                   display: 'flex',
                   flexDirection: 'column',
@@ -745,208 +743,216 @@ export default function DictsPage() {
         width={700}
       >
         <Form form={form} layout="vertical">
-          <Row gutter={16}>
-            <Col span={12}>
-              <Form.Item
-                name="dictName"
-                label="字典名称"
-                rules={[
-                  { required: true, whitespace: true, message: '请输入字典名称' },
-                  {
-                    validator: (_, value?: string) => {
-                      const trimmed = (value || '').trim().toLowerCase();
-                      if (!trimmed) return Promise.resolve();
-                      const dup = dicts.some(
-                        (d) => d.id !== editing?.id && d.dictName.trim().toLowerCase() === trimmed
-                      );
-                      return dup
-                        ? Promise.reject(new Error('字典名称已存在，请更换其他名称'))
-                        : Promise.resolve();
+          <div className="form-section-group">
+            <div className="form-section-title">字典基本信息</div>
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item
+                  name="dictName"
+                  label="字典名称"
+                  rules={[
+                    { required: true, whitespace: true, message: '请输入字典名称' },
+                    {
+                      validator: (_, value?: string) => {
+                        const trimmed = (value || '').trim().toLowerCase();
+                        if (!trimmed) return Promise.resolve();
+                        const dup = dicts.some(
+                          (d) => d.id !== editing?.id && d.dictName.trim().toLowerCase() === trimmed
+                        );
+                        return dup
+                          ? Promise.reject(new Error('字典名称已存在，请更换其他名称'))
+                          : Promise.resolve();
+                      },
                     },
-                  },
-                ]}
-              >
-                <Input placeholder="如 客户状态映射(老->新)" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="remark" label="备注说明">
-                <Input placeholder="可选备注说明" />
-              </Form.Item>
-            </Col>
-          </Row>
+                  ]}
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input placeholder="如 客户状态映射(老->新)" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="remark" label="备注说明" style={{ marginBottom: 0 }}>
+                  <Input placeholder="可选备注说明" />
+                </Form.Item>
+              </Col>
+            </Row>
+          </div>
         </Form>
 
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: 8,
-            gap: 8,
-          }}
-        >
-          <Space size={8}>
-            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>码值对照项</span>
-            <StatusPill tone="neutral" mono>
-              {items.filter((i) => (i.sourceVal || '').trim() !== '').length} 项有效
-            </StatusPill>
-          </Space>
-          <Space size={6}>
-            <Button
-              size="small"
-              icon={<ClipboardPaste size={13} strokeWidth={1.8} />}
-              onClick={() => setBatchPasteOpen((v) => !v)}
-            >
-              {batchPasteOpen ? '收起批量粘贴' : '批量粘贴'}
-            </Button>
-            <Button
-              size="small"
-              icon={<Plus size={13} strokeWidth={2} />}
-              onClick={appendBlankRow}
-            >
-              添加一行
-            </Button>
-          </Space>
-        </div>
-
-        {batchPasteOpen && (
+        <div className="form-section-group" style={{ marginBottom: 0 }}>
           <div
             style={{
-              padding: '10px 12px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
               marginBottom: 10,
-              borderRadius: 8,
-              border: '1px solid var(--border-default)',
-              background: 'var(--bg-canvas)',
+              gap: 8,
             }}
           >
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-              每行一条，支持 <span className="code-inline">旧值=新值</span>、<span className="code-inline">旧值,新值</span> 或 Tab 分隔（可选第三列为备注）：
-            </div>
-            <Input.TextArea
-              className="mono"
-              rows={4}
-              value={batchPasteText}
-              onChange={(e) => setBatchPasteText(e.target.value)}
-              placeholder={'1=ACTIVE=正常\n2=FROZEN=冻结\n0=CLOSED=注销'}
-            />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
-              <Button size="small" onClick={() => setBatchPasteOpen(false)}>
-                取消
+            <Space size={8}>
+              <div className="form-section-title" style={{ marginBottom: 0 }}>
+                码值对照项
+              </div>
+              <StatusPill tone="neutral" mono>
+                {items.filter((i) => (i.sourceVal || '').trim() !== '').length} 项有效
+              </StatusPill>
+            </Space>
+            <Space size={6}>
+              <Button
+                size="small"
+                icon={<ClipboardPaste size={13} strokeWidth={1.8} />}
+                onClick={() => setBatchPasteOpen((v) => !v)}
+              >
+                {batchPasteOpen ? '收起批量粘贴' : '批量粘贴'}
               </Button>
-              <Button size="small" type="primary" onClick={handleApplyBatchPaste}>
-                解析并追加
+              <Button
+                size="small"
+                icon={<Plus size={13} strokeWidth={2} />}
+                onClick={appendBlankRow}
+              >
+                添加一行
               </Button>
-            </div>
+            </Space>
           </div>
-        )}
 
-        {(duplicateSourceKeys.size > 0 || missingSourceIndices.size > 0) && (
-          <Alert
-            type="error"
-            showIcon
-            style={{ marginBottom: 10 }}
-            message={
-              duplicateSourceKeys.size > 0
-                ? `存在重复的源库码值：${Array.from(duplicateSourceKeys).join('、')}，请修改或删除重复行。`
-                : '存在已填写目标码值或备注但未填写源库码值的行，请补全源库码值或删除该行。'
+          {batchPasteOpen && (
+            <div
+              style={{
+                padding: '10px 12px',
+                marginBottom: 10,
+                borderRadius: 8,
+                border: '1px solid var(--border-default)',
+                background: 'var(--bg-surface)',
+              }}
+            >
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                每行一条，支持 <span className="code-inline">旧值=新值</span>、<span className="code-inline">旧值,新值</span> 或 Tab 分隔（可选第三列为备注）：
+              </div>
+              <Input.TextArea
+                className="mono"
+                rows={4}
+                value={batchPasteText}
+                onChange={(e) => setBatchPasteText(e.target.value)}
+                placeholder={'1=ACTIVE=正常\n2=FROZEN=冻结\n0=CLOSED=注销'}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
+                <Button size="small" onClick={() => setBatchPasteOpen(false)}>
+                  取消
+                </Button>
+                <Button size="small" type="primary" onClick={handleApplyBatchPaste}>
+                  解析并追加
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {(duplicateSourceKeys.size > 0 || missingSourceIndices.size > 0) && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 10 }}
+              message={
+                duplicateSourceKeys.size > 0
+                  ? `存在重复的源库码值：${Array.from(duplicateSourceKeys).join('、')}，请修改或删除重复行。`
+                  : '存在已填写目标码值或备注但未填写源库码值的行，请补全源库码值或删除该行。'
+              }
+            />
+          )}
+
+          <Table
+            size="small"
+            pagination={
+              items.length > 50
+                ? {
+                    current: modalItemPage,
+                    pageSize: modalItemPageSize,
+                    showSizeChanger: true,
+                    pageSizeOptions: ['20', '50', '100'],
+                    size: 'small',
+                    showTotal: (t) => `共 ${t.toLocaleString()} 项`,
+                    onChange: (p, ps) => {
+                      setModalItemPage(p);
+                      setModalItemPageSize(ps);
+                    },
+                  }
+                : false
             }
-          />
-        )}
-
-        <Table
-          size="small"
-          pagination={
-            items.length > 50
-              ? {
-                  current: modalItemPage,
-                  pageSize: modalItemPageSize,
-                  showSizeChanger: true,
-                  pageSizeOptions: ['20', '50', '100'],
-                  size: 'small',
-                  showTotal: (t) => `共 ${t.toLocaleString()} 项`,
-                  onChange: (p, ps) => {
-                    setModalItemPage(p);
-                    setModalItemPageSize(ps);
-                  },
-                }
-              : false
-          }
-          scroll={{ y: 300 }}
-          dataSource={indexedItems}
-          rowKey="_idx"
-          onRow={(record) => {
-            const trimmedSrc = (record.sourceVal || '').trim();
-            const hasError =
-              missingSourceIndices.has(record._idx) ||
-              (trimmedSrc !== '' && duplicateSourceKeys.has(trimmedSrc));
-            return {
-              style: hasError ? { background: 'var(--status-red-soft)' } : undefined,
-            };
-          }}
-          columns={[
-            {
-              title: '源库码值',
-              render: (_: unknown, r) => {
-                const trimmedSrc = (r.sourceVal || '').trim();
-                const isDup = trimmedSrc !== '' && duplicateSourceKeys.has(trimmedSrc);
-                const isMissing = missingSourceIndices.has(r._idx);
-                return (
+            scroll={{ y: 300 }}
+            dataSource={indexedItems}
+            rowKey="_idx"
+            onRow={(record) => {
+              const trimmedSrc = (record.sourceVal || '').trim();
+              const hasError =
+                missingSourceIndices.has(record._idx) ||
+                (trimmedSrc !== '' && duplicateSourceKeys.has(trimmedSrc));
+              return {
+                style: hasError ? { background: 'var(--status-red-soft)' } : undefined,
+              };
+            }}
+            columns={[
+              {
+                title: '源库码值',
+                render: (_: unknown, r) => {
+                  const trimmedSrc = (r.sourceVal || '').trim();
+                  const isDup = trimmedSrc !== '' && duplicateSourceKeys.has(trimmedSrc);
+                  const isMissing = missingSourceIndices.has(r._idx);
+                  return (
+                    <Input
+                      size="small"
+                      className="mono"
+                      status={isDup || isMissing ? 'error' : undefined}
+                      value={r.sourceVal}
+                      placeholder="老值（必填）"
+                      onChange={(e) => updateItemField(r._idx, 'sourceVal', e.target.value)}
+                    />
+                  );
+                },
+              },
+              {
+                title: '目标库码值',
+                render: (_: unknown, r) => (
                   <Input
                     size="small"
                     className="mono"
-                    status={isDup || isMissing ? 'error' : undefined}
-                    value={r.sourceVal}
-                    placeholder="老值（必填）"
-                    onChange={(e) => updateItemField(r._idx, 'sourceVal', e.target.value)}
+                    value={r.targetVal}
+                    placeholder="新值"
+                    onChange={(e) => updateItemField(r._idx, 'targetVal', e.target.value)}
+                    onPressEnter={() => appendBlankRowIfLast(r._idx)}
                   />
-                );
+                ),
               },
-            },
-            {
-              title: '目标库码值',
-              render: (_: unknown, r) => (
-                <Input
-                  size="small"
-                  className="mono"
-                  value={r.targetVal}
-                  placeholder="新值"
-                  onChange={(e) => updateItemField(r._idx, 'targetVal', e.target.value)}
-                  onPressEnter={() => appendBlankRowIfLast(r._idx)}
-                />
-              ),
-            },
-            {
-              title: '含义备注',
-              render: (_: unknown, r) => (
-                <Input
-                  size="small"
-                  value={r.remark}
-                  placeholder="可选（末行回车新增）"
-                  onChange={(e) => updateItemField(r._idx, 'remark', e.target.value)}
-                  onPressEnter={() => appendBlankRowIfLast(r._idx)}
-                />
-              ),
-            },
-            {
-              title: '',
-              width: 52,
-              align: 'center',
-              render: (_: unknown, r) => (
-                <Tooltip title="移除该行">
-                  <Button
+              {
+                title: '含义备注',
+                render: (_: unknown, r) => (
+                  <Input
                     size="small"
-                    danger
-                    type="text"
-                    aria-label="移除该行"
-                    icon={<Trash2 size={13} strokeWidth={1.8} />}
-                    onClick={() => removeItemAt(r._idx)}
+                    value={r.remark}
+                    placeholder="可选（末行回车新增）"
+                    onChange={(e) => updateItemField(r._idx, 'remark', e.target.value)}
+                    onPressEnter={() => appendBlankRowIfLast(r._idx)}
                   />
-                </Tooltip>
-              ),
-            },
-          ]}
-        />
+                ),
+              },
+              {
+                title: '',
+                width: 52,
+                align: 'center',
+                render: (_: unknown, r) => (
+                  <Tooltip title="移除该行">
+                    <Button
+                      size="small"
+                      danger
+                      type="text"
+                      aria-label="移除该行"
+                      icon={<Trash2 size={13} strokeWidth={1.8} />}
+                      onClick={() => removeItemAt(r._idx)}
+                    />
+                  </Tooltip>
+                ),
+              },
+            ]}
+          />
+        </div>
       </Modal>
 
       <Modal
@@ -1013,12 +1019,12 @@ export default function DictsPage() {
               padding: '24px 18px',
               borderRadius: 10,
               border: '1.5px dashed var(--border-strong)',
-              background: 'var(--bg-canvas)',
+              background: 'var(--bg-group, #f7f8fb)',
               textAlign: 'center',
               cursor: 'pointer',
             }}
           >
-            <FileJson size={20} strokeWidth={1.75} style={{ marginBottom: 8, color: 'var(--text-primary)' }} />
+            <FileJson size={20} strokeWidth={1.75} style={{ marginBottom: 8, color: 'var(--brand-primary)' }} />
             <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
               {importFileName ? `已选择：${importFileName}` : '点击选择代码字典 JSON 文件'}
             </div>
@@ -1033,31 +1039,30 @@ export default function DictsPage() {
             <Alert type="error" showIcon message="解析 JSON 失败" description={importParseError} />
           )}
 
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              padding: '10px 12px',
-              borderRadius: 8,
-              background: 'var(--bg-canvas)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-                覆盖同编码已有字典
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">导入冲突策略</div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                  覆盖同编码已有字典
+                </div>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                  关闭时若存在相同编码字典将自动跳过；开启后将用导入文件中的码值覆盖更新
+                </div>
               </div>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                关闭时若存在相同编码字典将自动跳过；开启后将用导入文件中的码值覆盖更新
-              </div>
+              <Switch
+                size="small"
+                checked={importOverwrite}
+                onChange={setImportOverwrite}
+              />
             </div>
-            <Switch
-              size="small"
-              checked={importOverwrite}
-              onChange={setImportOverwrite}
-            />
           </div>
         </Space>
       </Modal>

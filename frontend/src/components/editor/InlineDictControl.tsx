@@ -185,7 +185,7 @@ const InlineDictControl = React.memo(function InlineDictControl({
                 justifyContent: 'space-between',
                 gap: 8,
                 padding: '4px 8px',
-                borderBottom: idx === filteredItems.length - 1 ? 'none' : '1px solid var(--border-subtle)',
+                borderBottom: idx === filteredItems.length - 1 ? 'none' : '1px solid var(--border-muted)',
                 fontSize: 'var(--fs-xs)',
               }}
             >
@@ -206,7 +206,7 @@ const InlineDictControl = React.memo(function InlineDictControl({
         style={{
           padding: 8,
           borderRadius: 6,
-          background: 'var(--bg-subtle)',
+          background: 'var(--bg-group, #f7f8fb)',
           border: '1px solid var(--border-default)',
           display: 'flex',
           flexDirection: 'column',

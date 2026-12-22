@@ -603,9 +603,11 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
             message="若老库数据已在数据库中，保持默认「直接使用已有库表」即可，无需执行导入；若手里只有 Oracle 导出的 .dmp 备份文件，可切换右侧导入方式先还原到中转库。"
           />
           <Form form={form} layout="vertical" size="small">
-            <Form.Item
-              name="importType"
-              label="老库接入方式"
+            <div className="form-section-group">
+              <div className="form-section-title">老库接入方式与目标模式</div>
+              <Form.Item
+                name="importType"
+                label="老库接入方式"
               extra={
                 isNonOracle ? (
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -685,15 +687,18 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                     name="sourceDmpSchema"
                     label="备份文件原模式名"
                     tooltip="导出 .dmp 文件时的原用户/模式名，用于还原时自动重映射"
+                    style={{ marginBottom: 0 }}
                   >
                     <Input className="mono" placeholder="如 PROD_OLD（可选）" />
                   </Form.Item>
                 </Col>
               )}
             </Row>
+            </div>
 
             {importType !== 'BYPASS' && (
-              <>
+              <div className="form-section-group">
+                <div className="form-section-title">Oracle Data Pump 还原参数</div>
                 <Row gutter={16}>
                   <Col span={12}>
                     <Form.Item
@@ -739,16 +744,17 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                     </Form.Item>
                   </Col>
                   <Col span={8}>
-                    <Form.Item name="parallel" label="导入并发数">
+                    <Form.Item name="parallel" label="导入并发数" style={{ marginBottom: 0 }}>
                       <InputNumber min={1} max={16} className="mono" style={{ width: '100%' }} />
                     </Form.Item>
                   </Col>
                 </Row>
-              </>
+              </div>
             )}
 
             {importType === 'ORACLE_IMPDP_SSH' && (
-              <>
+              <div className="form-section-group">
+                <div className="form-section-title">远程 SSH 主机与认证凭据</div>
                 <Row gutter={16}>
                   <Col span={16}>
                     <Form.Item
@@ -776,12 +782,12 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                     </Form.Item>
                   </Col>
                   <Col span={12}>
-                    <Form.Item name="sshPassword" label="SSH 密码">
+                    <Form.Item name="sshPassword" label="SSH 密码" style={{ marginBottom: 0 }}>
                       <Input.Password placeholder="输入 SSH 登录密码" />
                     </Form.Item>
                   </Col>
                 </Row>
-              </>
+              </div>
             )}
 
             <Button
@@ -1543,7 +1549,8 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
               showIcon
               message={`高危操作：将在模式「${cleanupTargetJob.targetSchema}」中对所选表执行 DROP TABLE，数据删除后不可恢复，请仅勾选确认不再需要的中转临时表。`}
             />
-            <div>
+            <div className="form-section-group" style={{ marginBottom: 0 }}>
+              <div className="form-section-title">待清理临时表清单</div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
                 选择要清理的表（支持下拉检索或直接输入表名回车添加）：
               </div>

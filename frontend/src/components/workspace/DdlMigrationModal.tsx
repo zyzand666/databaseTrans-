@@ -929,7 +929,10 @@ export default function DdlMigrationModal({
             />
           )}
 
-          <Row gutter={16}>
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">迁移对象与命名规则</div>
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <Row gutter={16}>
             <Col span={16}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -1096,8 +1099,12 @@ export default function DdlMigrationModal({
               </Col>
             </Row>
           )}
+            </Space>
+          </div>
 
-          <Row gutter={16} align="bottom">
+          <div className="form-section-group" style={{ marginBottom: 0 }}>
+            <div className="form-section-title">字段转换策略与生成选项</div>
+            <Row gutter={16} align="bottom">
             <Col xs={12} sm={4}>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>
                 VARCHAR 扩容倍数
@@ -1183,6 +1190,7 @@ export default function DdlMigrationModal({
               </Button>
             </Col>
           </Row>
+          </div>
 
           {previewDirty && hasAnyPreview && (
             <Alert
@@ -1233,7 +1241,7 @@ export default function DdlMigrationModal({
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   padding: '8px 12px',
-                  background: 'var(--bg-canvas)',
+                  background: 'var(--bg-group, #f7f8fb)',
                   border: '1px solid var(--border-default)',
                   borderRadius: 8,
                   flexWrap: 'wrap',

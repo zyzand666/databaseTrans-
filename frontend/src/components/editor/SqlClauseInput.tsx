@@ -119,21 +119,21 @@ const sqlClauseStreamLang = StreamLanguage.define({
 });
 
 const lightClauseHighlight = HighlightStyle.define([
-  { tag: t.keyword, color: '#7c3aed', fontWeight: '600' },
+  { tag: t.keyword, color: '#4f46e5', fontWeight: '600' },
   { tag: t.function(t.variableName), color: '#2563eb', fontWeight: '500' },
   { tag: t.string, color: '#059669' },
   { tag: t.number, color: '#d97706' },
-  { tag: t.attributeName, color: '#09090b' },
-  { tag: t.comment, color: '#a1a1aa', fontStyle: 'italic' },
-  { tag: t.operator, color: '#52525b', fontWeight: '500' },
-  { tag: t.punctuation, color: '#71717a' },
-  { tag: t.variableName, color: '#09090b' },
+  { tag: t.attributeName, color: '#0f172a' },
+  { tag: t.comment, color: '#94a3b8', fontStyle: 'italic' },
+  { tag: t.operator, color: '#475569', fontWeight: '500' },
+  { tag: t.punctuation, color: '#64748b' },
+  { tag: t.variableName, color: '#0f172a' },
 ]);
 
 const lightClauseTheme = EditorView.theme({
   '&': {
     backgroundColor: 'transparent',
-    color: '#09090b',
+    color: 'var(--text-primary)',
     fontFamily: 'var(--font-mono)',
     fontSize: '12px',
     lineHeight: '1.5',
@@ -150,18 +150,18 @@ const lightClauseTheme = EditorView.theme({
   '.cm-content': {
     padding: '4px 6px',
     minHeight: '26px',
-    caretColor: '#18181b',
+    caretColor: 'var(--brand-primary)',
   },
   '.cm-line': {
     padding: '0 2px',
   },
   '.cm-placeholder': {
-    color: '#a1a1aa',
+    color: 'var(--text-subtle)',
     fontStyle: 'normal',
   },
   '.cm-matchingBracket': {
-    backgroundColor: 'rgba(37, 99, 235, 0.14)',
-    outline: '1px solid rgba(37, 99, 235, 0.35)',
+    backgroundColor: 'rgba(79, 70, 229, 0.14)',
+    outline: '1px solid rgba(79, 70, 229, 0.38)',
     borderRadius: '2px',
   },
 });
@@ -596,7 +596,7 @@ export default function SqlClauseInput({
       {uniqueAmbiguousCols.length > 0 && (
         <div className="sql-clause-ambig-bar">
           <div className="sql-clause-ambig-head">
-            <AlertTriangle size={12} strokeWidth={2} style={{ flexShrink: 0, color: '#d97706' }} />
+            <AlertTriangle size={12} strokeWidth={2} style={{ flexShrink: 0, color: 'var(--status-amber)' }} />
             <span>
               存在未加表别名的同名列，预览会报「未明确定义列」，点选快速指定归属表：
             </span>
@@ -604,10 +604,10 @@ export default function SqlClauseInput({
           <div className="sql-clause-ambig-chips">
             {uniqueAmbiguousCols.map((item) => (
               <span key={item.colName.toLowerCase()} className="sql-clause-ambig-group">
-                <span className="mono" style={{ color: '#92400e', fontWeight: 600 }}>
+                <span className="mono" style={{ color: 'var(--status-amber-text)', fontWeight: 600 }}>
                   {item.colName}
                 </span>
-                <span style={{ color: '#b45309' }}>→</span>
+                <span style={{ color: 'var(--status-amber-text)' }}>→</span>
                 {item.aliases.map((al) => (
                   <button
                     key={`${item.colName}_${al}`}

@@ -302,35 +302,36 @@ export default function McpHubPage() {
             }
             style={{ height: '100%' }}
           >
-            <Space direction="vertical" style={{ width: '100%' }} size={14}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-                    启用 MCP Server 服务
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <div className="form-section-group" style={{ marginBottom: 0 }}>
+                <div className="form-section-title">服务运行开关</div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                      启用 MCP Server 服务
+                    </div>
+                    <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                      关闭后所有 <span className="mono">/mcp</span> 与 <span className="mono">/mcp/sse</span> 请求将立即返回 403
+                    </div>
                   </div>
-                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                    关闭后所有 <span className="mono">/mcp</span> 与 <span className="mono">/mcp/sse</span> 请求将立即返回 403
-                  </div>
+                  <Switch
+                    checked={Boolean(data?.policy?.enabled)}
+                    loading={savingPolicy}
+                    onChange={handleToggleEnabled}
+                  />
                 </div>
-                <Switch
-                  checked={Boolean(data?.policy?.enabled)}
-                  loading={savingPolicy}
-                  onChange={handleToggleEnabled}
-                />
               </div>
 
-              <div>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+              <div className="form-section-group" style={{ marginBottom: 0 }}>
+                <div className="form-section-title">访问鉴权口令</div>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
                   可选访问口令（留空为内网免密；设置后需通过 <span className="mono">Authorization: Bearer</span> 或 <span className="mono">X-MIG-AI-Token</span> 鉴权）
                 </div>
                 <Row gutter={8}>
@@ -376,13 +377,10 @@ export default function McpHubPage() {
               </div>
 
               <div
+                className="readonly-field-box"
                 style={{
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
+                  padding: '10px 12px',
                   fontSize: 'var(--fs-xs)',
-                  color: 'var(--text-secondary)',
                   lineHeight: 1.65,
                 }}
               >
@@ -430,15 +428,13 @@ export default function McpHubPage() {
             </div>
             <Space direction="vertical" style={{ width: '100%' }} size={10}>
               <div
+                className="readonly-field-box"
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 8,
-                  padding: '6px 10px',
-                  borderRadius: 6,
-                  background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
+                  padding: '7px 10px',
                 }}
               >
                 <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)', wordBreak: 'break-all' }}>
@@ -732,11 +728,18 @@ export default function McpHubPage() {
       >
         {activeTool && (
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+            <div
+              className="readonly-field-box"
+              style={{
+                padding: '9px 12px',
+                fontSize: 'var(--fs-xs)',
+                lineHeight: 1.6,
+              }}
+            >
               {activeTool.description}
             </div>
-            <div>
-              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, marginBottom: 6 }}>
+            <div className="form-section-group" style={{ marginBottom: 0 }}>
+              <div className="form-section-title">
                 JSON 入参（当前试调视图：<span className="mono">{profileMode}</span>）
               </div>
               <Input.TextArea
@@ -747,7 +750,7 @@ export default function McpHubPage() {
               />
             </div>
             <div>
-              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, marginBottom: 6 }}>
+              <div className="form-section-title" style={{ marginBottom: 6 }}>
                 返回结果
               </div>
               <div className="terminal-box" style={{ minHeight: 220, maxHeight: 420, padding: '12px 14px', fontSize: 12 }}>

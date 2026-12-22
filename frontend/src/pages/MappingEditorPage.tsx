@@ -6,7 +6,6 @@ import {
   Button,
   Card,
   Col,
-  Divider,
   Dropdown,
   Empty,
   Input,
@@ -6641,7 +6640,7 @@ export default function MappingEditorPage() {
                 transition: 'box-shadow 0.25s ease',
                 boxShadow:
                   flashingSection === 'editor-panel-source'
-                    ? '0 0 0 2px var(--accent-blue)'
+                    ? '0 0 0 2px var(--brand-primary)'
                     : undefined,
               }}
               extra={
@@ -6800,16 +6799,16 @@ export default function MappingEditorPage() {
 
                     {dsl.source.mode === 'JOIN' && (
                       <div
-                        className="editor-sub-panel"
+                        className="editor-sub-panel form-section-group"
                         style={{
-                          background: 'var(--bg-canvas)',
-                          padding: 10,
-                          borderRadius: 8,
-                          border: '1px solid var(--border-default)',
+                          padding: '10px 12px',
+                          marginBottom: 0,
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                          <Text strong style={{ fontSize: 'var(--fs-xs)' }}>关联表 (JOIN)</Text>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                          <div className="form-section-title" style={{ marginBottom: 0 }}>
+                            关联表 (JOIN)
+                          </div>
                           <Button
                             size="small"
                             type="link"
@@ -7060,18 +7059,16 @@ export default function MappingEditorPage() {
 
                   return (
                     <div
-                      className="editor-sub-panel"
+                      className="editor-sub-panel form-section-group"
                       style={{
-                        background: 'var(--bg-canvas)',
-                        padding: 10,
-                        borderRadius: 8,
-                        border: '1px solid var(--border-default)',
+                        padding: '10px 12px',
+                        marginBottom: 0,
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                        <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                        <div className="form-section-title" style={{ marginBottom: 0 }}>
                           纵向合并源表 (UNION ALL)
-                        </Text>
+                        </div>
                         <Button
                           size="small"
                           type="link"
@@ -7483,20 +7480,17 @@ export default function MappingEditorPage() {
                 })()}
 
                 <div
+                  className="readonly-field-box"
                   style={{
                     display: 'flex',
                     alignItems: 'flex-start',
                     gap: 8,
                     padding: '8px 10px',
-                    borderRadius: 8,
-                    background: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-default)',
                     fontSize: 'var(--fs-xs)',
-                    color: 'var(--text-secondary)',
                     lineHeight: 1.55,
                   }}
                 >
-                  <Zap size={14} strokeWidth={1.9} color="var(--accent-blue)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <Zap size={14} strokeWidth={1.9} color="var(--brand-primary)" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>
                     {dsl.source.mode === 'UNION' || dsl.source.mode === 'CUSTOM_SQL'
                       ? '当前模式自动采用单路顺序安全读取，无需手动设置并发参数。'
@@ -7514,7 +7508,7 @@ export default function MappingEditorPage() {
                 transition: 'box-shadow 0.25s ease',
                 boxShadow:
                   flashingSection === 'editor-panel-source-adv'
-                    ? '0 0 0 2px var(--accent-blue)'
+                    ? '0 0 0 2px var(--brand-primary)'
                     : undefined,
               }}
               styles={{ body: { padding: showSourceAdvanced ? 12 : 0 } }}
@@ -7606,9 +7600,12 @@ export default function MappingEditorPage() {
                       });
                     }
                     return (
-                      <div>
-                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-                          数据过滤条件（WHERE，支持多条件与字段补全，留空则迁移全表）
+                      <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+                        <div className="form-section-title" style={{ marginBottom: 6 }}>
+                          数据过滤条件 (WHERE)
+                        </div>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                          支持多条件与字段补全，留空则迁移全表
                         </div>
                         <SqlClauseInput
                           prefixLabel="WHERE"
@@ -7636,18 +7633,17 @@ export default function MappingEditorPage() {
 
                   {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
                     <div
+                      className="form-section-group"
                       style={{
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border-default)',
-                        background: 'var(--bg-canvas)',
+                        padding: '10px 12px',
+                        marginBottom: 0,
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: dsl.source.incremental?.enabled ? 8 : 0 }}>
                         <Space size={5}>
-                          <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                          <div className="form-section-title" style={{ marginBottom: 0 }}>
                             增量水位线同步
-                          </Text>
+                          </div>
                           <Popover
                             trigger={['hover', 'click']}
                             placement="rightTop"
@@ -7829,15 +7825,13 @@ export default function MappingEditorPage() {
                           </div>
                           {jobWatermark && (
                             <div
+                              className="readonly-field-box"
                               style={{
                                 display: 'flex',
                                 justifyContent: 'space-between',
                                 alignItems: 'center',
                                 gap: 6,
-                                padding: '4px 8px',
-                                borderRadius: 6,
-                                background: 'var(--bg-surface)',
-                                border: '1px solid var(--border-default)',
+                                padding: '5px 8px',
                                 fontSize: 'var(--fs-xs)',
                               }}
                             >
@@ -7878,9 +7872,12 @@ export default function MappingEditorPage() {
                   )}
 
                   {allJobs.length > 1 && (
-                    <div>
-                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-                        前置依赖任务（等所选任务跑完后再执行本任务）
+                    <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+                      <div className="form-section-title" style={{ marginBottom: 6 }}>
+                        前置依赖任务
+                      </div>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                        等所选任务跑完后再执行本任务
                       </div>
                       <Select
                         size="small"
@@ -7902,14 +7899,12 @@ export default function MappingEditorPage() {
                     </div>
                   )}
 
-                  <Divider style={{ margin: '2px 0' }} />
-
-                  <div>
+                  <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 6, flexWrap: 'wrap' }}>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Text strong style={{ fontSize: 'var(--fs-xs)' }}>
+                        <div className="form-section-title" style={{ marginBottom: 0 }}>
                           公共临时变量
-                        </Text>
+                        </div>
                         <ContextVarGuideModalTrigger
                           primaryTargetTable={dsl.targets[0]?.table}
                           targetSchema={project?.targetSchema}
@@ -8019,28 +8014,13 @@ export default function MappingEditorPage() {
                     )}
                   </div>
 
-                  <Divider style={{ margin: '2px 0' }} />
-
-                  <div>
-                    <Space size={6} style={{ marginBottom: dsl.idMappingOutput?.enabled ? 8 : 0 }}>
-                      <Switch
-                        size="small"
-                        checked={!!dsl.idMappingOutput?.enabled}
-                        onChange={(checked) =>
-                          updateDsl((d) => {
-                            d.idMappingOutput = d.idMappingOutput || {
-                              enabled: checked,
-                              domain: 'ENTITY_ID_MAP',
-                              oldKeyExpr: '',
-                              newKeyExpr: '$ctx.newUid',
-                            };
-                            d.idMappingOutput.enabled = checked;
-                            return d;
-                          })
-                        }
-                      />
-                      <Text strong style={{ fontSize: 'var(--fs-xs)' }}>记录跨任务键值对照（供后续从属表反查主表值）</Text>
-                      <Popover
+                  <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: dsl.idMappingOutput?.enabled ? 8 : 0 }}>
+                      <Space size={6}>
+                        <div className="form-section-title" style={{ marginBottom: 0 }}>
+                          记录跨任务键值对照
+                        </div>
+                        <Popover
                         trigger={['hover', 'click']}
                         placement="rightTop"
                         title={
@@ -8117,7 +8097,24 @@ export default function MappingEditorPage() {
                           <HelpCircle size={13} strokeWidth={1.9} />
                         </button>
                       </Popover>
-                    </Space>
+                      </Space>
+                      <Switch
+                        size="small"
+                        checked={!!dsl.idMappingOutput?.enabled}
+                        onChange={(checked) =>
+                          updateDsl((d) => {
+                            d.idMappingOutput = d.idMappingOutput || {
+                              enabled: checked,
+                              domain: 'ENTITY_ID_MAP',
+                              oldKeyExpr: '',
+                              newKeyExpr: '$ctx.newUid',
+                            };
+                            d.idMappingOutput.enabled = checked;
+                            return d;
+                          })
+                        }
+                      />
+                    </div>
                     {dsl.idMappingOutput?.enabled && (
                       <Space direction="vertical" style={{ width: '100%' }} size={6}>
                         <Input
@@ -8203,11 +8200,9 @@ export default function MappingEditorPage() {
                     )}
                   </div>
 
-                  <Divider style={{ margin: '2px 0' }} />
-
                   {/* Task-level Runtime Policy & Custom Split Column */}
-                  <div>
-                    <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
+                  <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+                    <div className="form-section-title" style={{ marginBottom: 8 }}>
                       单表容错与分片覆写（选填）
                     </div>
                     <Row gutter={[8, 8]}>
@@ -8366,7 +8361,7 @@ export default function MappingEditorPage() {
                           transition: 'box-shadow 0.25s ease',
                           boxShadow:
                             flashingSection === 'editor-target-strategy-bar'
-                              ? 'inset 0 0 0 2px var(--accent-blue)'
+                              ? 'inset 0 0 0 2px var(--brand-primary)'
                               : undefined,
                         }}
                       >
@@ -8827,7 +8822,7 @@ export default function MappingEditorPage() {
                               style={{
                                 boxShadow:
                                   flashingSection === 'editor-target-route-cond'
-                                    ? '0 0 0 2px var(--accent-blue)'
+                                    ? '0 0 0 2px var(--brand-primary)'
                                     : undefined,
                               }}
                             >
@@ -8880,7 +8875,7 @@ export default function MappingEditorPage() {
                                   style={{
                                     boxShadow:
                                       flashingSection === 'editor-target-explode'
-                                        ? '0 0 0 2px var(--accent-blue)'
+                                        ? '0 0 0 2px var(--brand-primary)'
                                         : undefined,
                                   }}
                                 >
@@ -10944,14 +10939,14 @@ export default function MappingEditorPage() {
                 message="套用后会替换当前画布的源表、目标表与字段映射规则（保留当前任务编码与名称），支持 Ctrl+Z 撤销，需点击「保存版本」才会正式落库。"
               />
               <div
+                className="form-section-group"
                 style={{
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--bg-canvas)',
-                  border: '1px solid var(--border-default)',
+                  padding: '12px 14px',
+                  marginBottom: 0,
                   fontSize: 'var(--fs-xs)',
                 }}
               >
+                <div className="form-section-title">导入文件与目标任务选择</div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                     {editorImportFileName}
@@ -10995,36 +10990,39 @@ export default function MappingEditorPage() {
                 )}
               </div>
 
-              <Row gutter={16}>
-                <Col span={13}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Switch
-                      size="small"
-                      checked={editorImportRewriteSchema}
-                      onChange={setEditorImportRewriteSchema}
-                    />
-                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                      自动适配当前批次 Schema（<span className="mono">{project.sourceSchema}</span> →{' '}
-                      <span className="mono">{project.targetSchema}</span>）
-                    </span>
-                  </div>
-                </Col>
-                <Col span={11}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Switch
-                      size="small"
-                      disabled={editorImportBundle.dicts.length === 0}
-                      checked={editorImportDicts && editorImportBundle.dicts.length > 0}
-                      onChange={setEditorImportDicts}
-                    />
-                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                      {editorImportBundle.dicts.length > 0
-                        ? `补齐缺失关联字典 (${editorImportBundle.dicts.length})`
-                        : '文件无附带字典'}
-                    </span>
-                  </div>
-                </Col>
-              </Row>
+              <div className="form-section-group" style={{ padding: '12px 14px', marginBottom: 0 }}>
+                <div className="form-section-title">批次 Schema 与字典适配</div>
+                <Row gutter={16}>
+                  <Col span={13}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Switch
+                        size="small"
+                        checked={editorImportRewriteSchema}
+                        onChange={setEditorImportRewriteSchema}
+                      />
+                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                        自动适配当前批次 Schema（<span className="mono">{project.sourceSchema}</span> →{' '}
+                        <span className="mono">{project.targetSchema}</span>）
+                      </span>
+                    </div>
+                  </Col>
+                  <Col span={11}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Switch
+                        size="small"
+                        disabled={editorImportBundle.dicts.length === 0}
+                        checked={editorImportDicts && editorImportBundle.dicts.length > 0}
+                        onChange={setEditorImportDicts}
+                      />
+                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                        {editorImportBundle.dicts.length > 0
+                          ? `补齐缺失关联字典 (${editorImportBundle.dicts.length})`
+                          : '文件无附带字典'}
+                      </span>
+                    </div>
+                  </Col>
+                </Row>
+              </div>
             </Space>
           );
         })()}
