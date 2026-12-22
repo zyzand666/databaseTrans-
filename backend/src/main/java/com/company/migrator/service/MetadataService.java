@@ -452,9 +452,10 @@ public class MetadataService {
                 return false;
             }
             String loginUser = resolveLoginUserUpper(conn);
-            // Prefer USER_* views when inspecting own schema (lower privilege requirement than ALL_*,
-            // skips cross-schema security checks and runs 5-20x faster on enterprise Oracle instances).
-            boolean preferUserViews = loginUser != null && loginUser.equalsIgnoreCase(owner);
+            // Prefer USER_* views ONLY on Oracle (1 user = 1 schema; avoids cross-schema security checks and
+            // runs 5-20x faster). On DM8 a single user can own multiple schemas, so USER_* returns tables from
+            // ALL schemas owned by that user and would mix columns across same-named tables in sibling schemas.
+            boolean preferUserViews = isOracle && loginUser != null && loginUser.equalsIgnoreCase(owner);
 
             if (tables.size() >= SCHEMA_FULL_SCAN_THRESHOLD) {
                 Set<String> wantedUpper = toUpperSet(tables);
@@ -575,27 +576,77 @@ public class MetadataService {
         } catch (SQLException ignored) {
         }
 
-        // 2. Batch column comments (single view, skip NULL comments; avoids ALL_TAB_COLUMNS LEFT JOIN ALL_COL_COMMENTS)
+        // 2. Batch column comments (single view, skip NULL comments; avoids ALL_TAB_COLUMNS LEFT JOIN ALL_COL_COMMENTS).
+        // Note: on DM8, ALL_COL_COMMENTS.OWNER is the database user who owns the schema rather than the schema name;
+        // the actual schema name lives in ALL_COL_COMMENTS.SCHEMA_NAME (and native SYSCOLUMNCOMMENTS.SCHNAME).
         Map<String, String> colCommentMap = new HashMap<String, String>();
-        String colCommentSql = "SELECT table_name, column_name, comments FROM " + prefix + "col_comments WHERE "
-                + ownerAnd + (fullSchemaScan ? "" : (tableFilterClause + "AND ")) + "comments IS NOT NULL";
-        try (PreparedStatement ps = conn.prepareStatement(colCommentSql)) {
-            bindOwnerAndTables(ps, useUserViews ? null : owner, chunk);
-            ps.setFetchSize(2000);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    String tn = rs.getString(1);
-                    String cn = rs.getString(2);
-                    if (tn == null || cn == null) continue;
-                    String tUpper = tn.toUpperCase();
-                    if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
-                    String cm = trimNullable(rs.getString(3));
-                    if (cm != null) {
-                        colCommentMap.put(tUpper + "\u0000" + cn.toUpperCase(), cm);
+        if (isOracle) {
+            String colCommentSql = "SELECT table_name, column_name, comments FROM " + prefix + "col_comments WHERE "
+                    + ownerAnd + (fullSchemaScan ? "" : (tableFilterClause + "AND ")) + "comments IS NOT NULL";
+            try (PreparedStatement ps = conn.prepareStatement(colCommentSql)) {
+                bindOwnerAndTables(ps, useUserViews ? null : owner, chunk);
+                ps.setFetchSize(2000);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String tn = rs.getString(1);
+                        String cn = rs.getString(2);
+                        if (tn == null || cn == null) continue;
+                        String tUpper = tn.toUpperCase();
+                        if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                        String cm = trimNullable(rs.getString(3));
+                        if (cm != null) {
+                            colCommentMap.put(tUpper + "\u0000" + cn.toUpperCase(), cm);
+                        }
                     }
                 }
+            } catch (SQLException ignored) {
             }
-        } catch (SQLException ignored) {
+        } else {
+            boolean dmColCommentsLoaded = false;
+            String dmColCommentSql = "SELECT table_name, column_name, comments FROM all_col_comments WHERE schema_name = ? AND "
+                    + (fullSchemaScan ? "" : (tableFilterClause + "AND ")) + "comments IS NOT NULL";
+            try (PreparedStatement ps = conn.prepareStatement(dmColCommentSql)) {
+                bindOwnerAndTables(ps, owner, chunk);
+                ps.setFetchSize(2000);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String tn = rs.getString(1);
+                        String cn = rs.getString(2);
+                        if (tn == null || cn == null) continue;
+                        String tUpper = tn.toUpperCase();
+                        if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                        String cm = trimNullable(rs.getString(3));
+                        if (cm != null) {
+                            colCommentMap.put(tUpper + "\u0000" + cn.toUpperCase(), cm);
+                        }
+                    }
+                    dmColCommentsLoaded = true;
+                }
+            } catch (SQLException ignored) {
+            }
+            if (!dmColCommentsLoaded) {
+                String sysTableFilter = fullSchemaScan ? "" : ("tvname IN (" + placeholders + ") AND ");
+                String sysColCommentSql = "SELECT tvname, colname, comment$ FROM SYSCOLUMNCOMMENTS WHERE schname = ? AND "
+                        + sysTableFilter + "comment$ IS NOT NULL";
+                try (PreparedStatement ps = conn.prepareStatement(sysColCommentSql)) {
+                    bindOwnerAndTables(ps, owner, chunk);
+                    ps.setFetchSize(2000);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            String tn = rs.getString(1);
+                            String cn = rs.getString(2);
+                            if (tn == null || cn == null) continue;
+                            String tUpper = tn.toUpperCase();
+                            if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                            String cm = trimNullable(rs.getString(3));
+                            if (cm != null) {
+                                colCommentMap.put(tUpper + "\u0000" + cn.toUpperCase(), cm);
+                            }
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
+            }
         }
 
         // 3. Batch columns (pure single-view query, ZERO view joins)
@@ -1192,7 +1243,7 @@ public class MetadataService {
                 return false;
             }
             String loginUser = resolveLoginUserUpper(conn);
-            boolean preferUserViews = loginUser != null && loginUser.equalsIgnoreCase(owner);
+            boolean preferUserViews = "ORACLE".equals(dbType) && loginUser != null && loginUser.equalsIgnoreCase(owner);
 
             boolean fullSchemaScan = tables.size() >= SCHEMA_FULL_SCAN_THRESHOLD;
             Set<String> wantedUpper = fullSchemaScan ? toUpperSet(tables) : null;
@@ -1820,7 +1871,7 @@ public class MetadataService {
             List<SequenceObjectMeta> res = new ArrayList<SequenceObjectMeta>();
             try (Connection conn = dsManager.getConnection(ds)) {
                 if ("ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType)) {
-                    res = listOracleOrDmSequences(conn, s);
+                    res = listOracleOrDmSequences(conn, s, "ORACLE".equals(dbType));
                 } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "GAUSSDB".equals(dbType)) {
                     res = listPgOrOpenGaussSequences(conn, s);
                 }
@@ -1833,10 +1884,10 @@ public class MetadataService {
         }
     }
 
-    private List<SequenceObjectMeta> listOracleOrDmSequences(Connection conn, String schema) {
+    private List<SequenceObjectMeta> listOracleOrDmSequences(Connection conn, String schema, boolean isOracle) {
         String owner = resolveUpperOwner(conn, schema);
         String loginUser = resolveLoginUserUpper(conn);
-        boolean preferUserViews = owner != null && loginUser != null && loginUser.equalsIgnoreCase(owner);
+        boolean preferUserViews = isOracle && owner != null && loginUser != null && loginUser.equalsIgnoreCase(owner);
 
         if (preferUserViews) {
             List<SequenceObjectMeta> userList = queryOracleOrDmSequences(conn, null, true);

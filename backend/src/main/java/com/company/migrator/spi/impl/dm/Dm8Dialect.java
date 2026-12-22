@@ -284,10 +284,13 @@ public class Dm8Dialect implements DbDialect {
                 byName.put(c.getName().toUpperCase(), c);
             }
 
-            // Enrich length / precision / scale and column comments from ALL_TAB_COLUMNS + ALL_COL_COMMENTS
+            // Enrich length / precision / scale from ALL_TAB_COLUMNS and column comments from ALL_COL_COMMENTS.
+            // Note: on DM8, ALL_COL_COMMENTS.OWNER is the DB user owning the schema, while ALL_COL_COMMENTS.SCHEMA_NAME
+            // holds the actual schema name (fallback to native SYSCOLUMNCOMMENTS.SCHNAME if needed).
+            boolean enrichedWithComments = false;
             String colSql = "SELECT t.column_name, t.data_type, t.data_length, t.data_precision, t.data_scale, c.comments "
                     + "FROM all_tab_columns t "
-                    + "LEFT JOIN all_col_comments c ON t.owner = c.owner AND t.table_name = c.table_name AND t.column_name = c.column_name "
+                    + "LEFT JOIN all_col_comments c ON c.schema_name = t.owner AND c.table_name = t.table_name AND c.column_name = t.column_name "
                     + "WHERE t.owner = ? AND t.table_name = ?";
             try (PreparedStatement ps = conn.prepareStatement(colSql)) {
                 ps.setString(1, owner);
@@ -308,8 +311,50 @@ public class Dm8Dialect implements DbDialect {
                             c.setCanonicalType(typeMapper.toCanonical(c));
                         }
                     }
+                    enrichedWithComments = true;
                 }
             } catch (SQLException ignored) {
+            }
+            if (!enrichedWithComments) {
+                String fallbackColSql = "SELECT column_name, data_type, data_length, data_precision, data_scale "
+                        + "FROM all_tab_columns WHERE owner = ? AND table_name = ?";
+                try (PreparedStatement ps = conn.prepareStatement(fallbackColSql)) {
+                    ps.setString(1, owner);
+                    ps.setString(2, tbl);
+                    ps.setFetchSize(500);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            ColumnMeta c = byName.get(rs.getString(1).toUpperCase());
+                            if (c != null) {
+                                c.setNativeType(rs.getString(2));
+                                c.setLength(rs.getInt(3));
+                                if (rs.getObject(4) != null) c.setPrecision(rs.getInt(4));
+                                if (rs.getObject(5) != null) c.setScale(rs.getInt(5));
+                                c.setCanonicalType(typeMapper.toCanonical(c));
+                            }
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
+                String sysColCommentSql = "SELECT colname, comment$ FROM SYSCOLUMNCOMMENTS "
+                        + "WHERE schname = ? AND tvname = ? AND comment$ IS NOT NULL";
+                try (PreparedStatement ps = conn.prepareStatement(sysColCommentSql)) {
+                    ps.setString(1, owner);
+                    ps.setString(2, tbl);
+                    ps.setFetchSize(500);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            String colName = rs.getString(1);
+                            if (colName == null) continue;
+                            ColumnMeta c = byName.get(colName.toUpperCase());
+                            String cc = trimComment(rs.getString(2));
+                            if (c != null && cc != null) {
+                                c.setComment(cc);
+                            }
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
             }
 
             // Detect DM8 IDENTITY columns via SYSCOLUMNS (INFO2 & 1 = 1)
