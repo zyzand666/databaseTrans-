@@ -58,6 +58,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   GitBranch,
   GitFork,
   HelpCircle,
@@ -99,6 +100,7 @@ import { downloadJsonFile, sanitizeDownloadFileName } from '../../utils/jobPorta
 const BatchGenerateModal = lazy(() => import('./BatchGenerateModal'));
 const CoverageAuditDrawer = lazy(() => import('./CoverageAuditDrawer'));
 const DdlMigrationModal = lazy(() => import('./DdlMigrationModal'));
+const ExcelMappingModal = lazy(() => import('./ExcelMappingModal'));
 const JobImportModal = lazy(() => import('./JobImportModal'));
 const ImplicitFkDrawer = lazy(() => import('./ImplicitFkDrawer'));
 const ProjectLineageDrawer = lazy(() => import('./ProjectLineageDrawer'));
@@ -982,6 +984,8 @@ export default function DagOrchestrationTab({
   const [renameJobDraft, setRenameJobDraft] = useState('');
   const [savingJobName, setSavingJobName] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [excelModalOpen, setExcelModalOpen] = useState(false);
+  const [excelModalTab, setExcelModalTab] = useState<'import' | 'template'>('import');
   const [jobRecycleOpen, setJobRecycleOpen] = useState(false);
   const [deletedJobs, setDeletedJobs] = useState<MigMappingJob[]>([]);
   const [jobRecycleLoading, setJobRecycleLoading] = useState(false);
@@ -2409,6 +2413,33 @@ export default function DagOrchestrationTab({
     }
   };
 
+  const handleExportSingleJobExcel = async (r: MigMappingJob) => {
+    setExportingJobId(r.id);
+    try {
+      const baseName = sanitizeDownloadFileName(r.jobName || r.jobCode || 'mapping_job');
+      const fileName = await api.exportJobExcel(r.id, `${baseName}.xlsx`);
+      message.success(`已导出映射任务 Excel：${fileName}`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '导出映射任务 Excel 失败');
+    } finally {
+      setExportingJobId(null);
+    }
+  };
+
+  const handleBatchExportJobsExcel = async () => {
+    if (selectedJobIds.length === 0) return;
+    setBatchOpLoading('export');
+    try {
+      const fallback = `${sanitizeDownloadFileName(project.name || 'project')}_jobs_${selectedJobIds.length}.xlsx`;
+      const fileName = await api.exportJobsExcel(project.id, selectedJobIds, true, fallback);
+      message.success(`已导出 ${selectedJobIds.length} 个映射任务到 Excel：${fileName}`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '批量导出映射任务 Excel 失败');
+    } finally {
+      setBatchOpLoading(null);
+    }
+  };
+
   const handleStartFullBatch = async () => {
     await executeBatch(undefined);
   };
@@ -2573,6 +2604,20 @@ export default function DagOrchestrationTab({
               </Button>
             </Tooltip>
 
+            <Tooltip title="上传标准 Excel (.xlsx) 批量导入映射，或下载模板与外网 AI 脱敏 Prompt">
+              <Button
+                size="small"
+                icon={<FileSpreadsheet size={13} strokeWidth={1.9} />}
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setExcelModalTab('import');
+                  setExcelModalOpen(true);
+                }}
+              >
+                Excel 导入 / AI 模板
+              </Button>
+            </Tooltip>
+
             <Dropdown
               trigger={['click']}
               placement="bottomRight"
@@ -2606,6 +2651,16 @@ export default function DagOrchestrationTab({
                     onClick: () => {
                       setToolsMenuOpen(false);
                       setDdlOpen(true);
+                    },
+                  },
+                  {
+                    key: 'excel-import',
+                    icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                    label: 'Excel 导入 / AI 模板',
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setExcelModalTab('import');
+                      setExcelModalOpen(true);
                     },
                   },
                   {
@@ -2764,6 +2819,15 @@ export default function DagOrchestrationTab({
                   onClick={handleOpenCreate}
                 >
                   新建迁移任务
+                </Button>
+                <Button
+                  icon={<FileSpreadsheet size={14} strokeWidth={1.8} />}
+                  onClick={() => {
+                    setExcelModalTab('import');
+                    setExcelModalOpen(true);
+                  }}
+                >
+                  Excel 导入 / AI 模板
                 </Button>
                 <Button
                   icon={<UploadIcon size={14} strokeWidth={1.8} />}
@@ -3218,15 +3282,35 @@ export default function DagOrchestrationTab({
                         onClick={() => void handleCloneJob(r)}
                       />
                     </Tooltip>
-                    <Tooltip title="导出该映射任务 JSON（含关联字典）">
-                      <Button
-                        size="small"
-                        loading={exportingJobId === r.id}
-                        aria-label="导出映射任务"
-                        icon={<Download size={12} strokeWidth={1.8} />}
-                        onClick={() => void handleExportSingleJob(r)}
-                      />
-                    </Tooltip>
+                    <Dropdown
+                      trigger={['click']}
+                      placement="bottomRight"
+                      menu={{
+                        items: [
+                          {
+                            key: 'excel',
+                            icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                            label: '导出 Excel 映射表 (.xlsx)',
+                            onClick: () => void handleExportSingleJobExcel(r),
+                          },
+                          {
+                            key: 'json',
+                            icon: <Download size={14} strokeWidth={1.8} />,
+                            label: '导出原生 JSON',
+                            onClick: () => void handleExportSingleJob(r),
+                          },
+                        ],
+                      }}
+                    >
+                      <Tooltip title="导出该映射任务（Excel / JSON）">
+                        <Button
+                          size="small"
+                          loading={exportingJobId === r.id}
+                          aria-label="导出映射任务"
+                          icon={<Download size={12} strokeWidth={1.8} />}
+                        />
+                      </Tooltip>
+                    </Dropdown>
                     <Popconfirm
                       title={`确认将任务「${r.jobName}」移入回收站？`}
                       description={
@@ -3861,6 +3945,21 @@ export default function DagOrchestrationTab({
         </Suspense>
       )}
 
+      {excelModalOpen && (
+        <Suspense fallback={null}>
+          <ExcelMappingModal
+            open={excelModalOpen}
+            initialTab={excelModalTab}
+            project={project}
+            onClose={() => setExcelModalOpen(false)}
+            onImported={() => {
+              void loadJobs();
+              onJobsChanged?.();
+            }}
+          />
+        </Suspense>
+      )}
+
       {ddlOpen && (
         <Suspense fallback={null}>
           <DdlMigrationModal
@@ -3937,15 +4036,37 @@ export default function DagOrchestrationTab({
             <ShieldCheck size={13} strokeWidth={1.9} />
             批量体检
           </button>
-          <button
-            type="button"
-            className="floating-batch-btn"
+          <Dropdown
+            trigger={['click']}
+            placement="top"
             disabled={batchOpLoading !== null}
-            onClick={() => void handleBatchExportJobs()}
+            menu={{
+              items: [
+                {
+                  key: 'excel',
+                  icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                  label: '导出 Excel 映射表 (.xlsx)',
+                  onClick: () => void handleBatchExportJobsExcel(),
+                },
+                {
+                  key: 'json',
+                  icon: <Download size={14} strokeWidth={1.8} />,
+                  label: '导出原生 JSON',
+                  onClick: () => void handleBatchExportJobs(),
+                },
+              ],
+            }}
           >
-            <Download size={13} strokeWidth={1.9} />
-            {batchOpLoading === 'export' ? '导出中...' : '导出所选'}
-          </button>
+            <button
+              type="button"
+              className="floating-batch-btn"
+              disabled={batchOpLoading !== null}
+            >
+              <Download size={13} strokeWidth={1.9} />
+              {batchOpLoading === 'export' ? '导出中...' : '导出所选'}
+              <ChevronDown size={11} strokeWidth={2} />
+            </button>
+          </Dropdown>
           <Popconfirm
             title={`确认将已选的 ${selectedJobIds.length} 个映射任务移入回收站？`}
             description="移入回收站后将保留全部字段映射与版本快照，可随时在「回收站」批量一键恢复。"

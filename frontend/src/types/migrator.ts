@@ -1546,3 +1546,96 @@ export interface DictImportResult {
   updated: number;
   skipped: number;
 }
+
+export interface ExcelImportIssue {
+  severity: 'ERROR' | 'WARN' | 'INFO';
+  sheet: string;
+  row?: number;
+  column?: string;
+  message: string;
+}
+
+export interface ExcelPreviewJobItem {
+  index: number;
+  jobCode: string;
+  jobName: string;
+  mappingType: 'ONE_TO_ONE' | 'N_TO_ONE' | 'ONE_TO_N' | 'M_TO_N';
+  sourceMode: string;
+  sourceSummary: string;
+  targetTables: string[];
+  fieldCount: number;
+  skippedFieldCount: number;
+  contextVarCount: number;
+  status: 'READY' | 'WARNING' | 'ERROR';
+  conflict: boolean;
+  conflictReason?: string;
+  autoFixes: string[];
+  issues: ExcelImportIssue[];
+  dsl: MappingJobDsl;
+  dependsOn: string[];
+}
+
+export interface ExcelImportPreviewResult {
+  fileName: string;
+  totalJobs: number;
+  readyJobs: number;
+  warningJobs: number;
+  errorJobs: number;
+  parsedDictCount: number;
+  globalIssues: ExcelImportIssue[];
+  jobs: ExcelPreviewJobItem[];
+  dicts: DictGroupVo[];
+}
+
+export interface ExcelImportCommitJobReq {
+  jobCode: string;
+  jobName: string;
+  dependsOn: string[];
+  dsl: MappingJobDsl;
+  hasErrors?: boolean;
+}
+
+export interface ExcelImportCommitReq {
+  jobs: ExcelImportCommitJobReq[];
+  dicts?: DictGroupVo[];
+  conflictStrategy: JobImportConflictStrategy;
+  importDicts: boolean;
+  allowDraftOnError: boolean;
+}
+
+export interface ExcelImportCommitResult {
+  createdCount: number;
+  overwrittenCount: number;
+  skippedCount: number;
+  draftCount: number;
+  failedCount: number;
+  importedDictsCount: number;
+  createdJobCodes: string[];
+  draftJobCodes: string[];
+  errors: string[];
+}
+
+export type ExcelMappingScenario =
+  | 'AUTO'
+  | 'ONE_TO_ONE'
+  | 'N_TO_ONE_JOIN'
+  | 'N_TO_ONE_UNION'
+  | 'ONE_TO_N'
+  | 'M_TO_N';
+
+export interface ExcelAiPromptKitReq {
+  sourceTables: string[];
+  targetTables: string[];
+  mappingScenario?: ExcelMappingScenario;
+  includeDicts?: boolean;
+  extraNotes?: string;
+}
+
+export interface ExcelAiPromptKitResult {
+  promptMarkdown: string;
+  schemaSummaryMarkdown: string;
+  sourceTableCount: number;
+  targetTableCount: number;
+  dictCount: number;
+  suggestedFileName: string;
+}

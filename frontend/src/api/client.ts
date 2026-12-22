@@ -32,6 +32,11 @@ import type {
   EngineTuningConfig,
   EngineTuningUpdateResult,
   EngineTuningView,
+  ExcelAiPromptKitReq,
+  ExcelAiPromptKitResult,
+  ExcelImportCommitReq,
+  ExcelImportCommitResult,
+  ExcelImportPreviewResult,
   ImportJobsReq,
   ImportJobsResult,
   JobExportBundle,
@@ -89,9 +94,24 @@ export const http = axios.create({
 
 http.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
     if (axios.isAxiosError(error)) {
-      const data = error.response?.data as { message?: string; error?: string } | undefined;
+      const rawData = error.response?.data;
+      if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+        try {
+          const text = await rawData.text();
+          if (text) {
+            const parsed = JSON.parse(text) as { message?: string; error?: string };
+            const backendMsg = parsed?.message || parsed?.error;
+            if (backendMsg) {
+              return Promise.reject(new Error(String(backendMsg)));
+            }
+          }
+        } catch {
+          // fall through to status hint
+        }
+      }
+      const data = rawData as { message?: string; error?: string } | undefined;
       if (data && typeof data === 'object') {
         const backendMsg = data.message || data.error;
         if (backendMsg) {
@@ -227,6 +247,58 @@ export async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promi
     throw new Error(res.data.message || '请求失败');
   }
   return res.data.data;
+}
+
+function extractFilenameFromDisposition(disposition: string | undefined, fallback: string): string {
+  if (!disposition) return fallback;
+  const starMatch = disposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  if (starMatch && starMatch[1]) {
+    try {
+      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''));
+      if (decoded) return decoded;
+    } catch {
+      // ignore decode error and try plain filename
+    }
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+  if (plainMatch && plainMatch[1]) {
+    const cleaned = plainMatch[1].trim();
+    if (cleaned) return cleaned;
+  }
+  return fallback;
+}
+
+async function downloadBinaryResponse(
+  promise: Promise<{ data: Blob; headers?: Record<string, unknown> }>,
+  fallbackFileName: string,
+  defaultErrorMsg = '导出文件失败'
+): Promise<string> {
+  const res = await promise;
+  const blob = res.data;
+  const contentType = String(res.headers?.['content-type'] || blob?.type || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    const text = await blob.text();
+    let msg = defaultErrorMsg;
+    try {
+      const parsed = JSON.parse(text) as { message?: string; error?: string };
+      if (parsed?.message) msg = parsed.message;
+      else if (parsed?.error) msg = parsed.error;
+    } catch {
+      // keep default error message
+    }
+    throw new Error(msg);
+  }
+  const disposition = String(res.headers?.['content-disposition'] || '');
+  const fileName = extractFilenameFromDisposition(disposition, fallbackFileName);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return fileName;
 }
 
 export const api = {
@@ -483,6 +555,66 @@ export const api = {
       http.post(`/projects/${projectId}/jobs/import`, payload, HEAVY_TIMEOUT)
     );
     invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  downloadExcelMappingTemplate: (projectId: string, includeSamples = true) =>
+    downloadBinaryResponse(
+      http.get(`/projects/${encodeURIComponent(projectId)}/jobs/excel/template`, {
+        ...HEAVY_TIMEOUT,
+        params: { includeSamples },
+        responseType: 'blob',
+      }),
+      includeSamples ? 'mapping_template_with_samples.xlsx' : 'mapping_template_blank.xlsx',
+      '下载 Excel 映射模板失败'
+    ),
+  exportJobExcel: (jobId: string, fallbackFileName?: string) =>
+    downloadBinaryResponse(
+      http.get(`/jobs/${encodeURIComponent(jobId)}/export-excel`, {
+        ...HEAVY_TIMEOUT,
+        responseType: 'blob',
+      }),
+      fallbackFileName || 'mapping_job.xlsx',
+      '导出映射任务 Excel 失败'
+    ),
+  exportJobsExcel: (
+    projectId: string,
+    jobIds?: string[],
+    includeDicts = true,
+    fallbackFileName?: string
+  ) =>
+    downloadBinaryResponse(
+      http.post(
+        `/projects/${encodeURIComponent(projectId)}/jobs/export-excel`,
+        { ...(jobIds ? { jobIds } : {}), includeDicts },
+        {
+          ...HEAVY_TIMEOUT,
+          responseType: 'blob',
+        }
+      ),
+      fallbackFileName || 'mapping_jobs.xlsx',
+      '批量导出映射任务 Excel 失败'
+    ),
+  generateExcelAiPromptKit: (projectId: string, payload: ExcelAiPromptKitReq) =>
+    unwrap<ExcelAiPromptKitResult>(
+      http.post(`/projects/${encodeURIComponent(projectId)}/jobs/excel/ai-prompt-kit`, payload, HEAVY_TIMEOUT)
+    ),
+  previewExcelMappingImport: (projectId: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return unwrap<ExcelImportPreviewResult>(
+      http.post(`/projects/${encodeURIComponent(projectId)}/jobs/excel/preview`, fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: HEAVY_TIMEOUT.timeout,
+      })
+    );
+  },
+  commitExcelMappingImport: async (projectId: string, payload: ExcelImportCommitReq) => {
+    const res = await unwrap<ExcelImportCommitResult>(
+      http.post(`/projects/${encodeURIComponent(projectId)}/jobs/excel/commit`, payload, HEAVY_TIMEOUT)
+    );
+    invalidateApiCache(`project:${projectId}:`);
+    invalidateApiCache('dicts:');
+    invalidateApiCache('system:info:');
     return res;
   },
   createJob: async (payload: Partial<MigMappingJob>, changeNote?: string) => {
