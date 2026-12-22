@@ -174,15 +174,15 @@
 
 ### Sheet 4：`高级规则与变量`
 
-用于配置行级共享变量（`$ctx`）、目标表分流/主键/写策略/行炸裂（`TARGET_RULE`），以及新老 ID 映射落盘（`ID_MAP_OUT`）。
+用于配置行级共享变量（`$ctx`）、目标表分流/主键/写策略/行炸裂（`TARGET_RULE`），以及跨任务键值对照落盘（`ID_MAP_OUT`，不限于主键，任意一对一唯一字段或组合键均可）。
 
-| 列名（精确表头） | 必填 | `CTX_VAR`（共享变量） | `TARGET_RULE`（目标表高级策略） | `ID_MAP_OUT`（输出新老 ID 映射） |
+| 列名（精确表头） | 必填 | `CTX_VAR`（共享变量） | `TARGET_RULE`（目标表高级策略） | `ID_MAP_OUT`（输出跨任务键值对照） |
 |---|:---:|---|---|---|
 | `任务编号` | 条件 | 关联 Sheet 1 `任务编号` | 关联 Sheet 1 `任务编号` | 关联 Sheet 1 `任务编号` |
 | `规则类型` | 是 | 固定填 `CTX_VAR` | 固定填 `TARGET_RULE` | 固定填 `ID_MAP_OUT` |
-| `作用对象` | 是 | 变量名（不含 `$ctx.`），如 `newId`、`rating` | 目标表名，如 `NEW_CLIENT_VIP` | 映射域名称（`domain`），如 `CLIENT_ID` |
-| `主表达式/写入条件` | 条件 | Aviator 表达式，如 `seqNext('NEW_CLIENT_MAIN')` | 分流条件 `routeCondition`（布尔表达式，如 `VIP_FLAG == 'Y'`；无分流填 `true` 或留空） | 老库主键表达式 `oldKeyExpr`，如 `OLD_CLIENT_ID` 或 `t0.CUST_ID` |
-| `扩展配置` | 条件 | 留空 | 分号 `;` 分隔的键值对（详见下表） | `newKeyExpr=<新主键表达式>`，如 `newKeyExpr=$ctx.newId` |
+| `作用对象` | 是 | 变量名（不含 `$ctx.`），如 `newId`、`rating` | 目标表名，如 `NEW_CLIENT_VIP` | 对照分组名（`domain`），如 `CLIENT_ID` |
+| `主表达式/写入条件` | 条件 | Aviator 表达式，如 `seqNext('NEW_CLIENT_MAIN')` | 分流条件 `routeCondition`（布尔表达式，如 `VIP_FLAG == 'Y'`；无分流填 `true` 或留空） | 老键/查值键表达式 `oldKeyExpr`（不限主键，任意一对一唯一字段或组合键），如 `OLD_CLIENT_ID`、`trim(t0.CUST_NO)` |
+| `扩展配置` | 条件 | 留空 | 分号 `;` 分隔的键值对（详见下表） | `newKeyExpr=<新值/返回值表达式>`，如 `newKeyExpr=$ctx.newId` |
 
 **`TARGET_RULE` 扩展配置支持的所有键值**（按需组合，英文分号 `;` 分隔）：
 
@@ -431,7 +431,7 @@
 | 函数签名 | 说明 | 示例 |
 |---|---|---|
 | `dict('字典编码', 值[, 默认值])` | 查项目字典码表（自动尝试去首尾空格） | `dict('CERT_TYPE', t0.ID_TYPE, 'OTHER')` |
-| `idLookup('映射域', 老主键)` | 查上游任务通过 `ID_MAP_OUT` 写入的新库主键 | `idLookup('CLIENT_ID', t0.OLD_CLIENT_ID)` |
+| `idLookup('对照分组名', 关联键值)` | 查上游任务通过 `ID_MAP_OUT` 沉淀的键值对照（支持老主键、唯一业务编码或组合键反查主表新 ID/值） | `idLookup('CLIENT_ID', t0.OLD_CLIENT_NO)` |
 | `dbLookup('新表名', '键列', 键值, '返回列'[, 默认值])` | 按键查新库单列（带本地缓存） | `dbLookup('NEW_ORG', 'OLD_CODE', t0.ORG, 'ID', 0)` |
 | `targetSql('SELECT ... WHERE k = ?', p1, ...)` | 执行只读 SQL 查新库单个标量值（带缓存） | `targetSql('SELECT ID FROM NEW_USER WHERE CODE=?', t0.U)` |
 | `targetRow('SELECT c1,c2 FROM ... WHERE k = ?', p1, ...)` | 查新库整行返回 Map（**强烈建议配合 `$ctx` 变量复用多列**） | `targetRow('SELECT LEVEL,LIMIT_AMT FROM NEW_RATING WHERE ID=?', t0.CID)` |

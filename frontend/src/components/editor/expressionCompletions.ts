@@ -122,12 +122,12 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
   {
     name: 'idLookup',
     shortName: 'idLookup',
-    signature: "idLookup('对照分组名', 老主键值)",
-    template: "idLookup('|', 老主键值)",
+    signature: "idLookup('对照分组名', 关联键值)",
+    template: "idLookup('|', 关联键值)",
     retrigger: true,
-    detail: '跨任务查新主键',
-    desc: '根据前置任务记录的新旧主键对照分组名和老主键值，反查对应的新表主键值（用于外键替换）。',
-    example: "idLookup('CUST_ID_MAP', CUST_ID)",
+    detail: '跨任务反查主表值',
+    desc: '根据前置任务通过「跨任务键值对照」沉淀的分组名和一对一关联键（老主键/业务唯一编码/组合键），毫秒级反查主表对应的新 ID 或目标值。',
+    example: "idLookup('CUST_ID_MAP', CUST_NO)",
     group: 'platform',
     featured: true,
   },
@@ -1480,7 +1480,7 @@ export function createAviatorCompletionSource(
         options.push({
           label: dom,
           type: 'constant',
-          detail: '新旧主键映射分组',
+          detail: '跨任务键值对照分组',
           boost: sc,
         });
       }

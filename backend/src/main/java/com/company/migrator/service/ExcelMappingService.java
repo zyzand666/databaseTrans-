@@ -426,12 +426,12 @@ public class ExcelMappingService {
                 {"映射模式", "1:N / M:N", "目标表清单用英文逗号分隔多张目标表；高级规则表用 CTX_VAR 共享主键，TARGET_RULE 配置路由条件与拆行，ID_MAP_OUT 沉淀主键对照。", "见示例 SAMPLE_1TON_SPLIT"},
                 {"高级规则", "CTX_VAR", "定义行级公共临时变量，作用对象填变量名（如 newId），主表达式填公式，下游字段用 $ctx.newId 引用。", "CTX_VAR | rating | targetRow('SELECT ...', t0.ID)"},
                 {"高级规则", "TARGET_RULE", "按目标表配置路由条件、主键/写入策略与拆行：pkMode / pkCol / seq / autoSyncSeq / writeMode / preClean / batchSize / explode。", "explode=SPLIT_STR:t0.TAGS:,:tag:true"},
-                {"高级规则", "ID_MAP_OUT", "开启新旧主键对照沉淀，供下游依赖任务通过 idLookup('DOMAIN', t0.OLD_FK) 反查新主键。", "ID_MAP_OUT | CONTRACT_ID | t0.OLD_ID | newKeyExpr=$ctx.newId"},
+                {"高级规则", "ID_MAP_OUT", "开启跨任务键值对照沉淀（不限于主键，任意一对一唯一字段或组合键均可作为查值键），供下游依赖任务通过 idLookup('DOMAIN', 关联键) 毫秒级反查主表新值。", "ID_MAP_OUT | CONTRACT_ID | t0.CONTRACT_NO | newKeyExpr=$ctx.newId"},
                 {"清洗规则", "内置 transforms", "多个规则用逗号分隔，支持: TRIM, UPPER, LOWER, NULL_TO_EMPTY, NULL_TO_SPACE, NULL_TO_ZERO, NULL_TO_DEFAULT, EMPTY_TO_NULL, STRIP_NUL, REMOVE_NEWLINE, MASK_PHONE, MASK_IDCARD, TO_INT, TO_LONG, TO_DECIMAL, TO_DECIMAL(2), YUAN_TO_FEN, FEN_TO_YUAN, STRIP_TRAILING_ZERO, ZERO_TO_NULL, FORMAT_DATE(yyyy-MM-dd)。", "TRIM,TO_DECIMAL(2),NULL_TO_DEFAULT"},
                 {"Aviator函数", "seqNext('TBL')", "从目标库表序列/块分配器高速分配下一个唯一自增主键 ID。", "seqNext('NEW_ORDER')"},
                 {"Aviator函数", "snowflake() / uuid32()", "生成 64 位雪花算法 Long ID，或 32 位无连字符 UUID（另有 uuid() 带连字符）。", "snowflake() / uuid32()"},
                 {"Aviator函数", "dict('CODE', val[, def])", "按字典编码将老库码值翻译为新库值，未命中时返回可选默认值。", "dict('ORDER_STATUS', t0.STATUS, 'PENDING')"},
-                {"Aviator函数", "idLookup('DOMAIN', oldKey)", "跨任务查询上游任务通过 ID_MAP_OUT 沉淀的新旧主键映射关系（需配置前置依赖）。", "idLookup('CONTRACT_ID', t0.OLD_CONTRACT_ID)"},
+                {"Aviator函数", "idLookup('DOMAIN', keyVal)", "跨任务查询上游任务通过 ID_MAP_OUT 沉淀的键值对照（支持老主键、业务唯一编码或组合键反查主表新 ID/值，需配置前置依赖）。", "idLookup('CONTRACT_ID', t0.OLD_CONTRACT_NO)"},
                 {"Aviator函数", "dbLookup(tbl, keyCol, val, retCol[, def])", "按单键查目标库指定表并返回目标列值（内置缓存）。", "dbLookup('NEW_ORG', 'OLD_CODE', t0.ORG_CD, 'ID')"},
                 {"Aviator函数", "targetRow(sql, args...)", "在目标库执行只读 SQL 查询返回单行 Map（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量），配合 $ctx 变量可一次查询供多列复用。", "targetRow('SELECT LEVEL_CODE, RATE FROM NEW_RATING WHERE CUST_NO = ?', t1.CUST_NO)"},
                 {"Aviator函数", "targetSql(sql, args...)", "在目标库执行只读 SQL 查询返回单个标量值（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量）。", "targetSql('SELECT MAX(SEQ) FROM NEW_CFG WHERE CODE = ?', t0.CODE)"},
@@ -981,14 +981,14 @@ public class ExcelMappingService {
         prompt.append("列头：`任务编号 | 规则类型 | 作用对象 | 主表达式/写入条件 | 扩展配置`\n");
         prompt.append("- `CTX_VAR`：行级公共变量，作用对象写变量名（如 `newId` / `rating`），主表达式写 Aviator 公式，后续通过 `$ctx.变量名` 引用。\n");
         prompt.append("- `TARGET_RULE`：目标表高级策略，作用对象写目标表名，主表达式写路由条件（如 `t0.STATUS != '9'`），扩展配置用 `;` 分隔键值：`pkMode=KEEP_SOURCE|ALLOC_AUTO_INC|EXPR; pkCol=ID; seq=SEQ_NAME; autoSyncSeq=true; writeMode=AUTO; preClean=NONE; batchSize=5000; explode=SPLIT_STR:t0.TAGS:,:tag:true`。\n");
-        prompt.append("- `ID_MAP_OUT`：沉淀新旧主键对照，作用对象写分组域名（如 `ORDER_ID`），主表达式写老主键公式，扩展配置写 `newKeyExpr=$ctx.newId`。\n\n");
+        prompt.append("- `ID_MAP_OUT`：沉淀跨任务键值对照（不限于主键，任意一对一唯一关联字段或 `concat(...)` 组合键均可），作用对象写分组域名（如 `CUST_ID_MAP`），主表达式写查值键公式（`oldKeyExpr`），扩展配置写 `newKeyExpr=$ctx.newId`。\n\n");
 
         prompt.append("### Sheet 5：`字典码表`（如需新增码表则填写）\n");
         prompt.append("列头：`字典编码 | 字典名称 | 老库源值 | 新库目标值 | 说明`\n\n");
 
         prompt.append("## DB Migrator 平台内置 Aviator 表达式函数速查（严禁编造不存在的函数）\n");
         prompt.append("- 主键与标识：`seqNext('TARGET_TABLE')`、`snowflake()`、`uuid32()`、`uuid()`\n");
-        prompt.append("- 码表与主键对照：`dict('DICT_CODE', val[, defaultVal])`、`idLookup('DOMAIN', oldKey)`\n");
+        prompt.append("- 码表与跨任务键值对照：`dict('DICT_CODE', val[, defaultVal])`、`idLookup('DOMAIN', keyVal)`\n");
         prompt.append("- 目标库只读反查（自动缓存，首参必须为独立静态 SQL 字面量）：`targetRow('SELECT C1, C2 FROM TGT WHERE K = ?', t0.K)`（推荐存入 `$ctx` 供多列复用）、`targetSql('SELECT C1 FROM TGT WHERE K = ?', t0.K)`、`dbLookup('TGT_TBL', 'KEY_COL', val, 'RET_COL'[, defVal])`\n");
         prompt.append("- 空值与分支：`ifNull(v, def)`、`ifBlank(v, def)`、`coalesce(a, b, ...)`、`ifElse(cond, thenVal, elseVal)`、`decode(x, k1, v1, ..., def)`、`isBlank(v)`、`isNotBlank(v)`（注意：平台空值兜底函数为 `ifNull`/`coalesce`，请勿使用 SQL `NVL` 或 `CASE WHEN`，三元判断用 `cond ? a : b`，空值判断用 `== nil` / `!= nil`）\n");
         prompt.append("- 字符串：`concat(a, b, ...)`、`trim(s)`、`upper(s)`、`lower(s)`、`substr(s, start[, len])`、`left(s, n)`、`right(s, n)`、`lpad(s, len, pad)`、`rpad(s, len, pad)`、`replace(s, old, new)`、`regexReplace(s, regex, rep)`、`splitGet(s, sep, idx[, def])`、`length(s)`、`mask(s, head, tail)`、`md5(s)`、`sha256(s)`\n");
@@ -2599,18 +2599,18 @@ public class ExcelMappingService {
             MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
             if (isBlank(idOut.getDomain()) || isBlank(idOut.getOldKeyExpr()) || isBlank(idOut.getNewKeyExpr())) {
                 d.issues.add(issue("ERROR", SHEET_RULES, d.idMapRow, "扩展配置",
-                        "ID_MAP_OUT 必须同时填写作用对象(分组域)、主表达式(老主键)与扩展配置(newKeyExpr=新主键)"));
+                        "ID_MAP_OUT 必须同时填写作用对象(分组域)、主表达式(老键/查值键)与扩展配置(newKeyExpr=新值/返回值)"));
             } else {
                 TransformEngine.ExprValidationResult r1 = exprValidator.validateExpression(idOut.getOldKeyExpr(), "expr");
                 if (!r1.isValid()) {
                     d.issues.add(issue("ERROR", SHEET_RULES, d.idMapRow, "主表达式/写入条件",
-                            "ID_MAP_OUT 老主键表达式语法错误: " + r1.getMessage()));
+                            "ID_MAP_OUT 老键(查值键)表达式语法错误: " + r1.getMessage()));
                 }
                 checkTargetLookupSqlInExpr(idOut.getOldKeyExpr(), SHEET_RULES, d.idMapRow, "主表达式/写入条件", d.issues);
                 TransformEngine.ExprValidationResult r2 = exprValidator.validateExpression(idOut.getNewKeyExpr(), "expr");
                 if (!r2.isValid()) {
                     d.issues.add(issue("ERROR", SHEET_RULES, d.idMapRow, "扩展配置",
-                            "ID_MAP_OUT 新主键表达式语法错误: " + r2.getMessage()));
+                            "ID_MAP_OUT 新值(返回值)表达式语法错误: " + r2.getMessage()));
                 }
                 checkTargetLookupSqlInExpr(idOut.getNewKeyExpr(), SHEET_RULES, d.idMapRow, "扩展配置", d.issues);
             }

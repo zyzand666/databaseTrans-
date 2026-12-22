@@ -7653,19 +7653,19 @@ export default function MappingEditorPage() {
                           })
                         }
                       />
-                      <Text strong style={{ fontSize: 'var(--fs-xs)' }}>记录新旧主键对照（供后续子表替换外键）</Text>
+                      <Text strong style={{ fontSize: 'var(--fs-xs)' }}>记录跨任务键值对照（供后续从属表反查主表值）</Text>
                       <Popover
                         trigger={['hover', 'click']}
                         placement="rightTop"
                         title={
                           <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600 }}>
-                            什么是「记录新旧主键对照」？
+                            什么是「记录跨任务键值对照」？
                           </span>
                         }
                         content={
                           <div
                             style={{
-                              width: 350,
+                              width: 390,
                               fontSize: 'var(--fs-xs)',
                               lineHeight: 1.65,
                               color: 'var(--text-secondary)',
@@ -7676,12 +7676,16 @@ export default function MappingEditorPage() {
                           >
                             <div>
                               <strong style={{ color: 'var(--text-primary)' }}>一句话说明：</strong>
-                              当主表迁移到新库需要<strong>重新生成新主键</strong>（如用 <span className="code-inline">seqNext()</span> 或雪花 ID 替换老 UUID/旧编码）时，开启此项会自动记住每条记录的<strong>「老主键 → 新主键」</strong>映射关系，供后续子表自动把老外键翻译为新主键。
-                              <span style={{ color: 'var(--text-muted)' }}>（若新表直接沿用老主键，保持关闭即可）</span>
+                              底层是持久化落盘的<strong>「老键 → 新值」一对一映射表</strong>（支持千万级记录毫秒级反查）。<strong>不限于物理主键</strong>——只要是能唯一标识一条记录的字段（老主键、业务编码如 <span className="code-inline">CUST_NO</span>、甚至多列组合键 <span className="code-inline">concat(ORG, &apos;#&apos;, NO)</span>），都可以映射到新主表 ID 或任意目标值，供后续从属表免查库直接反查。
                             </div>
                             <div>
-                              <strong style={{ color: 'var(--text-primary)' }}>典型场景：</strong>
-                              先迁「客户主表」（老 <span className="code-inline">CUST_NO</span> 换成新自增 <span className="code-inline">ID</span>），再迁「订单表 / 联系人表」，子表需要把老 <span className="code-inline">CUST_NO</span> 替换成新生成的客户 <span className="code-inline">ID</span>。
+                              <strong style={{ color: 'var(--text-primary)' }}>常见场景：</strong>
+                              <div>
+                                ① <strong>新旧主键换算</strong>：主表用 <span className="code-inline">seqNext()</span> / 雪花 ID 生成新主键，子表把老外键自动换算为新主键；
+                              </div>
+                              <div>
+                                ② <strong>按关联字段反查主表 ID</strong>：主表迁完后记录 <span className="code-inline">老业务唯一码 → 新主表 ID</span>，后续从属表直接拿关联字段通过 <span className="code-inline">idLookup()</span> 取到主表 ID。
+                              </div>
                             </div>
                             <div
                               style={{
@@ -7695,24 +7699,24 @@ export default function MappingEditorPage() {
                                 使用步骤（3 步）：
                               </div>
                               <div>
-                                1. 在<strong>本主表任务</strong>开启此开关，填好分组名（如 <span className="code-inline">CUST_ID_MAP</span>）、老主键（如 <span className="code-inline">ID</span>）与新主键（如 <span className="code-inline">$ctx.newUid</span>）；
+                                1. 在<strong>本主表任务</strong>开启此开关，填好分组名（如 <span className="code-inline">CUST_ID_MAP</span>）、老键/查值键（如 <span className="code-inline">ID</span> 或 <span className="code-inline">trim(CUST_NO)</span>）与新值/返回值（如 <span className="code-inline">$ctx.newUid</span>）；
                               </div>
                               <div>
-                                2. 在<strong>子表任务</strong>的「前置依赖任务」中勾选本主表，确保主表先跑完；
+                                2. 在<strong>从属表任务</strong>的「前置依赖任务」中勾选本主表，确保主表先跑完；
                               </div>
                               <div>
-                                3. 在<strong>子表外键列</strong>选「自定义公式」，填写 <span className="code-inline">idLookup(&apos;CUST_ID_MAP&apos;, OLD_CUST_ID)</span> 即可自动换算新主键。
+                                3. 在<strong>从属表目标列</strong>选「自定义公式」，填写 <span className="code-inline">idLookup(&apos;CUST_ID_MAP&apos;, 关联字段)</span> 即可毫秒级取到主表新值。
                               </div>
                             </div>
                             <div style={{ color: 'var(--text-muted)' }}>
-                              💡 同批次内对照表自动持久化落盘，支持千万级主键高速查询；多表拆表且在同一任务内时，直接用上方「公共临时变量」共享 <span className="code-inline">$ctx.newId</span> 即可。
+                              💡 同分组下老键需一对一唯一（重复则后者覆盖前者）；若源列有定长空格建议两侧均包 <span className="code-inline">trim(...)</span>。同一任务内 1:N 拆表直接复用上方「公共临时变量」<span className="code-inline">$ctx.newId</span> 即可。
                             </div>
                           </div>
                         }
                       >
                         <button
                           type="button"
-                          aria-label="查看记录新旧主键对照说明"
+                          aria-label="查看记录跨任务键值对照说明"
                           style={{
                             border: 'none',
                             background: 'transparent',
@@ -7747,19 +7751,19 @@ export default function MappingEditorPage() {
                         />
                         <Row gutter={[6, 6]}>
                           <Col span={24}>
-                            <Suspense fallback={<Input size="small" addonBefore="老主键" disabled placeholder="加载表达式编辑器..." />}>
+                            <Suspense fallback={<Input size="small" addonBefore="老键(查值键)" disabled placeholder="加载表达式编辑器..." />}>
                               <ExpressionEditor
-                                addonBefore="老主键"
+                                addonBefore="老键(查值键)"
                                 value={dsl.idMappingOutput.oldKeyExpr}
                                 contextData={sourceExprContextData}
                                 showInlineMessage
-                                placeholder="如 ID 或 t0.CUST_ID"
+                                placeholder="任意一对一唯一字段或组合键，如 ID、trim(CUST_NO) 或 concat(ORG, '#', NO)"
                                 onValidationChange={(rep) =>
                                   handleReportExprValidation(
                                     'idmap:old',
                                     {
-                                      scopeLabel: '新旧主键对照',
-                                      title: '「老主键」表达式校验异常',
+                                      scopeLabel: '跨任务键值对照',
+                                      title: '「老键(查值键)」表达式校验异常',
                                       location: { area: 'source_advanced', field: 'idMappingOutput' },
                                     },
                                     rep
@@ -7778,19 +7782,19 @@ export default function MappingEditorPage() {
                             </Suspense>
                           </Col>
                           <Col span={24}>
-                            <Suspense fallback={<Input size="small" addonBefore="新主键" disabled placeholder="加载表达式编辑器..." />}>
+                            <Suspense fallback={<Input size="small" addonBefore="新值(返回值)" disabled placeholder="加载表达式编辑器..." />}>
                               <ExpressionEditor
-                                addonBefore="新主键"
+                                addonBefore="新值(返回值)"
                                 value={dsl.idMappingOutput.newKeyExpr}
                                 contextData={sourceExprContextData}
                                 showInlineMessage
-                                placeholder="如 $ctx.newUid"
+                                placeholder="供下游反查的新 ID 或目标值，如 $ctx.newUid"
                                 onValidationChange={(rep) =>
                                   handleReportExprValidation(
                                     'idmap:new',
                                     {
-                                      scopeLabel: '新旧主键对照',
-                                      title: '「新主键」表达式校验异常',
+                                      scopeLabel: '跨任务键值对照',
+                                      title: '「新值(返回值)」表达式校验异常',
                                       location: { area: 'source_advanced', field: 'idMappingOutput' },
                                     },
                                     rep
