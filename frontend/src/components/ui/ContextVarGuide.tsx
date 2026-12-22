@@ -9,7 +9,7 @@ export interface ContextVarTemplate {
   scene: string;
   why: string;
   varName: string;
-  buildExpr: (primaryTargetTable: string) => string;
+  buildExpr: (ctx: { primaryTargetTable: string; targetSchema: string; keyColRef: string }) => string;
   usageExample: string;
   tone: PillTone;
   badge: string;
@@ -17,11 +17,35 @@ export interface ContextVarTemplate {
 
 const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
   {
+    key: 'cross_db_target_row',
+    scene: '跨老库/新库关联查询新库表，一次取回多列（如按日期倒序取最新一条评级或主档）',
+    why: '无需 DBLink 或手写 ROW_NUMBER()；参数化只读查目标库第 1 行并缓存 5 万条结果，多个目标字段共享同一行 Map',
+    varName: 'targetRec',
+    buildExpr: ({ targetSchema, keyColRef }) =>
+      `${keyColRef} != nil ? targetRow("SELECT COL_A, COL_B FROM ${targetSchema}.新库表名 WHERE KEY_COL = ? ORDER BY ENDDATE DESC", ${keyColRef}) : nil`,
+    usageExample:
+      '目标字段切「表达式」写 $ctx.targetRec != nil ? $ctx.targetRec.COL_A : nil（请在任务前置依赖中先勾上该新库表的迁移任务）',
+    tone: 'green',
+    badge: '跨库查新库 · 多列',
+  },
+  {
+    key: 'cross_db_target_sql',
+    scene: '跨库按条件查新库单列标量值（如查新库编码、状态或最新一条单值）',
+    why: '支持 ? 占位符参数化查询与 5 万条 LRU 缓存，仅允许只读 SELECT / WITH，避免每行重复查库',
+    varName: 'targetVal',
+    buildExpr: ({ targetSchema, keyColRef }) =>
+      `${keyColRef} != nil ? targetSql("SELECT COL_A FROM ${targetSchema}.新库表名 WHERE KEY_COL = ? ORDER BY ID DESC", ${keyColRef}) : nil`,
+    usageExample:
+      "目标字段或写入条件直接写 $ctx.targetVal（未命中返回 nil，可配 nvl($ctx.targetVal, '默认值')）",
+    tone: 'blue',
+    badge: '跨库查新库 · 单值',
+  },
+  {
     key: 'shared_seq',
     scene: '1:N 一表拆多表，主表与子表共享同一个新自增主键',
     why: '避免主表和子表各调一次 seqNext() 拿到不同 ID 导致主外键错位',
     varName: 'newId',
-    buildExpr: (tbl) => `seqNext('${tbl}')`,
+    buildExpr: ({ primaryTargetTable }) => `seqNext('${primaryTargetTable}')`,
     usageExample: '主表 ID 与子表外键列均切「表达式」填 $ctx.newId',
     tone: 'blue',
     badge: '最常用 · 拆表共享 ID',
@@ -41,7 +65,7 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
     scene: '跨任务重排主键（配合下方「记录新旧主键对照」）',
     why: '保证落库的新主键与写入 ID 映射表的新主键完全一致，供下游任务 idLookup() 使用',
     varName: 'newUid',
-    buildExpr: (tbl) => `seqNext('${tbl}')`,
+    buildExpr: ({ primaryTargetTable }) => `seqNext('${primaryTargetTable}')`,
     usageExample: '目标表 ID 与「新主键对照」的新主键表达式均填 $ctx.newUid',
     tone: 'green',
     badge: '跨任务外键还原',
@@ -60,16 +84,25 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
 
 interface Props {
   primaryTargetTable?: string;
+  targetSchema?: string;
+  sourceMode?: string;
+  baseAlias?: string;
   onApplyTemplate?: (varName: string, expr: string, usageExample: string) => void;
 }
 
 export function ContextVarGuideModalTrigger({
   primaryTargetTable,
+  targetSchema,
+  sourceMode,
+  baseAlias,
   onApplyTemplate,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const resolvedTable = primaryTargetTable?.trim() || '目标表名';
+  const resolvedTargetSchema = targetSchema?.trim() || 'TARGET_SCHEMA';
+  const isJoinMode = (sourceMode || '').toUpperCase() === 'JOIN';
+  const resolvedKeyColRef = isJoinMode ? `${(baseAlias || 't0').trim() || 't0'}.CLTNO` : 'CLTNO';
 
   const handleCopyExpr = async (e: React.MouseEvent, key: string, expr: string) => {
     e.stopPropagation();
@@ -101,7 +134,7 @@ export function ContextVarGuideModalTrigger({
         onCancel={() => setOpen(false)}
         footer={null}
         centered
-        width="min(820px, 92vw)"
+        width="min(920px, 94vw)"
         styles={{ body: { maxHeight: 'calc(100vh - 180px)', overflowY: 'auto' } }}
       >
         <div className="mode-guide-box">
@@ -123,14 +156,18 @@ export function ContextVarGuideModalTrigger({
               <thead>
                 <tr>
                   <th>适用场景与原因</th>
-                  <th style={{ width: 240, maxWidth: 260 }}>变量名与公式示例</th>
-                  <th style={{ width: 118 }}>分类</th>
+                  <th style={{ width: 290, maxWidth: 320 }}>变量名与公式示例</th>
+                  <th style={{ width: 132 }}>分类</th>
                   {onApplyTemplate && <th style={{ width: 78, textAlign: 'right' }}>操作</th>}
                 </tr>
               </thead>
               <tbody>
                 {CONTEXT_VAR_TEMPLATES.map((tpl) => {
-                  const expr = tpl.buildExpr(resolvedTable);
+                  const expr = tpl.buildExpr({
+                    primaryTargetTable: resolvedTable,
+                    targetSchema: resolvedTargetSchema,
+                    keyColRef: resolvedKeyColRef,
+                  });
                   const isCopied = copiedKey === tpl.key;
                   const applyRow = () => {
                     if (!onApplyTemplate) return;
@@ -162,7 +199,7 @@ export function ContextVarGuideModalTrigger({
                           用法：{tpl.usageExample}
                         </div>
                       </td>
-                      <td style={{ maxWidth: 260, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
+                      <td style={{ maxWidth: 320, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                           <span className="code-inline" style={{ alignSelf: 'flex-start', wordBreak: 'break-word' }}>
                             $ctx.{tpl.varName}
@@ -238,7 +275,8 @@ export function ContextVarGuideModalTrigger({
             </span>
             <span className="ctx-guide-sep">→</span>
             <span className="ctx-guide-step">
-              <b>② 引用变量</b>：右侧字段切为「表达式」输入 <span className="code-inline">$ctx.newId</span>（支持输入 @ 或点 fx 补全）
+              <b>② 引用变量</b>：右侧字段切为「表达式」输入 <span className="code-inline">$ctx.newId</span> 或{' '}
+              <span className="code-inline">$ctx.targetRec.COL_A</span>（支持自动补全）
             </span>
             <span className="ctx-guide-sep">→</span>
             <span className="ctx-guide-step">

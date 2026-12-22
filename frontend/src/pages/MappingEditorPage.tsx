@@ -7526,6 +7526,9 @@ export default function MappingEditorPage() {
                         </Text>
                         <ContextVarGuideModalTrigger
                           primaryTargetTable={dsl.targets[0]?.table}
+                          targetSchema={project?.targetSchema}
+                          sourceMode={dsl.source?.mode}
+                          baseAlias={dsl.source?.baseTable?.alias}
                           onApplyTemplate={(varName, expr, usageExample) => {
                             updateDsl((d) => {
                               const existingIdx = d.contextVars.findIndex((x) => x.name === varName);
