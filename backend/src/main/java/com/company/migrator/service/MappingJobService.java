@@ -17,6 +17,7 @@ import com.company.migrator.engine.BatchOrchestrator;
 import com.company.migrator.engine.DryRunExecutor;
 import com.company.migrator.engine.SmartMetadataMatcher;
 import com.company.migrator.engine.SourceDataProfiler;
+import com.company.migrator.engine.SourceSqlBuilder;
 import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.engine.UnionColumnAligner;
 import com.company.migrator.entity.MigDatasource;
@@ -69,9 +70,7 @@ public class MappingJobService {
     private final DictService dictService;
     private final BatchOrchestrator orchestrator;
     private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
-    private static final Pattern FORBIDDEN_SQL_PATTERN = Pattern.compile(
-            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
-    private static final Pattern SELECT_OR_WITH_PATTERN = Pattern.compile("(?is)^\\s*(?:--[^\\n]*\\n|/\\*.*?\\*/\\s*)*(SELECT|WITH)\\b");
+    private static final Pattern SELECT_OR_WITH_PATTERN = Pattern.compile("(?is)^\\s*(?:--[^\\n]*\\n\\s*|/\\*.*?\\*/\\s*)*(SELECT|WITH)\\b");
     private static final Pattern FUZZY_SEP_PATTERN = Pattern.compile("[\\s_\\-./\\\\:,;()\\[\\]{}<>→|]+");
     private static final Pattern DICT_CALL_PATTERN =
             Pattern.compile("\\bdict(?:OrDefault)?\\s*\\(\\s*['\"]([^'\"]+)['\"]");
@@ -226,6 +225,21 @@ public class MappingJobService {
                                 MigMappingJob::getEnabled,
                                 MigMappingJob::getVersion,
                                 MigMappingJob::getUpdatedAt)
+                        .eq(MigMappingJob::getProjectId, projectId)
+                        .orderByAsc(MigMappingJob::getId));
+    }
+
+    /**
+     * Ultra-lightweight projection for DAG cycle detection (topologicalSort).
+     * Only selects (id, job_code, depends_on_json), avoiding dsl_json CLOB loading,
+     * DSL deserialization, and exec_job_run queries.
+     */
+    public List<MigMappingJob> listJobDagNodes(Long projectId) {
+        return jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getId,
+                                MigMappingJob::getJobCode,
+                                MigMappingJob::getDependsOnJson)
                         .eq(MigMappingJob::getProjectId, projectId)
                         .orderByAsc(MigMappingJob::getId));
     }
@@ -776,8 +790,8 @@ public class MappingJobService {
                 || (existing != null && (!normalizeDepsJson(prevDependsOn).equals(nextDepsNorm)
                         || !equalsNullSafe(prevJobCode, saved.getJobCode())));
         if (needTopoCheck) {
-            List<MigMappingJob> allInProject = listSummaryByProject(saved.getProjectId());
-            orchestrator.topologicalSort(allInProject);
+            List<MigMappingJob> dagNodes = listJobDagNodes(saved.getProjectId());
+            orchestrator.topologicalSort(dagNodes);
         }
 
         if (createSnapshot) {
@@ -1673,17 +1687,21 @@ public class MappingJobService {
 
     private String inferMappingType(MappingJobDsl dsl) {
         int srcCount = 1;
-        if ("JOIN".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getJoins() != null) {
-            srcCount += dsl.getSource().getJoins().size();
-        } else if ("UNION".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getUnionSources() != null) {
-            srcCount = Math.max(1, dsl.getSource().getUnionSources().size());
-        } else if ("CUSTOM_SQL".equalsIgnoreCase(dsl.getSource().getMode()) && dsl.getSource().getCustomSql() != null) {
-            String upperSql = dsl.getSource().getCustomSql().toUpperCase();
-            if (upperSql.contains(" JOIN ") || upperSql.contains(" UNION ")) {
-                srcCount = 2;
+        if (dsl != null && dsl.getSource() != null) {
+            MappingJobDsl.SourceSpec src = dsl.getSource();
+            if ("JOIN".equalsIgnoreCase(src.getMode()) && src.getJoins() != null) {
+                srcCount += src.getJoins().size();
+            } else if ("UNION".equalsIgnoreCase(src.getMode()) && src.getUnionSources() != null) {
+                srcCount = Math.max(1, src.getUnionSources().size());
+            } else if ("CUSTOM_SQL".equalsIgnoreCase(src.getMode()) && src.getCustomSql() != null) {
+                String upperSql = src.getCustomSql().toUpperCase();
+                if (upperSql.contains(" JOIN ") || upperSql.contains(" UNION ")) {
+                    srcCount = 2;
+                }
             }
         }
-        int tgtCount = dsl.getTargets() != null ? dsl.getTargets().size() : 1;
+        int tgtCount = (dsl != null && dsl.getTargets() != null && !dsl.getTargets().isEmpty())
+                ? dsl.getTargets().size() : 1;
         if (srcCount == 1 && tgtCount == 1) return "ONE_TO_ONE";
         if (srcCount > 1 && tgtCount == 1) return "N_TO_ONE";
         if (srcCount == 1 && tgtCount > 1) return "ONE_TO_N";
@@ -1799,8 +1817,12 @@ public class MappingJobService {
                         if (isBlank(j.getOn())) {
                             throw new BizException(ErrorCode.DSL_INVALID, "第 " + idx + " 张关联表（" + j.getTable() + "）缺少 ON 关联条件");
                         }
+                        SourceSqlBuilder.validateReadOnlyFragment(j.getOn(), "joins[].on");
                     }
                 }
+            }
+            if (!isBlank(src.getWhereClause())) {
+                SourceSqlBuilder.validateReadOnlyFragment(src.getWhereClause(), "source.whereClause");
             }
         } else if ("UNION".equals(srcMode)) {
             List<MappingJobDsl.UnionSourceSpec> unions = src.getUnionSources();
@@ -1811,6 +1833,9 @@ public class MappingJobService {
                 MappingJobDsl.UnionSourceSpec u = unions.get(i);
                 if (isBlank(u.getTable())) {
                     throw new BizException(ErrorCode.DSL_INVALID, "纵向合并第 " + (i + 1) + " 张源表未选择表名");
+                }
+                if (!isBlank(u.getWhereClause())) {
+                    SourceSqlBuilder.validateReadOnlyFragment(u.getWhereClause(), "unionSources[].whereClause");
                 }
             }
             List<MappingJobDsl.UnionColumnSpec> unionCols = src.getUnionColumns();
@@ -1847,9 +1872,7 @@ public class MappingJobService {
             if (isBlank(sql)) {
                 throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 不能为空");
             }
-            if (sql.contains(";") || FORBIDDEN_SQL_PATTERN.matcher(sql).find()) {
-                throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 必须为单条只读 SELECT 查询，禁止包含分号或写操作关键字");
-            }
+            SourceSqlBuilder.validateReadOnlyFragment(sql, "CUSTOM_SQL");
             if (!SELECT_OR_WITH_PATTERN.matcher(sql).find()) {
                 throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 必须以 SELECT 或 WITH 开头");
             }
@@ -3066,7 +3089,7 @@ public class MappingJobService {
 
         // Validate DAG acyclicity after persisting all imported jobs
         if (hasAnyDeps && (result.getCreatedCount() > 0 || result.getOverwrittenCount() > 0)) {
-            orchestrator.topologicalSort(listSummaryByProject(projectId));
+            orchestrator.topologicalSort(listJobDagNodes(projectId));
         }
 
         // Import missing bundled dictionaries referenced by the imported jobs

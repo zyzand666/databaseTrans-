@@ -57,7 +57,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     public Result<Void> handleMaxUploadSize(MaxUploadSizeExceededException e) {
         log.warn("Uploaded file exceeds max limit: {}", e.getMessage());
-        return Result.fail(ErrorCode.INVALID_PARAM, "上传文件超过大小上限（最大支持 64MB），建议上传 .json.gz 压缩备份文件");
+        return Result.fail(ErrorCode.INVALID_PARAM, "上传文件体积超过服务端限制，请精简文件或分批上传");
     }
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException.class)

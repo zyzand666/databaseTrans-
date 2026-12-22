@@ -195,12 +195,24 @@ public class DictService {
     }
 
     public DictGroupVo saveGroup(DictGroupVo req) {
-        String normalizedName = normalizeAndCheckName(req.getDictName(), req.getId());
+        return saveGroupInternal(req, false, null);
+    }
+
+    private DictGroupVo saveGroupInternal(DictGroupVo req, boolean skipNameDupCheck, MigDictGroup preloadedExisting) {
+        String normalizedName;
+        if (skipNameDupCheck) {
+            normalizedName = req.getDictName() != null ? req.getDictName().trim() : "";
+            if (normalizedName.isEmpty()) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "字典名称不能为空");
+            }
+        } else {
+            normalizedName = normalizeAndCheckName(req.getDictName(), req.getId());
+        }
         boolean isUpdate = req.getId() != null;
         MigDictGroup g;
         LocalDateTime now = LocalDateTime.now();
         if (isUpdate) {
-            g = groupMapper.selectById(req.getId());
+            g = preloadedExisting != null ? preloadedExisting : groupMapper.selectById(req.getId());
             if (g == null) {
                 throw new BizException(ErrorCode.NOT_FOUND, "字典分组不存在: " + req.getId());
             }
@@ -567,7 +579,7 @@ public class DictService {
                 upd.setDictName(finalName);
                 upd.setRemark(vo.getRemark() != null ? vo.getRemark() : match.getRemark());
                 upd.setItems(vo.getItems() != null ? vo.getItems() : Collections.<MigDictItem>emptyList());
-                saveGroup(upd);
+                saveGroupInternal(upd, true, match);
                 res.setUpdated(res.getUpdated() + 1);
             } else {
                 String finalName = name;
@@ -583,7 +595,7 @@ public class DictService {
                 create.setDictName(finalName);
                 create.setRemark(vo.getRemark());
                 create.setItems(vo.getItems() != null ? vo.getItems() : Collections.<MigDictItem>emptyList());
-                DictGroupVo saved = saveGroup(create);
+                DictGroupVo saved = saveGroupInternal(create, true, null);
                 MigDictGroup inserted = new MigDictGroup();
                 inserted.setId(saved.getId());
                 inserted.setProjectId(saved.getProjectId());

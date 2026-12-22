@@ -251,10 +251,11 @@ export async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promi
 
 function extractFilenameFromDisposition(disposition: string | undefined, fallback: string): string {
   if (!disposition) return fallback;
-  const starMatch = disposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  // RFC 5987: filename*=charset'language'value-chars (e.g. UTF-8''xxx or UTF-8'en'xxx)
+  const starMatch = disposition.match(/filename\*\s*=\s*"?[^';\s]+'[^';\r\n]*'([^";\r\n]+)"?/i);
   if (starMatch && starMatch[1]) {
     try {
-      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''));
+      const decoded = decodeURIComponent(starMatch[1].trim());
       if (decoded) return decoded;
     } catch {
       // ignore decode error and try plain filename
@@ -268,6 +269,32 @@ function extractFilenameFromDisposition(disposition: string | undefined, fallbac
   return fallback;
 }
 
+function parseErrorTextFromBlob(text: string, contentType: string, defaultErrorMsg: string): string {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return defaultErrorMsg;
+  if (contentType.includes('json') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { message?: string; error?: string; detail?: string; title?: string };
+      const msg = parsed?.message || parsed?.detail || parsed?.error || parsed?.title;
+      if (msg && String(msg).trim()) return String(msg).trim();
+    } catch {
+      // fall through to plain text extraction
+    }
+  }
+  if (contentType.includes('text/html') || /<html[\s>]|<!doctype\s+html/i.test(trimmed)) {
+    const titleMatch = trimmed.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (titleMatch && titleMatch[1].trim()) {
+      return `${defaultErrorMsg}：${titleMatch[1].trim()}`;
+    }
+    const stripped = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (stripped) {
+      return `${defaultErrorMsg}：${stripped.slice(0, 160)}`;
+    }
+    return `${defaultErrorMsg}（服务端返回了异常网页响应）`;
+  }
+  return trimmed.slice(0, 200);
+}
+
 async function downloadBinaryResponse(
   promise: Promise<{ data: Blob; headers?: Record<string, unknown> }>,
   fallbackFileName: string,
@@ -276,17 +303,16 @@ async function downloadBinaryResponse(
   const res = await promise;
   const blob = res.data;
   const contentType = String(res.headers?.['content-type'] || blob?.type || '').toLowerCase();
-  if (contentType.includes('application/json')) {
-    const text = await blob.text();
-    let msg = defaultErrorMsg;
-    try {
-      const parsed = JSON.parse(text) as { message?: string; error?: string };
-      if (parsed?.message) msg = parsed.message;
-      else if (parsed?.error) msg = parsed.error;
-    } catch {
-      // keep default error message
-    }
-    throw new Error(msg);
+  const isErrorContentType =
+    contentType.includes('json') ||
+    contentType.includes('text/html') ||
+    contentType.includes('text/plain');
+  if (isErrorContentType) {
+    const text = blob ? await blob.text() : '';
+    throw new Error(parseErrorTextFromBlob(text, contentType, defaultErrorMsg));
+  }
+  if (!blob || blob.size === 0) {
+    throw new Error(`${defaultErrorMsg}（服务端返回空文件）`);
   }
   const disposition = String(res.headers?.['content-disposition'] || '');
   const fileName = extractFilenameFromDisposition(disposition, fallbackFileName);

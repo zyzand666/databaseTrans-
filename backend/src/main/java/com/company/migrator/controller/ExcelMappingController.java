@@ -1,10 +1,8 @@
 package com.company.migrator.controller;
 
 import com.company.migrator.common.Result;
-import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.service.AuditLogService;
 import com.company.migrator.service.ExcelMappingService;
-import com.company.migrator.service.MappingJobService;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.util.List;
@@ -27,14 +25,11 @@ public class ExcelMappingController {
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
 
     private final ExcelMappingService excelMappingService;
-    private final MappingJobService mappingJobService;
     private final AuditLogService auditLogService;
 
     public ExcelMappingController(ExcelMappingService excelMappingService,
-                                  MappingJobService mappingJobService,
                                   AuditLogService auditLogService) {
         this.excelMappingService = excelMappingService;
-        this.mappingJobService = mappingJobService;
         this.auditLogService = auditLogService;
     }
 
@@ -49,10 +44,13 @@ public class ExcelMappingController {
 
     @GetMapping("/api/jobs/{id}/export-excel")
     public ResponseEntity<byte[]> exportSingleJobExcel(@PathVariable Long id) {
-        MigMappingJob summary = mappingJobService.getSummaryById(id);
         ExcelMappingService.ExcelBinaryResult bin = excelMappingService.exportJobToExcel(id);
-        auditLogService.recordSuccess("JOB", "EXPORT_EXCEL", summary.getJobCode(), summary.getProjectId(),
-                "导出单个映射任务 Excel: " + summary.getJobName());
+        String auditTarget = bin.getJobCode() != null && !bin.getJobCode().trim().isEmpty()
+                ? bin.getJobCode() : ("job#" + id);
+        String auditName = bin.getJobName() != null && !bin.getJobName().trim().isEmpty()
+                ? bin.getJobName() : auditTarget;
+        auditLogService.recordSuccess("JOB", "EXPORT_EXCEL", auditTarget, bin.getProjectId(),
+                "导出单个映射任务 Excel: " + auditName);
         return buildXlsxResponse(bin);
     }
 

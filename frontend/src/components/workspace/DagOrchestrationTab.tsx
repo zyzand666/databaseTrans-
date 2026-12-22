@@ -979,7 +979,9 @@ export default function DagOrchestrationTab({
   const [togglingJobId, setTogglingJobId] = useState<string | null>(null);
   const [cloningJobId, setCloningJobId] = useState<string | null>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
-  const [exportingJobId, setExportingJobId] = useState<string | null>(null);
+  const [exportingJobIds, setExportingJobIds] = useState<Set<string>>(() => new Set());
+  const exportingJobIdsRef = useRef<Set<string>>(new Set());
+  const [coverageRefreshTick, setCoverageRefreshTick] = useState(0);
   const [renamingJobId, setRenamingJobId] = useState<string | null>(null);
   const [renameJobDraft, setRenameJobDraft] = useState('');
   const [savingJobName, setSavingJobName] = useState(false);
@@ -1766,8 +1768,8 @@ export default function DagOrchestrationTab({
   const jobsCoverageKey = useMemo(() => {
     if (!jobsLoaded) return '';
     const enabledCount = jobs.filter((j) => j.enabled === 1).length;
-    return `${jobs.length}:${enabledCount}`;
-  }, [jobsLoaded, jobs]);
+    return `${jobs.length}:${enabledCount}:${coverageRefreshTick}`;
+  }, [jobsLoaded, jobs, coverageRefreshTick]);
 
   useEffect(() => {
     if (!jobsCoverageKey) return;
@@ -2368,7 +2370,9 @@ export default function DagOrchestrationTab({
   };
 
   const handleExportSingleJob = async (r: MigMappingJob) => {
-    setExportingJobId(r.id);
+    if (exportingJobIdsRef.current.has(r.id)) return;
+    exportingJobIdsRef.current.add(r.id);
+    setExportingJobIds(new Set(exportingJobIdsRef.current));
     try {
       const bundle = await api.exportJob(r.id);
       const baseName = sanitizeDownloadFileName(r.jobName || r.jobCode || 'mapping_job');
@@ -2382,7 +2386,8 @@ export default function DagOrchestrationTab({
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '导出映射任务失败');
     } finally {
-      setExportingJobId(null);
+      exportingJobIdsRef.current.delete(r.id);
+      setExportingJobIds(new Set(exportingJobIdsRef.current));
     }
   };
 
@@ -2414,7 +2419,9 @@ export default function DagOrchestrationTab({
   };
 
   const handleExportSingleJobExcel = async (r: MigMappingJob) => {
-    setExportingJobId(r.id);
+    if (exportingJobIdsRef.current.has(r.id)) return;
+    exportingJobIdsRef.current.add(r.id);
+    setExportingJobIds(new Set(exportingJobIdsRef.current));
     try {
       const baseName = sanitizeDownloadFileName(r.jobName || r.jobCode || 'mapping_job');
       const fileName = await api.exportJobExcel(r.id, `${baseName}.xlsx`);
@@ -2422,7 +2429,8 @@ export default function DagOrchestrationTab({
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '导出映射任务 Excel 失败');
     } finally {
-      setExportingJobId(null);
+      exportingJobIdsRef.current.delete(r.id);
+      setExportingJobIds(new Set(exportingJobIdsRef.current));
     }
   };
 
@@ -2654,12 +2662,12 @@ export default function DagOrchestrationTab({
                     },
                   },
                   {
-                    key: 'excel-import',
-                    icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
-                    label: 'Excel 导入 / AI 模板',
+                    key: 'excel-template',
+                    icon: <Sparkles size={14} strokeWidth={1.8} />,
+                    label: '下载 Excel 模板 / 生成 AI 提示词',
                     onClick: () => {
                       setToolsMenuOpen(false);
-                      setExcelModalTab('import');
+                      setExcelModalTab('template');
                       setExcelModalOpen(true);
                     },
                   },
@@ -3285,18 +3293,21 @@ export default function DagOrchestrationTab({
                     <Dropdown
                       trigger={['click']}
                       placement="bottomRight"
+                      disabled={exportingJobIds.has(r.id)}
                       menu={{
                         items: [
                           {
                             key: 'excel',
                             icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
                             label: '导出 Excel 映射表 (.xlsx)',
+                            disabled: exportingJobIds.has(r.id),
                             onClick: () => void handleExportSingleJobExcel(r),
                           },
                           {
                             key: 'json',
                             icon: <Download size={14} strokeWidth={1.8} />,
                             label: '导出原生 JSON',
+                            disabled: exportingJobIds.has(r.id),
                             onClick: () => void handleExportSingleJob(r),
                           },
                         ],
@@ -3305,7 +3316,8 @@ export default function DagOrchestrationTab({
                       <Tooltip title="导出该映射任务（Excel / JSON）">
                         <Button
                           size="small"
-                          loading={exportingJobId === r.id}
+                          loading={exportingJobIds.has(r.id)}
+                          disabled={exportingJobIds.has(r.id)}
                           aria-label="导出映射任务"
                           icon={<Download size={12} strokeWidth={1.8} />}
                         />
@@ -3938,6 +3950,7 @@ export default function DagOrchestrationTab({
             existingJobs={jobs}
             onClose={() => setImportModalOpen(false)}
             onImported={() => {
+              setCoverageRefreshTick((v) => v + 1);
               void loadJobs();
               onJobsChanged?.();
             }}
@@ -3953,6 +3966,7 @@ export default function DagOrchestrationTab({
             project={project}
             onClose={() => setExcelModalOpen(false)}
             onImported={() => {
+              setCoverageRefreshTick((v) => v + 1);
               void loadJobs();
               onJobsChanged?.();
             }}

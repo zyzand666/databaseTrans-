@@ -26,6 +26,7 @@
         <opengauss-jdbc.version>6.0.0-RC1-og</opengauss-jdbc.version>
         <jsch.version>0.2.17</jsch.version>
         <poi.version>5.2.5</poi.version>
+        <commons-compress.version>1.26.2</commons-compress.version>
     </properties>
 
     <dependencies>
@@ -152,6 +153,12 @@
                     <artifactId>log4j-core</artifactId>
                 </exclusion>
             </exclusions>
+        </dependency>
+        <!-- Explicit override to fix CVE-2024-25710 / CVE-2024-26308 (Java 8 compatible) -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>${commons-compress.version}</version>
         </dependency>
 
         <!-- Lombok -->

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -15,6 +15,7 @@ import {
   Tabs,
   Tooltip,
   message,
+  type TableProps,
 } from 'antd';
 import {
   AlertTriangle,
@@ -121,7 +122,8 @@ const SHEET_GUIDE_CARDS = [
   },
 ];
 
-function formatMappingShort(mt: string): string {
+function formatMappingShort(mt?: string | null): string {
+  if (!mt) return '-';
   return mt
     .replace('ONE_TO_ONE', '1:1')
     .replace('N_TO_ONE', 'N:1')
@@ -150,6 +152,206 @@ function issueLabel(severity: ExcelImportIssue['severity']): string {
 }
 
 const MAX_EXCEL_FILE_BYTES = 20 * 1024 * 1024;
+const ISSUE_RENDER_LIMIT = 50;
+const SELECT_POPUP_STYLES = { popup: { root: { minWidth: 360, maxWidth: 520 } } };
+
+function estimatePromptStats(text: string): { chars: number; tokens: number } {
+  if (!text) return { chars: 0, tokens: 0 };
+  const chars = text.length;
+  let cjk = 0;
+  for (let i = 0; i < chars; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+  }
+  const other = chars - cjk;
+  const tokens = Math.max(1, Math.round(cjk * 0.7 + other / 4));
+  return { chars, tokens };
+}
+
+const PromptMarkdownPreview = React.memo(function PromptMarkdownPreview({
+  content,
+}: {
+  content: string;
+}) {
+  return (
+    <div className="terminal-box" style={{ maxHeight: 280, fontSize: 'var(--fs-xs)' }}>
+      {content}
+    </div>
+  );
+});
+
+const ExpandedJobIssuesPanel = React.memo(function ExpandedJobIssuesPanel({
+  autoFixes,
+  issues,
+}: {
+  autoFixes?: string[];
+  issues?: ExcelImportIssue[];
+}) {
+  const [showAllFixes, setShowAllFixes] = useState(false);
+  const [showAllIssues, setShowAllIssues] = useState(false);
+  const safeFixes = Array.isArray(autoFixes) ? autoFixes : [];
+  const safeIssues = Array.isArray(issues) ? issues : [];
+  const visibleFixes = showAllFixes ? safeFixes : safeFixes.slice(0, ISSUE_RENDER_LIMIT);
+  const visibleIssues = showAllIssues ? safeIssues : safeIssues.slice(0, ISSUE_RENDER_LIMIT);
+
+  return (
+    <div
+      style={{
+        padding: '8px 12px',
+        borderRadius: 8,
+        background: 'var(--bg-canvas)',
+        border: '1px solid var(--border-default)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+      }}
+    >
+      {safeFixes.length > 0 && (
+        <div>
+          <div
+            style={{
+              fontSize: 'var(--fs-xs)',
+              fontWeight: 600,
+              color: 'var(--accent-blue-text)',
+              marginBottom: 4,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <CheckCircle2 size={13} strokeWidth={2} />
+            <span>
+              系统已自动修正 (<span className="mono">{safeFixes.length}</span>)
+            </span>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              maxHeight: 180,
+              overflowY: 'auto',
+              paddingRight: 4,
+            }}
+          >
+            {visibleFixes.map((fix, idx) => (
+              <div
+                key={idx}
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-secondary)',
+                  paddingLeft: 18,
+                }}
+              >
+                • {fix}
+              </div>
+            ))}
+          </div>
+          {safeFixes.length > ISSUE_RENDER_LIMIT && (
+            <div style={{ marginTop: 4, paddingLeft: 18, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+              {showAllFixes ? (
+                <>
+                  已展示全部 <span className="mono">{safeFixes.length}</span> 条 ·{' '}
+                </>
+              ) : (
+                <>
+                  仅展示前 <span className="mono">{ISSUE_RENDER_LIMIT}</span> 条，共{' '}
+                  <span className="mono">{safeFixes.length}</span> 条 ·{' '}
+                </>
+              )}
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                onClick={() => setShowAllFixes((v) => !v)}
+              >
+                {showAllFixes ? '收起' : '点击展开全部'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {safeIssues.length > 0 && (
+        <div>
+          <div
+            style={{
+              fontSize: 'var(--fs-xs)',
+              fontWeight: 600,
+              color: 'var(--text-primary)',
+              marginBottom: 4,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <AlertTriangle size={13} strokeWidth={2} color="var(--status-amber-text)" />
+            <span>
+              体检明细 (<span className="mono">{safeIssues.length}</span>)
+            </span>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 5,
+              maxHeight: 240,
+              overflowY: 'auto',
+              paddingRight: 4,
+            }}
+          >
+            {visibleIssues.map((issue, idx) => (
+              <div
+                key={idx}
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontSize: 'var(--fs-xs)',
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-muted)',
+                }}
+              >
+                <StatusPill tone={issueTone(issue.severity)} style={{ padding: '0 6px' }}>
+                  {issueLabel(issue.severity)}
+                </StatusPill>
+                <span className="mono" style={{ color: 'var(--text-muted)', fontWeight: 550 }}>
+                  {formatIssueLocation(issue)}
+                </span>
+                <span style={{ color: 'var(--text-primary)' }}>{issue.message}</span>
+              </div>
+            ))}
+          </div>
+          {safeIssues.length > ISSUE_RENDER_LIMIT && (
+            <div style={{ marginTop: 6, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+              {showAllIssues ? (
+                <>
+                  已展示全部 <span className="mono">{safeIssues.length}</span> 条 ·{' '}
+                </>
+              ) : (
+                <>
+                  仅展示前 <span className="mono">{ISSUE_RENDER_LIMIT}</span> 条，共{' '}
+                  <span className="mono">{safeIssues.length}</span> 条 ·{' '}
+                </>
+              )}
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                onClick={() => setShowAllIssues((v) => !v)}
+              >
+                {showAllIssues ? '收起' : '点击展开全部'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
 
 function isAbortLikeError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -188,6 +390,8 @@ export default function ExcelMappingModal({
   const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
   const [expandedRowKeys, setExpandedRowKeys] = useState<React.Key[]>([]);
   const [keyword, setKeyword] = useState('');
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const [showAllGlobalIssues, setShowAllGlobalIssues] = useState(false);
   const [conflictStrategy, setConflictStrategy] = useState<JobImportConflictStrategy>('RENAME');
   const [allowDraftOnError, setAllowDraftOnError] = useState(true);
   const [importDicts, setImportDicts] = useState(true);
@@ -226,6 +430,28 @@ export default function ExcelMappingModal({
 
   const loadingTables = loadingSourceTables || loadingTargetTables;
 
+  const resetImportState = useCallback(() => {
+    setDragActive(false);
+    setPreviewing(false);
+    setPreviewError(null);
+    setPreview(null);
+    setSelectedIndices([]);
+    setExpandedRowKeys([]);
+    setKeyword('');
+    setDebouncedKeyword('');
+    setShowAllGlobalIssues(false);
+    setConflictStrategy('RENAME');
+    setAllowDraftOnError(true);
+    setImportDicts(true);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -244,26 +470,36 @@ export default function ExcelMappingModal({
       setActiveTab(initialTab);
     } else {
       // Abort in-flight table fetches and invalidate pending async responses when modal closes
+      const hadInFlightTables = tablesAbortRef.current !== null;
       tablesAbortRef.current?.abort();
       tablesAbortRef.current = null;
+      if (hadInFlightTables) {
+        setTablesAttempted(false);
+      }
       uploadSeqRef.current += 1;
       promptSeqRef.current += 1;
       tablesSeqRef.current += 1;
       setLoadingSourceTables(false);
       setLoadingTargetTables(false);
+      setPreviewing(false);
+      setGeneratingPrompt(false);
+      resetImportState();
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
       setCopiedPrompt(false);
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, resetImportState]);
 
-  // Reset per-project table cache when switching project
+  // Reset per-project import & prompt state when switching project
   useEffect(() => {
     tablesAbortRef.current?.abort();
     tablesAbortRef.current = null;
+    uploadSeqRef.current += 1;
+    promptSeqRef.current += 1;
     tablesSeqRef.current += 1;
+    resetImportState();
     setTablesAttempted(false);
     setLoadingSourceTables(false);
     setLoadingTargetTables(false);
@@ -273,8 +509,18 @@ export default function ExcelMappingModal({
     setTargetTableList([]);
     setSelectedSourceTables([]);
     setSelectedTargetTables([]);
+    setMappingScenario('AUTO');
+    setIncludeDictsInPrompt(true);
+    setExtraNotes('');
+    setGeneratingPrompt(false);
     setPromptKit(null);
-  }, [project.id]);
+    setPromptViewMode('prompt');
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+    setCopiedPrompt(false);
+  }, [project.id, resetImportState]);
 
   // Lazy load source & target tables independently when Tab 2 is active (healthy side populates immediately)
   const loadProjectTables = async (refresh = false) => {
@@ -282,6 +528,7 @@ export default function ExcelMappingModal({
     const ctrl = new AbortController();
     tablesAbortRef.current = ctrl;
     const seq = ++tablesSeqRef.current;
+    let aborted = false;
 
     setTablesAttempted(true);
     setSourceTablesError(null);
@@ -304,7 +551,11 @@ export default function ExcelMappingModal({
             setSourceTablesError(null);
           })
           .catch((e: unknown) => {
-            if (!isActive() || isAbortLikeError(e)) return;
+            if (isAbortLikeError(e) || ctrl.signal.aborted) {
+              aborted = true;
+              return;
+            }
+            if (!isActive()) return;
             setSourceTablesError(e instanceof Error ? e.message : '加载老库源表清单失败');
           })
           .finally(() => {
@@ -323,7 +574,11 @@ export default function ExcelMappingModal({
             setTargetTablesError(null);
           })
           .catch((e: unknown) => {
-            if (!isActive() || isAbortLikeError(e)) return;
+            if (isAbortLikeError(e) || ctrl.signal.aborted) {
+              aborted = true;
+              return;
+            }
+            if (!isActive()) return;
             setTargetTablesError(e instanceof Error ? e.message : '加载新库目标表清单失败');
           })
           .finally(() => {
@@ -334,6 +589,12 @@ export default function ExcelMappingModal({
       : Promise.resolve();
 
     await Promise.allSettled([srcPromise, tgtPromise]);
+    if (tablesAbortRef.current === ctrl) {
+      tablesAbortRef.current = null;
+    }
+    if (mountedRef.current && (aborted || ctrl.signal.aborted) && seq === tablesSeqRef.current) {
+      setTablesAttempted(false);
+    }
   };
 
   useEffect(() => {
@@ -351,18 +612,6 @@ export default function ExcelMappingModal({
     [targetTableList]
   );
 
-  const resetImportState = () => {
-    setDragActive(false);
-    setPreviewError(null);
-    setPreview(null);
-    setSelectedIndices([]);
-    setExpandedRowKeys([]);
-    setKeyword('');
-    setConflictStrategy('RENAME');
-    setAllowDraftOnError(true);
-    setImportDicts(true);
-  };
-
   const handleClose = () => {
     if (committing || previewing) return;
     resetImportState();
@@ -370,6 +619,7 @@ export default function ExcelMappingModal({
   };
 
   const handleUploadFile = async (file: File) => {
+    if (committing) return;
     const lowerName = (file.name || '').toLowerCase();
     if (!lowerName.endsWith('.xlsx')) {
       setPreview(null);
@@ -387,6 +637,7 @@ export default function ExcelMappingModal({
     }
     const seq = ++uploadSeqRef.current;
     setPreviewError(null);
+    setShowAllGlobalIssues(false);
     setPreviewing(true);
     try {
       const res = await api.previewExcelMappingImport(project.id, file);
@@ -404,6 +655,7 @@ export default function ExcelMappingModal({
       setExpandedRowKeys(autoExpandKeys);
       setImportDicts((res.parsedDictCount || 0) > 0);
       setKeyword('');
+      setDebouncedKeyword('');
     } catch (e: unknown) {
       if (!mountedRef.current || !openRef.current || seq !== uploadSeqRef.current) return;
       setPreview(null);
@@ -417,22 +669,33 @@ export default function ExcelMappingModal({
     }
   };
 
+  const previewJobs = useMemo(
+    () => (Array.isArray(preview?.jobs) ? preview.jobs : []),
+    [preview]
+  );
+
+  const globalIssues = useMemo(
+    () => (Array.isArray(preview?.globalIssues) ? preview.globalIssues : []),
+    [preview]
+  );
+
   const handleToggleAllowDraft = (checked: boolean) => {
+    if (committing) return;
     setAllowDraftOnError(checked);
     if (!preview) return;
     if (!checked) {
       const errorIndexSet = new Set(
-        preview.jobs.filter((j) => j.status === 'ERROR').map((j) => j.index)
+        previewJobs.filter((j) => j.status === 'ERROR').map((j) => j.index)
       );
       setSelectedIndices((prev) => prev.filter((idx) => !errorIndexSet.has(idx)));
     }
   };
 
   const filteredJobs = useMemo(() => {
-    if (!preview) return [];
-    const q = keyword.trim().toLowerCase();
-    if (!q) return preview.jobs;
-    return preview.jobs.filter((j) => {
+    if (previewJobs.length === 0) return [];
+    const q = debouncedKeyword.trim().toLowerCase();
+    if (!q) return previewJobs;
+    return previewJobs.filter((j) => {
       const hay = [
         j.jobName,
         j.jobCode,
@@ -444,17 +707,17 @@ export default function ExcelMappingModal({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [preview, keyword]);
+  }, [previewJobs, debouncedKeyword]);
 
   const effectiveSelectedJobs = useMemo(() => {
-    if (!preview) return [];
+    if (previewJobs.length === 0) return [];
     const selSet = new Set(selectedIndices);
-    return preview.jobs.filter((j) => {
+    return previewJobs.filter((j) => {
       if (!selSet.has(j.index)) return false;
       if (!allowDraftOnError && j.status === 'ERROR') return false;
       return true;
     });
-  }, [preview, selectedIndices, allowDraftOnError]);
+  }, [previewJobs, selectedIndices, allowDraftOnError]);
 
   const selectedConflictCount = useMemo(
     () => effectiveSelectedJobs.filter((j) => j.conflict).length,
@@ -485,18 +748,29 @@ export default function ExcelMappingModal({
         allowDraftOnError,
       });
 
+      const createdCount = res.createdCount || 0;
+      const overwrittenCount = res.overwrittenCount || 0;
+      const draftCount = res.draftCount || 0;
+      const skippedCount = res.skippedCount || 0;
+      const importedDictsCount = res.importedDictsCount || 0;
+      const failedCount = res.failedCount || 0;
+      const persistedCount = createdCount + overwrittenCount + draftCount + importedDictsCount;
+
       const parts: string[] = [];
-      if (res.createdCount > 0) parts.push(`新建 ${res.createdCount} 个`);
-      if (res.overwrittenCount > 0) parts.push(`覆盖 ${res.overwrittenCount} 个`);
-      if (res.draftCount > 0) parts.push(`停用草稿 ${res.draftCount} 个`);
-      if (res.skippedCount > 0) parts.push(`跳过 ${res.skippedCount} 个`);
-      if (res.importedDictsCount > 0) parts.push(`补齐字典 ${res.importedDictsCount} 组`);
-      if (res.failedCount > 0) parts.push(`失败 ${res.failedCount} 个`);
+      if (createdCount > 0) parts.push(`新建 ${createdCount} 个`);
+      if (overwrittenCount > 0) parts.push(`覆盖 ${overwrittenCount} 个`);
+      if (draftCount > 0) parts.push(`停用草稿 ${draftCount} 个`);
+      if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 个`);
+      if (importedDictsCount > 0) parts.push(`补齐字典 ${importedDictsCount} 组`);
+      if (failedCount > 0) parts.push(`失败 ${failedCount} 个`);
       const summary = parts.length > 0 ? parts.join('，') : '无任务变更';
 
       if (res.errors && res.errors.length > 0) {
         Modal.warning({
-          title: 'Excel 映射导入完成（部分条目存在异常）',
+          title:
+            persistedCount === 0
+              ? '本次导入未写入任何任务（全部失败或被安全拦截）'
+              : 'Excel 映射导入完成（部分条目存在异常）',
           width: 560,
           content: (
             <div style={{ marginTop: 8 }}>
@@ -522,19 +796,31 @@ export default function ExcelMappingModal({
             </div>
           ),
         });
-      } else if (res.failedCount > 0) {
+      } else if (persistedCount === 0) {
+        if (failedCount > 0) {
+          message.warning(`本次导入未写入任何任务（全部失败或被安全拦截）：${summary}`);
+        } else if (skippedCount > 0) {
+          message.info(
+            `本次导入未写入新任务（已选任务均因重名冲突被跳过：${summary}），可调整冲突策略或勾选后重新提交`
+          );
+        } else {
+          message.info(`本次导入未产生任务变更：${summary}`);
+        }
+      } else if (failedCount > 0) {
         message.warning(`Excel 映射导入完成：${summary}`);
-      } else if (res.createdCount + res.overwrittenCount > 0) {
+      } else if (createdCount + overwrittenCount > 0) {
         message.success(`Excel 映射导入完成：${summary}`);
-      } else if (res.draftCount > 0) {
+      } else if (draftCount > 0) {
         message.warning(`Excel 映射导入完成：${summary}（请在映射编辑器修复后启用）`);
       } else {
         message.info(`Excel 映射导入完成：${summary}`);
       }
 
-      resetImportState();
-      onImported(res);
-      onClose();
+      if (persistedCount > 0) {
+        resetImportState();
+        onImported(res);
+        onClose();
+      }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '提交 Excel 映射导入失败');
     } finally {
@@ -624,6 +910,227 @@ export default function ExcelMappingModal({
     downloadMarkdownFile(content, `${base}.md`);
     message.success(`已下载 ${base}.md`);
   };
+
+  const activePromptText = useMemo(() => {
+    if (!promptKit) return '';
+    return promptViewMode === 'schema'
+      ? promptKit.schemaSummaryMarkdown || promptKit.promptMarkdown
+      : promptKit.promptMarkdown;
+  }, [promptKit, promptViewMode]);
+
+  const promptStats = useMemo(() => estimatePromptStats(activePromptText), [activePromptText]);
+
+  const previewRowSelection = useMemo<TableProps<ExcelPreviewJobItem>['rowSelection']>(
+    () => ({
+      preserveSelectedRowKeys: true,
+      selectedRowKeys: selectedIndices,
+      onChange: (keys) => {
+        if (committing) return;
+        setSelectedIndices(keys.map((k) => Number(k)));
+      },
+      getCheckboxProps: (r) => ({
+        disabled: committing || (!allowDraftOnError && r.status === 'ERROR'),
+      }),
+    }),
+    [selectedIndices, allowDraftOnError, committing]
+  );
+
+  const previewExpandable = useMemo<TableProps<ExcelPreviewJobItem>['expandable']>(
+    () => ({
+      expandedRowKeys,
+      onExpandedRowsChange: (keys) => setExpandedRowKeys([...keys]),
+      rowExpandable: (r) =>
+        (Array.isArray(r.autoFixes) && r.autoFixes.length > 0) ||
+        (Array.isArray(r.issues) && r.issues.length > 0),
+      expandedRowRender: (r) => (
+        <ExpandedJobIssuesPanel autoFixes={r.autoFixes} issues={r.issues} />
+      ),
+    }),
+    [expandedRowKeys]
+  );
+
+  const previewColumns = useMemo<TableProps<ExcelPreviewJobItem>['columns']>(
+    () => [
+      {
+        title: '任务名称 / 编号',
+        dataIndex: 'jobName',
+        width: 176,
+        render: (_: unknown, r) => (
+          <div style={{ minWidth: 0 }}>
+            <div
+              title={r.jobName}
+              style={{
+                fontWeight: 600,
+                color: 'var(--text-primary)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {r.jobName}
+            </div>
+            <div
+              className="mono"
+              style={{
+                fontSize: 'var(--fs-xs)',
+                color: 'var(--text-muted)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {r.jobCode || '（自动生成编号）'}
+            </div>
+          </div>
+        ),
+      },
+      {
+        title: '映射模式',
+        dataIndex: 'mappingType',
+        width: 100,
+        render: (mt: string, r) => (
+          <Space size={4} wrap>
+            <StatusPill tone={MAPPING_TONE[mt] || 'neutral'} mono>
+              {formatMappingShort(mt)}
+            </StatusPill>
+            {r.sourceMode && (
+              <span
+                className="mono"
+                style={{
+                  fontSize: 'var(--fs-2xs)',
+                  color: 'var(--text-muted)',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {r.sourceMode}
+              </span>
+            )}
+          </Space>
+        ),
+      },
+      {
+        title: '来源 → 目标',
+        key: 'sourceTarget',
+        width: 196,
+        render: (_: unknown, r) => {
+          const sourceText = r.sourceSummary || '-';
+          const targetText = (r.targetTables || []).join(', ') || '-';
+          return (
+            <Tooltip title={`${sourceText} → ${targetText}`}>
+              <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.45, minWidth: 0 }}>
+                <div
+                  className="mono"
+                  style={{
+                    color: 'var(--text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {sourceText}
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    minWidth: 0,
+                  }}
+                >
+                  <span style={{ color: 'var(--text-subtle)', flexShrink: 0 }}>→</span>
+                  <span
+                    className="mono"
+                    style={{
+                      color: 'var(--status-green-text)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {targetText}
+                  </span>
+                </div>
+              </div>
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: '字段 / 变量',
+        key: 'counts',
+        width: 124,
+        render: (_: unknown, r) => (
+          <div className="mono" style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.5 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0 4px' }}>
+              <span style={{ color: 'var(--text-primary)', fontWeight: 550, whiteSpace: 'nowrap' }}>
+                {r.fieldCount} 字段
+              </span>
+              {r.skippedFieldCount > 0 && (
+                <span style={{ color: 'var(--text-muted)', fontWeight: 400, whiteSpace: 'nowrap' }}>
+                  / 跳过 {r.skippedFieldCount}
+                </span>
+              )}
+            </div>
+            {r.contextVarCount > 0 && (
+              <div style={{ color: 'var(--status-violet-text)', whiteSpace: 'nowrap' }}>
+                {r.contextVarCount} 变量
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
+        title: '体检状态',
+        key: 'status',
+        width: 186,
+        align: 'right',
+        render: (_: unknown, r) => {
+          const issueCount = Array.isArray(r.issues) ? r.issues.length : 0;
+          const isPureConflictWarning = r.status === 'WARNING' && issueCount === 0 && Boolean(r.conflict);
+          return (
+            <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
+              {r.status === 'READY' && (
+                <StatusPill tone="green" dot>
+                  就绪
+                </StatusPill>
+              )}
+              {r.status === 'WARNING' && issueCount > 0 && (
+                <StatusPill tone="amber" dot>
+                  含提醒 (<span className="mono">{issueCount}</span>)
+                </StatusPill>
+              )}
+              {r.status === 'WARNING' && issueCount === 0 && !r.conflict && (
+                <StatusPill tone="amber" dot>
+                  待确认
+                </StatusPill>
+              )}
+              {r.status === 'ERROR' && (
+                <StatusPill tone="red" dot>
+                  {allowDraftOnError ? '含错误(将存停用草稿)' : '含错误(不可启用)'}
+                </StatusPill>
+              )}
+              {r.conflict && (
+                <Tooltip title={r.conflictReason || '本批次已存在同名或同编码任务'}>
+                  <span>
+                    <StatusPill tone="amber" dot={isPureConflictWarning}>
+                      已有重名
+                    </StatusPill>
+                  </span>
+                </Tooltip>
+              )}
+            </Space>
+          );
+        },
+      },
+    ],
+    [allowDraftOnError]
+  );
+
+  const visibleGlobalIssues = showAllGlobalIssues
+    ? globalIssues
+    : globalIssues.slice(0, ISSUE_RENDER_LIMIT);
+
+  const bothTablesFailed = Boolean(sourceTablesError && targetTablesError);
 
   const renderImportTab = () => (
     <Space direction="vertical" size={14} style={{ width: '100%' }}>
@@ -784,6 +1291,7 @@ export default function ExcelMappingModal({
             <Button
               size="small"
               icon={<RefreshCw size={12} strokeWidth={1.9} />}
+              disabled={committing || previewing}
               onClick={() => fileInputRef.current?.click()}
             >
               重新上传 .xlsx
@@ -791,43 +1299,82 @@ export default function ExcelMappingModal({
           </div>
 
           {/* Global workbook issues */}
-          {preview.globalIssues && preview.globalIssues.length > 0 && (
+          {globalIssues.length > 0 && (
             <Alert
-              type={preview.globalIssues.some((i) => i.severity === 'ERROR') ? 'error' : 'warning'}
+              type={globalIssues.some((i) => i.severity === 'ERROR') ? 'error' : 'warning'}
               showIcon
               style={{ borderRadius: 8 }}
-              message={`工作簿全局提示 (${preview.globalIssues.length})`}
+              message={
+                <span>
+                  工作簿全局提示 (<span className="mono">{globalIssues.length}</span>)
+                </span>
+              }
               description={
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                  {preview.globalIssues.map((issue, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        flexWrap: 'wrap',
-                        fontSize: 'var(--fs-xs)',
-                      }}
-                    >
-                      <StatusPill tone={issueTone(issue.severity)}>{issueLabel(issue.severity)}</StatusPill>
-                      <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                        [{formatIssueLocation(issue)}]
-                      </span>
-                      <span style={{ color: 'var(--text-primary)' }}>{issue.message}</span>
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      marginTop: 4,
+                      maxHeight: 200,
+                      overflowY: 'auto',
+                      paddingRight: 4,
+                    }}
+                  >
+                    {visibleGlobalIssues.map((issue, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          fontSize: 'var(--fs-xs)',
+                        }}
+                      >
+                        <StatusPill tone={issueTone(issue.severity)}>{issueLabel(issue.severity)}</StatusPill>
+                        <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                          [{formatIssueLocation(issue)}]
+                        </span>
+                        <span style={{ color: 'var(--text-primary)' }}>{issue.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                  {globalIssues.length > ISSUE_RENDER_LIMIT && (
+                    <div style={{ marginTop: 6, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                      {showAllGlobalIssues ? (
+                        <>
+                          已展示全部 <span className="mono">{globalIssues.length}</span> 条 ·{' '}
+                        </>
+                      ) : (
+                        <>
+                          仅展示前 <span className="mono">{ISSUE_RENDER_LIMIT}</span> 条，共{' '}
+                          <span className="mono">{globalIssues.length}</span> 条 ·{' '}
+                        </>
+                      )}
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                        onClick={() => setShowAllGlobalIssues((v) => !v)}
+                      >
+                        {showAllGlobalIssues ? '收起' : '点击展开全部'}
+                      </Button>
                     </div>
-                  ))}
+                  )}
                 </div>
               }
             />
           )}
 
           {/* Optional search filter */}
-          {preview.jobs.length > 5 && (
+          {previewJobs.length > 5 && (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <Input
                 size="small"
                 allowClear
+                disabled={committing}
                 style={{ width: 290 }}
                 prefix={<Search size={13} color="var(--text-subtle)" />}
                 placeholder="筛选任务名、编号、源表或目标表..."
@@ -845,245 +1392,15 @@ export default function ExcelMappingModal({
             size="small"
             rowKey="index"
             dataSource={filteredJobs}
-            scroll={{ y: 310 }}
+            scroll={{ x: 840, y: 310 }}
             pagination={
               filteredJobs.length > 50
                 ? { pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }
                 : false
             }
-            rowSelection={{
-              preserveSelectedRowKeys: true,
-              selectedRowKeys: selectedIndices,
-              onChange: (keys) => setSelectedIndices(keys.map((k) => Number(k))),
-              getCheckboxProps: (r) => ({
-                disabled: !allowDraftOnError && r.status === 'ERROR',
-              }),
-            }}
-            expandable={{
-              expandedRowKeys,
-              onExpandedRowsChange: (keys) => setExpandedRowKeys([...keys]),
-              rowExpandable: (r) =>
-                (r.autoFixes && r.autoFixes.length > 0) || (r.issues && r.issues.length > 0),
-              expandedRowRender: (r) => (
-                <div
-                  style={{
-                    padding: '8px 12px',
-                    borderRadius: 8,
-                    background: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-default)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                  }}
-                >
-                  {r.autoFixes && r.autoFixes.length > 0 && (
-                    <div>
-                      <div
-                        style={{
-                          fontSize: 'var(--fs-xs)',
-                          fontWeight: 600,
-                          color: 'var(--accent-blue-text)',
-                          marginBottom: 4,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 5,
-                        }}
-                      >
-                        <CheckCircle2 size={13} strokeWidth={2} />
-                        <span>系统已自动修正 ({r.autoFixes.length})</span>
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                        {r.autoFixes.map((fix, idx) => (
-                          <div
-                            key={idx}
-                            style={{
-                              fontSize: 'var(--fs-xs)',
-                              color: 'var(--text-secondary)',
-                              paddingLeft: 18,
-                            }}
-                          >
-                            • {fix}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {r.issues && r.issues.length > 0 && (
-                    <div>
-                      <div
-                        style={{
-                          fontSize: 'var(--fs-xs)',
-                          fontWeight: 600,
-                          color: 'var(--text-primary)',
-                          marginBottom: 4,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 5,
-                        }}
-                      >
-                        <AlertTriangle size={13} strokeWidth={2} color="var(--status-amber-text)" />
-                        <span>体检明细 ({r.issues.length})</span>
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                        {r.issues.map((issue, idx) => (
-                          <div
-                            key={idx}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'baseline',
-                              gap: 8,
-                              flexWrap: 'wrap',
-                              fontSize: 'var(--fs-xs)',
-                              padding: '4px 8px',
-                              borderRadius: 6,
-                              background: 'var(--bg-surface)',
-                              border: '1px solid var(--border-muted)',
-                            }}
-                          >
-                            <StatusPill tone={issueTone(issue.severity)} style={{ padding: '0 6px' }}>
-                              {issueLabel(issue.severity)}
-                            </StatusPill>
-                            <span className="mono" style={{ color: 'var(--text-muted)', fontWeight: 550 }}>
-                              {formatIssueLocation(issue)}
-                            </span>
-                            <span style={{ color: 'var(--text-primary)' }}>{issue.message}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ),
-            }}
-            columns={[
-              {
-                title: '任务名称 / 编号',
-                dataIndex: 'jobName',
-                width: 210,
-                render: (_: unknown, r) => (
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      title={r.jobName}
-                      style={{
-                        fontWeight: 600,
-                        color: 'var(--text-primary)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {r.jobName}
-                    </div>
-                    <div
-                      className="mono"
-                      style={{
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-muted)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {r.jobCode || '（自动生成编号）'}
-                    </div>
-                  </div>
-                ),
-              },
-              {
-                title: '映射模式',
-                dataIndex: 'mappingType',
-                width: 120,
-                render: (mt: string, r) => (
-                  <Space size={4} wrap>
-                    <StatusPill tone={MAPPING_TONE[mt] || 'neutral'} mono>
-                      {formatMappingShort(mt)}
-                    </StatusPill>
-                    {r.sourceMode && (
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: 'var(--fs-2xs)',
-                          color: 'var(--text-muted)',
-                        }}
-                      >
-                        {r.sourceMode}
-                      </span>
-                    )}
-                  </Space>
-                ),
-              },
-              {
-                title: '来源 → 目标',
-                key: 'sourceTarget',
-                render: (_: unknown, r) => (
-                  <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.5 }}>
-                    <span className="mono" style={{ color: 'var(--text-primary)' }}>
-                      {r.sourceSummary || '-'}
-                    </span>
-                    <span style={{ color: 'var(--text-subtle)', margin: '0 6px' }}>→</span>
-                    <span className="mono" style={{ color: 'var(--status-green-text)' }}>
-                      {(r.targetTables || []).join(', ') || '-'}
-                    </span>
-                  </div>
-                ),
-              },
-              {
-                title: '字段 / 变量',
-                key: 'counts',
-                width: 118,
-                render: (_: unknown, r) => (
-                  <div className="mono" style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.5 }}>
-                    <div style={{ color: 'var(--text-primary)', fontWeight: 550 }}>
-                      {r.fieldCount} 字段
-                      {r.skippedFieldCount > 0 && (
-                        <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>
-                          {' '}
-                          / 跳过 {r.skippedFieldCount}
-                        </span>
-                      )}
-                    </div>
-                    {r.contextVarCount > 0 && (
-                      <div style={{ color: 'var(--status-violet-text)' }}>
-                        {r.contextVarCount} 变量
-                      </div>
-                    )}
-                  </div>
-                ),
-              },
-              {
-                title: '体检状态',
-                key: 'status',
-                width: 210,
-                align: 'right',
-                render: (_: unknown, r) => (
-                  <Space size={4} wrap style={{ justifyContent: 'flex-end' }}>
-                    {r.status === 'READY' && (
-                      <StatusPill tone="green" dot>
-                        就绪
-                      </StatusPill>
-                    )}
-                    {r.status === 'WARNING' && (
-                      <StatusPill tone="amber" dot>
-                        含提醒 ({r.issues?.length || 0})
-                      </StatusPill>
-                    )}
-                    {r.status === 'ERROR' && (
-                      <StatusPill tone="red" dot>
-                        {allowDraftOnError ? '含错误(将存停用草稿)' : '含错误(不可启用)'}
-                      </StatusPill>
-                    )}
-                    {r.conflict && (
-                      <Tooltip title={r.conflictReason || '本批次已存在同名或同编码任务'}>
-                        <span>
-                          <StatusPill tone="amber">已有重名</StatusPill>
-                        </span>
-                      </Tooltip>
-                    )}
-                  </Space>
-                ),
-              },
-            ]}
+            rowSelection={previewRowSelection}
+            expandable={previewExpandable}
+            columns={previewColumns}
           />
 
           {/* Bottom import options bar (AntD 24-grid) */}
@@ -1095,13 +1412,14 @@ export default function ExcelMappingModal({
               border: '1px solid var(--border-default)',
             }}
           >
-            <Row gutter={16} align="middle">
+            <Row gutter={16} align="top">
               <Col span={preview.parsedDictCount > 0 ? 10 : 12}>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                   冲突策略
                 </div>
                 <Select<JobImportConflictStrategy>
                   size="small"
+                  disabled={committing}
                   style={{ width: '100%' }}
                   value={conflictStrategy}
                   onChange={setConflictStrategy}
@@ -1117,10 +1435,15 @@ export default function ExcelMappingModal({
                   异常容错模式
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 'var(--ctrl-h-sm)' }}>
-                  <Switch size="small" checked={allowDraftOnError} onChange={handleToggleAllowDraft} />
+                  <Switch
+                    size="small"
+                    disabled={committing}
+                    checked={allowDraftOnError}
+                    onChange={handleToggleAllowDraft}
+                  />
                   <Tooltip title="开启后，含校验错误的任务也会导入为停用草稿 (enabled=0)，便于稍后在可视化映射编辑器中逐项微调">
                     <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-                      含校验错误时存为停用草稿 <span className="mono">(enabled=0)</span>
+                      含校验错误时存为停用草稿
                     </span>
                   </Tooltip>
                 </div>
@@ -1131,7 +1454,12 @@ export default function ExcelMappingModal({
                     附带字典码表
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 'var(--ctrl-h-sm)' }}>
-                    <Switch size="small" checked={importDicts} onChange={setImportDicts} />
+                    <Switch
+                      size="small"
+                      disabled={committing}
+                      checked={importDicts}
+                      onChange={setImportDicts}
+                    />
                     <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
                       同步导入 <span className="mono">({preview.parsedDictCount} 组)</span>
                     </span>
@@ -1146,7 +1474,12 @@ export default function ExcelMappingModal({
               type="warning"
               showIcon
               style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-              message={`覆盖模式提示：当前有 ${selectedConflictCount} 个已选任务将覆盖本批次中的同名/同编码任务；原有配置会自动留存为历史版本快照，随时可一键回滚。`}
+              message={
+                <span>
+                  覆盖模式提示：当前有 <strong className="mono">{selectedConflictCount}</strong>{' '}
+                  个已选任务将覆盖本批次中的同名/同编码任务；原有配置会自动留存为历史版本快照，随时可一键回滚。
+                </span>
+              }
             />
           )}
         </>
@@ -1167,7 +1500,7 @@ export default function ExcelMappingModal({
 
   const renderTemplateTab = () => (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {/* Section 1: Standard Excel template download + 4-Sheet guide */}
+      {/* Section 1: Standard Excel template download + 6-Sheet guide */}
       <div
         style={{
           padding: '14px 16px',
@@ -1201,7 +1534,7 @@ export default function ExcelMappingModal({
               <span>1. 标准 Excel 映射模板 (.xlsx)</span>
             </div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-              内置 6 张标准化工作表（1:1 仅需填前 2 张，复杂 N:1/1:N/M:N 按需填写 Sheet 3~5），支持手工评审或外网 AI 自动填充后直接导入
+              内置 6 张标准化工作表（5 张数据表 + 1 张说明表；1:1 仅需填前 2 张，复杂 N:1/1:N/M:N 按需填写 Sheet 3~5），支持手工评审或外网 AI 自动填充后直接导入
             </div>
           </div>
           <Space size={8} wrap>
@@ -1307,7 +1640,7 @@ export default function ExcelMappingModal({
               <span>2. 外网 AI 提示词与脱敏表结构生成器</span>
             </div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-              仅提取表名、列名、类型与中文注释（绝不含业务数据），一键生成可直接发给外网大模型的建表/映射 Prompt
+              仅提取表名、列名、类型与中文注释（绝不含业务数据），一键生成可直接发给外网大模型的 Excel 映射 Prompt
             </div>
           </div>
           <Tooltip title="重新拉取老库/新库最新表清单">
@@ -1324,10 +1657,14 @@ export default function ExcelMappingModal({
 
         {(sourceTablesError || targetTablesError) && (
           <Alert
-            type="warning"
+            type={bothTablesFailed ? 'error' : 'warning'}
             showIcon
             style={{ borderRadius: 8, marginBottom: 12, fontSize: 'var(--fs-xs)' }}
-            message="部分数据源表清单加载失败（另一侧可正常选择与生成 Prompt）"
+            message={
+              bothTablesFailed
+                ? '老库与新库数据源表清单均加载失败，请检查数据源连接配置后重试'
+                : '部分数据源表清单加载失败（另一侧可正常选择与生成 Prompt）'
+            }
             description={
               <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                 {sourceTablesError && (
@@ -1379,6 +1716,8 @@ export default function ExcelMappingModal({
               mode="multiple"
               allowClear
               showSearch
+              popupMatchSelectWidth={false}
+              styles={SELECT_POPUP_STYLES}
               loading={loadingSourceTables}
               style={{ width: '100%' }}
               maxTagCount="responsive"
@@ -1417,6 +1756,8 @@ export default function ExcelMappingModal({
               mode="multiple"
               allowClear
               showSearch
+              popupMatchSelectWidth={false}
+              styles={SELECT_POPUP_STYLES}
               loading={loadingTargetTables}
               style={{ width: '100%' }}
               maxTagCount="responsive"
@@ -1531,6 +1872,9 @@ export default function ExcelMappingModal({
                     字典 {promptKit.dictCount}
                   </StatusPill>
                 )}
+                <StatusPill tone="neutral" mono>
+                  {promptStats.chars.toLocaleString()} 字符 · 约 {promptStats.tokens.toLocaleString()} Tokens
+                </StatusPill>
                 {promptKit.suggestedFileName && (
                   <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                     {promptKit.suggestedFileName}
@@ -1575,11 +1919,7 @@ export default function ExcelMappingModal({
               </Space>
             </div>
 
-            <div className="terminal-box" style={{ maxHeight: 280, fontSize: 'var(--fs-xs)' }}>
-              {promptViewMode === 'schema'
-                ? promptKit.schemaSummaryMarkdown || promptKit.promptMarkdown
-                : promptKit.promptMarkdown}
-            </div>
+            <PromptMarkdownPreview content={activePromptText} />
           </div>
         )}
       </div>
@@ -1590,8 +1930,11 @@ export default function ExcelMappingModal({
     <Modal
       open={open}
       onCancel={handleClose}
-      width={980}
-      destroyOnClose
+      width="min(980px, 94vw)"
+      destroyOnHidden
+      maskClosable={!committing && !previewing}
+      closable={!committing && !previewing}
+      keyboard={!committing && !previewing}
       title={
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <FileSpreadsheet size={17} strokeWidth={1.9} />
@@ -1643,7 +1986,7 @@ export default function ExcelMappingModal({
                 disabled={!preview || effectiveSelectedJobs.length === 0}
                 onClick={() => void handleCommitImport()}
               >
-                导入已选 {effectiveSelectedJobs.length} 个任务
+                导入已选 <span className="mono">{effectiveSelectedJobs.length}</span> 个任务
               </Button>
             </Space>
           </div>
@@ -1670,8 +2013,10 @@ export default function ExcelMappingModal({
               <span>脱敏 Prompt 不含任何业务数据，AI 生成 .xlsx 后可切回左侧标签直接导入</span>
             </div>
             <Space size={8}>
-              <Button onClick={() => setActiveTab('import')}>去导入 Excel</Button>
-              <Button type="primary" onClick={handleClose}>
+              <Button disabled={committing} onClick={() => setActiveTab('import')}>
+                去导入 Excel
+              </Button>
+              <Button type="primary" disabled={committing || previewing} onClick={handleClose}>
                 完成
               </Button>
             </Space>
@@ -1681,10 +2026,14 @@ export default function ExcelMappingModal({
     >
       <Tabs
         activeKey={activeTab}
-        onChange={(k) => setActiveTab(k as 'import' | 'template')}
+        onChange={(k) => {
+          if (committing) return;
+          setActiveTab(k as 'import' | 'template');
+        }}
         items={[
           {
             key: 'import',
+            disabled: committing && activeTab !== 'import',
             label: (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <UploadIcon size={14} strokeWidth={1.9} />
@@ -1695,6 +2044,7 @@ export default function ExcelMappingModal({
           },
           {
             key: 'template',
+            disabled: committing && activeTab !== 'template',
             label: (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Sparkles size={14} strokeWidth={1.9} />

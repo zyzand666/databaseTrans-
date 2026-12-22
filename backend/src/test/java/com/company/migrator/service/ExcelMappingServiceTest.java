@@ -21,9 +21,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellStyle;
+import org.apache.poi.ss.usermodel.CellType;
+import org.apache.poi.ss.usermodel.DataFormat;
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
+import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -748,12 +753,12 @@ public class ExcelMappingServiceTest {
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", manyEntriesZip.toByteArray());
         Assertions.assertThrows(BizException.class, () -> excelMappingService.previewExcelImport(env.srcProj.getId(), bombEntries));
 
-        // 4) Reject high-inflation zip bomb (> 1MB of zeros compressed into a few KB)
+        // 4) Reject high-inflation zip bomb (> 10MB of zeros compressed into ~12KB -> inflate ratio ~0.001 < 0.002)
         ByteArrayOutputStream zeroBomb = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(zeroBomb)) {
             zos.putNextEntry(new ZipEntry("xl/sheet1.xml"));
             byte[] chunk = new byte[65536];
-            for (int i = 0; i < 32; i++) { // 2 MB of zeros -> compresses to ~2KB (< 0.01 inflate ratio)
+            for (int i = 0; i < 192; i++) { // 12 MB of zeros -> compresses to ~12KB (< 0.002 inflate ratio & > 10MB)
                 zos.write(chunk);
             }
             zos.closeEntry();
@@ -761,6 +766,32 @@ public class ExcelMappingServiceTest {
         MockMultipartFile bombRatio = new MockMultipartFile("file", "bomb.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", zeroBomb.toByteArray());
         Assertions.assertThrows(BizException.class, () -> excelMappingService.previewExcelImport(env.srcProj.getId(), bombRatio));
+
+        // 5) Accept realistic large 5000-row repetitive .xlsx (high compression ratio, < 10MB entry)
+        List<String[]> fieldRows = new ArrayList<String[]>(5000);
+        fieldRows.add(new String[]{"LARGE_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "已确认", "大表重复备注内容测试数据规范说明"});
+        fieldRows.add(new String[]{"LARGE_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "TRIM", "", "ERROR", "已确认", "大表重复备注内容测试数据规范说明"});
+        for (int i = 0; i < 4998; i++) {
+            fieldRows.add(new String[]{"LARGE_JOB", "TGT_CUST", "SKIP_COL_" + i, "重复字段中文说明", "VARCHAR(128)",
+                    "SKIP", "t0.OLD_MEMO", "重复老字段说明", "", "", "TRIM", "", "ERROR", "已确认",
+                    "大表 5000 行高重复中文备注内容测试：该字段本期不迁移仅用于评审留痕与高压缩比回归校验"});
+        }
+        byte[] large5kBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"LARGE_JOB", "五千行大表高重复回归任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                fieldRows.toArray(new String[fieldRows.size()][]),
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        MockMultipartFile large5kFile = new MockMultipartFile("file", "large_5000_rows.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", large5kBytes);
+        ExcelMappingService.ExcelImportPreviewResult largePre =
+                excelMappingService.previewExcelImport(env.srcProj.getId(), large5kFile);
+        Assertions.assertEquals(1, largePre.getTotalJobs());
+        Assertions.assertEquals(1, largePre.getReadyJobs(), "5000-row repetitive workbook must pass; issues=" + largePre.getJobs());
+        Assertions.assertEquals(4998, largePre.getJobs().get(0).getSkippedFieldCount());
     }
 
     @Test
@@ -914,6 +945,557 @@ public class ExcelMappingServiceTest {
         Assertions.assertEquals(2, cycPre.getErrorJobs(), "Cyclic dependsOn must be flagged as ERROR in preview");
         Assertions.assertEquals(" ", cycPre.getJobs().get(0).getDsl().getTargets().get(0).getFieldMappings().get(1).getConstVal(),
                 "Intentional single-space CONST must be preserved");
+    }
+
+    @Test
+    void testMergedCellsAndFormulaCellsStrictlyBlocked() throws Exception {
+        TestEnv env = setupLiveH2Env("MRG_FRM");
+
+        // 1) Merged cells in Sheet 2 -> globalIssues ERROR with sheet + coordinate A2:A3, job marked ERROR (not READY)
+        byte[] mergedBytes;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            writeSheet(wb, ExcelMappingService.SHEET_JOBS,
+                    new String[]{"任务编号", "任务名称", "来源模式", "主源表", "主源表别名", "全局WHERE条件", "自定义SQL", "目标表清单", "写入模式", "清空目标表", "前置依赖任务", "备注/AI说明"},
+                    new String[][]{{"MRG_JOB", "合并单元格任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}});
+            writeSheet(wb, ExcelMappingService.SHEET_FIELDS,
+                    new String[]{"任务编号", "目标表名", "目标字段名", "目标字段中文名", "目标字段类型", "映射方式", "来源字段", "来源字段中文名", "公式或常量值", "字典码表编码", "清洗规则", "默认值", "超长策略", "核对状态", "AI推理/业务说明"},
+                    new String[][]{
+                            {"MRG_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                            {"MRG_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "", "", "ERROR", "", ""}
+                    });
+            wb.getSheet(ExcelMappingService.SHEET_FIELDS).addMergedRegion(new CellRangeAddress(1, 2, 0, 0)); // A2:A3
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            wb.write(baos);
+            mergedBytes = baos.toByteArray();
+        }
+        ExcelMappingService.ExcelImportPreviewResult mrgPre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "merged.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", mergedBytes));
+        Assertions.assertEquals(0, mrgPre.getReadyJobs(), "Merged cells must block READY");
+        Assertions.assertEquals(1, mrgPre.getErrorJobs());
+        Assertions.assertTrue(mrgPre.getGlobalIssues().stream().anyMatch(
+                i -> "ERROR".equals(i.getSeverity())
+                        && ExcelMappingService.SHEET_FIELDS.equals(i.getSheet())
+                        && i.getMessage() != null && i.getMessage().contains("A2:A3")),
+                "globalIssues must record exact sheet & A2:A3 coordinate: " + mrgPre.getGlobalIssues());
+
+        // 2) Formula cell in Sheet 2 -> strict ERROR with exact sheet + row + col, NOT silently reading cached '0'/''
+        byte[] formulaBytes;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            writeSheet(wb, ExcelMappingService.SHEET_JOBS,
+                    new String[]{"任务编号", "任务名称", "来源模式", "主源表", "主源表别名", "全局WHERE条件", "自定义SQL", "目标表清单", "写入模式", "清空目标表", "前置依赖任务", "备注/AI说明"},
+                    new String[][]{{"FRM_JOB", "公式单元格任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}});
+            writeSheet(wb, ExcelMappingService.SHEET_FIELDS,
+                    new String[]{"任务编号", "目标表名", "目标字段名", "目标字段中文名", "目标字段类型", "映射方式", "来源字段", "来源字段中文名", "公式或常量值", "字典码表编码", "清洗规则", "默认值", "超长策略", "核对状态", "AI推理/业务说明"},
+                    new String[][]{
+                            {"FRM_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                            {"FRM_JOB", "TGT_CUST", "DATA_SRC", "", "", "CONST", "", "", "OK", "", "", "", "ERROR", "", ""}
+                    });
+            // Replace row 3 col 8 ("公式或常量值") with an Excel formula cell
+            Cell formulaCell = wb.getSheet(ExcelMappingService.SHEET_FIELDS).getRow(2).getCell(8);
+            formulaCell.setCellFormula("CONCATENATE(\"A\",\"B\")");
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            wb.write(baos);
+            formulaBytes = baos.toByteArray();
+        }
+        ExcelMappingService.ExcelImportPreviewResult frmPre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "formula.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", formulaBytes));
+        Assertions.assertEquals(0, frmPre.getReadyJobs(), "Formula cell must block READY");
+        Assertions.assertEquals(1, frmPre.getErrorJobs());
+        Assertions.assertTrue(frmPre.getJobs().get(0).getIssues().stream().anyMatch(
+                i -> "ERROR".equals(i.getSeverity())
+                        && ExcelMappingService.SHEET_FIELDS.equals(i.getSheet())
+                        && Integer.valueOf(3).equals(i.getRow())
+                        && "公式或常量值".equals(i.getColumn())),
+                "Formula error must pinpoint Sheet 2 row 3 col '公式或常量值': " + frmPre.getJobs().get(0).getIssues());
+    }
+
+    @Test
+    void testZeroJoinAndEmptyIdMapOutLosslessRoundTrip() throws Exception {
+        TestEnv env = setupLiveH2Env("ZJOIN");
+
+        // 1) Seed a degenerate JOIN job (0 joins) + enabled ID_MAP_OUT with empty expressions
+        MappingJobDsl dsl = new MappingJobDsl();
+        dsl.getSource().setMode("JOIN");
+        MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+        base.setAlias("t0");
+        base.setSchema("PUBLIC");
+        base.setTable("SRC_CUST");
+        dsl.getSource().setBaseTable(base);
+        dsl.getSource().setJoins(new ArrayList<MappingJobDsl.JoinSpec>());
+        MappingJobDsl.IdMappingOutputSpec emptyIdMap = new MappingJobDsl.IdMappingOutputSpec();
+        emptyIdMap.setEnabled(true);
+        emptyIdMap.setDomain("EMPTY_DOM");
+        emptyIdMap.setOldKeyExpr("");
+        emptyIdMap.setNewKeyExpr("");
+        dsl.setIdMappingOutput(emptyIdMap);
+
+        MappingJobDsl.TargetTableSpec ts = new MappingJobDsl.TargetTableSpec();
+        ts.setTargetId("tgt_1");
+        ts.setSchema("PUBLIC");
+        ts.setTable("TGT_CUST");
+        ts.getFieldMappings().add(directFm("ID", "t0.CUST_ID", null, null, "ERROR"));
+        ts.getFieldMappings().add(directFm("CUST_NAME", "t0.CUST_NAME", null, null, "ERROR"));
+        dsl.setTargets(Collections.singletonList(ts));
+
+        MigMappingJob saved = saveJob(env.srcProj.getId(), "ZERO_JOIN_JOB", "零JOIN空IDMAP任务", dsl, Collections.<String>emptyList());
+        ExcelMappingService.ExcelBinaryResult exported = excelMappingService.exportJobToExcel(saved.getId());
+        Assertions.assertEquals("ZERO_JOIN_JOB", exported.getJobCode());
+        Assertions.assertEquals(env.srcProj.getId(), exported.getProjectId());
+
+        // Re-import exported workbook -> must be READY (normalized to SINGLE, no illegal empty ID_MAP_OUT)
+        ExcelMappingService.ExcelImportPreviewResult preExported = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", exported.getFileName(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", exported.getBytes()));
+        Assertions.assertEquals(1, preExported.getReadyJobs(), "Exported 0-JOIN / empty ID_MAP_OUT must round-trip READY; issues=" + preExported.getJobs());
+        Assertions.assertEquals("SINGLE", preExported.getJobs().get(0).getSourceMode());
+
+        // 2) Hand-crafted Excel with mode=JOIN, baseTable=SRC_CUST, 0 rows in Sheet 3 -> auto-fixed to SINGLE & READY
+        byte[] rawZeroJoin = buildCustomWorkbook(
+                new String[][]{
+                        {"MANUAL_ZJOIN", "手工零JOIN任务", "JOIN", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"MANUAL_ZJOIN", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"MANUAL_ZJOIN", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult preManual = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "manual_zjoin.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", rawZeroJoin));
+        Assertions.assertEquals(1, preManual.getReadyJobs(), "Hand-crafted 0-JOIN with baseTable must autoFix to SINGLE; issues=" + preManual.getJobs());
+        Assertions.assertEquals("SINGLE", preManual.getJobs().get(0).getSourceMode());
+        Assertions.assertFalse(preManual.getJobs().get(0).getAutoFixes().isEmpty());
+    }
+
+    @Test
+    void testDictCrossProjectIdorPrevention() throws Exception {
+        TestEnv env = setupLiveH2Env("IDOR");
+
+        byte[] cleanBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"IDOR_JOB", "IDOR防注入测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"IDOR_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"IDOR_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult pre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "idor.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", cleanBytes));
+
+        // Forge a DictGroupVo claiming another project's projectId (tgtProj) and a forged id
+        DictService.DictGroupVo forgedDict = new DictService.DictGroupVo();
+        forgedDict.setId(99999999L);
+        forgedDict.setProjectId(env.tgtProj.getId());
+        forgedDict.setDictCode("FORGED_IDOR_DICT");
+        forgedDict.setDictName("伪造跨项目字典_" + System.nanoTime());
+        MigDictItem item = new MigDictItem();
+        item.setSourceVal("1");
+        item.setTargetVal("HACKED");
+        forgedDict.setItems(Collections.singletonList(item));
+
+        ExcelMappingService.ExcelImportCommitReq req = buildCommitReq(pre, "RENAME", true, false);
+        req.setDicts(Collections.singletonList(forgedDict));
+
+        ExcelMappingService.ExcelImportCommitResult commitRes =
+                excelMappingService.commitExcelImport(env.srcProj.getId(), req);
+        Assertions.assertEquals(1, commitRes.getCreatedCount());
+        Assertions.assertEquals(1, commitRes.getImportedDictsCount());
+
+        // Dict MUST belong ONLY to env.srcProj, NEVER injected into env.tgtProj!
+        List<DictService.DictGroupVo> srcDicts = dictService.listGroups(env.srcProj.getId());
+        List<DictService.DictGroupVo> tgtDicts = dictService.listGroups(env.tgtProj.getId());
+        Assertions.assertTrue(srcDicts.stream().anyMatch(
+                g -> "FORGED_IDOR_DICT".equals(g.getDictCode()) && env.srcProj.getId().equals(g.getProjectId())),
+                "Sanitized dict must be created under current projectId");
+        Assertions.assertFalse(tgtDicts.stream().anyMatch(
+                g -> "FORGED_IDOR_DICT".equals(g.getDictCode())),
+                "Forged projectId must NEVER inject dict into another project");
+    }
+
+    @Test
+    void testTargetLookupBypassBlockedAndCustomSqlDeleteLiteralPasses() throws Exception {
+        TestEnv env = setupLiveH2Env("BYPASS");
+
+        byte[] bytes = buildCustomWorkbook(
+                new String[][]{
+                        {"BYP_PLUS", "加号拼接绕过", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"BYP_CONCAT", "concat函数绕过", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"BYP_VAR", "变量首参绕过", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"BYP_PAREN", "括号表达式绕过", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"OK_STR_MENTION", "字符串字面量内提及targetRow", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"OK_CUSTOM_DEL_LIT", "CustomSQL含DELETE字面量", "CUSTOM_SQL", "", "t0", "",
+                                "SELECT CUST_ID, CUST_NAME FROM SRC_CUST WHERE STATUS_CD <> 'DELETE'", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"BYP_PLUS", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BYP_PLUS", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "targetSql('DELETE ' + 'FROM TGT_CUST')", "", "", "", "ERROR", "", ""},
+                        {"BYP_CONCAT", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BYP_CONCAT", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "targetRow(concat('DELETE ', 'FROM TGT_CUST'))", "", "", "", "ERROR", "", ""},
+                        {"BYP_VAR", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BYP_VAR", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "targetSql(t0.CUST_NAME)", "", "", "", "ERROR", "", ""},
+                        {"BYP_PAREN", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BYP_PAREN", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "targetRow(('SELECT 1 FROM DUAL'))", "", "", "", "ERROR", "", ""},
+                        {"OK_STR_MENTION", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"OK_STR_MENTION", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "concat('hint: targetRow(x)', t0.CUST_NAME)", "", "", "", "ERROR", "", ""},
+                        {"OK_CUSTOM_DEL_LIT", "TGT_CUST", "ID", "", "", "DIRECT", "CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"OK_CUSTOM_DEL_LIT", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "CUST_NAME", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+
+        ExcelMappingService.ExcelImportPreviewResult pre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "bypass.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes));
+        Assertions.assertEquals(4, pre.getErrorJobs(), "All 4 targetRow/targetSql bypass attempts must be ERROR");
+        Assertions.assertEquals(2, pre.getReadyJobs(), "String literal mention & CUSTOM_SQL 'DELETE' literal must be READY; jobs=" + pre.getJobs());
+
+        // Commit ALL 6 with allowDraftOnError=true: 4 bypasses hard-blocked (0 drafts), 2 clean jobs created!
+        ExcelMappingService.ExcelImportCommitResult commitRes =
+                excelMappingService.commitExcelImport(env.srcProj.getId(), buildCommitReq(pre, "RENAME", true, true));
+        Assertions.assertEquals(4, commitRes.getFailedCount(), "All 4 bypasses must be hard-blocked even with allowDraftOnError=true");
+        Assertions.assertEquals(0, commitRes.getDraftCount(), "Security bypasses must NEVER be saved as drafts");
+        Assertions.assertEquals(2, commitRes.getCreatedCount(), "Clean jobs including CUSTOM_SQL 'DELETE' literal must commit cleanly; errors=" + commitRes.getErrors());
+        Assertions.assertTrue(commitRes.getCreatedJobCodes().contains("OK_CUSTOM_DEL_LIT"));
+        Assertions.assertTrue(commitRes.getCreatedJobCodes().contains("OK_STR_MENTION"));
+    }
+
+    @Test
+    void testOverwritePreservesEngineConfigAndTableSchemas() throws Exception {
+        TestEnv env = setupLiveH2Env("OVW_CFG");
+
+        // Seed existing job with custom splitConfig, incremental, runtimePolicy, and custom table-level schemas
+        MappingJobDsl oldDsl = new MappingJobDsl();
+        oldDsl.getSource().setMode("SINGLE");
+        MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+        base.setAlias("t0");
+        base.setSchema("CUSTOM_SRC_SCHEMA");
+        base.setTable("SRC_CUST");
+        oldDsl.getSource().setBaseTable(base);
+        oldDsl.getSource().getSplitConfig().setStrategy("PK_RANGE");
+        oldDsl.getSource().getSplitConfig().setSplitColumn("CUST_ID");
+        oldDsl.getSource().getSplitConfig().setShardCount(8);
+        MappingJobDsl.IncrementalSpec inc = new MappingJobDsl.IncrementalSpec();
+        inc.setEnabled(true);
+        inc.setWatermarkColumn("CUST_ID");
+        inc.setWatermarkType("NUMBER");
+        inc.setInitialValue("100");
+        oldDsl.getSource().setIncremental(inc);
+        oldDsl.getRuntimePolicy().setParallelShards(6);
+        oldDsl.getRuntimePolicy().setFetchSize(4000);
+        oldDsl.getRuntimePolicy().setMaxDirtyRows(500);
+
+        MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+        tgt.setTargetId("tgt_1");
+        tgt.setSchema("CUSTOM_TGT_SCHEMA");
+        tgt.setTable("TGT_CUST");
+        tgt.getFieldMappings().add(directFm("ID", "t0.CUST_ID", null, null, "ERROR"));
+        tgt.getFieldMappings().add(directFm("CUST_NAME", "t0.CUST_NAME", null, null, "ERROR"));
+        oldDsl.setTargets(Collections.singletonList(tgt));
+
+        MigMappingJob existing = saveJob(env.srcProj.getId(), "OVW_JOB", "引擎配置保留任务", oldDsl, Collections.<String>emptyList());
+
+        // Upload an Excel modifying field mapping (adding DATA_SRC CONST) and OVERWRITE
+        byte[] xlsBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"OVW_JOB", "引擎配置保留任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"OVW_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"OVW_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "TRIM", "", "ERROR", "", ""},
+                        {"OVW_JOB", "TGT_CUST", "DATA_SRC", "", "", "CONST", "", "", "FROM_EXCEL", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult pre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "ovw.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsBytes));
+        ExcelMappingService.ExcelImportCommitResult res = excelMappingService.commitExcelImport(
+                env.srcProj.getId(), buildCommitReq(pre, "OVERWRITE", true, false));
+        Assertions.assertEquals(1, res.getOverwrittenCount());
+        Assertions.assertEquals(0, res.getFailedCount());
+
+        MigMappingJob reloaded = mappingJobService.getById(existing.getId());
+        MappingJobDsl merged = mappingJobService.parseDsl(reloaded.getDslJson());
+        // Verify new Excel mapping took effect
+        Assertions.assertEquals(3, merged.getTargets().get(0).getFieldMappings().size());
+        // Verify engine configs & custom table-level schemas were preserved!
+        Assertions.assertEquals("PK_RANGE", merged.getSource().getSplitConfig().getStrategy());
+        Assertions.assertEquals(8, merged.getSource().getSplitConfig().getShardCount());
+        Assertions.assertNotNull(merged.getSource().getIncremental());
+        Assertions.assertTrue(merged.getSource().getIncremental().isEnabled());
+        Assertions.assertEquals("CUST_ID", merged.getSource().getIncremental().getWatermarkColumn());
+        Assertions.assertEquals(6, merged.getRuntimePolicy().getParallelShards());
+        Assertions.assertEquals(4000, merged.getRuntimePolicy().getFetchSize());
+        Assertions.assertEquals(500, merged.getRuntimePolicy().getMaxDirtyRows());
+        Assertions.assertEquals("CUSTOM_SRC_SCHEMA", merged.getSource().getBaseTable().getSchema());
+        Assertions.assertEquals("CUSTOM_TGT_SCHEMA", merged.getTargets().get(0).getSchema());
+    }
+
+    @Test
+    void testBatchDagCycleBlockedBeforeWriteAndLegalDependencyReversalSucceeds() throws Exception {
+        TestEnv env = setupLiveH2Env("DAG_REV");
+
+        // 1) Batch commit introducing a cycle (CYC_1 <-> CYC_2) alongside clean job OK_3:
+        //    CYC_1 & CYC_2 MUST be rejected BEFORE DB write (zero dirty half-committed cyclic tasks), while OK_3 succeeds!
+        byte[] cycBatch = buildCustomWorkbook(
+                new String[][]{
+                        {"BATCH_CYC_1", "批环任务1", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "BATCH_CYC_2", ""},
+                        {"BATCH_CYC_2", "批环任务2", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_ORDER", "AUTO", "NONE", "BATCH_CYC_1", ""},
+                        {"BATCH_OK_3", "批正常任务3", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST_MAIN", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"BATCH_CYC_1", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BATCH_CYC_2", "TGT_ORDER", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BATCH_OK_3", "TGT_CUST_MAIN", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult cycPre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "batch_cyc.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", cycBatch));
+        // Even if caller flips hasErrors=false and tries to commit directly, commit-time global DFS must intercept before DB write!
+        ExcelMappingService.ExcelImportCommitReq cycReq = buildCommitReq(cycPre, "RENAME", true, true);
+        for (ExcelMappingService.ExcelCommitJobItem ci : cycReq.getJobs()) {
+            ci.setHasErrors(Boolean.FALSE);
+        }
+        ExcelMappingService.ExcelImportCommitResult cycCommit =
+                excelMappingService.commitExcelImport(env.srcProj.getId(), cycReq);
+        Assertions.assertEquals(1, cycCommit.getCreatedCount());
+        Assertions.assertEquals(2, cycCommit.getFailedCount());
+        Assertions.assertTrue(cycCommit.getErrors().stream().anyMatch(e -> e.contains("DAG_CYCLE_ERR")));
+        List<MigMappingJob> afterCyc = mappingJobService.listByProject(env.srcProj.getId());
+        Assertions.assertEquals(1, afterCyc.size(), "Neither cyclic job may be half-committed into DB");
+        Assertions.assertEquals("BATCH_OK_3", afterCyc.get(0).getJobCode());
+
+        // 2) Legal OVERWRITE dependency reversal: existing DB has REV_B -> REV_A;
+        //    Excel OVERWRITE (ordered REV_A first, REV_B second) reverses to REV_A -> REV_B, REV_B -> []!
+        byte[] initialOrder = buildCustomWorkbook(
+                new String[][]{
+                        {"REV_A", "反转任务A", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"REV_B", "反转任务B", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_ORDER", "AUTO", "NONE", "REV_A", ""}
+                },
+                new String[][]{
+                        {"REV_A", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"REV_B", "TGT_ORDER", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult initPre = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "init_rev.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", initialOrder));
+        ExcelMappingService.ExcelImportCommitResult initCommit =
+                excelMappingService.commitExcelImport(env.tgtProj.getId(), buildCommitReq(initPre, "RENAME", true, false));
+        Assertions.assertEquals(2, initCommit.getCreatedCount());
+
+        byte[] reversedOrder = buildCustomWorkbook(
+                new String[][]{
+                        {"REV_A", "反转任务A", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "REV_B", ""},
+                        {"REV_B", "反转任务B", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_ORDER", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"REV_A", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"REV_B", "TGT_ORDER", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult revPre = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "reversed.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", reversedOrder));
+        ExcelMappingService.ExcelImportCommitResult revCommit =
+                excelMappingService.commitExcelImport(env.tgtProj.getId(), buildCommitReq(revPre, "OVERWRITE", true, false));
+        Assertions.assertEquals(2, revCommit.getOverwrittenCount(), "Legal dependency reversal OVERWRITE must succeed; errors=" + revCommit.getErrors());
+        Assertions.assertEquals(0, revCommit.getFailedCount());
+
+        Map<String, MigMappingJob> revSaved = new HashMap<String, MigMappingJob>();
+        for (MigMappingJob j : mappingJobService.listByProject(env.tgtProj.getId())) {
+            revSaved.put(j.getJobCode(), j);
+        }
+        Assertions.assertEquals(Collections.singletonList("REV_B"),
+                mappingJobService.parseDsl(revSaved.get("REV_A").getDslJson()).getDependsOn());
+        Assertions.assertTrue(mappingJobService.parseDsl(revSaved.get("REV_B").getDslJson()).getDependsOn().isEmpty());
+        Assertions.assertEquals(2, revSaved.get("REV_A").getVersion().intValue());
+        Assertions.assertEquals(2, revSaved.get("REV_B").getVersion().intValue());
+    }
+
+    @Test
+    void testP2HardeningQuotePrefixCellLimitLeadingZeroTransformsUnionPkExplodePromptCap() throws Exception {
+        TestEnv env = setupLiveH2Env("P2HARD");
+
+        // 1) Formula-injection defense via quotePrefix + lossless round-trip
+        MappingJobDsl dslQuote = new MappingJobDsl();
+        dslQuote.getSource().setMode("SINGLE");
+        MappingJobDsl.TableRef bq = new MappingJobDsl.TableRef();
+        bq.setAlias("t0");
+        bq.setSchema("PUBLIC");
+        bq.setTable("SRC_CUST");
+        dslQuote.getSource().setBaseTable(bq);
+        MappingJobDsl.TargetTableSpec tq = new MappingJobDsl.TargetTableSpec();
+        tq.setTargetId("tgt_1");
+        tq.setSchema("PUBLIC");
+        tq.setTable("TGT_CUST");
+        tq.getFieldMappings().add(directFm("ID", "t0.CUST_ID", null, null, "ERROR"));
+        tq.getFieldMappings().add(constFm("CUST_NAME", "=SUM(A1:A2)"));
+        tq.getFieldMappings().add(constFm("DATA_SRC", "+86-100"));
+        dslQuote.setTargets(Collections.singletonList(tq));
+        MigMappingJob qJob = saveJob(env.srcProj.getId(), "QUOTE_JOB", "防公式注入任务", dslQuote, Collections.<String>emptyList());
+
+        ExcelMappingService.ExcelBinaryResult qExport = excelMappingService.exportJobToExcel(qJob.getId());
+        try (Workbook wb = new XSSFWorkbook(new ByteArrayInputStream(qExport.getBytes()))) {
+            Sheet sf = wb.getSheet(ExcelMappingService.SHEET_FIELDS);
+            Cell eqCell = sf.getRow(2).getCell(8);
+            Cell plusCell = sf.getRow(3).getCell(8);
+            Assertions.assertEquals(CellType.STRING, eqCell.getCellType());
+            Assertions.assertEquals("=SUM(A1:A2)", eqCell.getStringCellValue());
+            Assertions.assertTrue(eqCell.getCellStyle().getQuotePrefixed(), "Cell starting with '=' must set quotePrefix=true");
+            Assertions.assertTrue(plusCell.getCellStyle().getQuotePrefixed(), "Cell starting with '+' must set quotePrefix=true");
+        }
+        ExcelMappingService.ExcelImportPreviewResult qPre = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", qExport.getFileName(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", qExport.getBytes()));
+        Assertions.assertEquals(1, qPre.getReadyJobs());
+        Assertions.assertEquals("=SUM(A1:A2)",
+                qPre.getJobs().get(0).getDsl().getTargets().get(0).getFieldMappings().get(1).getConstVal());
+        Assertions.assertEquals("+86-100",
+                qPre.getJobs().get(0).getDsl().getTargets().get(0).getFieldMappings().get(2).getConstVal());
+
+        // 2) Export single cell > 32,767 chars -> clear BizException advising native JSON export
+        StringBuilder huge = new StringBuilder(33000);
+        for (int i = 0; i < 33000; i++) huge.append('X');
+        MappingJobDsl dslHuge = new MappingJobDsl();
+        dslHuge.getSource().setMode("SINGLE");
+        dslHuge.getSource().setBaseTable(bq);
+        MappingJobDsl.TargetTableSpec th = new MappingJobDsl.TargetTableSpec();
+        th.setTargetId("tgt_1");
+        th.setSchema("PUBLIC");
+        th.setTable("TGT_CUST");
+        th.getFieldMappings().add(directFm("ID", "t0.CUST_ID", null, null, "ERROR"));
+        th.getFieldMappings().add(constFm("CUST_NAME", huge.toString()));
+        dslHuge.setTargets(Collections.singletonList(th));
+        MigMappingJob hugeJob = saveJob(env.srcProj.getId(), "HUGE_CELL_JOB", "超长单元格任务", dslHuge, Collections.<String>emptyList());
+        BizException hugeEx = Assertions.assertThrows(BizException.class,
+                () -> excelMappingService.exportJobToExcel(hugeJob.getId()));
+        Assertions.assertTrue(hugeEx.getMessage().contains("32767") && hugeEx.getMessage().contains("JSON"));
+
+        // 3) Leading zeros preserved for custom-formatted numeric cells (e.g. "00" -> "01")
+        byte[] leadZeroBytes;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            writeSheet(wb, ExcelMappingService.SHEET_JOBS,
+                    new String[]{"任务编号", "任务名称", "来源模式", "主源表", "主源表别名", "全局WHERE条件", "自定义SQL", "目标表清单", "写入模式", "清空目标表", "前置依赖任务", "备注/AI说明"},
+                    new String[][]{{"LZ_JOB", "前导零测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}});
+            writeSheet(wb, ExcelMappingService.SHEET_FIELDS,
+                    new String[]{"任务编号", "目标表名", "目标字段名", "目标字段中文名", "目标字段类型", "映射方式", "来源字段", "来源字段中文名", "公式或常量值", "字典码表编码", "清洗规则", "默认值", "超长策略", "核对状态", "AI推理/业务说明"},
+                    new String[][]{{"LZ_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""}});
+            writeSheet(wb, ExcelMappingService.SHEET_DICTS,
+                    new String[]{"字典编码", "字典名称", "老库源值", "新库目标值", "说明"},
+                    new String[][]{{"LZ_DICT", "前导零字典", "", "ID_CARD", "身份证"}});
+            CellStyle zeroPadStyle = wb.createCellStyle();
+            DataFormat df = wb.createDataFormat();
+            zeroPadStyle.setDataFormat(df.getFormat("00"));
+            Cell numCell = wb.getSheet(ExcelMappingService.SHEET_DICTS).getRow(1).createCell(2, CellType.NUMERIC);
+            numCell.setCellValue(1);
+            numCell.setCellStyle(zeroPadStyle);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            wb.write(baos);
+            leadZeroBytes = baos.toByteArray();
+        }
+        ExcelMappingService.ExcelImportPreviewResult lzPre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "lz.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", leadZeroBytes));
+        Assertions.assertEquals(1, lzPre.getParsedDictCount());
+        Assertions.assertEquals("01", lzPre.getDicts().get(0).getItems().get(0).getSourceVal(),
+                "Custom '00' formatted numeric 1 must preserve leading zero '01'");
+
+        // 4) Parameterized transforms: lowercase normalized + invalid params -> ERROR;
+        //    UNION missing UNION_COL -> ERROR; SINGLE bad alias -> ERROR;
+        //    TARGET_RULE pkCol casing aligned; rowExplode.sourceCols JOIN bare col auto-prefixed!
+        byte[] p2ValidationBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"TR_BAD", "非法清洗器任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"TR_GOOD", "小写清洗器与PK和炸裂对齐", "JOIN", "SRC_CUST", "t0", "", "", "TGT_CUST_TAG", "AUTO", "NONE", "", ""},
+                        {"UNION_NO_COL", "缺UNION_COL任务", "UNION", "", "t0", "", "", "TGT_LOG", "AUTO", "NONE", "", ""},
+                        {"BAD_SINGLE_ALIAS", "非法单表别名", "SINGLE", "SRC_CUST", "1bad;drop", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"TR_BAD", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "TO_DECIMAL(abc),FORMAT_DATE(invalid[pat)", "", "ERROR", "", ""},
+                        {"TR_GOOD", "TGT_CUST_TAG", "tag_id", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "trim,to_decimal(2)", "", "ERROR", "", ""},
+                        {"TR_GOOD", "TGT_CUST_TAG", "cust_id", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"TR_GOOD", "TGT_CUST_TAG", "tag_name", "", "", "EXPR", "", "", "trim(tag)", "", "", "", "ERROR", "", ""},
+                        {"UNION_NO_COL", "TGT_LOG", "LOG_ID", "", "", "DIRECT", "ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"BAD_SINGLE_ALIAS", "TGT_CUST", "ID", "", "", "DIRECT", "CUST_ID", "", "", "", "", "", "ERROR", "", ""}
+                },
+                new String[][]{
+                        {"TR_GOOD", "JOIN", "SRC_ORG", "t1", "LEFT_JOIN", "t0.ORG_ID = t1.ORG_ID", ""},
+                        {"UNION_NO_COL", "UNION_TABLE", "SRC_LOG_24", "1", "", "", ""},
+                        {"UNION_NO_COL", "UNION_TABLE", "SRC_LOG_25", "2", "", "", ""}
+                },
+                new String[][]{
+                        {"TR_GOOD", "TARGET_RULE", "TGT_CUST_TAG", "", "pkCol=tag_id; explode=SPLIT_STR:tags:,:tag:true"}
+                },
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult p2Pre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "p2_val.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", p2ValidationBytes));
+        Map<String, ExcelMappingService.ExcelPreviewJobItem> p2ByCode = new HashMap<String, ExcelMappingService.ExcelPreviewJobItem>();
+        for (ExcelMappingService.ExcelPreviewJobItem ji : p2Pre.getJobs()) p2ByCode.put(ji.getJobCode(), ji);
+
+        Assertions.assertEquals("ERROR", p2ByCode.get("TR_BAD").getStatus(), "Invalid TO_DECIMAL/FORMAT_DATE args must be ERROR");
+        Assertions.assertEquals("ERROR", p2ByCode.get("UNION_NO_COL").getStatus(), "UNION without UNION_COL must be ERROR");
+        Assertions.assertEquals("ERROR", p2ByCode.get("BAD_SINGLE_ALIAS").getStatus(), "SINGLE with invalid alias must be ERROR");
+        Assertions.assertEquals("READY", p2ByCode.get("TR_GOOD").getStatus(), "TR_GOOD must auto-heal to READY; issues=" + p2ByCode.get("TR_GOOD").getIssues());
+        Assertions.assertEquals(Arrays.asList("TRIM", "TO_DECIMAL(2)"),
+                p2ByCode.get("TR_GOOD").getDsl().getTargets().get(0).getFieldMappings().get(0).getTransforms());
+        Assertions.assertEquals("TAG_ID",
+                p2ByCode.get("TR_GOOD").getDsl().getTargets().get(0).getPkStrategy().getPkColumn());
+        Assertions.assertEquals(Collections.singletonList("t0.TAGS"),
+                p2ByCode.get("TR_GOOD").getDsl().getTargets().get(0).getRowExplode().getSourceCols());
+
+        // 5) generateAiPromptKit safety cap (> 150 tables -> truncated with notice)
+        List<String> manyTables = new ArrayList<String>(160);
+        for (int i = 0; i < 160; i++) {
+            manyTables.add("MOCK_TBL_" + i);
+        }
+        ExcelMappingService.ExcelAiPromptKitReq capReq = new ExcelMappingService.ExcelAiPromptKitReq();
+        capReq.setSourceTables(manyTables);
+        capReq.setTargetTables(Collections.singletonList("TGT_CUST"));
+        capReq.setIncludeDicts(false);
+        ExcelMappingService.ExcelAiPromptKitResult capRes =
+                excelMappingService.generateAiPromptKit(env.srcProj.getId(), capReq);
+        Assertions.assertEquals(150, capRes.getSourceTableCount());
+        Assertions.assertTrue(capRes.getPromptMarkdown().contains("安全截断说明"));
     }
 
     // ---- Helpers ----

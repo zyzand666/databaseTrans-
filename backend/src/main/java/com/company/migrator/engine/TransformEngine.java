@@ -79,13 +79,25 @@ public class TransformEngine {
 
     private static final int MAX_EXPR_CACHE_SIZE = 4096;
     private static final int MAX_DATE_FMT_CACHE_SIZE = 4096;
+    private static final int MAX_VALIDATION_CACHE_SIZE = 4096;
     private static final Pattern PG_DEFAULT_CAST_PATTERN = Pattern.compile("::[A-Za-z0-9_\\s\"()\\[\\]]+$");
     private static final Pattern NUMERIC_DEFAULT_PATTERN = Pattern.compile("^[+-]?\\d+(?:\\.\\d+)?$");
 
     private final AviatorEvaluatorInstance aviator;
     private final ConcurrentHashMap<String, Expression> exprCache = new ConcurrentHashMap<String, Expression>();
     private final ConcurrentHashMap<String, DateTimeFormatter> dateFmtCache = new ConcurrentHashMap<String, DateTimeFormatter>();
+    private final ConcurrentHashMap<String, CachedExprValidation> validationCache = new ConcurrentHashMap<String, CachedExprValidation>();
     private final SnowflakeIdGenerator snowflake;
+
+    private static final class CachedExprValidation {
+        final String errorMessage;
+        final List<String> variables;
+
+        CachedExprValidation(String errorMessage, List<String> variables) {
+            this.errorMessage = errorMessage;
+            this.variables = variables;
+        }
+    }
 
     private static final int MAX_AVIATOR_LOOP_COUNT = 10_000;
     private static final Set<Class<?>> AVIATOR_ALLOWED_CLASSES = Collections.unmodifiableSet(
@@ -2403,56 +2415,90 @@ public class TransformEngine {
     }
 
     public ExprValidationResult validateExpression(String expr, String mode) {
-        ExprValidationResult res = new ExprValidationResult();
         if (expr == null || expr.trim().isEmpty()) {
+            ExprValidationResult res = new ExprValidationResult();
             res.setValid(true);
             res.setSeverity("ok");
             return res;
         }
         String trimmed = expr.trim();
+        boolean isCondition = "condition".equalsIgnoreCase(mode);
+        String cacheKey = (isCondition ? "C\u0000" : "E\u0000") + trimmed;
+
+        CachedExprValidation cached = validationCache.get(cacheKey);
+        if (cached != null) {
+            return toExprValidationResult(cached);
+        }
+
+        CachedExprValidation computed = computeExprValidation(trimmed, isCondition);
+        if (validationCache.size() >= MAX_VALIDATION_CACHE_SIZE) {
+            synchronized (validationCache) {
+                if (validationCache.size() >= MAX_VALIDATION_CACHE_SIZE) {
+                    int toRemove = MAX_VALIDATION_CACHE_SIZE / 4;
+                    Iterator<String> it = validationCache.keySet().iterator();
+                    while (it.hasNext() && toRemove-- > 0) {
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
+        }
+        validationCache.putIfAbsent(cacheKey, computed);
+        return toExprValidationResult(computed);
+    }
+
+    private CachedExprValidation computeExprValidation(String trimmed, boolean isCondition) {
         String scrubbed = stripQuotedStrings(trimmed);
 
         if (SQL_IS_NULL_PATTERN.matcher(scrubbed).find()) {
-            res.setValid(false);
-            res.setSeverity("error");
-            res.setMessage("Aviator 表达式不支持 SQL 的 IS [NOT] NULL，请改用 != nil 或 == nil");
-            return res;
+            return new CachedExprValidation(
+                    "Aviator 表达式不支持 SQL 的 IS [NOT] NULL，请改用 != nil 或 == nil",
+                    Collections.<String>emptyList());
         }
         if (SQL_LOGIC_OP_PATTERN.matcher(scrubbed).find()) {
-            res.setValid(false);
-            res.setSeverity("error");
-            res.setMessage("逻辑运算符请使用 &&（且）和 ||（或），而非 SQL 的 AND / OR");
-            return res;
+            return new CachedExprValidation(
+                    "逻辑运算符请使用 &&（且）和 ||（或），而非 SQL 的 AND / OR",
+                    Collections.<String>emptyList());
         }
 
         try {
             Expression compiled = aviator.compile(trimmed, false);
             assertSafeCompiledExpression(compiled);
-            if ("condition".equalsIgnoreCase(mode)) {
+            if (isCondition) {
                 // Detect accidental single '=' assignment (exclude ==, !=, >=, <=, =~)
                 if (SINGLE_ASSIGN_EQ_PATTERN.matcher(scrubbed).find()) {
-                    res.setValid(false);
-                    res.setSeverity("error");
-                    res.setMessage("条件判断相等请使用 ==（双等号），单个 = 为赋值运算会导致条件恒为 false");
-                    return res;
+                    return new CachedExprValidation(
+                            "条件判断相等请使用 ==（双等号），单个 = 为赋值运算会导致条件恒为 false",
+                            Collections.<String>emptyList());
                 }
             }
-            res.setValid(true);
-            res.setSeverity("ok");
             List<String> vars = compiled.getVariableFullNames();
-            if (vars != null) {
-                res.setVariables(new ArrayList<String>(vars));
-            }
-            return res;
+            List<String> copy = (vars != null && !vars.isEmpty())
+                    ? Collections.unmodifiableList(new ArrayList<String>(vars))
+                    : Collections.<String>emptyList();
+            return new CachedExprValidation("", copy);
         } catch (Exception ex) {
-            res.setValid(false);
-            res.setSeverity("error");
             String msg = ex.getMessage() != null
                     ? MULTI_WHITESPACE_PATTERN.matcher(ex.getMessage()).replaceAll(" ").trim()
                     : "表达式语法错误";
-            res.setMessage("语法错误：" + msg);
-            return res;
+            return new CachedExprValidation("语法错误：" + msg, Collections.<String>emptyList());
         }
+    }
+
+    private static ExprValidationResult toExprValidationResult(CachedExprValidation cached) {
+        ExprValidationResult res = new ExprValidationResult();
+        if (cached.errorMessage == null || cached.errorMessage.isEmpty()) {
+            res.setValid(true);
+            res.setSeverity("ok");
+            if (cached.variables != null && !cached.variables.isEmpty()) {
+                res.setVariables(new ArrayList<String>(cached.variables));
+            }
+        } else {
+            res.setValid(false);
+            res.setSeverity("error");
+            res.setMessage(cached.errorMessage);
+        }
+        return res;
     }
 
     /**

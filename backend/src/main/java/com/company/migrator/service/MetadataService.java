@@ -13,12 +13,21 @@ import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import java.math.BigDecimal;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLTimeoutException;
+import java.sql.SQLTransientConnectionException;
 import java.sql.Types;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,12 +37,14 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -49,17 +60,39 @@ public class MetadataService {
     private static final Logger log = LoggerFactory.getLogger(MetadataService.class);
     private static final long CACHE_TTL_MS = 900_000L; // 15 minutes TTL (explicit refresh buttons always bypass cache)
     private static final long NEGATIVE_CACHE_TTL_MS = 180_000L; // 3 minutes negative cache for absent tables in batch inspect
+    private static final long UNREACHABLE_DS_TTL_MS = 30_000L; // 30 seconds negative cache for unreachable datasources
     private static final Object MISSING_TABLE_SENTINEL = new Object();
     private static final int MAX_CACHE_ENTRIES = 8000;
     private static final int IN_CLAUSE_CHUNK = 500;
     private static final int SCHEMA_FULL_SCAN_THRESHOLD = 50;
     private static final Pattern PG_TYPE_MOD_PATTERN = Pattern.compile("\\((\\d+)(?:\\s*,\\s*(\\d+))?\\)");
 
+    private enum BatchInspectOutcome {
+        SUCCESS,
+        CATALOG_FALLBACK,
+        CONNECTION_FAILED
+    }
+
+    private static final class UnreachableDsEntry {
+        final long expireAt;
+        final String message;
+        final LocalDateTime recordedLastTestTime;
+        final LocalDateTime recordedUpdatedAt;
+
+        UnreachableDsEntry(long expireAt, String message, LocalDateTime recordedLastTestTime, LocalDateTime recordedUpdatedAt) {
+            this.expireAt = expireAt;
+            this.message = message;
+            this.recordedLastTestTime = recordedLastTestTime;
+            this.recordedUpdatedAt = recordedUpdatedAt;
+        }
+    }
+
     private final DatasourceService datasourceService;
     private final MigProjectMapper projectMapper;
     private final DynamicDataSourceManager dsManager;
     private final DialectRegistry dialectRegistry;
     private final Map<String, CacheEntry<?>> cache = new ConcurrentHashMap<String, CacheEntry<?>>();
+    private final Map<Long, UnreachableDsEntry> unreachableDsCache = new ConcurrentHashMap<Long, UnreachableDsEntry>();
     private final Map<String, Object> keyLocks = new ConcurrentHashMap<String, Object>();
     private final AtomicLong cacheEpoch = new AtomicLong(0L);
 
@@ -75,11 +108,107 @@ public class MetadataService {
         this.dialectRegistry = dialectRegistry;
     }
 
+    public void clearUnreachableDsCache(Long dsId) {
+        if (dsId != null) {
+            unreachableDsCache.remove(dsId);
+        }
+    }
+
+    private UnreachableDsEntry getActiveUnreachable(MigDatasource ds) {
+        if (ds == null || ds.getId() == null) {
+            return null;
+        }
+        UnreachableDsEntry entry = unreachableDsCache.get(ds.getId());
+        if (entry == null) {
+            return null;
+        }
+        if (entry.expireAt <= System.currentTimeMillis()) {
+            unreachableDsCache.remove(ds.getId(), entry);
+            return null;
+        }
+        boolean testedSuccessAfter = "SUCCESS".equalsIgnoreCase(ds.getLastTestStatus())
+                && ds.getLastTestTime() != null
+                && (entry.recordedLastTestTime == null || ds.getLastTestTime().isAfter(entry.recordedLastTestTime));
+        boolean updatedAfter = ds.getUpdatedAt() != null
+                && (entry.recordedUpdatedAt == null || ds.getUpdatedAt().isAfter(entry.recordedUpdatedAt));
+        if (testedSuccessAfter || updatedAfter) {
+            unreachableDsCache.remove(ds.getId(), entry);
+            return null;
+        }
+        return entry;
+    }
+
+    private void markDatasourceUnreachable(MigDatasource ds, String reason) {
+        if (ds == null || ds.getId() == null) {
+            return;
+        }
+        String msg = reason != null ? reason.trim() : "数据源连接失败";
+        if (msg.length() > 300) {
+            msg = msg.substring(0, 300) + "...";
+        }
+        unreachableDsCache.put(ds.getId(), new UnreachableDsEntry(
+                System.currentTimeMillis() + UNREACHABLE_DS_TTL_MS,
+                msg,
+                ds.getLastTestTime(),
+                ds.getUpdatedAt()));
+    }
+
+    private static boolean isConnectionLevelFailure(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 12) {
+            if (cur instanceof BizException && ((BizException) cur).getCode() == ErrorCode.DATASOURCE_CONN_ERR) {
+                return true;
+            }
+            if (cur instanceof SQLTransientConnectionException
+                    || cur instanceof SQLNonTransientConnectionException
+                    || cur instanceof SQLTimeoutException
+                    || cur instanceof ConnectException
+                    || cur instanceof SocketTimeoutException
+                    || cur instanceof UnknownHostException
+                    || cur instanceof NoRouteToHostException
+                    || cur instanceof SocketException) {
+                return true;
+            }
+            if (cur instanceof SQLException) {
+                String sqlState = ((SQLException) cur).getSQLState();
+                if (sqlState != null && sqlState.startsWith("08")) {
+                    return true;
+                }
+            }
+            String cls = cur.getClass().getName();
+            if (cls.contains("PoolInitializationException") || cls.contains("CommunicationsException")) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("connection is not available")
+                        || lower.contains("timed out")
+                        || lower.contains("timeout")
+                        || lower.contains("connection refused")
+                        || lower.contains("unreachable")
+                        || lower.contains("failed to initialize pool")
+                        || lower.contains("unable to connect")
+                        || lower.contains("network adapter")
+                        || lower.contains("communications link failure")
+                        || lower.contains("connection reset")
+                        || lower.contains("socket closed")
+                        || lower.contains("no route to host")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     public int evictDatasourceCache(Long dsId) {
         if (dsId == null) {
             return 0;
         }
         cacheEpoch.incrementAndGet();
+        unreachableDsCache.remove(dsId);
         String prefix = dsId + "|";
         String token = "|" + dsId + "|";
         int evicted = 0;
@@ -95,6 +224,7 @@ public class MetadataService {
 
     public int evictAllCaches() {
         cacheEpoch.incrementAndGet();
+        unreachableDsCache.clear();
         int evicted = 0;
         for (String k : new ArrayList<String>(cache.keySet())) {
             if (cache.remove(k) != null) {
@@ -128,12 +258,22 @@ public class MetadataService {
             }
             long startEpoch = cacheEpoch.get();
             MigDatasource ds = datasourceService.getEntityRaw(dsId);
+            if (!forceRefresh) {
+                UnreachableDsEntry unreach = getActiveUnreachable(ds);
+                if (unreach != null) {
+                    throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取 Schema 列表失败: " + unreach.message);
+                }
+            }
             DbDialect dialect = dialectRegistry.get(ds.getDbType());
             try (Connection conn = dsManager.getConnection(ds)) {
+                clearUnreachableDsCache(dsId);
                 List<String> res = dialect.metadataInspector().listSchemas(conn);
                 putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
+                if (isConnectionLevelFailure(e)) {
+                    markDatasourceUnreachable(ds, e.getMessage());
+                }
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取 Schema 列表失败: " + e.getMessage(), e);
             }
         }
@@ -164,11 +304,21 @@ public class MetadataService {
                 }
             }
             long startEpoch = cacheEpoch.get();
+            if (!forceRefresh) {
+                UnreachableDsEntry unreach = getActiveUnreachable(ds);
+                if (unreach != null) {
+                    throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表清单失败: " + unreach.message);
+                }
+            }
             try (Connection conn = dsManager.getConnection(ds)) {
+                clearUnreachableDsCache(dsId);
                 List<TableSummary> res = dialect.metadataInspector().listTables(conn, s);
                 putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
+                if (isConnectionLevelFailure(e)) {
+                    markDatasourceUnreachable(ds, e.getMessage());
+                }
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表清单失败: " + e.getMessage(), e);
             }
         }
@@ -206,6 +356,12 @@ public class MetadataService {
                     return (TableMeta) hit.value;
                 }
             }
+            if (!forceRefresh) {
+                UnreachableDsEntry unreach = getActiveUnreachable(ds);
+                if (unreach != null) {
+                    throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表结构失败: " + unreach.message);
+                }
+            }
             // Fast 2-3 RTT catalog path via inspectTablesBatch for supported dialects (avoids 5-6 JDBC metadata RTTs)
             String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
             boolean supportsFastCatalog = !trimmedTable.isEmpty() && (
@@ -218,13 +374,21 @@ public class MetadataService {
                 if (fastHit != null && fastHit.getColumns() != null && !fastHit.getColumns().isEmpty()) {
                     return fastHit;
                 }
+                UnreachableDsEntry unreachAfterBatch = getActiveUnreachable(ds);
+                if (unreachAfterBatch != null) {
+                    throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表结构失败: " + unreachAfterBatch.message);
+                }
             }
             long startEpoch = cacheEpoch.get();
             try (Connection conn = dsManager.getConnection(ds)) {
+                clearUnreachableDsCache(dsId);
                 TableMeta res = dialect.metadataInspector().inspectTable(conn, s, table);
                 putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
+                if (isConnectionLevelFailure(e)) {
+                    markDatasourceUnreachable(ds, e.getMessage());
+                }
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表结构失败: " + e.getMessage(), e);
             }
         }
@@ -290,19 +454,34 @@ public class MetadataService {
             return result;
         }
 
+        if (!forceRefresh) {
+            UnreachableDsEntry unreach = getActiveUnreachable(ds);
+            if (unreach != null) {
+                log.debug("Fast-failing batch metadata inspect for unreachable datasource #{} ({} tables): {}",
+                        dsId, missing.size(), unreach.message);
+                return result;
+            }
+        }
+
         long startEpoch = cacheEpoch.get();
         Map<String, TableMeta> fetchedByUpper = new HashMap<String, TableMeta>();
         String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
-        boolean fastSucceeded = false;
+        BatchInspectOutcome batchOutcome = BatchInspectOutcome.CATALOG_FALLBACK;
 
         if ("ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType) || "DAMENG".equals(dbType)) {
-            fastSucceeded = batchInspectOracleOrDm(ds, dialect, dbType, s, missing, fetchedByUpper);
+            batchOutcome = batchInspectOracleOrDm(ds, dialect, dbType, s, missing, fetchedByUpper);
         } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "POSTGRES".equals(dbType)
                 || "PG".equals(dbType) || "GAUSSDB".equals(dbType)) {
-            fastSucceeded = batchInspectPgOrOpenGauss(ds, dialect, s, missing, fetchedByUpper);
+            batchOutcome = batchInspectPgOrOpenGauss(ds, dialect, s, missing, fetchedByUpper);
         } else if ("MYSQL".equals(dbType)) {
-            fastSucceeded = batchInspectMysql(ds, dialect, s, missing, fetchedByUpper);
+            batchOutcome = batchInspectMysql(ds, dialect, s, missing, fetchedByUpper);
         }
+
+        if (batchOutcome == BatchInspectOutcome.CONNECTION_FAILED) {
+            // Skip per-table fallback to avoid duplicate connection timeouts and avoid polluting MISSING_TABLE_SENTINEL
+            return result;
+        }
+        boolean fastSucceeded = (batchOutcome == BatchInspectOutcome.SUCCESS);
 
         long expireAt = System.currentTimeMillis() + CACHE_TTL_MS;
         List<String> stillMissing = new ArrayList<String>();
@@ -340,6 +519,7 @@ public class MetadataService {
                     String tbl = stillMissing.get(0);
                     String u = tbl.toUpperCase();
                     try (Connection conn = dsManager.getConnection(ds)) {
+                        clearUnreachableDsCache(dsId);
                         TableMeta meta = dialect.metadataInspector().inspectTable(conn, s, tbl);
                         if (meta != null && meta.getColumns() != null && !meta.getColumns().isEmpty()) {
                             putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, meta, expireAt, startEpoch);
@@ -349,24 +529,36 @@ public class MetadataService {
                         } else {
                             putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt, startEpoch);
                         }
-                    } catch (Exception ignored) {
+                    } catch (Exception e) {
+                        if (isConnectionLevelFailure(e)) {
+                            markDatasourceUnreachable(ds, e.getMessage());
+                        }
                     }
                 } else {
                     boolean ownExec = (sharedIoExecutor == null);
                     ExecutorService exec = ownExec ? Executors.newFixedThreadPool(poolSize) : sharedIoExecutor;
                     Map<String, TableMeta> fallbackOut = new ConcurrentHashMap<String, TableMeta>();
+                    final AtomicBoolean connFailed = new AtomicBoolean(false);
                     List<Future<?>> futures = new ArrayList<Future<?>>();
                     try {
                         for (final String tbl : stillMissing) {
                             futures.add(exec.submit(new Runnable() {
                                 @Override
                                 public void run() {
+                                    if (connFailed.get()) {
+                                        return;
+                                    }
                                     try (Connection conn = dsManager.getConnection(ds)) {
+                                        clearUnreachableDsCache(dsId);
                                         TableMeta meta = dialect.metadataInspector().inspectTable(conn, s, tbl);
                                         if (meta != null && meta.getColumns() != null && !meta.getColumns().isEmpty()) {
                                             fallbackOut.put(tbl.toUpperCase(), meta);
                                         }
-                                    } catch (Exception ignored) {
+                                    } catch (Exception e) {
+                                        if (isConnectionLevelFailure(e)) {
+                                            connFailed.set(true);
+                                            markDatasourceUnreachable(ds, e.getMessage());
+                                        }
                                     }
                                 }
                             }));
@@ -390,7 +582,7 @@ public class MetadataService {
                             for (String reqKey : upperToRequested.getOrDefault(u, Collections.<String>emptyList())) {
                                 result.put(reqKey, meta);
                             }
-                        } else {
+                        } else if (!connFailed.get()) {
                             putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt, startEpoch);
                         }
                     }
@@ -442,14 +634,23 @@ public class MetadataService {
         return null;
     }
 
-    private boolean batchInspectOracleOrDm(MigDatasource ds, DbDialect dialect, String dbType,
-                                           String schema, List<String> tables,
-                                           Map<String, TableMeta> outByUpper) {
+    private BatchInspectOutcome batchInspectOracleOrDm(MigDatasource ds, DbDialect dialect, String dbType,
+                                                       String schema, List<String> tables,
+                                                       Map<String, TableMeta> outByUpper) {
         boolean isOracle = "ORACLE".equals(dbType);
-        try (Connection conn = dsManager.getConnection(ds)) {
+        Connection acquired;
+        try {
+            acquired = dsManager.getConnection(ds);
+            clearUnreachableDsCache(ds.getId());
+        } catch (Exception e) {
+            log.warn("Batch catalog connection failed for {} ({}): {}", dbType, schema, e.getMessage());
+            markDatasourceUnreachable(ds, e.getMessage());
+            return BatchInspectOutcome.CONNECTION_FAILED;
+        }
+        try (Connection conn = acquired) {
             String owner = resolveUpperOwner(conn, schema);
             if (owner == null || owner.isEmpty()) {
-                return false;
+                return BatchInspectOutcome.CATALOG_FALLBACK;
             }
             String loginUser = resolveLoginUserUpper(conn);
             // Prefer USER_* views ONLY on Oracle (1 user = 1 schema; avoids cross-schema security checks and
@@ -483,10 +684,14 @@ public class MetadataService {
                     }
                 }
             }
-            return true;
+            return BatchInspectOutcome.SUCCESS;
         } catch (Exception e) {
             log.warn("Batch catalog inspect failed for {} ({}): {}", dbType, schema, e.getMessage());
-            return false;
+            if (isConnectionLevelFailure(e)) {
+                markDatasourceUnreachable(ds, e.getMessage());
+                return BatchInspectOutcome.CONNECTION_FAILED;
+            }
+            return BatchInspectOutcome.CATALOG_FALLBACK;
         }
     }
 
@@ -746,10 +951,19 @@ public class MetadataService {
         return set;
     }
 
-    private boolean batchInspectPgOrOpenGauss(MigDatasource ds, DbDialect dialect,
-                                              String schema, List<String> tables,
-                                              Map<String, TableMeta> outByUpper) {
-        try (Connection conn = dsManager.getConnection(ds)) {
+    private BatchInspectOutcome batchInspectPgOrOpenGauss(MigDatasource ds, DbDialect dialect,
+                                                          String schema, List<String> tables,
+                                                          Map<String, TableMeta> outByUpper) {
+        Connection acquired;
+        try {
+            acquired = dsManager.getConnection(ds);
+            clearUnreachableDsCache(ds.getId());
+        } catch (Exception e) {
+            log.warn("Batch catalog connection failed for PG/openGauss ({}): {}", schema, e.getMessage());
+            markDatasourceUnreachable(ds, e.getMessage());
+            return BatchInspectOutcome.CONNECTION_FAILED;
+        }
+        try (Connection conn = acquired) {
             String targetSchema = (schema != null && !schema.trim().isEmpty())
                     ? schema.trim()
                     : (conn.getSchema() != null ? conn.getSchema().trim() : "public");
@@ -825,10 +1039,14 @@ public class MetadataService {
                     readPgColumnBatch(conn, dialect, targetSchema, schemaCandidates, tableCandidates, colSqlNoDesc, pkMap, wantedUpper, outByUpper);
                 }
             }
-            return true;
+            return BatchInspectOutcome.SUCCESS;
         } catch (Exception e) {
             log.warn("Batch catalog inspect failed for PG/openGauss ({}): {}", schema, e.getMessage());
-            return false;
+            if (isConnectionLevelFailure(e)) {
+                markDatasourceUnreachable(ds, e.getMessage());
+                return BatchInspectOutcome.CONNECTION_FAILED;
+            }
+            return BatchInspectOutcome.CATALOG_FALLBACK;
         }
     }
 
@@ -907,13 +1125,22 @@ public class MetadataService {
         }
     }
 
-    private boolean batchInspectMysql(MigDatasource ds, DbDialect dialect,
-                                      String schema, List<String> tables,
-                                      Map<String, TableMeta> outByUpper) {
-        try (Connection conn = dsManager.getConnection(ds)) {
+    private BatchInspectOutcome batchInspectMysql(MigDatasource ds, DbDialect dialect,
+                                                  String schema, List<String> tables,
+                                                  Map<String, TableMeta> outByUpper) {
+        Connection acquired;
+        try {
+            acquired = dsManager.getConnection(ds);
+            clearUnreachableDsCache(ds.getId());
+        } catch (Exception e) {
+            log.warn("Batch catalog connection failed for MySQL ({}): {}", schema, e.getMessage());
+            markDatasourceUnreachable(ds, e.getMessage());
+            return BatchInspectOutcome.CONNECTION_FAILED;
+        }
+        try (Connection conn = acquired) {
             String targetSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : conn.getCatalog();
             if (targetSchema == null || targetSchema.isEmpty()) {
-                return false;
+                return BatchInspectOutcome.CATALOG_FALLBACK;
             }
             boolean fullSchemaScan = tables.size() >= SCHEMA_FULL_SCAN_THRESHOLD;
             Set<String> wantedUpper = fullSchemaScan ? toUpperSet(tables) : null;
@@ -974,10 +1201,14 @@ public class MetadataService {
                     }
                 }
             }
-            return true;
+            return BatchInspectOutcome.SUCCESS;
         } catch (Exception e) {
             log.warn("Batch catalog inspect failed for MySQL ({}): {}", schema, e.getMessage());
-            return false;
+            if (isConnectionLevelFailure(e)) {
+                markDatasourceUnreachable(ds, e.getMessage());
+                return BatchInspectOutcome.CONNECTION_FAILED;
+            }
+            return BatchInspectOutcome.CATALOG_FALLBACK;
         }
     }
 
@@ -1201,6 +1432,15 @@ public class MetadataService {
 
         if (missing.isEmpty()) {
             return resultByUpper;
+        }
+
+        if (!forceRefresh) {
+            UnreachableDsEntry unreach = getActiveUnreachable(ds);
+            if (unreach != null) {
+                log.debug("Fast-failing batch index inspect for unreachable datasource #{} ({} tables): {}",
+                        dsId, missing.size(), unreach.message);
+                return resultByUpper;
+            }
         }
 
         long startEpoch = cacheEpoch.get();
