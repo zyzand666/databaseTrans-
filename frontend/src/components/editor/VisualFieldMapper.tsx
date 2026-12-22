@@ -6,8 +6,11 @@ import {
   ArrowRight,
   Crosshair,
   ExternalLink,
+  Flag,
   KeyRound,
   Link2,
+  MessageSquarePlus,
+  MessageSquareText,
   Search,
   Sparkles,
   Unlink,
@@ -17,11 +20,17 @@ import type {
   ColumnMeta,
   DictGroupVo,
   FieldMappingSpec,
+  FieldReviewStatus,
   MappingJobDsl,
   TargetTableSpec,
 } from '../../types/migrator';
 import type { MappingValidationSummary } from './mappingValidator';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
+import FieldReviewPopover, {
+  formatDisplayReviewTime,
+  formatReviewTimestamp,
+  normalizeFieldReviewStatus,
+} from './FieldReviewPopover';
 
 export interface VisualSourceColumn {
   name: string;
@@ -175,7 +184,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
   const [scopeMode, setScopeMode] = useState<'current' | 'all'>(
     dsl.targets.length > 1 ? 'all' : 'current'
   );
-  const [filterMode, setFilterMode] = useState<'all' | 'mapped' | 'unmapped' | 'transform' | 'issues'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'mapped' | 'unmapped' | 'transform' | 'issues' | 'pending'>('all');
   const [searchKeyword, setSearchKeyword] = useState('');
   const deferredSearchKeyword = useDeferredValue(searchKeyword);
 
@@ -391,6 +400,9 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
         if (filterMode === 'issues' && !hasError && !hasWarning) {
           return;
         }
+        if (filterMode === 'pending' && fm.reviewStatus !== 'PENDING' && fm.reviewStatus !== 'AI_DRAFT') {
+          return;
+        }
 
         // Apply keyword filter
         if (kw) {
@@ -400,6 +412,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
             (fm.sourceCol || '').toLowerCase().includes(kw) ||
             (fm.expr || '').toLowerCase().includes(kw) ||
             (fm.dictCode || '').toLowerCase().includes(kw) ||
+            (fm.remark || '').toLowerCase().includes(kw) ||
             sourceLabel.toLowerCase().includes(kw);
           if (!matchAny) return;
         }
@@ -467,7 +480,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
           const mapped = (sourceOutDegree.get(key) || 0) > 0;
           if (filterMode === 'mapped' && !mapped) return false;
           if (filterMode === 'unmapped' && mapped) return false;
-          if ((filterMode === 'transform' || filterMode === 'issues') && !mapped) return false;
+          if ((filterMode === 'transform' || filterMode === 'issues' || filterMode === 'pending') && !mapped) return false;
           if (kw) {
             const matchSelf =
               c.name.toLowerCase().includes(kw) || (c.comment || '').toLowerCase().includes(kw);
@@ -523,6 +536,12 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
         if (filterMode === 'unmapped' && isMapped) return;
         if (filterMode === 'transform' && !isMapped) return;
         if (filterMode === 'issues' && !isRequiredUnmapped && !mappedConns.some((c) => c.hasError || c.hasWarning)) {
+          return;
+        }
+        if (
+          filterMode === 'pending' &&
+          !mappedConns.some((c) => c.fm.reviewStatus === 'PENDING' || c.fm.reviewStatus === 'AI_DRAFT')
+        ) {
           return;
         }
         if (kw) {
@@ -816,6 +835,21 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
     [dicts]
   );
 
+  const pendingReviewCount = useMemo(() => {
+    let count = 0;
+    effectiveTargetIndices.forEach((tIdx) => {
+      const tgt = dsl.targets[tIdx];
+      if (!tgt) return;
+      (tgt.fieldMappings || []).forEach((fm) => {
+        if (!fm.targetCol) return;
+        if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
+          count++;
+        }
+      });
+    });
+    return count;
+  }, [effectiveTargetIndices, dsl.targets]);
+
   const stats = useMemo(() => {
     let direct = 0;
     let dict = 0;
@@ -871,6 +905,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               { value: 'mapped', label: '已连线' },
               { value: 'unmapped', label: '未连线' },
               { value: 'transform', label: '公式/字典' },
+              { value: 'pending', label: pendingReviewCount > 0 ? `待确认 ${pendingReviewCount}` : '待确认' },
               { value: 'issues', label: `告警${stats.issues > 0 ? ` (${stats.issues})` : ''}` },
             ]}
           />
@@ -1444,6 +1479,59 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                                   {MODE_LABELS[primaryConn.kind]}
                                 </StatusPill>
                               )}
+                              {isMapped && primaryConn && (() => {
+                                const rev = normalizeFieldReviewStatus(primaryConn.fm.reviewStatus);
+                                const rem = (primaryConn.fm.remark || '').trim();
+                                if (rev === 'CONFIRMED' && !rem) return null;
+                                const tipTitle = (
+                                  <div style={{ maxWidth: 260 }}>
+                                    <div style={{ fontWeight: 600 }}>
+                                      {rev === 'PENDING'
+                                        ? '待确认审阅'
+                                        : rev === 'AI_DRAFT'
+                                          ? 'AI 建议待核对'
+                                          : '字段备注'}
+                                    </div>
+                                    {rem && (
+                                      <div style={{ marginTop: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                                        {rem}
+                                      </div>
+                                    )}
+                                    {primaryConn.fm.remarkUpdatedAt && (
+                                      <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
+                                        更新于 {formatDisplayReviewTime(primaryConn.fm.remarkUpdatedAt)}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                                return (
+                                  <Tooltip title={tipTitle}>
+                                    <span
+                                      className={`fm-review-vfm-badge ${
+                                        rev === 'PENDING'
+                                          ? 'is-pending'
+                                          : rev === 'AI_DRAFT'
+                                            ? 'is-aidraft'
+                                            : 'is-remarked'
+                                      }`}
+                                    >
+                                      {rev === 'PENDING' ? (
+                                        <>
+                                          <Flag size={10} strokeWidth={2.2} />
+                                          <span>待核</span>
+                                        </>
+                                      ) : rev === 'AI_DRAFT' ? (
+                                        <>
+                                          <Sparkles size={10} strokeWidth={2.2} />
+                                          <span>AI</span>
+                                        </>
+                                      ) : (
+                                        <MessageSquareText size={10} strokeWidth={2} />
+                                      )}
+                                    </span>
+                                  </Tooltip>
+                                );
+                              })()}
                             </div>
                             {(meta?.comment || meta?.nativeType) && (
                               <div className="vfm-field-sub">
@@ -1579,6 +1667,75 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                 </Button>
               </Popconfirm>
             </Space>
+          </div>
+
+          {/* Inline Field Review Status & Remark Editor */}
+          <div className="fm-review-vfm-bar">
+            <span className="fm-review-vfm-bar-label">
+              {normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'PENDING' ? (
+                <Flag size={12} strokeWidth={2.1} color="var(--status-amber-text)" />
+              ) : normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'AI_DRAFT' ? (
+                <Sparkles size={12} strokeWidth={2.1} color="var(--status-violet-text)" />
+              ) : (
+                <MessageSquareText size={12} strokeWidth={1.9} color="var(--text-muted)" />
+              )}
+              <span>审阅批注</span>
+            </span>
+            <Select
+              size="small"
+              style={{ width: 96 }}
+              value={normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus)}
+              onChange={(val) => {
+                const nextStatus = val as FieldReviewStatus;
+                const trimmed = (selectedConnection.fm.remark || '').trim();
+                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, {
+                  reviewStatus: nextStatus,
+                  remarkUpdatedAt:
+                    trimmed || nextStatus !== 'CONFIRMED' ? formatReviewTimestamp() : undefined,
+                });
+              }}
+              options={[
+                ...(normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'AI_DRAFT'
+                  ? [{ value: 'AI_DRAFT', label: 'AI待核' }]
+                  : []),
+                { value: 'PENDING', label: '待确认' },
+                { value: 'CONFIRMED', label: '已确认' },
+              ]}
+            />
+            <Input
+              size="small"
+              allowClear
+              maxLength={500}
+              style={{ flex: 1, minWidth: 180, maxWidth: 420 }}
+              placeholder="记录映射疑点、临时方案或业务口径说明..."
+              value={selectedConnection.fm.remark ?? ''}
+              onChange={(e) => {
+                const val = e.target.value;
+                const curStatus = normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus);
+                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, {
+                  remark: val || undefined,
+                  remarkUpdatedAt:
+                    val.trim() || curStatus !== 'CONFIRMED' ? formatReviewTimestamp() : undefined,
+                });
+              }}
+            />
+            <FieldReviewPopover
+              fm={selectedConnection.fm}
+              targetColLabel={`${selectedConnection.targetTable}.${selectedConnection.targetCol}`}
+              placement="topRight"
+              onChange={(patch) =>
+                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, patch)
+              }
+            >
+              <Button size="small" icon={<MessageSquarePlus size={12} strokeWidth={1.9} />}>
+                批注卡
+              </Button>
+            </FieldReviewPopover>
+            {selectedConnection.fm.remarkUpdatedAt && (
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)', flexShrink: 0 }}>
+                {formatDisplayReviewTime(selectedConnection.fm.remarkUpdatedAt)}
+              </span>
+            )}
           </div>
         </div>
       )}

@@ -19,7 +19,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -419,7 +421,7 @@ public class ExcelMappingService {
         String[][] rows = new String[][]{
                 {"填写规范", "5张数据表+1张说明表", "标准模板共 6 个 Sheet（前 5 张为业务数据表，第 6 张为只读说明表）。前 5 张业务数据表严禁合并单元格、严禁包含 Excel '=' 公式单元格，表头固定在第 1 行。", "请将公式粘贴为纯数值/文本后再上传"},
                 {"填写规范", "单任务简写", "当「任务概览」仅有 1 个任务时，明细表中「任务编号」可留空自动继承；仅 1 张目标表时「目标表名」可留空。", "大幅减少手工或 AI 重复填写"},
-                {"填写规范", "SKIP 与核对状态", "「字段映射明细」中映射方式填 SKIP（或「忽略」）导入时自动跳过；「核对状态」下拉支持 待确认 / 已确认 / AI生成，仅用于人工评审。", "用于记录人工核对确认与评审留痕"},
+                {"填写规范", "SKIP 与核对状态", "「字段映射明细」中映射方式填 SKIP（或「忽略」）导入时自动跳过；「核对状态」下拉支持 待确认 / 已确认 / AI生成，导入后自动同步至字段审阅标旗与批注。", "用于记录人工核对确认与评审留痕"},
                 {"映射模式", "1:1 (SINGLE)", "任务概览选 SINGLE + 填主源表与目标表；字段映射明细逐列填写即可，无需填写多源表配置。", "见示例 SAMPLE_1TO1"},
                 {"映射模式", "N:1 (JOIN)", "任务概览选 JOIN + 填主源表与别名(t0)；多源表配置写 JOIN 行(t1/t2 + LEFT_JOIN + ON条件)；来源字段带别名如 t1.COL。", "见示例 SAMPLE_JOIN_CROSSDB"},
                 {"映射模式", "N:1 (UNION)", "任务概览选 UNION；多源表配置写 UNION_TABLE(顺序 1,2,...) 与 UNION_COL(类型支持 STRING/NUMBER/DATE/BOOLEAN/BINARY 及 :AUTO_CAST；对齐列 COLUMN:A | CONST:X | NULL)。", "见示例 SAMPLE_UNION_MERGE"},
@@ -782,8 +784,8 @@ public class ExcelMappingService {
                                 transforms,
                                 fm.getDefaultVal() != null ? fm.getDefaultVal() : "",
                                 exceedLen,
-                                "已确认",
-                                ""
+                                formatReviewStatusForExcel(fm.getReviewStatus()),
+                                safeStr(fm.getRemark())
                         });
                     }
                 }
@@ -1846,6 +1848,8 @@ public class ExcelMappingService {
         int colTransforms = hi.find(Arrays.asList("清洗规则", "转换规则", "transforms", "transform"), 10);
         int colDefault = hi.find(Arrays.asList("默认值", "缺省值", "defaultval", "default"), 11);
         int colExceed = hi.find(Arrays.asList("超长策略", "超长处理", "onexceedlen", "exceedlen"), 12);
+        int colReviewStatus = hi.find(Arrays.asList("核对状态", "审阅状态", "确认状态", "reviewstatus", "status"), 13);
+        int colRemark = hi.find(Arrays.asList("AI推理/业务说明", "业务说明", "批注/疑点说明", "批注", "备注", "说明", "remark", "comment", "notes"), 14);
 
         if (sheet.getLastRowNum() > MAX_SHEET_ROWS) {
             globalIssues.add(issue("WARN", SHEET_FIELDS, null, null,
@@ -1869,6 +1873,8 @@ public class ExcelMappingService {
             String transformsRaw = getCellText(row, colTransforms, fmt);
             String defaultValRaw = getCellRawText(row, colDefault, fmt);
             String rawExceed = getCellText(row, colExceed, fmt);
+            String rawReviewStatus = getCellText(row, colReviewStatus, fmt);
+            String rawRemark = getCellText(row, colRemark, fmt);
 
             if (tgtCol.isEmpty() && srcCol.isEmpty() && exprOrConstTrimmed.isEmpty() && rawMode.isEmpty()) {
                 if (!formulaErrs.isEmpty()) {
@@ -1954,6 +1960,18 @@ public class ExcelMappingService {
                 exceed = "ERROR";
             }
             fm.setOnExceedLen(exceed);
+
+            String reviewStatus = normalizeReviewStatusFromExcel(rawReviewStatus);
+            if (reviewStatus != null) {
+                fm.setReviewStatus(reviewStatus);
+            }
+            if (!rawRemark.isEmpty()) {
+                fm.setRemark(rawRemark.length() > 500 ? rawRemark.substring(0, 500) : rawRemark);
+            }
+            if ((reviewStatus != null && !"CONFIRMED".equals(reviewStatus)) || !rawRemark.isEmpty()) {
+                fm.setRemarkUpdatedAt(OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS)
+                        .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+            }
 
             ts.getFieldMappings().add(fm);
             draft.fieldRowMap.put(fm, Integer.valueOf(excelRow));
@@ -4678,6 +4696,38 @@ public class ExcelMappingService {
         if (VALID_EXCEED_LEN.contains(up)) return up;
         if ("报错".equals(up) || "入脏数据".equals(up)) return "ERROR";
         if ("截断".equals(up) || "自动截断".equals(up)) return "TRUNCATE";
+        return null;
+    }
+
+    private static String formatReviewStatusForExcel(String reviewStatus) {
+        if (isBlank(reviewStatus)) {
+            return "已确认";
+        }
+        String up = reviewStatus.trim().toUpperCase(Locale.ROOT);
+        if ("PENDING".equals(up)) {
+            return "待确认";
+        }
+        if ("AI_DRAFT".equals(up)) {
+            return "AI生成";
+        }
+        return "已确认";
+    }
+
+    private static String normalizeReviewStatusFromExcel(String raw) {
+        if (isBlank(raw)) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        String up = trimmed.toUpperCase(Locale.ROOT);
+        if ("PENDING".equals(up) || "待确认".equals(trimmed) || "待核对".equals(trimmed) || "待核".equals(trimmed)) {
+            return "PENDING";
+        }
+        if ("AI_DRAFT".equals(up) || "AI生成".equals(up) || "AI待核".equals(up) || "AI草稿".equals(up)) {
+            return "AI_DRAFT";
+        }
+        if ("CONFIRMED".equals(up) || "已确认".equals(trimmed) || "确认".equals(trimmed)) {
+            return "CONFIRMED";
+        }
         return null;
     }
 

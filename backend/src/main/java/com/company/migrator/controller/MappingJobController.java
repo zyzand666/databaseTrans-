@@ -29,6 +29,8 @@ import com.company.migrator.spi.DialectRegistry;
 import com.company.migrator.spi.SqlQuoter;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -45,6 +47,9 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -66,6 +71,8 @@ public class MappingJobController {
     private final McpSemanticAnalyzer semanticAnalyzer;
     private final MetadataService metadataService;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(1L));
+    private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
 
     public MappingJobController(MappingJobService mappingJobService,
                                 ProjectService projectService,
@@ -110,6 +117,57 @@ public class MappingJobController {
     @GetMapping("/api/projects/{projectId}/jobs/id-domains")
     public Result<List<String>> listIdMappingDomains(@PathVariable Long projectId) {
         return Result.ok(mappingJobService.listIdMappingDomains(projectId));
+    }
+
+    @GetMapping("/api/projects/{projectId}/field-reviews")
+    public Result<MappingJobService.ProjectFieldReviewResponse> listProjectFieldReviews(
+            @PathVariable Long projectId,
+            @RequestParam(defaultValue = "all") String scope) {
+        return Result.ok(mappingJobService.listProjectFieldReviews(projectId, scope));
+    }
+
+    @PutMapping("/api/jobs/{jobId}/field-reviews/resolve")
+    public Result<MappingJobService.FieldReviewResolveResult> resolveJobFieldReviews(
+            @PathVariable Long jobId,
+            @RequestBody FieldReviewResolveReq req) {
+        List<MappingJobService.FieldReviewResolveItemReq> items = req != null ? req.getItems() : null;
+        MappingJobService.FieldReviewResolveResult res = mappingJobService.resolveJobFieldReviews(jobId, items);
+        if (res.getUpdatedCount() > 0) {
+            try {
+                MigMappingJob summary = mappingJobService.getSummaryById(jobId);
+                auditLogService.recordSuccess("JOB", "FIELD_REVIEW", summary.getJobCode(), summary.getProjectId(),
+                        "字段审阅更新 " + res.getUpdatedCount() + " 列（剩余待确认 " + res.getPendingReviewFieldCount() + " 列）");
+            } catch (Exception ignored) {
+            }
+        }
+        return Result.ok(res);
+    }
+
+    @GetMapping("/api/projects/{projectId}/field-reviews/export")
+    public ResponseEntity<byte[]> exportProjectFieldReviews(
+            @PathVariable Long projectId,
+            @RequestParam(defaultValue = "all") String scope) {
+        MappingJobService.FieldReviewExportBinary bin = mappingJobService.exportProjectFieldReviewsExcel(projectId, scope);
+        auditLogService.recordSuccess("JOB", "EXPORT_FIELD_REVIEWS", "project#" + projectId, projectId,
+                "导出字段审阅评审清单 " + bin.getItemCount() + " 条 (scope=" + scope + ")");
+        String rawName = bin.getFileName() != null && !bin.getFileName().trim().isEmpty()
+                ? bin.getFileName().trim() : "field_review_checklist.xlsx";
+        String asciiFallback = rawName.replaceAll("[^A-Za-z0-9._\\-]", "_");
+        if (!asciiFallback.toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
+            asciiFallback = asciiFallback + ".xlsx";
+        }
+        String encodedUtf8;
+        try {
+            encodedUtf8 = URLEncoder.encode(rawName, "UTF-8").replace("+", "%20");
+        } catch (UnsupportedEncodingException e) {
+            encodedUtf8 = asciiFallback;
+        }
+        return ResponseEntity.ok()
+                .contentType(XLSX_MEDIA_TYPE)
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"" + asciiFallback + "\"; filename*=UTF-8''" + encodedUtf8)
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(bin.getBytes());
     }
 
     @PostMapping("/api/projects/{projectId}/jobs/truncate-check")
@@ -1092,5 +1150,11 @@ public class MappingJobController {
     @Data
     public static class BatchValidateExprReq {
         private List<ValidateExprItem> items;
+    }
+
+    @Data
+    public static class FieldReviewResolveReq {
+        private List<MappingJobService.FieldReviewResolveItemReq> items =
+                new ArrayList<MappingJobService.FieldReviewResolveItemReq>();
     }
 }

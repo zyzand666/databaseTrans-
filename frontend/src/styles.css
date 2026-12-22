@@ -6284,3 +6284,375 @@ button.shard-cell {
   background: var(--bg-surface);
   font-size: max(10px, calc(var(--fs-xs) - 2.5px));
 }
+
+/* =========================================================
+   Field Mapping Review Flag & Remark Styles (Geist Zinc)
+   ========================================================= */
+.fm-vrow.fm-row-review-pending:not(.fm-row-error):not(.fm-row-warning):not(.fm-row-drag-over-top):not(.fm-row-drag-over-bottom) {
+  box-shadow: inset 2px 0 0 0 var(--status-amber);
+}
+
+.fm-vrow.fm-row-review-aidraft:not(.fm-row-error):not(.fm-row-warning):not(.fm-row-drag-over-top):not(.fm-row-drag-over-bottom) {
+  box-shadow: inset 2px 0 0 0 var(--status-violet);
+}
+
+.fm-review-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.fm-review-action-btn.is-empty {
+  opacity: 0.42;
+}
+
+.fm-vrow:hover .fm-review-action-btn.is-empty,
+.fm-review-action-btn.is-empty:hover,
+.fm-review-action-btn.is-empty:focus-visible {
+  opacity: 1;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+}
+
+.fm-review-action-btn.is-remarked {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+}
+
+.fm-review-action-btn.is-remarked:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.fm-review-action-btn.is-pending {
+  color: var(--status-amber-text);
+  background: var(--status-amber-soft);
+  border-color: var(--status-amber-border);
+}
+
+.fm-review-action-btn.is-pending:hover {
+  border-color: var(--status-amber);
+}
+
+.fm-review-action-btn.is-aidraft {
+  color: var(--status-violet-text);
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet-border);
+}
+
+.fm-review-action-btn.is-aidraft:hover {
+  border-color: var(--status-violet);
+}
+
+.fm-review-inline-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: calc(var(--fs-xs) - 1.5px);
+  line-height: 16px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.fm-review-inline-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.fm-review-inline-chip.is-pending {
+  background: var(--status-amber-soft);
+  border-color: var(--status-amber-border);
+  color: var(--status-amber-text);
+}
+
+.fm-review-inline-chip.is-pending:hover {
+  border-color: var(--status-amber);
+}
+
+.fm-review-inline-chip.is-aidraft {
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet-border);
+  color: var(--status-violet-text);
+}
+
+.fm-review-inline-chip.is-aidraft:hover {
+  border-color: var(--status-violet);
+}
+
+.fm-review-inline-chip.is-remarked {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+
+.fm-review-inline-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-review-popover {
+  width: 332px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.fm-review-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.fm-review-popover-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fm-review-popover-col {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-review-popover-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.fm-review-seg-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: calc(var(--fs-xs) - 0.5px);
+}
+
+.fm-review-seg-opt.is-pending {
+  color: var(--status-amber-text);
+}
+
+.fm-review-seg-opt.is-aidraft {
+  color: var(--status-violet-text);
+}
+
+.fm-review-seg-opt.is-confirmed {
+  color: var(--text-secondary);
+}
+
+.fm-review-phrases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fm-review-phrase-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.fm-review-phrase-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.fm-review-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-muted);
+}
+
+.fm-review-vfm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 16px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.fm-review-vfm-badge.is-pending {
+  background: var(--status-amber-soft);
+  border-color: var(--status-amber-border);
+  color: var(--status-amber-text);
+}
+
+.fm-review-vfm-badge.is-aidraft {
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet-border);
+  color: var(--status-violet-text);
+}
+
+.fm-review-vfm-badge.is-remarked {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+  color: var(--text-muted);
+}
+
+.fm-review-vfm-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-default);
+}
+
+.fm-review-vfm-bar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.fm-review-val-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 4px;
+  border-top: 1px dashed var(--border-default);
+}
+
+.fm-review-val-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--status-amber-text);
+}
+
+.fm-review-val-items {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.fm-review-val-item {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-amber-border);
+  background: var(--status-amber-soft);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.fm-review-val-item:hover {
+  border-color: var(--status-amber);
+}
+
+.fm-review-val-item.is-aidraft {
+  border-color: var(--status-violet-border);
+  background: var(--status-violet-soft);
+}
+
+.fm-review-val-item.is-aidraft:hover {
+  border-color: var(--status-violet);
+}
+
+.fm-review-val-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(var(--fs-xs) - 0.5px);
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.fm-review-val-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 16px;
+}
+
+.fm-review-val-tag.is-pending {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--status-amber-text);
+}
+
+.fm-review-val-tag.is-aidraft {
+  background: rgba(124, 58, 237, 0.12);
+  color: var(--status-violet-text);
+}
+
+.fm-review-val-remark {
+  margin-top: 3px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.fm-review-val-pill-hint {
+  color: var(--status-amber-text);
+  font-weight: 550;
+}

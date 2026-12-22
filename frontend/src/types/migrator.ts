@@ -307,6 +307,8 @@ export interface TargetTableSpec {
   fieldMappings: FieldMappingSpec[];
 }
 
+export type FieldReviewStatus = 'CONFIRMED' | 'PENDING' | 'AI_DRAFT';
+
 export interface FieldMappingSpec {
   targetCol: string;
   mode: 'DIRECT' | 'CONST' | 'DICT' | 'TRANSFORM' | 'EXPR';
@@ -317,6 +319,9 @@ export interface FieldMappingSpec {
   expr?: string;
   defaultVal?: string;
   onExceedLen?: 'ERROR' | 'TRUNCATE';
+  reviewStatus?: FieldReviewStatus;
+  remark?: string;
+  remarkUpdatedAt?: string;
 }
 
 export interface MigMappingJob {
@@ -341,6 +346,8 @@ export interface MigMappingJob {
   lastWriteRows?: number;
   mappedFieldCount?: number;
   configStatus?: 'READY' | 'NEED_FIELDS' | 'NEED_TARGET';
+  pendingReviewFieldCount?: number;
+  remarkedFieldCount?: number;
 }
 
 export type MappingJob = MigMappingJob;
@@ -1638,4 +1645,45 @@ export interface ExcelAiPromptKitResult {
   targetTableCount: number;
   dictCount: number;
   suggestedFileName: string;
+}
+
+export interface ProjectFieldReviewItem {
+  jobId: string;
+  jobCode: string;
+  jobName: string;
+  enabled: number;
+  targetIdx: number;
+  targetTable: string;
+  rowIdx: number;
+  targetCol: string;
+  mode: string;
+  sourceSummary: string;
+  reviewStatus: FieldReviewStatus;
+  remark?: string;
+  remarkUpdatedAt?: string;
+}
+
+export interface ProjectFieldReviewResponse {
+  totalPendingCount: number;
+  totalAiDraftCount: number;
+  totalRemarkedCount: number;
+  totalJobCount: number;
+  items: ProjectFieldReviewItem[];
+}
+
+export interface FieldReviewResolveItemReq {
+  targetIdx?: number;
+  targetTable?: string;
+  targetCol: string;
+  reviewStatus: FieldReviewStatus;
+  remark?: string;
+  keepExistingRemark?: boolean;
+}
+
+export interface FieldReviewResolveResult {
+  jobId: string;
+  updatedCount: number;
+  pendingReviewFieldCount: number;
+  remarkedFieldCount: number;
+  version: number;
 }

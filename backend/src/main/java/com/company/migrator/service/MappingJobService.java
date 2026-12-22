@@ -36,7 +36,13 @@ import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -44,6 +50,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -54,6 +61,20 @@ import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
+import org.apache.poi.ss.usermodel.BorderStyle;
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellStyle;
+import org.apache.poi.ss.usermodel.CellType;
+import org.apache.poi.ss.usermodel.FillPatternType;
+import org.apache.poi.ss.usermodel.Font;
+import org.apache.poi.ss.usermodel.HorizontalAlignment;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.VerticalAlignment;
+import org.apache.poi.xssf.usermodel.XSSFCellStyle;
+import org.apache.poi.xssf.usermodel.XSSFColor;
+import org.apache.poi.xssf.usermodel.XSSFFont;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -92,12 +113,14 @@ public class MappingJobService {
 
     private static class ParsedJobLite {
         final Long id;
+        final String jobCode;
         final String jobName;
         final Integer enabled;
         final MappingJobDsl dsl;
 
-        ParsedJobLite(Long id, String jobName, Integer enabled, MappingJobDsl dsl) {
+        ParsedJobLite(Long id, String jobCode, String jobName, Integer enabled, MappingJobDsl dsl) {
             this.id = id;
+            this.jobCode = jobCode;
             this.jobName = jobName;
             this.enabled = enabled;
             this.dsl = dsl;
@@ -149,15 +172,17 @@ public class MappingJobService {
         }
         List<MigMappingJob> rows = jobMapper.selectList(
                 new LambdaQueryWrapper<MigMappingJob>()
-                        .select(MigMappingJob::getId, MigMappingJob::getJobName, MigMappingJob::getEnabled, MigMappingJob::getDslJson)
-                        .eq(MigMappingJob::getProjectId, projectId));
+                        .select(MigMappingJob::getId, MigMappingJob::getJobCode, MigMappingJob::getJobName,
+                                MigMappingJob::getEnabled, MigMappingJob::getDslJson)
+                        .eq(MigMappingJob::getProjectId, projectId)
+                        .orderByAsc(MigMappingJob::getId));
         List<ParsedJobLite> parsed = new ArrayList<ParsedJobLite>(rows.size());
         for (MigMappingJob row : rows) {
             if (row == null || isBlank(row.getDslJson())) continue;
             try {
                 MappingJobDsl dsl = objectMapper.readValue(row.getDslJson(), MappingJobDsl.class);
                 if (dsl != null) {
-                    parsed.add(new ParsedJobLite(row.getId(), row.getJobName(), row.getEnabled(), dsl));
+                    parsed.add(new ParsedJobLite(row.getId(), row.getJobCode(), row.getJobName(), row.getEnabled(), dsl));
                 }
             } catch (Exception ignored) {
             }
@@ -287,7 +312,7 @@ public class MappingJobService {
         return enriched;
     }
 
-    private void populateDslSummaryFields(MappingJobSummaryDto dto, MappingJobDsl dsl) {
+    void populateDslSummaryFields(MappingJobSummaryDto dto, MappingJobDsl dsl) {
         if (dsl.getSource() != null) {
             MappingJobDsl.SourceSpec src = dsl.getSource();
             String mode = !isBlank(src.getMode()) ? src.getMode().trim().toUpperCase() : "SINGLE";
@@ -329,6 +354,8 @@ public class MappingJobService {
         Set<String> writeModes = new LinkedHashSet<String>();
         boolean anyTruncate = false;
         int mappedFieldCount = 0;
+        int pendingReviewFieldCount = 0;
+        int remarkedFieldCount = 0;
         boolean anyBlankTarget = false;
         boolean anyEmptyFields = false;
         if (dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
@@ -344,10 +371,22 @@ public class MappingJobService {
                 } else if (targetSeen.add(ts.getTable().trim())) {
                     targetTables.add(ts.getTable().trim());
                 }
-                int fmSize = ts.getFieldMappings() != null ? ts.getFieldMappings().size() : 0;
+                List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
+                int fmSize = fms != null ? fms.size() : 0;
                 mappedFieldCount += fmSize;
                 if (fmSize == 0) {
                     anyEmptyFields = true;
+                } else {
+                    for (MappingJobDsl.FieldMappingSpec fm : fms) {
+                        if (fm == null) continue;
+                        String normStatus = normalizeFieldReviewStatus(fm.getReviewStatus());
+                        if ("PENDING".equals(normStatus) || "AI_DRAFT".equals(normStatus)) {
+                            pendingReviewFieldCount++;
+                        }
+                        if (!isBlank(fm.getRemark())) {
+                            remarkedFieldCount++;
+                        }
+                    }
                 }
                 if (ts.getWriteStrategy() != null) {
                     if (!isBlank(ts.getWriteStrategy().getWriteMode())) {
@@ -361,6 +400,8 @@ public class MappingJobService {
         }
         dto.setTargetTables(targetTables);
         dto.setMappedFieldCount(Integer.valueOf(mappedFieldCount));
+        dto.setPendingReviewFieldCount(Integer.valueOf(pendingReviewFieldCount));
+        dto.setRemarkedFieldCount(Integer.valueOf(remarkedFieldCount));
         if (anyBlankTarget) {
             dto.setConfigStatus("NEED_TARGET");
         } else if (anyEmptyFields || mappedFieldCount == 0) {
@@ -804,6 +845,9 @@ public class MappingJobService {
             snap.setCreatedAt(LocalDateTime.now());
             snapshotMapper.insert(snap);
             pruneOldSnapshots(saved.getId());
+        }
+        if (saved.getProjectId() != null) {
+            parsedProjectDslCache.remove(saved.getProjectId());
         }
         return saved;
     }
@@ -3338,6 +3382,581 @@ public class MappingJobService {
 
         parsedProjectDslCache.remove(projectId);
         return cloned;
+    }
+
+    // =========================================================================
+    // Field Mapping Review Flags, Remarks & Project-level Review Checklist
+    // =========================================================================
+
+    private static final int MAX_FIELD_REMARK_LEN = 500;
+    private static final String[] FIELD_REVIEW_EXPORT_HEADERS = {
+            "任务编号", "任务名称", "目标表", "目标字段", "映射方式",
+            "映射规则简览", "审阅状态", "批注/疑点说明", "最近更新时间", "确认结论(评审填写)"
+    };
+
+    public static String normalizeFieldReviewStatus(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "CONFIRMED";
+        }
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        if ("PENDING".equals(up)) {
+            return "PENDING";
+        }
+        if ("AI_DRAFT".equals(up)) {
+            return "AI_DRAFT";
+        }
+        return "CONFIRMED";
+    }
+
+    private static String parseExplicitFieldReviewStatus(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        String up = trimmed.toUpperCase(Locale.ROOT);
+        if ("CONFIRMED".equals(up) || "已确认".equals(trimmed)) {
+            return "CONFIRMED";
+        }
+        if ("PENDING".equals(up) || "待确认".equals(trimmed)) {
+            return "PENDING";
+        }
+        if ("AI_DRAFT".equals(up) || "AI生成".equals(up) || "AI待核".equals(up)) {
+            return "AI_DRAFT";
+        }
+        throw new BizException(ErrorCode.INVALID_PARAM, "不支持的字段审阅状态: " + raw);
+    }
+
+    private static String formatReviewStatusLabel(String status) {
+        String norm = normalizeFieldReviewStatus(status);
+        if ("PENDING".equals(norm)) {
+            return "待确认";
+        }
+        if ("AI_DRAFT".equals(norm)) {
+            return "AI待核";
+        }
+        return "已确认";
+    }
+
+    private static String buildFieldSourceSummary(MappingJobDsl.FieldMappingSpec fm) {
+        if (fm == null) {
+            return "-";
+        }
+        String mode = !isBlank(fm.getMode()) ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+        String srcCol = !isBlank(fm.getSourceCol()) ? fm.getSourceCol().trim() : "";
+        if ("DICT".equals(mode)) {
+            String srcPart = !srcCol.isEmpty() ? srcCol : "-";
+            String dictPart = !isBlank(fm.getDictCode()) ? fm.getDictCode().trim() : "?";
+            return srcPart + " -> 字典:" + dictPart;
+        }
+        if ("EXPR".equals(mode)) {
+            String expr = fm.getExpr() != null ? fm.getExpr().trim().replaceAll("\\s+", " ") : "";
+            if (expr.isEmpty()) {
+                return "-";
+            }
+            return expr.length() > 80 ? (expr.substring(0, 77) + "...") : expr;
+        }
+        if ("CONST".equals(mode)) {
+            String val = fm.getConstVal() != null ? fm.getConstVal() : "";
+            String preview = val.length() > 60 ? (val.substring(0, 57) + "...") : val;
+            return "常量:" + preview;
+        }
+        return !srcCol.isEmpty() ? srcCol : "-";
+    }
+
+    /**
+     * Aggregates project-wide field review flags and remarks from cached parsed DSLs (ordered by job id ASC).
+     */
+    public ProjectFieldReviewResponse listProjectFieldReviews(Long projectId, String scope) {
+        String normScope = !isBlank(scope) ? scope.trim().toLowerCase(Locale.ROOT) : "all";
+        if (!"pending".equals(normScope) && !"remarked".equals(normScope)) {
+            normScope = "all";
+        }
+        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        ProjectFieldReviewResponse resp = new ProjectFieldReviewResponse();
+        int totalPendingCount = 0;
+        int totalAiDraftCount = 0;
+        int totalRemarkedCount = 0;
+        Set<Long> matchedJobIds = new LinkedHashSet<Long>();
+
+        for (ParsedJobLite pj : cached.jobs) {
+            if (pj == null || pj.dsl == null || pj.dsl.getTargets() == null) {
+                continue;
+            }
+            String jobCode = !isBlank(pj.jobCode) ? pj.jobCode.trim()
+                    : (!isBlank(pj.dsl.getJobCode()) ? pj.dsl.getJobCode().trim() : "");
+            String jobName = !isBlank(pj.jobName) ? pj.jobName.trim()
+                    : (!isBlank(pj.dsl.getJobName()) ? pj.dsl.getJobName().trim() : "");
+            int enabled = pj.enabled != null ? pj.enabled.intValue() : 1;
+
+            List<MappingJobDsl.TargetTableSpec> targets = pj.dsl.getTargets();
+            for (int tIdx = 0; tIdx < targets.size(); tIdx++) {
+                MappingJobDsl.TargetTableSpec ts = targets.get(tIdx);
+                if (ts == null || ts.getFieldMappings() == null) {
+                    continue;
+                }
+                String targetTable = !isBlank(ts.getTable()) ? ts.getTable().trim() : "";
+                List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
+                for (int rIdx = 0; rIdx < fms.size(); rIdx++) {
+                    MappingJobDsl.FieldMappingSpec fm = fms.get(rIdx);
+                    if (fm == null) {
+                        continue;
+                    }
+                    String normStatus = normalizeFieldReviewStatus(fm.getReviewStatus());
+                    boolean isPending = "PENDING".equals(normStatus);
+                    boolean isAiDraft = "AI_DRAFT".equals(normStatus);
+                    boolean hasRemark = !isBlank(fm.getRemark());
+
+                    if (isPending) {
+                        totalPendingCount++;
+                    } else if (isAiDraft) {
+                        totalAiDraftCount++;
+                    }
+                    if (hasRemark) {
+                        totalRemarkedCount++;
+                    }
+
+                    boolean include;
+                    if ("pending".equals(normScope)) {
+                        include = isPending || isAiDraft;
+                    } else if ("remarked".equals(normScope)) {
+                        include = hasRemark;
+                    } else {
+                        include = isPending || isAiDraft || hasRemark;
+                    }
+                    if (!include) {
+                        continue;
+                    }
+                    ProjectFieldReviewItem item = new ProjectFieldReviewItem();
+                    item.setJobId(pj.id);
+                    item.setJobCode(jobCode);
+                    item.setJobName(jobName);
+                    item.setEnabled(enabled);
+                    item.setTargetIdx(tIdx);
+                    item.setTargetTable(targetTable);
+                    item.setRowIdx(rIdx);
+                    item.setTargetCol(!isBlank(fm.getTargetCol()) ? fm.getTargetCol().trim() : "");
+                    item.setMode(!isBlank(fm.getMode()) ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT");
+                    item.setSourceSummary(buildFieldSourceSummary(fm));
+                    item.setReviewStatus(normStatus);
+                    item.setRemark(hasRemark ? fm.getRemark().trim() : null);
+                    item.setRemarkUpdatedAt(!isBlank(fm.getRemarkUpdatedAt()) ? fm.getRemarkUpdatedAt().trim() : null);
+                    resp.getItems().add(item);
+                    if (pj.id != null) {
+                        matchedJobIds.add(pj.id);
+                    }
+                }
+            }
+        }
+
+        resp.setTotalPendingCount(totalPendingCount);
+        resp.setTotalAiDraftCount(totalAiDraftCount);
+        resp.setTotalRemarkedCount(totalRemarkedCount);
+        resp.setTotalJobCount(matchedJobIds.size());
+        return resp;
+    }
+
+    /**
+     * In-place updates reviewStatus / remark for one or more field mappings of a job,
+     * bumps version, records a MigMappingSnapshot, and invalidates parsedProjectDslCache.
+     */
+    @Transactional
+    public FieldReviewResolveResult resolveJobFieldReviews(Long jobId, List<FieldReviewResolveItemReq> items) {
+        if (jobId == null || items == null || items.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "jobId 与待更新字段审阅项不能为空");
+        }
+        MigMappingJob job = getById(jobId);
+        MappingJobDsl dsl = parseDsl(job.getDslJson());
+        List<MappingJobDsl.TargetTableSpec> targets = dsl != null && dsl.getTargets() != null
+                ? dsl.getTargets() : Collections.<MappingJobDsl.TargetTableSpec>emptyList();
+
+        String isoNow = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS)
+                .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        int updatedCount = 0;
+
+        for (FieldReviewResolveItemReq reqItem : items) {
+            if (reqItem == null || isBlank(reqItem.getTargetCol())) {
+                continue;
+            }
+            MappingJobDsl.TargetTableSpec target = locateTargetForReview(targets, reqItem.getTargetIdx(), reqItem.getTargetTable());
+            if (target == null || target.getFieldMappings() == null) {
+                continue;
+            }
+            String wantedCol = reqItem.getTargetCol().trim();
+            MappingJobDsl.FieldMappingSpec matchedFm = null;
+            for (MappingJobDsl.FieldMappingSpec fm : target.getFieldMappings()) {
+                if (fm != null && !isBlank(fm.getTargetCol()) && fm.getTargetCol().trim().equalsIgnoreCase(wantedCol)) {
+                    matchedFm = fm;
+                    break;
+                }
+            }
+            if (matchedFm == null) {
+                continue;
+            }
+
+            String parsedStatus = parseExplicitFieldReviewStatus(reqItem.getReviewStatus());
+            if (parsedStatus != null) {
+                matchedFm.setReviewStatus(parsedStatus);
+            }
+            if (!Boolean.TRUE.equals(reqItem.getKeepExistingRemark())) {
+                if (reqItem.getRemark() == null) {
+                    matchedFm.setRemark(null);
+                } else {
+                    String trimmed = reqItem.getRemark().trim();
+                    if (trimmed.isEmpty()) {
+                        matchedFm.setRemark(null);
+                    } else {
+                        matchedFm.setRemark(trimmed.length() > MAX_FIELD_REMARK_LEN
+                                ? trimmed.substring(0, MAX_FIELD_REMARK_LEN) : trimmed);
+                    }
+                }
+            }
+            matchedFm.setRemarkUpdatedAt(isoNow);
+            updatedCount++;
+        }
+
+        int pendingCount = 0;
+        int remarkedCount = 0;
+        for (MappingJobDsl.TargetTableSpec ts : targets) {
+            if (ts == null || ts.getFieldMappings() == null) continue;
+            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                if (fm == null) continue;
+                String normStatus = normalizeFieldReviewStatus(fm.getReviewStatus());
+                if ("PENDING".equals(normStatus) || "AI_DRAFT".equals(normStatus)) {
+                    pendingCount++;
+                }
+                if (!isBlank(fm.getRemark())) {
+                    remarkedCount++;
+                }
+            }
+        }
+
+        int currentVersion = job.getVersion() != null ? job.getVersion().intValue() : 1;
+        if (updatedCount > 0) {
+            String updatedDslJson;
+            try {
+                updatedDslJson = objectMapper.writeValueAsString(dsl);
+            } catch (Exception e) {
+                throw new BizException(ErrorCode.ENGINE_ERR, "序列化更新后的映射 DSL 失败: " + e.getMessage(), e);
+            }
+            int nextVer = currentVersion + 1;
+            LocalDateTime now = LocalDateTime.now();
+            job.setDslJson(updatedDslJson);
+            job.setVersion(Integer.valueOf(nextVer));
+            job.setUpdatedAt(now);
+            jobMapper.updateById(job);
+
+            MigMappingSnapshot snap = new MigMappingSnapshot();
+            snap.setJobId(job.getId());
+            snap.setVersion(Integer.valueOf(nextVer));
+            snap.setDslJson(updatedDslJson);
+            snap.setChangeNote("字段审阅更新（更新 " + updatedCount + " 列）");
+            snap.setCreatedBy("admin");
+            snap.setCreatedAt(now);
+            snapshotMapper.insert(snap);
+            pruneOldSnapshots(job.getId());
+
+            if (job.getProjectId() != null) {
+                parsedProjectDslCache.remove(job.getProjectId());
+            }
+            currentVersion = nextVer;
+        }
+
+        FieldReviewResolveResult result = new FieldReviewResolveResult();
+        result.setJobId(job.getId());
+        result.setUpdatedCount(updatedCount);
+        result.setPendingReviewFieldCount(pendingCount);
+        result.setRemarkedFieldCount(remarkedCount);
+        result.setVersion(currentVersion);
+        return result;
+    }
+
+    private static MappingJobDsl.TargetTableSpec locateTargetForReview(
+            List<MappingJobDsl.TargetTableSpec> targets, Integer targetIdx, String targetTable) {
+        if (targets == null || targets.isEmpty()) {
+            return null;
+        }
+        String wantedTbl = targetTable != null ? targetTable.trim() : "";
+        if (targetIdx != null && targetIdx.intValue() >= 0 && targetIdx.intValue() < targets.size()) {
+            MappingJobDsl.TargetTableSpec byIdx = targets.get(targetIdx.intValue());
+            if (byIdx != null) {
+                if (wantedTbl.isEmpty()
+                        || (byIdx.getTable() != null && byIdx.getTable().trim().equalsIgnoreCase(wantedTbl))) {
+                    return byIdx;
+                }
+                // targetIdx exists but table name differs (e.g. reordered); try matching by table name first
+                for (MappingJobDsl.TargetTableSpec ts : targets) {
+                    if (ts != null && ts.getTable() != null && ts.getTable().trim().equalsIgnoreCase(wantedTbl)) {
+                        return ts;
+                    }
+                }
+                return byIdx;
+            }
+        }
+        if (!wantedTbl.isEmpty()) {
+            for (MappingJobDsl.TargetTableSpec ts : targets) {
+                if (ts != null && ts.getTable() != null && ts.getTable().trim().equalsIgnoreCase(wantedTbl)) {
+                    return ts;
+                }
+            }
+            return null;
+        }
+        return targets.size() == 1 ? targets.get(0) : null;
+    }
+
+    /**
+     * Generates a polished .xlsx review checklist workbook for business sign-off.
+     */
+    public FieldReviewExportBinary exportProjectFieldReviewsExcel(Long projectId, String scope) {
+        MigProject project = projectService.getById(projectId);
+        String normScope = !isBlank(scope) ? scope.trim().toLowerCase(Locale.ROOT) : "all";
+        if (!"pending".equals(normScope) && !"remarked".equals(normScope)) {
+            normScope = "all";
+        }
+        ProjectFieldReviewResponse data = listProjectFieldReviews(projectId, normScope);
+
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.createSheet("字段审阅评审清单");
+            sheet.createFreezePane(0, 1);
+
+            XSSFColor lightBorder = new XSSFColor(new byte[]{(byte) 0xE4, (byte) 0xE4, (byte) 0xE7}, null);
+            XSSFColor headerBorder = new XSSFColor(new byte[]{(byte) 0x3F, (byte) 0x3F, (byte) 0x46}, null);
+
+            XSSFFont headerFont = wb.createFont();
+            headerFont.setFontName("Microsoft YaHei");
+            headerFont.setFontHeightInPoints((short) 10);
+            headerFont.setBold(true);
+            headerFont.setColor(new XSSFColor(new byte[]{(byte) 0xFA, (byte) 0xFA, (byte) 0xFA}, null));
+
+            XSSFCellStyle headerStyle = wb.createCellStyle();
+            headerStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0x18, (byte) 0x18, (byte) 0x1B}, null));
+            headerStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            headerStyle.setFont(headerFont);
+            headerStyle.setAlignment(HorizontalAlignment.LEFT);
+            headerStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            headerStyle.setWrapText(false);
+            applyThinBorder(headerStyle, headerBorder);
+
+            Font bodyFont = wb.createFont();
+            bodyFont.setFontName("Microsoft YaHei");
+            bodyFont.setFontHeightInPoints((short) 10);
+
+            XSSFCellStyle dataStyle = wb.createCellStyle();
+            dataStyle.setFont(bodyFont);
+            dataStyle.setAlignment(HorizontalAlignment.LEFT);
+            dataStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+            dataStyle.setWrapText(true);
+            applyThinBorder(dataStyle, lightBorder);
+
+            XSSFCellStyle stripeStyle = wb.createCellStyle();
+            stripeStyle.cloneStyleFrom(dataStyle);
+            stripeStyle.setFillForegroundColor(new XSSFColor(new byte[]{(byte) 0xFA, (byte) 0xFA, (byte) 0xFA}, null));
+            stripeStyle.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+
+            XSSFCellStyle dataQuoteStyle = wb.createCellStyle();
+            dataQuoteStyle.cloneStyleFrom(dataStyle);
+            dataQuoteStyle.setQuotePrefixed(true);
+
+            XSSFCellStyle stripeQuoteStyle = wb.createCellStyle();
+            stripeQuoteStyle.cloneStyleFrom(stripeStyle);
+            stripeQuoteStyle.setQuotePrefixed(true);
+
+            XSSFCellStyle pendingStatusStyle = buildStatusBadgeStyle(wb, dataStyle,
+                    new byte[]{(byte) 0xFF, (byte) 0xFB, (byte) 0xEB},
+                    new byte[]{(byte) 0xB4, (byte) 0x53, (byte) 0x09});
+            XSSFCellStyle aiDraftStatusStyle = buildStatusBadgeStyle(wb, dataStyle,
+                    new byte[]{(byte) 0xF5, (byte) 0xF3, (byte) 0xFF},
+                    new byte[]{(byte) 0x6D, (byte) 0x28, (byte) 0xD9});
+            XSSFCellStyle confirmedStatusStyle = buildStatusBadgeStyle(wb, dataStyle,
+                    new byte[]{(byte) 0xEC, (byte) 0xFD, (byte) 0xF5},
+                    new byte[]{(byte) 0x04, (byte) 0x78, (byte) 0x57});
+
+            int colCount = FIELD_REVIEW_EXPORT_HEADERS.length;
+            int[] maxWidths = new int[colCount];
+            Row headerRow = sheet.createRow(0);
+            headerRow.setHeightInPoints(24f);
+            for (int c = 0; c < colCount; c++) {
+                String title = FIELD_REVIEW_EXPORT_HEADERS[c];
+                Cell cell = headerRow.createCell(c, CellType.STRING);
+                cell.setCellValue(title);
+                cell.setCellStyle(headerStyle);
+                maxWidths[c] = estimateExcelDisplayWidth(title);
+            }
+
+            List<ProjectFieldReviewItem> items = data.getItems();
+            for (int i = 0; i < items.size(); i++) {
+                ProjectFieldReviewItem it = items.get(i);
+                int rowIdx = i + 1;
+                Row row = sheet.createRow(rowIdx);
+                row.setHeightInPoints(21f);
+                boolean stripe = (rowIdx % 2 == 0);
+                String statusNorm = normalizeFieldReviewStatus(it.getReviewStatus());
+                String[] vals = new String[]{
+                        it.getJobCode() != null ? it.getJobCode() : "",
+                        it.getJobName() != null ? it.getJobName() : "",
+                        it.getTargetTable() != null ? it.getTargetTable() : "",
+                        it.getTargetCol() != null ? it.getTargetCol() : "",
+                        it.getMode() != null ? it.getMode() : "",
+                        it.getSourceSummary() != null ? it.getSourceSummary() : "",
+                        formatReviewStatusLabel(statusNorm),
+                        it.getRemark() != null ? it.getRemark() : "",
+                        it.getRemarkUpdatedAt() != null ? it.getRemarkUpdatedAt() : "",
+                        ""
+                };
+                for (int c = 0; c < colCount; c++) {
+                    String val = vals[c];
+                    Cell cell = row.createCell(c, CellType.STRING);
+                    cell.setCellValue(val);
+                    if (c == 6) {
+                        if ("PENDING".equals(statusNorm)) {
+                            cell.setCellStyle(pendingStatusStyle);
+                        } else if ("AI_DRAFT".equals(statusNorm)) {
+                            cell.setCellStyle(aiDraftStatusStyle);
+                        } else {
+                            cell.setCellStyle(confirmedStatusStyle);
+                        }
+                    } else {
+                        boolean quote = startsWithExcelFormulaTrigger(val);
+                        CellStyle st = stripe
+                                ? (quote ? stripeQuoteStyle : stripeStyle)
+                                : (quote ? dataQuoteStyle : dataStyle);
+                        cell.setCellStyle(st);
+                    }
+                    int w = estimateExcelDisplayWidth(val);
+                    if (w > maxWidths[c]) {
+                        maxWidths[c] = w;
+                    }
+                }
+            }
+
+            // Generous minimum width for reviewer sign-off column
+            maxWidths[9] = Math.max(maxWidths[9], 24);
+            for (int c = 0; c < colCount; c++) {
+                int chars = Math.max(12, Math.min(48, maxWidths[c] + 4));
+                sheet.setColumnWidth(c, chars * 256);
+            }
+
+            wb.write(baos);
+            String projToken = (project != null && !isBlank(project.getProjectCode()))
+                    ? sanitizeExportFileToken(project.getProjectCode()) : ("project_" + projectId);
+            String dateTag = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE);
+            String fileName = "field_review_" + projToken + "_" + normScope + "_" + dateTag + ".xlsx";
+            return new FieldReviewExportBinary(baos.toByteArray(), fileName, items.size());
+        } catch (IOException e) {
+            throw new BizException(ErrorCode.ENGINE_ERR, "导出字段审阅评审清单失败: " + e.getMessage(), e);
+        }
+    }
+
+    private static void applyThinBorder(XSSFCellStyle st, XSSFColor color) {
+        st.setBorderTop(BorderStyle.THIN);
+        st.setBorderBottom(BorderStyle.THIN);
+        st.setBorderLeft(BorderStyle.THIN);
+        st.setBorderRight(BorderStyle.THIN);
+        st.setTopBorderColor(color);
+        st.setBottomBorderColor(color);
+        st.setLeftBorderColor(color);
+        st.setRightBorderColor(color);
+    }
+
+    private static XSSFCellStyle buildStatusBadgeStyle(XSSFWorkbook wb, XSSFCellStyle base, byte[] bgRgb, byte[] fgRgb) {
+        XSSFFont font = wb.createFont();
+        font.setFontName("Microsoft YaHei");
+        font.setFontHeightInPoints((short) 10);
+        font.setBold(true);
+        font.setColor(new XSSFColor(fgRgb, null));
+        XSSFCellStyle st = wb.createCellStyle();
+        st.cloneStyleFrom(base);
+        st.setFont(font);
+        st.setAlignment(HorizontalAlignment.CENTER);
+        st.setFillForegroundColor(new XSSFColor(bgRgb, null));
+        st.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+        return st;
+    }
+
+    private static boolean startsWithExcelFormulaTrigger(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char c = s.charAt(0);
+        return c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r';
+    }
+
+    private static int estimateExcelDisplayWidth(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int maxLine = 0;
+        int cur = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '\n' || ch == '\r') {
+                if (cur > maxLine) maxLine = cur;
+                cur = 0;
+            } else {
+                cur += (ch > 127 ? 2 : 1);
+            }
+        }
+        return Math.max(maxLine, cur);
+    }
+
+    private static String sanitizeExportFileToken(String raw) {
+        if (isBlank(raw)) return "export";
+        String s = raw.trim().replaceAll("[^A-Za-z0-9_\\-]", "_");
+        return s.isEmpty() ? "export" : (s.length() > 60 ? s.substring(0, 60) : s);
+    }
+
+    @Data
+    public static class ProjectFieldReviewItem {
+        private Long jobId;
+        private String jobCode;
+        private String jobName;
+        private Integer enabled;
+        private int targetIdx;
+        private String targetTable;
+        private int rowIdx;
+        private String targetCol;
+        private String mode;
+        private String sourceSummary;
+        private String reviewStatus;
+        private String remark;
+        private String remarkUpdatedAt;
+    }
+
+    @Data
+    public static class ProjectFieldReviewResponse {
+        private int totalPendingCount;
+        private int totalAiDraftCount;
+        private int totalRemarkedCount;
+        private int totalJobCount;
+        private List<ProjectFieldReviewItem> items = new ArrayList<ProjectFieldReviewItem>();
+    }
+
+    @Data
+    public static class FieldReviewResolveItemReq {
+        private Integer targetIdx;
+        private String targetTable;
+        private String targetCol;
+        private String reviewStatus;
+        private String remark;
+        private Boolean keepExistingRemark;
+    }
+
+    @Data
+    public static class FieldReviewResolveResult {
+        private Long jobId;
+        private int updatedCount;
+        private int pendingReviewFieldCount;
+        private int remarkedFieldCount;
+        private int version;
+    }
+
+    @Data
+    public static class FieldReviewExportBinary {
+        private byte[] bytes;
+        private String fileName;
+        private int itemCount;
+
+        public FieldReviewExportBinary(byte[] bytes, String fileName, int itemCount) {
+            this.bytes = bytes;
+            this.fileName = fileName;
+            this.itemCount = itemCount;
+        }
     }
 
     @Data

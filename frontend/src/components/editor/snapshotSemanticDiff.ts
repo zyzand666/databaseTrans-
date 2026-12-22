@@ -98,6 +98,19 @@ const PRE_CLEAN_LABELS: Record<string, string> = {
   TRUNCATE: '先清空目标表 (TRUNCATE)',
 };
 
+const REVIEW_STATUS_LABELS: Record<string, string> = {
+  CONFIRMED: '已确认',
+  PENDING: '待确认',
+  AI_DRAFT: 'AI待核',
+};
+
+function normReviewStatus(fm?: FieldMappingSpec): 'CONFIRMED' | 'PENDING' | 'AI_DRAFT' {
+  const raw = (fm?.reviewStatus || '').trim().toUpperCase();
+  if (raw === 'PENDING') return 'PENDING';
+  if (raw === 'AI_DRAFT') return 'AI_DRAFT';
+  return 'CONFIRMED';
+}
+
 function deepClone<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T;
 }
@@ -310,6 +323,26 @@ function compareFieldSpecs(left: FieldMappingSpec, right: FieldMappingSpec): {
       attr: 'Aviator 表达式',
       leftVal: lExpr || '(空)',
       rightVal: rExpr || '(空)',
+    });
+  }
+
+  const lRev = normReviewStatus(left);
+  const rRev = normReviewStatus(right);
+  if (lRev !== rRev) {
+    attrs.push({
+      attr: '审阅状态',
+      leftVal: REVIEW_STATUS_LABELS[lRev] || lRev,
+      rightVal: REVIEW_STATUS_LABELS[rRev] || rRev,
+    });
+  }
+
+  const lRemark = (left.remark || '').trim();
+  const rRemark = (right.remark || '').trim();
+  if (lRemark !== rRemark) {
+    attrs.push({
+      attr: '字段备注',
+      leftVal: lRemark || '(无)',
+      rightVal: rRemark || '(无)',
     });
   }
 

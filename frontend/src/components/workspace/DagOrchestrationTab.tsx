@@ -59,12 +59,14 @@ import {
   Download,
   ExternalLink,
   FileSpreadsheet,
+  Flag,
   GitBranch,
   GitFork,
   HelpCircle,
   Layers,
   LayoutGrid,
   Link2,
+  MessageSquareText,
   Pencil,
   Play,
   Plus,
@@ -99,6 +101,7 @@ import { downloadJsonFile, sanitizeDownloadFileName } from '../../utils/jobPorta
 
 const BatchGenerateModal = lazy(() => import('./BatchGenerateModal'));
 const CoverageAuditDrawer = lazy(() => import('./CoverageAuditDrawer'));
+const FieldReviewTrackerDrawer = lazy(() => import('./FieldReviewTrackerDrawer'));
 const DdlMigrationModal = lazy(() => import('./DdlMigrationModal'));
 const ExcelMappingModal = lazy(() => import('./ExcelMappingModal'));
 const JobImportModal = lazy(() => import('./JobImportModal'));
@@ -132,6 +135,7 @@ interface JobNodeData extends Record<string, unknown> {
   onEdit: (jobId: string) => void;
   onRunSingle: (jobId: string) => void;
   onToggleSelect: (jobId: string) => void;
+  onOpenFieldReviews: (jobId: string) => void;
 }
 
 interface DependencyEdgeData extends Record<string, unknown> {
@@ -288,6 +292,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
     onEdit,
     onRunSingle,
     onToggleSelect,
+    onOpenFieldReviews,
   } = data;
   const tone = MAPPING_TONE[job.mappingType] || 'neutral';
   const disabled = job.enabled !== 1;
@@ -374,6 +379,64 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
       >
         {job.jobName}
       </div>
+
+      {((job.pendingReviewFieldCount ?? 0) > 0 || (job.remarkedFieldCount ?? 0) > 0) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+          {(job.pendingReviewFieldCount ?? 0) > 0 ? (
+            <Tooltip
+              title={`该任务有 ${job.pendingReviewFieldCount} 个字段待确认${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认清单`}
+            >
+              <button
+                type="button"
+                className="nodrag nopan"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenFieldReviews(job.id);
+                }}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                }}
+              >
+                <StatusPill tone="amber" mono style={{ padding: '1px 7px' }}>
+                  <Flag size={10} strokeWidth={2.1} />
+                  待确认 {job.pendingReviewFieldCount} 列
+                </StatusPill>
+              </button>
+            </Tooltip>
+          ) : (
+            <Tooltip title={`该任务有 ${job.remarkedFieldCount} 条字段备注，点击查看`}>
+              <button
+                type="button"
+                className="nodrag nopan"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenFieldReviews(job.id);
+                }}
+                style={{
+                  border: '1px solid var(--border-default)',
+                  background: 'var(--bg-subtle)',
+                  color: 'var(--text-muted)',
+                  borderRadius: 999,
+                  padding: '1px 7px',
+                  fontSize: 'var(--fs-2xs)',
+                  lineHeight: 1.5,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                <MessageSquareText size={10} strokeWidth={1.9} />
+                <span className="mono">{job.remarkedFieldCount} 条备注</span>
+              </button>
+            </Tooltip>
+          )}
+        </div>
+      )}
 
       <div className="dag-node-divider" />
 
@@ -972,6 +1035,7 @@ export default function DagOrchestrationTab({
   const [mappingTypeFilter, setMappingTypeFilter] = useState<string | undefined>(undefined);
   const [enabledFilter, setEnabledFilter] = useState<number | undefined>(undefined);
   const [onlyNeedConfig, setOnlyNeedConfig] = useState(false);
+  const [onlyPendingReview, setOnlyPendingReview] = useState(false);
 
   // Per-action loading states
   const [startingBatch, setStartingBatch] = useState(false);
@@ -1063,6 +1127,15 @@ export default function DagOrchestrationTab({
   const [batchGenOpen, setBatchGenOpen] = useState(false);
   const [ddlOpen, setDdlOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
+  const [reviewTrackerOpen, setReviewTrackerOpen] = useState(false);
+  const [reviewTrackerJobFilter, setReviewTrackerJobFilter] = useState<string | null>(null);
+  const [pendingRunConfirm, setPendingRunConfirm] = useState<{
+    jobIds?: string[];
+    singleJobId?: string;
+    execJobs: MigMappingJob[];
+    affectedJobs: MigMappingJob[];
+    totalPendingFields: number;
+  } | null>(null);
   const [lineageOpen, setLineageOpen] = useState(false);
   const [implicitFkOpen, setImplicitFkOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
@@ -1146,6 +1219,12 @@ export default function DagOrchestrationTab({
     },
     [navigate, project.id]
   );
+
+  const handleOpenReviewTracker = useCallback((jobId: string | null = null) => {
+    setToolsMenuOpen(false);
+    setReviewTrackerJobFilter(jobId);
+    setReviewTrackerOpen(true);
+  }, []);
 
   const handleToggleSelectJob = useCallback((jobId: string) => {
     setSelectedJobIds((prev) =>
@@ -1485,8 +1564,29 @@ export default function DagOrchestrationTab({
   );
 
   const executeBatch = useCallback(
-    async (jobIds?: string[], singleJobId?: string) => {
+    async (jobIds?: string[], singleJobId?: string, skipPendingReviewPrompt = false) => {
       const isPartial = Array.isArray(jobIds) && jobIds.length > 0;
+      if (!skipPendingReviewPrompt) {
+        const idSet = isPartial ? new Set(jobIds) : null;
+        const execJobs = jobsRef.current.filter(
+          (j) => j.enabled === 1 && (!idSet || idSet.has(j.id))
+        );
+        const affectedJobs = execJobs.filter((j) => (j.pendingReviewFieldCount || 0) > 0);
+        const totalPendingFields = affectedJobs.reduce(
+          (acc, j) => acc + (j.pendingReviewFieldCount || 0),
+          0
+        );
+        if (totalPendingFields > 0) {
+          setPendingRunConfirm({
+            jobIds: isPartial ? jobIds : undefined,
+            singleJobId,
+            execJobs,
+            affectedJobs,
+            totalPendingFields,
+          });
+          return;
+        }
+      }
       if (singleJobId) setRunningJobId(singleJobId);
       else setStartingBatch(true);
       try {
@@ -1612,6 +1712,7 @@ export default function DagOrchestrationTab({
             onEdit: openEditor,
             onRunSingle: handleRunSingle,
             onToggleSelect: handleToggleSelectJob,
+            onOpenFieldReviews: handleOpenReviewTracker,
           },
         };
       });
@@ -1630,7 +1731,16 @@ export default function DagOrchestrationTab({
       setNodes(nextNodes);
       setEdges(nextEdges);
     },
-    [handleRunSingle, handleToggleSelectJob, makeDependencyEdge, onlyDepsInDag, openEditor, setEdges, setNodes]
+    [
+      handleOpenReviewTracker,
+      handleRunSingle,
+      handleToggleSelectJob,
+      makeDependencyEdge,
+      onlyDepsInDag,
+      openEditor,
+      setEdges,
+      setNodes,
+    ]
   );
 
   const handleAutoLayout = useCallback(async () => {
@@ -1732,6 +1842,10 @@ export default function DagOrchestrationTab({
     setMappingTypeFilter(undefined);
     setEnabledFilter(undefined);
     setOnlyNeedConfig(false);
+    setOnlyPendingReview(false);
+    setReviewTrackerOpen(false);
+    setReviewTrackerJobFilter(null);
+    setPendingRunConfirm(null);
     loadDagSummary();
   }, [project.id]);
 
@@ -2457,6 +2571,18 @@ export default function DagOrchestrationTab({
     () => jobs.filter((j) => j.configStatus === 'NEED_TARGET' || j.configStatus === 'NEED_FIELDS').length,
     [jobs]
   );
+  const { totalPendingReviewFields, jobsWithPendingReviewCount } = useMemo(() => {
+    let total = 0;
+    let jobCnt = 0;
+    for (const j of jobs) {
+      const cnt = j.pendingReviewFieldCount || 0;
+      if (cnt > 0) {
+        total += cnt;
+        jobCnt += 1;
+      }
+    }
+    return { totalPendingReviewFields: total, jobsWithPendingReviewCount: jobCnt };
+  }, [jobs]);
   const selectedEnabledIds = useMemo(() => {
     const idSet = new Set(selectedJobIds);
     return jobs.filter((j) => idSet.has(j.id) && j.enabled === 1).map((j) => j.id);
@@ -2479,13 +2605,22 @@ export default function DagOrchestrationTab({
       if (mappingTypeFilter && j.mappingType !== mappingTypeFilter) return false;
       if (enabledFilter !== undefined && j.enabled !== enabledFilter) return false;
       if (onlyNeedConfig && j.configStatus !== 'NEED_TARGET' && j.configStatus !== 'NEED_FIELDS') return false;
+      if (onlyPendingReview && !(j.pendingReviewFieldCount && j.pendingReviewFieldCount > 0)) return false;
       if (!q) return true;
       const summary = jobSummaryMap.get(j.id);
       const sourceLabel = summary?.sourceLabel || '';
       const targetLabels = summary?.targetLabels || [];
       return matchesFuzzyFields([j.jobName, j.jobCode, sourceLabel, ...targetLabels], q);
     });
-  }, [sortedJobs, deferredKeywordInput, mappingTypeFilter, enabledFilter, onlyNeedConfig, jobSummaryMap]);
+  }, [
+    sortedJobs,
+    deferredKeywordInput,
+    mappingTypeFilter,
+    enabledFilter,
+    onlyNeedConfig,
+    onlyPendingReview,
+    jobSummaryMap,
+  ]);
 
   const effectivePage = useMemo(() => {
     const maxPage = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
@@ -2609,6 +2744,50 @@ export default function DagOrchestrationTab({
                 }}
               >
                 血缘 X-Ray
+              </Button>
+            </Tooltip>
+
+            <Tooltip
+              title={
+                totalPendingReviewFields > 0
+                  ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 个字段标记为待确认，点击集中核对与批量消标`
+                  : '查看全项目字段映射待确认标旗与批注清单'
+              }
+            >
+              <Button
+                size="small"
+                icon={<Flag size={13} strokeWidth={1.9} />}
+                disabled={jobs.length === 0}
+                onClick={() => handleOpenReviewTracker(null)}
+                style={
+                  totalPendingReviewFields > 0
+                    ? {
+                        borderColor: 'var(--status-amber-border)',
+                        background: 'var(--status-amber-soft)',
+                        color: 'var(--status-amber-text)',
+                        fontWeight: 550,
+                      }
+                    : undefined
+                }
+              >
+                待确认清单
+                {totalPendingReviewFields > 0 && (
+                  <span
+                    className="mono"
+                    style={{
+                      marginLeft: 5,
+                      padding: '0 6px',
+                      borderRadius: 999,
+                      fontSize: 'var(--fs-2xs)',
+                      background: 'var(--bg-surface)',
+                      border: '1px solid var(--status-amber-border)',
+                      color: 'var(--status-amber-text)',
+                      fontWeight: 650,
+                    }}
+                  >
+                    {totalPendingReviewFields}
+                  </span>
+                )}
               </Button>
             </Tooltip>
 
@@ -2932,6 +3111,34 @@ export default function DagOrchestrationTab({
                     </Button>
                   </Tooltip>
                 )}
+                {(jobsWithPendingReviewCount > 0 || onlyPendingReview) && (
+                  <Tooltip title="筛选存在「待确认 / AI待核」字段标旗的任务，快速定位映射疑点">
+                    <Button
+                      size="small"
+                      icon={<Flag size={12} strokeWidth={1.9} />}
+                      onClick={() => {
+                        setPage(1);
+                        setOnlyPendingReview((prev) => !prev);
+                      }}
+                      style={
+                        onlyPendingReview
+                          ? {
+                              borderColor: 'var(--status-amber)',
+                              background: 'var(--status-amber-soft)',
+                              color: 'var(--status-amber-text)',
+                              fontWeight: 600,
+                            }
+                          : {
+                              borderColor: 'var(--status-amber-border)',
+                              background: 'var(--bg-surface)',
+                              color: 'var(--status-amber-text)',
+                            }
+                      }
+                    >
+                      仅看待确认 <span className="mono">({jobsWithPendingReviewCount})</span>
+                    </Button>
+                  </Tooltip>
+                )}
               </Space>
               <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
                 {selectedJobIds.length > 0
@@ -3142,6 +3349,57 @@ export default function DagOrchestrationTab({
                         </span>
                       </Tooltip>
                     )}
+                    {(r.pendingReviewFieldCount ?? 0) > 0 ? (
+                      <Tooltip
+                        title={`该任务有 ${r.pendingReviewFieldCount} 个字段待确认${(r.remarkedFieldCount ?? 0) > 0 ? `，共 ${r.remarkedFieldCount} 条字段批注` : ''}，点击查看并就地消标`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenReviewTracker(r.id);
+                          }}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                          }}
+                        >
+                          <StatusPill tone="amber" mono>
+                            <Flag size={10} strokeWidth={2.1} />
+                            待确认 {r.pendingReviewFieldCount} 列
+                          </StatusPill>
+                        </button>
+                      </Tooltip>
+                    ) : (r.remarkedFieldCount ?? 0) > 0 ? (
+                      <Tooltip title={`该任务有 ${r.remarkedFieldCount} 条字段备注，点击查看`}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenReviewTracker(r.id);
+                          }}
+                          style={{
+                            border: '1px solid var(--border-default)',
+                            background: 'var(--bg-subtle)',
+                            color: 'var(--text-muted)',
+                            borderRadius: 999,
+                            padding: '1px 7px',
+                            fontSize: 'var(--fs-xs)',
+                            lineHeight: 1.5,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <MessageSquareText size={10} strokeWidth={1.9} />
+                          <span className="mono">{r.remarkedFieldCount}</span>
+                        </button>
+                      </Tooltip>
+                    ) : null}
                   </Space>
                 );
               },
@@ -3812,7 +4070,7 @@ export default function DagOrchestrationTab({
               <Button onClick={() => setDepConfirm(null)}>取消</Button>
               <Button
                 loading={startingBatch}
-                onClick={() => executeBatch(depConfirm.targetJobs.map((j) => j.id))}
+                onClick={() => executeBatch(depConfirm.targetJobs.map((j) => j.id), undefined, true)}
               >
                 仅执行所选任务 ({depConfirm.targetJobs.length})
               </Button>
@@ -3822,10 +4080,14 @@ export default function DagOrchestrationTab({
                   loading={startingBatch}
                   icon={<Play size={13} strokeWidth={2} />}
                   onClick={() =>
-                    executeBatch([
-                      ...depConfirm.targetJobs.map((j) => j.id),
-                      ...depConfirm.missingEnabled.map((j) => j.id),
-                    ])
+                    executeBatch(
+                      [
+                        ...depConfirm.targetJobs.map((j) => j.id),
+                        ...depConfirm.missingEnabled.map((j) => j.id),
+                      ],
+                      undefined,
+                      true
+                    )
                   }
                 >
                   自动带上前置依赖一起执行 (
@@ -3876,9 +4138,141 @@ export default function DagOrchestrationTab({
                 message={`注意：前置依赖「${depConfirm.missingDisabled.map((j) => j.jobName).join('、')}」当前处于停用状态，不会自动带入；若需一并执行请先启用。`}
               />
             )}
+            {(() => {
+              const allPlanned = [...depConfirm.targetJobs, ...depConfirm.missingEnabled];
+              const pendingTotal = allPlanned.reduce(
+                (acc, j) => acc + (j.pendingReviewFieldCount || 0),
+                0
+              );
+              if (pendingTotal <= 0) return null;
+              return (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`本次执行的 ${allPlanned.length} 个任务中共有 ${pendingTotal} 个字段标记为「待确认」，请确认是否继续启动迁移（仅提醒，不阻断执行）。`}
+                />
+              );
+            })()}
           </Space>
         )}
       </Modal>
+
+      <Modal
+        open={!!pendingRunConfirm}
+        onCancel={() => !startingBatch && setPendingRunConfirm(null)}
+        width="min(560px, 94vw)"
+        centered
+        title={
+          <Space size={8}>
+            <Flag size={16} strokeWidth={2} color="var(--status-amber)" />
+            <span>执行前待确认字段提醒</span>
+          </Space>
+        }
+        footer={
+          pendingRunConfirm && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Button
+                disabled={startingBatch}
+                icon={<Flag size={13} strokeWidth={1.9} />}
+                onClick={() => {
+                  const filterJobId =
+                    pendingRunConfirm.affectedJobs.length === 1
+                      ? pendingRunConfirm.affectedJobs[0].id
+                      : null;
+                  setPendingRunConfirm(null);
+                  handleOpenReviewTracker(filterJobId);
+                }}
+              >
+                查看待确认清单
+              </Button>
+              <Space size={8}>
+                <Button disabled={startingBatch} onClick={() => setPendingRunConfirm(null)}>
+                  取消
+                </Button>
+                <Button
+                  type="primary"
+                  loading={startingBatch}
+                  icon={<Play size={13} strokeWidth={2} />}
+                  onClick={() => {
+                    const next = pendingRunConfirm;
+                    setPendingRunConfirm(null);
+                    void executeBatch(next.jobIds, next.singleJobId, true);
+                  }}
+                >
+                  继续启动迁移
+                </Button>
+              </Space>
+            </div>
+          )
+        }
+      >
+        {pendingRunConfirm && (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <Alert
+              type="warning"
+              showIcon
+              message={`本次执行的 ${pendingRunConfirm.execJobs.length} 个任务中共有 ${pendingRunConfirm.totalPendingFields} 个字段标记为「待确认」，请确认是否继续启动迁移`}
+              description="待确认标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以先打开待确认清单复核，或直接继续启动迁移。"
+            />
+            <div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                涉及待确认字段的任务（{pendingRunConfirm.affectedJobs.length} 个）：
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  maxHeight: 160,
+                  overflowY: 'auto',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-default)',
+                }}
+              >
+                {pendingRunConfirm.affectedJobs.map((j) => (
+                  <button
+                    key={j.id}
+                    type="button"
+                    onClick={() => {
+                      setPendingRunConfirm(null);
+                      handleOpenReviewTracker(j.id);
+                    }}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      padding: 0,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <StatusPill tone="amber" mono>
+                      {j.jobName} · {j.pendingReviewFieldCount} 列
+                    </StatusPill>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </Space>
+        )}
+      </Modal>
+
+      {reviewTrackerOpen && (
+        <Suspense fallback={null}>
+          <FieldReviewTrackerDrawer
+            open={reviewTrackerOpen}
+            projectId={project.id}
+            projectName={project.name}
+            initialJobFilter={reviewTrackerJobFilter}
+            onClose={() => setReviewTrackerOpen(false)}
+            onChanged={() => {
+              void loadJobs();
+              onJobsChanged?.();
+            }}
+          />
+        </Suspense>
+      )}
 
       {coverageOpen && (
         <Suspense fallback={null}>

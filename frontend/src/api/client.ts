@@ -37,6 +37,8 @@ import type {
   ExcelImportCommitReq,
   ExcelImportCommitResult,
   ExcelImportPreviewResult,
+  FieldReviewResolveItemReq,
+  FieldReviewResolveResult,
   ImportJobsReq,
   ImportJobsResult,
   JobExportBundle,
@@ -68,6 +70,7 @@ import type {
   MigVerifyReport,
   OverviewProgressPayload,
   PrecheckReport,
+  ProjectFieldReviewResponse,
   ProjectLineageGraph,
   ProjectMappingMemoryVo,
   ProjectPageResult,
@@ -643,6 +646,38 @@ export const api = {
     invalidateApiCache('system:info:');
     return res;
   },
+  listProjectFieldReviews: (projectId: string, scope: 'all' | 'pending' | 'remarked' = 'all') =>
+    unwrap<ProjectFieldReviewResponse>(
+      http.get(`/projects/${encodeURIComponent(projectId)}/field-reviews`, {
+        params: { scope },
+      })
+    ),
+  resolveJobFieldReviews: async (
+    jobId: string,
+    items: FieldReviewResolveItemReq[],
+    projectId?: string
+  ) => {
+    const res = await unwrap<FieldReviewResolveResult>(
+      http.put(`/jobs/${encodeURIComponent(jobId)}/field-reviews/resolve`, { items })
+    );
+    if (projectId) invalidateApiCache(`project:${projectId}:`);
+    else invalidateApiCache('project:');
+    return res;
+  },
+  exportProjectFieldReviewsExcel: (
+    projectId: string,
+    scope: 'all' | 'pending' | 'remarked' = 'all',
+    fallbackFileName?: string
+  ) =>
+    downloadBinaryResponse(
+      http.get(`/projects/${encodeURIComponent(projectId)}/field-reviews/export`, {
+        ...HEAVY_TIMEOUT,
+        params: { scope },
+        responseType: 'blob',
+      }),
+      fallbackFileName || 'field_review_checklist.xlsx',
+      '导出待确认字段清单失败'
+    ),
   createJob: async (payload: Partial<MigMappingJob>, changeNote?: string) => {
     const res = await unwrap<MigMappingJob>(http.post('/jobs', payload, { params: changeNote ? { changeNote } : {} }));
     if (payload.projectId) invalidateApiCache(`project:${payload.projectId}:`);

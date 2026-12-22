@@ -213,6 +213,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
       <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 3 }}>
         {filteredSwitchJobs.map((j) => {
           const isCurrent = j.id === job.id;
+          const pendingCnt = j.pendingReviewFieldCount || 0;
+          const remarkedCnt = j.remarkedFieldCount || 0;
           return (
             <button
               key={j.id}
@@ -241,8 +243,25 @@ const EditorTopBar = React.memo(function EditorTopBar({
                   {j.jobCode} · v{j.version}
                 </div>
               </div>
-              {isCurrent && <StatusPill tone="blue">当前</StatusPill>}
-              {j.enabled !== 1 && !isCurrent && <StatusPill tone="neutral">停用</StatusPill>}
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                {pendingCnt > 0 && (
+                  <Tooltip
+                    title={
+                      remarkedCnt > 0
+                        ? `${pendingCnt} 列待确认 · ${remarkedCnt} 列有批注备注`
+                        : `${pendingCnt} 列待确认审阅`
+                    }
+                  >
+                    <span style={{ display: 'inline-flex' }}>
+                      <StatusPill tone="amber" mono style={{ padding: '0 6px', fontSize: 11 }}>
+                        待核 {pendingCnt}
+                      </StatusPill>
+                    </span>
+                  </Tooltip>
+                )}
+                {isCurrent && <StatusPill tone="blue">当前</StatusPill>}
+                {j.enabled !== 1 && !isCurrent && <StatusPill tone="neutral">停用</StatusPill>}
+              </div>
             </button>
           );
         })}

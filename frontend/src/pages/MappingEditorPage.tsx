@@ -31,6 +31,7 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpDown,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -39,6 +40,7 @@ import {
   Database,
   Eye,
   Filter,
+  Flag,
   GitMerge,
   GripVertical,
   HelpCircle,
@@ -64,6 +66,7 @@ import type {
   DictGroupVo,
   DryRunResult,
   FieldMappingSpec,
+  FieldReviewStatus,
   MappingJobDsl,
   MigJobWatermark,
   MigMappingJob,
@@ -321,8 +324,8 @@ interface ExprValidationEntry {
   location: IssueLocation;
 }
 
-type FieldFilterStatus = 'all' | 'issues' | 'unmapped' | 'formula_dict';
-type FieldSortMode = 'default' | 'issues_first' | 'unmapped_first' | 'target_asc';
+type FieldFilterStatus = 'all' | 'issues' | 'unmapped' | 'formula_dict' | 'pending' | 'remarked';
+type FieldSortMode = 'default' | 'issues_first' | 'unmapped_first' | 'pending_first' | 'target_asc';
 
 function normalizeJsonForCompare(text: string): string {
   try {
@@ -1522,6 +1525,7 @@ export default function MappingEditorPage() {
   useEffect(() => {
     if (!projectId || !jobId) return;
     pendingAutoMatchAfterSwitchRef.current = false;
+    deepLinkConsumedRef.current = false;
     setLoading(true);
     Promise.all([
       api.getProject(projectId),
@@ -2636,6 +2640,41 @@ export default function MappingEditorPage() {
     );
   };
 
+  const handleBatchSetReviewStatus = (status: 'PENDING' | 'CONFIRMED') => {
+    if (selectedFieldUids.length === 0) return;
+    const selSet = new Set(selectedFieldUids);
+    const curList = dslRef.current?.targets[activeTargetIdx]?.fieldMappings || [];
+    const targetCount = curList.filter(
+      (row) => selSet.has(getRowUid(row)) && (row.reviewStatus || 'CONFIRMED') !== status
+    ).length;
+    if (targetCount === 0) {
+      message.info(
+        status === 'PENDING' ? '所选字段均已处于「待确认」状态' : '所选字段均已处于「已确认」状态'
+      );
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    let changed = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        const curStatus: FieldReviewStatus = row.reviewStatus || 'CONFIRMED';
+        if (curStatus !== status) {
+          row.reviewStatus = status;
+          row.remarkUpdatedAt = nowIso;
+          changed += 1;
+        }
+      });
+      return d;
+    });
+    message.success(
+      status === 'PENDING'
+        ? `已将 ${changed} 个所选字段标为「待确认」（可按 Ctrl+Z 撤销）`
+        : `已将 ${changed} 个所选字段标为「已确认」（保留原有批注，可按 Ctrl+Z 撤销）`
+    );
+  };
+
   const handleBatchDeleteSelected = () => {
     if (selectedFieldUids.length === 0) return;
     const selSet = new Set(selectedFieldUids);
@@ -3082,25 +3121,87 @@ export default function MappingEditorPage() {
   };
 
   // Support deep links from Project Lineage X-Ray (?targetTable=...&targetCol=...&view=visual)
+  // and Workspace Pending-Review Drawer (?targetIdx=...&targetCol=...)
   useEffect(() => {
-    if (deepLinkConsumedRef.current || !dsl || loading) return;
+    if (deepLinkConsumedRef.current || !dsl || loading || (jobId && job?.id !== jobId)) return;
+    const targetIdxParam = searchParams.get('targetIdx');
     const targetTable = searchParams.get('targetTable');
     const targetCol = searchParams.get('targetCol');
     const viewParam = searchParams.get('view');
-    if (!targetTable && !targetCol && !viewParam) return;
+    if (targetIdxParam === null && !targetTable && !targetCol && !viewParam) return;
 
     deepLinkConsumedRef.current = true;
+    const hasRowJump = targetIdxParam !== null || Boolean(targetTable) || Boolean(targetCol);
+
     if (viewParam === 'visual' || viewParam === 'table' || viewParam === 'json') {
       handleViewModeChange(viewParam);
+    } else if (hasRowJump && mappingViewMode !== 'table') {
+      handleViewModeChange('table');
     }
-    if (targetTable || targetCol) {
-      window.setTimeout(() => {
-        handleJumpToDryRunColumn(targetTable || '', targetCol || '');
-      }, 120);
+
+    if (hasRowJump) {
+      window.requestAnimationFrame(() => {
+        const curDsl = dslRef.current;
+        if (!curDsl || curDsl.targets.length === 0) return;
+
+        let resolvedTargetIdx = -1;
+        if (targetIdxParam !== null && targetIdxParam.trim() !== '') {
+          const parsedIdx = Number(targetIdxParam);
+          if (Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < curDsl.targets.length) {
+            resolvedTargetIdx = parsedIdx;
+          }
+        }
+        if (resolvedTargetIdx < 0 && targetTable) {
+          resolvedTargetIdx = curDsl.targets.findIndex(
+            (t) =>
+              t.table?.toLowerCase() === targetTable.toLowerCase() ||
+              t.targetId?.toLowerCase() === targetTable.toLowerCase()
+          );
+        }
+        if (resolvedTargetIdx < 0 && targetCol) {
+          const colLower = targetCol.toLowerCase();
+          resolvedTargetIdx = curDsl.targets.findIndex((t) =>
+            (t.fieldMappings || []).some((fm) => fm.targetCol?.toLowerCase() === colLower)
+          );
+        }
+        if (resolvedTargetIdx < 0) {
+          resolvedTargetIdx = Math.min(activeTargetIdx, curDsl.targets.length - 1);
+        }
+
+        const tgt = curDsl.targets[resolvedTargetIdx];
+        if (!tgt) return;
+
+        if (viewParam === 'visual') {
+          setActiveTargetIdx(resolvedTargetIdx);
+          return;
+        }
+
+        if (targetCol) {
+          const colLower = targetCol.toLowerCase();
+          const rowIdx = (tgt.fieldMappings || []).findIndex(
+            (fm) => fm.targetCol?.toLowerCase() === colLower
+          );
+          if (rowIdx >= 0) {
+            scrollAndFlashFieldRow(resolvedTargetIdx, rowIdx);
+            return;
+          }
+        }
+
+        setActiveTargetIdx(resolvedTargetIdx);
+        setFieldSearch('');
+        setFieldFilterStatus('all');
+        flashSectionById('editor-target-strategy-bar');
+      });
     }
-    setSearchParams({}, { replace: true });
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('targetIdx');
+    nextParams.delete('targetTable');
+    nextParams.delete('targetCol');
+    nextParams.delete('view');
+    setSearchParams(nextParams, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dsl, loading]);
+  }, [dsl, loading, job?.id, jobId]);
 
   const handleVisualConnectField = useCallback(
     (sourceCol: string, targetIdx: number, targetCol: string) => {
@@ -3799,6 +3900,59 @@ export default function MappingEditorPage() {
         handleLocateIssue(blockingErrors[0]);
         return;
       }
+    }
+
+    // Gentle non-blocking reminder if any field across targets is still marked PENDING / AI_DRAFT
+    let pendingReviewCount = 0;
+    try {
+      const inspectDsl: MappingJobDsl | null =
+        viewModeRef.current === 'json'
+          ? (JSON.parse(rawDslTextRef.current) as MappingJobDsl)
+          : dslRef.current;
+      (inspectDsl?.targets || []).forEach((t) => {
+        (t.fieldMappings || []).forEach((fm) => {
+          if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
+            pendingReviewCount += 1;
+          }
+        });
+      });
+    } catch {
+      // JSON syntax already validated above
+    }
+    if (pendingReviewCount > 0) {
+      const proceedConfirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '存在待确认字段映射',
+          icon: (
+            <AlertTriangle
+              size={18}
+              strokeWidth={2}
+              style={{ color: 'var(--status-amber)', marginRight: 8, flexShrink: 0, marginTop: 2 }}
+            />
+          ),
+          content: (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: 'var(--status-amber-soft)',
+                border: '1px solid var(--status-amber-border)',
+                color: 'var(--status-amber-text)',
+                fontSize: 'var(--fs-sm)',
+                lineHeight: 1.6,
+              }}
+            >
+              当前任务尚有 <strong className="mono">{pendingReviewCount}</strong> 个字段标记为「待确认」，不影响执行，是否确认继续启动迁移？
+            </div>
+          ),
+          okText: '继续启动迁移',
+          cancelText: '返回核对',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!proceedConfirmed) return;
     }
 
     // Save automatically if there are unsaved changes before running
@@ -4899,6 +5053,8 @@ export default function MappingEditorPage() {
     let issues = 0;
     let unmapped = 0;
     let formulaDict = 0;
+    let pending = 0;
+    let remarked = 0;
     list.forEach((fm) => {
       const uid = getRowUid(fm);
       const rowIssues = fieldIssuesByUid.get(`${activeTargetIdx}:${uid}`) || [];
@@ -4912,8 +5068,10 @@ export default function MappingEditorPage() {
       if (rowIssues.length > 0) issues += 1;
       if (isUnmapped) unmapped += 1;
       if (mode === 'EXPR' || mode === 'DICT') formulaDict += 1;
+      if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') pending += 1;
+      if (Boolean(fm.remark?.trim())) remarked += 1;
     });
-    return { all: list.length, issues, unmapped, formulaDict };
+    return { all: list.length, issues, unmapped, formulaDict, pending, remarked };
   }, [currentTarget?.fieldMappings, fieldIssuesByUid, activeTargetIdx]);
 
   // Indexed + filtered + sorted field rows for current target (always preserves original row index `origIdx` & stable `uid`)
@@ -4926,6 +5084,7 @@ export default function MappingEditorPage() {
       uid: string;
       issueRank: number;
       isUnmapped: boolean;
+      reviewRank: number;
     }> = [];
 
     list.forEach((fm, origIdx) => {
@@ -4938,10 +5097,14 @@ export default function MappingEditorPage() {
         (mode === 'EXPR' && !fm.expr?.trim()) ||
         (mode === 'CONST' && (fm.constVal === undefined || fm.constVal === '')) ||
         !fm.targetCol?.trim();
+      const isPendingReview = fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT';
+      const hasRemark = Boolean(fm.remark?.trim());
 
       if (fieldFilterStatus === 'issues' && rowIssues.length === 0) return;
       if (fieldFilterStatus === 'unmapped' && !isUnmapped) return;
       if (fieldFilterStatus === 'formula_dict' && mode !== 'EXPR' && mode !== 'DICT') return;
+      if (fieldFilterStatus === 'pending' && !isPendingReview) return;
+      if (fieldFilterStatus === 'remarked' && !hasRemark) return;
 
       if (q) {
         const tgtMeta = fm.targetCol ? currentTargetColMetaMap.get(fm.targetCol.toLowerCase()) : undefined;
@@ -4955,6 +5118,7 @@ export default function MappingEditorPage() {
           fm.constVal || '',
           fm.dictCode || '',
           fm.defaultVal || '',
+          fm.remark || '',
         ]
           .join(' ')
           .toLowerCase();
@@ -4963,7 +5127,15 @@ export default function MappingEditorPage() {
       const hasErr = rowIssues.some((i) => i.severity === 'error');
       const hasWarn = rowIssues.length > 0;
       const issueRank = hasErr ? 0 : hasWarn ? 1 : 2;
-      out.push({ fm, origIdx, uid, issueRank, isUnmapped });
+      const reviewRank =
+        fm.reviewStatus === 'PENDING'
+          ? 0
+          : fm.reviewStatus === 'AI_DRAFT'
+            ? 1
+            : hasRemark
+              ? 2
+              : 3;
+      out.push({ fm, origIdx, uid, issueRank, isUnmapped, reviewRank });
     });
 
     if (fieldSortMode === 'issues_first') {
@@ -4972,6 +5144,8 @@ export default function MappingEditorPage() {
       out.sort((a, b) =>
         a.isUnmapped !== b.isUnmapped ? (a.isUnmapped ? -1 : 1) : a.origIdx - b.origIdx
       );
+    } else if (fieldSortMode === 'pending_first') {
+      out.sort((a, b) => (a.reviewRank !== b.reviewRank ? a.reviewRank - b.reviewRank : a.origIdx - b.origIdx));
     } else if (fieldSortMode === 'target_asc') {
       out.sort((a, b) => {
         const ta = (a.fm.targetCol || '').trim();
@@ -5149,6 +5323,30 @@ export default function MappingEditorPage() {
     [activeTargetIdx, updateFieldByUid]
   );
 
+  const handleChangeFieldReview = useCallback(
+    (
+      uid: string,
+      patch: { reviewStatus?: FieldReviewStatus; remark?: string; remarkUpdatedAt?: string }
+    ) => {
+      updateFieldByUid(activeTargetIdx, uid, (row) => {
+        const nextRow: FieldMappingSpec = { ...row };
+        if ('reviewStatus' in patch) {
+          nextRow.reviewStatus = patch.reviewStatus;
+        }
+        if ('remark' in patch) {
+          const trimmed = patch.remark?.trim();
+          nextRow.remark = trimmed ? trimmed : undefined;
+        }
+        nextRow.remarkUpdatedAt =
+          patch.remarkUpdatedAt !== undefined
+            ? patch.remarkUpdatedAt || undefined
+            : new Date().toISOString();
+        return nextRow;
+      });
+    },
+    [activeTargetIdx, updateFieldByUid]
+  );
+
   const handleGridApplyFlashFill = useCallback(
     (uid: string, patch: Partial<FieldMappingSpec>, summaryLabel: string) => {
       updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, ...patch }));
@@ -5220,6 +5418,9 @@ export default function MappingEditorPage() {
         if (idx < 0) return d;
         const copied: FieldMappingSpec = JSON.parse(JSON.stringify(list[idx]));
         copied.targetCol = '';
+        delete copied.reviewStatus;
+        delete copied.remark;
+        delete copied.remarkUpdatedAt;
         clonedUid = getRowUid(copied);
         clonedPos = idx + 1;
         list.splice(clonedPos, 0, copied);
@@ -8759,8 +8960,8 @@ export default function MappingEditorPage() {
                                     setFieldSearch(e.target.value);
                                   }}
                                   prefix={<Search size={13} strokeWidth={1.8} color="var(--text-subtle)" />}
-                                  placeholder="搜列名、注释、公式 (Ctrl+F)"
-                                  style={{ width: 200 }}
+                                  placeholder="搜列名、注释、公式、备注 (Ctrl+F)"
+                                  style={{ width: 218 }}
                                 />
                                 <Segmented
                                   size="small"
@@ -8774,6 +8975,26 @@ export default function MappingEditorPage() {
                                     { value: 'issues', label: `异常 ${fieldFilterCounts.issues}` },
                                     { value: 'unmapped', label: `未映射 ${fieldFilterCounts.unmapped}` },
                                     { value: 'formula_dict', label: `公式/字典 ${fieldFilterCounts.formulaDict}` },
+                                    {
+                                      value: 'pending',
+                                      label:
+                                        fieldFilterCounts.pending > 0 ? (
+                                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                            <span>待确认</span>
+                                            <span
+                                              className="mono"
+                                              style={{ color: 'var(--status-amber-text)', fontWeight: 600 }}
+                                            >
+                                              {fieldFilterCounts.pending}
+                                            </span>
+                                          </span>
+                                        ) : (
+                                          '待确认 0'
+                                        ),
+                                    },
+                                    ...(fieldFilterCounts.remarked > 0 || fieldFilterStatus === 'remarked'
+                                      ? [{ value: 'remarked', label: `批注 ${fieldFilterCounts.remarked}` }]
+                                      : []),
                                   ]}
                                 />
                                 <Tooltip title="视图排序方式（仅影响展示顺序，不改变物理写入顺序；选默认物理序可拖拽重排）">
@@ -8787,6 +9008,7 @@ export default function MappingEditorPage() {
                                       { value: 'default', label: '默认物理序' },
                                       { value: 'issues_first', label: '异常优先' },
                                       { value: 'unmapped_first', label: '未映射优先' },
+                                      { value: 'pending_first', label: '待确认优先' },
                                       { value: 'target_asc', label: '目标列名排序' },
                                     ]}
                                   />
@@ -9972,6 +10194,21 @@ export default function MappingEditorPage() {
 
                             <Button
                               size="small"
+                              icon={<Flag size={12} strokeWidth={1.9} style={{ color: 'var(--status-amber-text)' }} />}
+                              onClick={() => handleBatchSetReviewStatus('PENDING')}
+                            >
+                              标为待确认
+                            </Button>
+                            <Button
+                              size="small"
+                              icon={<CheckCircle2 size={12} strokeWidth={1.9} style={{ color: 'var(--status-green-text)' }} />}
+                              onClick={() => handleBatchSetReviewStatus('CONFIRMED')}
+                            >
+                              标为已确认
+                            </Button>
+
+                            <Button
+                              size="small"
                               danger
                               icon={<Trash2 size={12} strokeWidth={1.8} />}
                               onClick={handleBatchDeleteSelected}
@@ -10196,6 +10433,7 @@ export default function MappingEditorPage() {
                           onChangeDictCode={handleGridChangeDictCode}
                           onChangeDefaultVal={handleGridChangeDefaultVal}
                           onChangeExceedLen={handleGridChangeExceedLen}
+                          onChangeFieldReview={handleChangeFieldReview}
                           onApplyFlashFillPatch={handleGridApplyFlashFill}
                           onApplyProfileTransforms={handleGridApplyProfileTransforms}
                           onOpenQuickDict={handleGridOpenQuickDict}

@@ -22,6 +22,8 @@ public class MappingJobSummaryDto extends MigMappingJob {
     private Long lastWriteRows;
     private Integer mappedFieldCount;
     private String configStatus; // READY | NEED_FIELDS | NEED_TARGET
+    private Integer pendingReviewFieldCount;
+    private Integer remarkedFieldCount;
 
     public static MappingJobSummaryDto from(MigMappingJob src) {
         MappingJobSummaryDto dto = new MappingJobSummaryDto();

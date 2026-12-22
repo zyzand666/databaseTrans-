@@ -148,6 +148,9 @@ public class MappingJobDsl {
         private String expr;
         private String defaultVal;
         private String onExceedLen = "ERROR"; // ERROR / TRUNCATE
+        private String reviewStatus; // CONFIRMED / PENDING / AI_DRAFT (null treated as CONFIRMED)
+        private String remark; // Field-level mapping remark (max 500 chars)
+        private String remarkUpdatedAt; // ISO-8601 timestamp string
     }
 
     @Data

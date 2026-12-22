@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Button, Popover, Space, Tooltip } from 'antd';
-import { AlertCircle, AlertTriangle, ArrowUpRight, CheckCircle2, Link2, ShieldCheck, Sparkles, Wrench } from 'lucide-react';
+import { AlertCircle, AlertTriangle, ArrowUpRight, CheckCircle2, Flag, Link2, ShieldCheck, Sparkles, Wrench } from 'lucide-react';
 import type { ColumnMeta, MappingJobDsl, ServerLintResult } from '../../types/migrator';
 import type { MappingValidationIssue, MappingValidationSummary } from './mappingValidator';
 import { countSafeBatchFixes, getQuickFixForIssue } from './quickFixEngine';
@@ -62,7 +62,96 @@ export default function ValidationStatusPopover({
     [issues, dsl, targetColsMap, onQuickFixAllSafe]
   );
 
+  // Collect PENDING / AI_DRAFT fields from DSL (never counted into totalErrCount / totalWarnCount)
+  const pendingReviewFields = useMemo(() => {
+    if (!dsl || !Array.isArray(dsl.targets)) return [];
+    const list: Array<{
+      key: string;
+      targetTable: string;
+      targetCol: string;
+      status: 'PENDING' | 'AI_DRAFT';
+      remark: string;
+    }> = [];
+    dsl.targets.forEach((t, tIdx) => {
+      const tableName = t.table || `目标表#${tIdx + 1}`;
+      (t.fieldMappings || []).forEach((fm, rIdx) => {
+        if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
+          list.push({
+            key: `pending_${tIdx}_${rIdx}_${fm.targetCol || rIdx}`,
+            targetTable: tableName,
+            targetCol: fm.targetCol || `第 ${rIdx + 1} 行`,
+            status: fm.reviewStatus,
+            remark: (fm.remark || '').trim(),
+          });
+        }
+      });
+    });
+    return list;
+  }, [dsl]);
+
+  const pendingCount = pendingReviewFields.length;
+
   const pillToneClass = totalErrCount > 0 ? 'is-error' : totalWarnCount > 0 ? 'is-warning' : 'is-ok';
+
+  const renderPendingReviewGroup = () => {
+    if (pendingCount === 0) return null;
+    return (
+      <div className="fm-review-val-group">
+        <div className="fm-review-val-head">
+          <Flag size={13} strokeWidth={2} />
+          <span>待确认字段提示（{pendingCount} 项，不阻断保存）</span>
+        </div>
+        <div className="fm-review-val-items">
+          {pendingReviewFields.map((item) => {
+            const canJump = Boolean(onJumpToTargetCol);
+            const handleJump = () => {
+              if (!onJumpToTargetCol) return;
+              onJumpToTargetCol(item.targetTable, item.targetCol);
+              onOpenChange(false);
+            };
+            return (
+              <div
+                key={item.key}
+                role={canJump ? 'button' : undefined}
+                tabIndex={canJump ? 0 : undefined}
+                className={`fm-review-val-item${item.status === 'AI_DRAFT' ? ' is-aidraft' : ''}`}
+                style={canJump ? { cursor: 'pointer' } : undefined}
+                onClick={canJump ? handleJump : undefined}
+                onKeyDown={
+                  canJump
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleJump();
+                        }
+                      }
+                    : undefined
+                }
+              >
+                <div className="val-issue-top">
+                  <span className="fm-review-val-scope mono">
+                    {item.targetTable}.{item.targetCol}
+                    <span className={`fm-review-val-tag ${item.status === 'AI_DRAFT' ? 'is-aidraft' : 'is-pending'}`}>
+                      {item.status === 'AI_DRAFT' ? 'AI待核' : '待确认'}
+                    </span>
+                  </span>
+                  {canJump && (
+                    <span className="val-issue-jump">
+                      定位
+                      <ArrowUpRight size={11} strokeWidth={2} />
+                    </span>
+                  )}
+                </div>
+                <div className="fm-review-val-remark">
+                  {item.remark || '已标记待确认（暂未填写备注）'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   const renderIssueList = (list: MappingValidationIssue[], severity: 'error' | 'warning') => (
     <div className="val-issue-group">
@@ -193,14 +282,21 @@ export default function ValidationStatusPopover({
       </div>
 
       {totalErrCount === 0 && totalWarnCount === 0 && (!serverLintResult || serverLintResult.issues.length === 0) ? (
-        <div className="val-all-pass">
-          <CheckCircle2 size={18} strokeWidth={2} color="var(--status-green)" />
-          <span>
-            {serverLintResult?.passed
-              ? '前端静态校验 + 服务端深度语义联检均已通过'
-              : '当前映射配置完整合规，可直接保存版本或抽样试跑'}
-          </span>
-        </div>
+        <>
+          <div className="val-all-pass">
+            <CheckCircle2 size={18} strokeWidth={2} color="var(--status-green)" />
+            <span>
+              {serverLintResult?.passed
+                ? '前端静态校验 + 服务端深度语义联检均已通过'
+                : '当前映射配置完整合规，可直接保存版本或抽样试跑'}
+            </span>
+          </div>
+          {pendingCount > 0 && (
+            <div className="val-popover-scroll" style={{ paddingTop: 0 }}>
+              {renderPendingReviewGroup()}
+            </div>
+          )}
+        </>
       ) : (
         <div className="val-popover-scroll">
           {errCount > 0 && renderIssueList(errors, 'error')}
@@ -295,6 +391,7 @@ export default function ValidationStatusPopover({
               </div>
             </div>
           )}
+          {renderPendingReviewGroup()}
         </div>
       )}
     </div>
@@ -305,7 +402,9 @@ export default function ValidationStatusPopover({
       ? `映射配置体检：${totalErrCount} 项错误${totalWarnCount > 0 ? `，${totalWarnCount} 项提醒` : ''}，点击查看详情`
       : totalWarnCount > 0
         ? `映射配置体检：${totalWarnCount} 项提醒，点击查看详情`
-        : '映射配置体检：校验通过，点击查看详情';
+        : pendingCount > 0
+          ? `映射配置体检：配置通过，${pendingCount} 列待确认，点击查看详情`
+          : '映射配置体检：校验通过，点击查看详情';
 
   return (
     <Popover
@@ -333,6 +432,14 @@ export default function ValidationStatusPopover({
             <AlertTriangle size={13} strokeWidth={2} />
             <span className="mono">{totalWarnCount}</span>
             <span>项提醒</span>
+          </Space>
+        ) : pendingCount > 0 ? (
+          <Space size={5}>
+            <CheckCircle2 size={13} strokeWidth={2} />
+            <span>配置通过</span>
+            <span className="fm-review-val-pill-hint">
+              · <span className="mono">{pendingCount}</span>列待确认
+            </span>
           </Space>
         ) : (
           <Space size={5}>

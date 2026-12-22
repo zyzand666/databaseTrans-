@@ -18,8 +18,11 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Flag,
   GripVertical,
   Maximize2,
+  MessageSquarePlus,
+  MessageSquareText,
   Plus,
   Sparkles,
   Trash2,
@@ -29,6 +32,7 @@ import type {
   ColumnMeta,
   DictGroupVo,
   FieldMappingSpec,
+  FieldReviewStatus,
   SourceColumnProfile,
 } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
@@ -42,6 +46,10 @@ import type { ExpressionValidationReport } from './ExpressionEditor';
 import type { ExpressionCompletionContextData } from './expressionCompletions';
 
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
+import FieldReviewPopover, {
+  formatDisplayReviewTime,
+  normalizeFieldReviewStatus,
+} from './FieldReviewPopover';
 import InlineDictControl from './InlineDictControl';
 import InlineSampleCell from './InlineSampleCell';
 import type { MappingValidationIssue } from './mappingValidator';
@@ -128,6 +136,10 @@ export interface FieldMappingGridProps {
   onChangeDictCode: (uid: string, val: string | undefined) => void;
   onChangeDefaultVal: (uid: string, val: string) => void;
   onChangeExceedLen: (uid: string, val: 'ERROR' | 'TRUNCATE') => void;
+  onChangeFieldReview?: (
+    uid: string,
+    patch: { reviewStatus?: FieldReviewStatus; remark?: string; remarkUpdatedAt?: string }
+  ) => void;
   onApplyFlashFillPatch: (uid: string, patch: Partial<FieldMappingSpec>, summaryLabel: string) => void;
   onApplyProfileTransforms: (uid: string, rules: string[]) => void;
   onOpenQuickDict: (
@@ -290,6 +302,10 @@ interface FieldMappingRowProps {
   onChangeDictCode: (uid: string, val: string | undefined) => void;
   onChangeDefaultVal: (uid: string, val: string) => void;
   onChangeExceedLen: (uid: string, val: 'ERROR' | 'TRUNCATE') => void;
+  onChangeFieldReview?: (
+    uid: string,
+    patch: { reviewStatus?: FieldReviewStatus; remark?: string; remarkUpdatedAt?: string }
+  ) => void;
   onApplyFlashFillPatch: (uid: string, patch: Partial<FieldMappingSpec>, summaryLabel: string) => void;
   onApplyProfileTransforms: (uid: string, rules: string[]) => void;
   onOpenQuickDict: (
@@ -373,6 +389,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   onChangeDictCode,
   onChangeDefaultVal,
   onChangeExceedLen,
+  onChangeFieldReview,
   onApplyFlashFillPatch,
   onApplyProfileTransforms,
   onOpenQuickDict,
@@ -539,9 +556,50 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
     [onChangeDefaultVal, uid]
   );
 
+  const handleFieldReviewChange = useCallback(
+    (patch: { reviewStatus?: FieldReviewStatus; remark?: string; remarkUpdatedAt?: string }) => {
+      onChangeFieldReview?.(uid, patch);
+    },
+    [onChangeFieldReview, uid]
+  );
+
+  const reviewStatus = normalizeFieldReviewStatus(fm.reviewStatus);
+  const trimmedRemark = (fm.remark || '').trim();
+  const hasRemark = trimmedRemark.length > 0;
+  const showInlineReviewChip = reviewStatus === 'PENDING' || reviewStatus === 'AI_DRAFT' || hasRemark;
+
+  const reviewTooltipTitle = (
+    <div style={{ maxWidth: 280 }}>
+      <div style={{ fontWeight: 600 }}>
+        {reviewStatus === 'PENDING'
+          ? '待确认审阅'
+          : reviewStatus === 'AI_DRAFT'
+            ? 'AI 建议待核对'
+            : hasRemark
+              ? '已确认 · 字段备注'
+              : '添加审阅标旗或批注'}
+      </div>
+      {hasRemark && (
+        <div style={{ marginTop: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word', opacity: 0.92 }}>
+          {trimmedRemark}
+        </div>
+      )}
+      {fm.remarkUpdatedAt && (
+        <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
+          更新于 {formatDisplayReviewTime(fm.remarkUpdatedAt)}
+        </div>
+      )}
+    </div>
+  );
+
   const rowClasses = [
     'fm-vrow',
     hasErr ? 'fm-row-error' : hasWarn ? 'fm-row-warning' : '',
+    reviewStatus === 'PENDING'
+      ? 'fm-row-review-pending'
+      : reviewStatus === 'AI_DRAFT'
+        ? 'fm-row-review-aidraft'
+        : '',
     isFlashClass(isFlashing),
     isDragging ? 'fm-row-dragging' : '',
     dragOverPos === 'top' ? 'fm-row-drag-over-top' : '',
@@ -861,6 +919,79 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               {!tgtMeta.nullable && <Text type="danger">*</Text>}
             </div>
           )}
+          {showInlineReviewChip &&
+            (onChangeFieldReview ? (
+              <FieldReviewPopover
+                fm={fm}
+                targetColLabel={fm.targetCol}
+                placement="bottomLeft"
+                onChange={handleFieldReviewChange}
+              >
+                <Tooltip title={reviewTooltipTitle}>
+                  <button
+                    type="button"
+                    className={`fm-review-inline-chip ${
+                      reviewStatus === 'PENDING'
+                        ? 'is-pending'
+                        : reviewStatus === 'AI_DRAFT'
+                          ? 'is-aidraft'
+                          : 'is-remarked'
+                    }`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {reviewStatus === 'PENDING' ? (
+                      <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                    ) : reviewStatus === 'AI_DRAFT' ? (
+                      <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                    ) : (
+                      <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
+                    )}
+                    <span className="fm-review-inline-chip-text">
+                      {reviewStatus === 'PENDING'
+                        ? hasRemark
+                          ? `待确认 · ${trimmedRemark}`
+                          : '待确认'
+                        : reviewStatus === 'AI_DRAFT'
+                          ? hasRemark
+                            ? `AI待核 · ${trimmedRemark}`
+                            : 'AI待核'
+                          : trimmedRemark}
+                    </span>
+                  </button>
+                </Tooltip>
+              </FieldReviewPopover>
+            ) : (
+              <Tooltip title={reviewTooltipTitle}>
+                <span
+                  className={`fm-review-inline-chip ${
+                    reviewStatus === 'PENDING'
+                      ? 'is-pending'
+                      : reviewStatus === 'AI_DRAFT'
+                        ? 'is-aidraft'
+                        : 'is-remarked'
+                  }`}
+                >
+                  {reviewStatus === 'PENDING' ? (
+                    <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                  ) : reviewStatus === 'AI_DRAFT' ? (
+                    <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
+                  )}
+                  <span className="fm-review-inline-chip-text">
+                    {reviewStatus === 'PENDING'
+                      ? hasRemark
+                        ? `待确认 · ${trimmedRemark}`
+                        : '待确认'
+                      : reviewStatus === 'AI_DRAFT'
+                        ? hasRemark
+                          ? `AI待核 · ${trimmedRemark}`
+                          : 'AI待核'
+                        : trimmedRemark}
+                  </span>
+                </span>
+              </Tooltip>
+            ))}
           {renderCompactCellMessages(targetIssues, onQuickFixIssue, resolveQuickFixMeta)}
         </div>
       </div>
@@ -1084,7 +1215,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
         </div>
       )}
 
-      {/* 10. Quick Clone + Delete (Sticky right so actions stay accessible on horizontal scroll) */}
+      {/* 10. Review Flag + Quick Clone + Delete (Sticky right so actions stay accessible on horizontal scroll) */}
       <div
         className="fm-vcell fm-vcell-center"
         style={{
@@ -1103,6 +1234,41 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
         }}
       >
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+          {onChangeFieldReview && (
+            <FieldReviewPopover
+              fm={fm}
+              targetColLabel={fm.targetCol}
+              placement="leftTop"
+              onChange={handleFieldReviewChange}
+            >
+              <Tooltip title={reviewTooltipTitle}>
+                <button
+                  type="button"
+                  className={`fm-review-action-btn ${
+                    reviewStatus === 'PENDING'
+                      ? 'is-pending'
+                      : reviewStatus === 'AI_DRAFT'
+                        ? 'is-aidraft'
+                        : hasRemark
+                          ? 'is-remarked'
+                          : 'is-empty'
+                  }`}
+                  aria-label={`审阅标旗与批注第 ${origIdx + 1} 行字段映射`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {reviewStatus === 'PENDING' ? (
+                    <Flag size={12} strokeWidth={2.1} />
+                  ) : reviewStatus === 'AI_DRAFT' ? (
+                    <Sparkles size={12} strokeWidth={2.1} />
+                  ) : hasRemark ? (
+                    <MessageSquareText size={12} strokeWidth={1.9} />
+                  ) : (
+                    <MessageSquarePlus size={12} strokeWidth={1.8} />
+                  )}
+                </button>
+              </Tooltip>
+            </FieldReviewPopover>
+          )}
           {onDuplicateRow && (
             <Tooltip title="克隆此行规则">
               <Button
@@ -1199,6 +1365,7 @@ const FieldMappingGrid = React.memo(
     onChangeDictCode,
     onChangeDefaultVal,
     onChangeExceedLen,
+    onChangeFieldReview,
     onApplyFlashFillPatch,
     onApplyProfileTransforms,
     onOpenQuickDict,
@@ -1480,10 +1647,10 @@ const FieldMappingGrid = React.memo(
   const someVisibleSelected = !allVisibleSelected && rows.some((r) => selectedUidSet.has(r.uid));
 
   const gridTemplateColumns = inlineSampleEnabled
-    ? '34px 48px minmax(196px, 1.12fr) 92px minmax(192px, 1.08fr) minmax(172px, 0.92fr) 118px minmax(224px, 1.05fr) 64px'
-    : '34px 48px minmax(225px, 1.25fr) 92px minmax(215px, 1.15fr) minmax(190px, 1fr) 118px 64px';
+    ? '34px 48px minmax(196px, 1.12fr) 92px minmax(192px, 1.08fr) minmax(172px, 0.92fr) 118px minmax(224px, 1.05fr) 88px'
+    : '34px 48px minmax(225px, 1.25fr) 92px minmax(215px, 1.15fr) minmax(190px, 1fr) 118px 88px';
 
-  const minGridWidth = inlineSampleEnabled ? 1140 : 986;
+  const minGridWidth = inlineSampleEnabled ? 1164 : 1010;
 
   const virtualItems = virtualizer.getVirtualItems();
 
@@ -1696,6 +1863,7 @@ const FieldMappingGrid = React.memo(
                       onChangeDictCode={onChangeDictCode}
                       onChangeDefaultVal={onChangeDefaultVal}
                       onChangeExceedLen={onChangeExceedLen}
+                      onChangeFieldReview={onChangeFieldReview}
                       onApplyFlashFillPatch={onApplyFlashFillPatch}
                       onApplyProfileTransforms={onApplyProfileTransforms}
                       onOpenQuickDict={onOpenQuickDict}
