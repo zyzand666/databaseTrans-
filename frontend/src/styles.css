@@ -7020,3 +7020,27 @@ button.shard-cell {
   color: var(--status-amber-text);
   font-weight: 550;
 }
+
+/* 迁移任务列表「启用 / 停用」开关：方案 4（靛蓝启 + 柔和浅红警示停） */
+.ant-switch.job-enable-switch:not(.ant-switch-checked) {
+  background: #fca5a5;
+  box-shadow: inset 0 0 0 1px rgba(220, 38, 38, 0.28);
+}
+
+.ant-switch.job-enable-switch:not(.ant-switch-checked):not(.ant-switch-disabled):hover {
+  background: #f87171;
+  box-shadow: inset 0 0 0 1px rgba(220, 38, 38, 0.38);
+}
+
+.ant-switch.job-enable-switch.ant-switch-checked {
+  background: var(--brand-primary);
+  box-shadow: none;
+}
+
+.ant-switch.job-enable-switch.ant-switch-checked:not(.ant-switch-disabled):hover {
+  background: var(--brand-primary-hover);
+}
+
+.ant-switch.job-enable-switch .ant-switch-handle::before {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
+}

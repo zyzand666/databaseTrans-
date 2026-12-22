@@ -3577,12 +3577,15 @@ export default function DagOrchestrationTab({
               dataIndex: 'enabled',
               width: 56,
               render: (v: number, r: MigMappingJob) => (
-                <Switch
-                  size="small"
-                  checked={v === 1}
-                  loading={togglingJobId === r.id}
-                  onChange={(checked) => handleToggleJobEnabled(r, checked)}
-                />
+                <Tooltip title={v === 1 ? '已启用（点击停用）' : '已停用（点击启用）'}>
+                  <Switch
+                    className="job-enable-switch"
+                    size="small"
+                    checked={v === 1}
+                    loading={togglingJobId === r.id}
+                    onChange={(checked) => handleToggleJobEnabled(r, checked)}
+                  />
+                </Tooltip>
               ),
             },
             {

@@ -299,6 +299,8 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
       Switch: {
         colorPrimary: '#4f46e5',
         colorPrimaryHover: '#4338ca',
+        colorTextQuaternary: '#cbd5e1',
+        colorTextTertiary: '#94a3b8',
       },
       Progress: {
         defaultColor: '#4f46e5',
