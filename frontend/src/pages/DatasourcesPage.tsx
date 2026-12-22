@@ -34,7 +34,6 @@ import {
   RotateCcw,
   Search,
   Trash2,
-  Wand2,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -48,6 +47,12 @@ import type {
 } from '../types/migrator';
 import { PageHeader, StatusPill } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  buildJdbcUrlFromTemplate,
+  parseJdbcUrl,
+  syncJdbcUrlFromFields,
+  type JdbcSyncTriggerField,
+} from '../utils/jdbcUrlSync';
 
 function formatNativeType(c: ColumnMeta): string {
   const v = c.nativeType || '';
@@ -86,8 +91,8 @@ export default function DatasourcesPage() {
   const [dbTypeFilter, setDbTypeFilter] = useState<string | undefined>(undefined);
   const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
 
-  // Track last auto-generated JDBC URL so manual edits are never silently overwritten on blur
-  const lastAutoUrlRef = useRef<string>('');
+  // Re-entrancy guard for real-time bidirectional JDBC URL <-> endpoint fields sync
+  const syncingUrlRef = useRef(false);
 
   // Metadata explorer drawer
   const [metaDrawerDs, setMetaDrawerDs] = useState<MigDatasource | null>(null);
@@ -209,28 +214,6 @@ export default function DatasourcesPage() {
     );
   }, [tables, tableKeyword]);
 
-  const computeUrlFromValues = (
-    dbType: string,
-    hostVal?: string,
-    portVal?: number,
-    databaseNameVal?: string,
-    defaultSchemaVal?: string
-  ): string | null => {
-    const desc = drivers?.dialects.find((d) => d.dbType === dbType);
-    if (!desc) return null;
-    const host = (hostVal || '').trim() || '127.0.0.1';
-    const port = portVal ?? desc.defaultPort;
-    const defaultDb =
-      dbType === 'ORACLE' ? 'orcl' : dbType === 'DM8' ? 'SYSDBA' : 'postgres';
-    const db = (databaseNameVal || '').trim() || defaultDb;
-    const schema = (defaultSchemaVal || '').trim() || db;
-    return desc.jdbcUrlTemplate
-      .replace('{host}', host)
-      .replace('{port}', String(port))
-      .replace('{database}', db)
-      .replace('{schema}', schema);
-  };
-
   const handleReloadDrivers = async () => {
     setReloadingDrivers(true);
     try {
@@ -251,14 +234,25 @@ export default function DatasourcesPage() {
     const defaultDialect =
       drivers?.dialects.find((d) => d.dbType === 'ORACLE') || drivers?.dialects[0];
     const dbType = defaultDialect?.dbType || 'ORACLE';
+    const initialDb = dbType === 'ORACLE' ? 'orcl' : dbType === 'DM8' ? 'SYSDBA' : 'postgres';
     const initialUrl =
-      computeUrlFromValues(dbType, '127.0.0.1', defaultDialect?.defaultPort || 1521, 'orcl', '') || '';
-    lastAutoUrlRef.current = initialUrl;
+      buildJdbcUrlFromTemplate(
+        dbType,
+        {
+          host: '127.0.0.1',
+          port: defaultDialect?.defaultPort || 1521,
+          databaseName: initialDb,
+          defaultSchema: dbType === 'DM8' ? initialDb : '',
+        },
+        drivers?.dialects || []
+      ) || '';
     form.setFieldsValue({
       role: 'SOURCE',
       dbType,
       host: '127.0.0.1',
       port: defaultDialect?.defaultPort || 1521,
+      databaseName: initialDb,
+      defaultSchema: dbType === 'DM8' ? initialDb : '',
       driverClass: defaultDialect?.defaultDriverClass || '',
       jdbcUrl: initialUrl,
       sshEnabled: false,
@@ -284,14 +278,6 @@ export default function DatasourcesPage() {
         sshObj = {};
       }
     }
-    const autoUrl = computeUrlFromValues(
-      record.dbType,
-      record.host,
-      record.port,
-      record.databaseName,
-      record.defaultSchema
-    );
-    lastAutoUrlRef.current = autoUrl && autoUrl === (record.jdbcUrl || '').trim() ? autoUrl : '';
     const existingSshPassword =
       typeof sshObj.sshPassword === 'string' && sshObj.sshPassword.length > 0
         ? sshObj.sshPassword
@@ -350,61 +336,104 @@ export default function DatasourcesPage() {
     return { ...rest, extParamsJson };
   };
 
-  const handleDialectChange = (dbType: string) => {
-    const desc: DialectDescriptor | undefined = drivers?.dialects.find(
-      (d) => d.dbType === dbType
-    );
-    if (!desc) return;
-    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
-    const shouldUpdateUrl = !currentUrl || currentUrl === lastAutoUrlRef.current;
-    const nextUrl = computeUrlFromValues(
-      dbType,
-      form.getFieldValue('host'),
-      desc.defaultPort,
-      form.getFieldValue('databaseName'),
-      form.getFieldValue('defaultSchema')
-    );
-    const patch: Record<string, unknown> = {
-      port: desc.defaultPort,
-      driverClass: desc.defaultDriverClass,
-    };
-    if (shouldUpdateUrl && nextUrl) {
-      patch.jdbcUrl = nextUrl;
-      lastAutoUrlRef.current = nextUrl;
-    }
-    form.setFieldsValue(patch);
-  };
+  const handleFormValuesChange = (
+    changedValues: Record<string, unknown>,
+    allValues: Record<string, unknown>
+  ) => {
+    if (syncingUrlRef.current) return;
+    const dialects = drivers?.dialects || [];
+    if (dialects.length === 0) return;
 
-  const maybeRebuildUrlFromFields = () => {
-    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
-    if (currentUrl && currentUrl !== lastAutoUrlRef.current) {
+    // Reverse sync: JDBC URL edited or pasted -> auto-fill dbType / driverClass / host / port / databaseName / defaultSchema
+    if ('jdbcUrl' in changedValues) {
+      const rawUrl = String(changedValues.jdbcUrl ?? '');
+      const parsed = parseJdbcUrl(rawUrl, dialects);
+      if (!parsed) return;
+
+      const patch: Record<string, unknown> = {};
+      if (parsed.dbType && parsed.dbType !== allValues.dbType) {
+        const prevDesc = dialects.find((d) => d.dbType === allValues.dbType);
+        const nextDesc = dialects.find((d) => d.dbType === parsed.dbType);
+        if (nextDesc) {
+          patch.dbType = nextDesc.dbType;
+          const curDriver = String(allValues.driverClass || '').trim();
+          if (!curDriver || (prevDesc && curDriver === prevDesc.defaultDriverClass)) {
+            patch.driverClass = nextDesc.defaultDriverClass;
+          }
+        }
+      }
+      if (parsed.host !== undefined && parsed.host !== allValues.host) {
+        patch.host = parsed.host;
+      }
+      if (parsed.port !== undefined && parsed.port !== allValues.port) {
+        patch.port = parsed.port;
+      }
+      if (parsed.databaseName !== undefined && parsed.databaseName !== allValues.databaseName) {
+        patch.databaseName = parsed.databaseName;
+      }
+      if (parsed.defaultSchema !== undefined && parsed.defaultSchema !== allValues.defaultSchema) {
+        patch.defaultSchema = parsed.defaultSchema;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        syncingUrlRef.current = true;
+        try {
+          form.setFieldsValue(patch);
+        } finally {
+          syncingUrlRef.current = false;
+        }
+      }
       return;
     }
-    const nextUrl = computeUrlFromValues(
-      form.getFieldValue('dbType'),
-      form.getFieldValue('host'),
-      form.getFieldValue('port'),
-      form.getFieldValue('databaseName'),
-      form.getFieldValue('defaultSchema')
-    );
-    if (nextUrl) {
-      lastAutoUrlRef.current = nextUrl;
-      form.setFieldValue('jdbcUrl', nextUrl);
-    }
-  };
 
-  const forceRebuildUrlFromFields = () => {
-    const nextUrl = computeUrlFromValues(
-      form.getFieldValue('dbType'),
-      form.getFieldValue('host'),
-      form.getFieldValue('port'),
-      form.getFieldValue('databaseName'),
-      form.getFieldValue('defaultSchema')
-    );
-    if (nextUrl) {
-      lastAutoUrlRef.current = nextUrl;
-      form.setFieldValue('jdbcUrl', nextUrl);
-      message.success('已根据上方连接参数重新生成 JDBC URL');
+    // Forward sync: dbType / host / port / databaseName / defaultSchema changed -> real-time assemble or patch JDBC URL
+    const triggerKeys: JdbcSyncTriggerField[] = [
+      'dbType',
+      'host',
+      'port',
+      'databaseName',
+      'defaultSchema',
+    ];
+    const triggerField = triggerKeys.find((k) => k in changedValues);
+    if (!triggerField) return;
+
+    const dbType = String(allValues.dbType || '');
+    const desc = dialects.find((d) => d.dbType === dbType);
+    if (!desc) return;
+
+    const patch: Record<string, unknown> = {};
+    let effectivePort = allValues.port as number | undefined | null;
+
+    if (triggerField === 'dbType') {
+      effectivePort = desc.defaultPort;
+      patch.port = desc.defaultPort;
+      patch.driverClass = desc.defaultDriverClass;
+    }
+
+    const nextUrl = syncJdbcUrlFromFields({
+      currentUrl: String(allValues.jdbcUrl || ''),
+      fields: {
+        dbType,
+        host: allValues.host as string | undefined,
+        port: effectivePort,
+        databaseName: allValues.databaseName as string | undefined,
+        defaultSchema: allValues.defaultSchema as string | undefined,
+      },
+      changedField: triggerField,
+      dialects,
+    });
+
+    if (nextUrl && nextUrl !== String(allValues.jdbcUrl || '')) {
+      patch.jdbcUrl = nextUrl;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      syncingUrlRef.current = true;
+      try {
+        form.setFieldsValue(patch);
+      } finally {
+        syncingUrlRef.current = false;
+      }
     }
   };
 
@@ -1246,7 +1275,7 @@ export default function DatasourcesPage() {
           </Button>,
         ]}
       >
-        <Form form={form} layout="vertical">
+        <Form form={form} layout="vertical" onValuesChange={handleFormValuesChange}>
           <div className="form-section-group">
             <div className="form-section-title">基础标识与用途</div>
             <Row gutter={16}>
@@ -1273,7 +1302,6 @@ export default function DatasourcesPage() {
               <Col span={8}>
                 <Form.Item name="dbType" label="数据库类型" rules={[{ required: true }]}>
                   <Select
-                    onChange={handleDialectChange}
                     options={(drivers?.dialects || []).map((d) => ({
                       value: d.dbType,
                       label: `${d.dbType} · ${d.displayName}`,
@@ -1292,7 +1320,7 @@ export default function DatasourcesPage() {
             <Row gutter={16}>
               <Col span={9}>
                 <Form.Item name="host" label="主机 IP / 域名">
-                  <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrlFromFields} />
+                  <Input className="mono" placeholder="127.0.0.1" />
                 </Form.Item>
               </Col>
               <Col span={4}>
@@ -1302,39 +1330,25 @@ export default function DatasourcesPage() {
                     min={1}
                     max={65535}
                     style={{ width: '100%' }}
-                    onBlur={maybeRebuildUrlFromFields}
                   />
                 </Form.Item>
               </Col>
               <Col span={6}>
                 <Form.Item name="databaseName" label="库名 / Service">
-                  <Input className="mono" placeholder="orcl / postgres" onBlur={maybeRebuildUrlFromFields} />
+                  <Input className="mono" placeholder="orcl / postgres" />
                 </Form.Item>
               </Col>
               <Col span={5}>
                 <Form.Item name="defaultSchema" label="默认 Schema">
-                  <Input className="mono" placeholder="如 LEGACY" onBlur={maybeRebuildUrlFromFields} />
+                  <Input className="mono" placeholder="如 LEGACY" />
                 </Form.Item>
               </Col>
             </Row>
 
             <Form.Item
               name="jdbcUrl"
-              label={
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span>JDBC URL</span>
-                  <Button
-                    type="link"
-                    size="small"
-                    style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
-                    icon={<Wand2 size={12} strokeWidth={1.8} />}
-                    onClick={forceRebuildUrlFromFields}
-                  >
-                    按上方参数生成 URL
-                  </Button>
-                </div>
-              }
-              tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义参数；如需重新拼装请点击「按上方参数生成 URL」"
+              label="JDBC URL"
+              tooltip="与上方连接参数双向实时同步：修改数据库类型/主机/端口/库名/Schema 会自动更新 URL（保留自定义扩展参数）；直接编辑或粘贴 URL 也会自动识别并反填上方参数"
               rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
             >
               <Input className="mono" placeholder="jdbc:oracle:thin:@//host:1521/orcl" />
