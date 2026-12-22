@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Col, Input, Modal, Row, Select, Space, Switch, Table, Tooltip, message } from 'antd';
-import { Layers, Sparkles } from 'lucide-react';
+import { Layers, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../../api/client';
 import type { BatchPreviewItem, MigProject, TableSummary } from '../../types/migrator';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
@@ -98,10 +98,10 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
   const [defaultNullFallback, setDefaultNullFallback] = useState<boolean>(true);
   const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
 
-  const loadPreview = async () => {
+  const loadPreview = async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const res = await api.batchPreviewJobs(project.id);
+      const res = await api.batchPreviewJobs(project.id, forceRefresh);
       const list = res.items || [];
       setItems(list);
       setTargetTables(res.targetTables || []);
@@ -118,6 +118,9 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
       });
       setTargetOverrides(initMap);
       setSelectedSources(autoSelected);
+      if (forceRefresh) {
+        message.success('已强制刷新源库与目标库最新表清单并重新完成智能匹配');
+      }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '扫描整库表匹配关系失败');
     } finally {
@@ -192,6 +195,8 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
       unmatchedCount: none.length,
       highTables: high.map((h) => h.sourceTable),
       fuzzyTables: fuzzy.map((f) => f.sourceTable),
+      unmatchedTables: none.map((n) => n.sourceTable),
+      allUnmappedTables: unmapped.map((u) => u.sourceTable),
     };
   }, [items]);
 
@@ -242,16 +247,29 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
   const selectedSourceSet = useMemo(() => new Set(selectedSources), [selectedSources]);
 
   const handleSelectFuzzyToo = () => {
-    const toAdd = stats.fuzzyTables.filter((src) => !!targetOverrides[src]);
+    const toAdd = stats.fuzzyTables;
     if (toAdd.length === 0) return;
     setSelectedSources((prev) => Array.from(new Set([...prev, ...toAdd])));
     message.info(`已一并勾选 ${toAdd.length} 张疑似推荐表，请确认目标表映射无误`);
   };
 
   const handleSelectHighOnly = () => {
-    const highValid = stats.highTables.filter((src) => !!targetOverrides[src]);
+    const highValid = stats.highTables;
     setSelectedSources(highValid);
     message.info(`已仅保留勾选 ${highValid.length} 张高置信匹配表`);
+  };
+
+  const handleSelectUnmatchedToo = () => {
+    const toAdd = stats.unmatchedTables;
+    if (toAdd.length === 0) return;
+    setSelectedSources((prev) => Array.from(new Set([...prev, ...toAdd])));
+    message.info(`已一并勾选 ${toAdd.length} 张未匹配源表（将创建为停用态「待选目标表」骨架任务）`);
+  };
+
+  const handleSelectAllUnmapped = () => {
+    if (stats.allUnmappedTables.length === 0) return;
+    setSelectedSources(stats.allUnmappedTables);
+    message.info(`已全选 ${stats.allUnmappedTables.length} 张未建任务源表`);
   };
 
   const handleClearSelection = () => {
@@ -266,11 +284,11 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
       }))
       .filter((x) => {
         const it = itemBySourceMap.get(x.sourceTable);
-        return !!x.targetTable && !!it && !it.alreadyMapped && !it.ignored;
+        return !!it && !it.alreadyMapped && !it.ignored;
       });
 
     if (validItems.length === 0) {
-      message.warning('请勾选至少一张已指定目标表的源表');
+      message.warning('请至少勾选一张未建任务的源表');
       return;
     }
 
@@ -283,14 +301,62 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
         batchSize: 5000,
         defaultNullFallback,
       });
-      if (res.failedCount === 0 && (!res.warnings || res.warnings.length === 0)) {
+      const emptyFieldCount = res.emptyFieldCount ?? 0;
+      const noTargetCount = res.noTargetCount ?? 0;
+      const skeletonCount = emptyFieldCount + noTargetCount;
+      const readyCount = Math.max(0, res.createdCount - skeletonCount);
+      const hasErrors = res.failedCount > 0 || (res.errors && res.errors.length > 0);
+      const hasWarnings = Boolean(res.warnings && res.warnings.length > 0);
+
+      if (!hasErrors && !hasWarnings && skeletonCount === 0) {
         message.success(`整库批量生成完成：成功创建 ${res.createdCount} 个 1:1 映射任务（已自动完成智能字段配对）`);
       } else {
-        Modal.warning({
-          title: `批量生成完成：成功 ${res.createdCount} 个${res.failedCount > 0 ? `，失败 ${res.failedCount} 个` : ''}`,
-          width: 620,
+        const openModal = hasErrors ? Modal.warning : Modal.info;
+        openModal({
+          title: `批量生成完成：共创建 ${res.createdCount} 个任务${res.failedCount > 0 ? `，失败 ${res.failedCount} 个` : ''}`,
+          width: 640,
           content: (
             <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={10}>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-default)',
+                }}
+              >
+                <StatusPill tone="green" mono>
+                  已就绪 {readyCount} 个
+                </StatusPill>
+                {emptyFieldCount > 0 && (
+                  <StatusPill tone="amber" mono>
+                    待配字段骨架 (0列·停用) {emptyFieldCount} 个
+                  </StatusPill>
+                )}
+                {noTargetCount > 0 && (
+                  <StatusPill tone="amber" mono>
+                    待选目标表骨架 (停用) {noTargetCount} 个
+                  </StatusPill>
+                )}
+                {res.skippedCount > 0 && (
+                  <StatusPill tone="neutral" mono>
+                    已跳过 {res.skippedCount} 个
+                  </StatusPill>
+                )}
+                {res.failedCount > 0 && (
+                  <StatusPill tone="red" mono>
+                    失败 {res.failedCount} 个
+                  </StatusPill>
+                )}
+              </div>
+              {skeletonCount > 0 && (
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                  未指定目标表或字段 0 匹配的源表已安全创建为「停用态骨架任务」，不会阻塞批量建表流程。您可在任务清单顶部点击「待配置」一键筛出，进入映射编辑器补选目标表或配置字段后再启用。
+                </div>
+              )}
               {res.errors && res.errors.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 600, color: 'var(--status-red-text)', marginBottom: 4 }}>
@@ -318,7 +384,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
               {res.warnings && res.warnings.length > 0 && (
                 <div>
                   <div style={{ fontWeight: 600, color: 'var(--status-amber-text)', marginBottom: 4 }}>
-                    含模糊匹配字段提醒（建议执行前抽检，{res.warnings.length}）：
+                    含模糊匹配或骨架任务提醒（{res.warnings.length}）：
                   </div>
                   <div
                     className="mono"
@@ -352,14 +418,21 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
     }
   };
 
-  const validSelectedCount = useMemo(
-    () =>
-      selectedSources.filter((s) => {
-        const it = itemBySourceMap.get(s);
-        return !!targetOverrides[s] && !!it && !it.alreadyMapped && !it.ignored;
-      }).length,
-    [selectedSources, itemBySourceMap, targetOverrides]
-  );
+  const { validSelectedCount, selectedWithTargetCount, selectedNoTargetCount } = useMemo(() => {
+    let withTarget = 0;
+    let noTarget = 0;
+    selectedSources.forEach((s) => {
+      const it = itemBySourceMap.get(s);
+      if (!it || it.alreadyMapped || it.ignored) return;
+      if (targetOverrides[s]) withTarget += 1;
+      else noTarget += 1;
+    });
+    return {
+      validSelectedCount: withTarget + noTarget,
+      selectedWithTargetCount: withTarget,
+      selectedNoTargetCount: noTarget,
+    };
+  }, [selectedSources, itemBySourceMap, targetOverrides]);
 
   const chipBtnStyle = (active: boolean): React.CSSProperties => ({
     padding: 0,
@@ -399,14 +472,14 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
         <Alert
           type="info"
           showIcon
-          message="已启用多维智能匹配（表名规范化 + 缩写/编辑距离模糊 + 中文表注释相似度，1:1 防冲突分配）：高置信（≥85%）已自动勾选，疑似推荐（60–84%）已填入候选但需核对后勾选；下拉框自动置顶 Top-3 相近表。若目标库尚未建表，请先点击「结构迁移 DDL」一键建表与索引。"
+          message="已启用多维智能匹配（表名规范化 + 缩写/编辑距离模糊 + 中文表注释相似度，1:1 防冲突分配）：高置信（≥85%）已自动勾选，疑似推荐（60–84%）已填入候选但需核对后勾选；未匹配源表也可直接勾选生成「停用态待配骨架任务」，字段 0 匹配的表对同样会创建为停用骨架任务而非报错失败，后续进入映射编辑器补选目标表或配置字段即可。"
         />
 
-        <Row gutter={16} align="middle">
-          <Col span={7}>
+        <Row gutter={12} align="middle">
+          <Col span={6}>
             <Input
               allowClear
-              placeholder="搜索源表名 / 注释 / 目标表名 / 匹配依据"
+              placeholder="搜索源表名 / 注释 / 目标表名"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
             />
@@ -435,22 +508,32 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
               ]}
             />
           </Col>
-          <Col span={8} style={{ textAlign: 'right' }}>
-            <Space size={14}>
+          <Col span={9} style={{ textAlign: 'right' }}>
+            <Space size={10} wrap>
               <Tooltip title="开启后，目标表所有非空（非主键）列自动附带「空值按类型兜底」清洗规则：文本→空格、数值→0、布尔→false、日期→1970-01-01">
-                <Space size={6}>
+                <Space size={5}>
                   <Switch size="small" checked={defaultNullFallback} onChange={setDefaultNullFallback} />
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                    非空列空值兜底
+                    非空列兜底
                   </span>
                 </Space>
               </Tooltip>
-              <Space size={6}>
+              <Space size={5}>
                 <Switch size="small" checked={onlyUnmapped} onChange={setOnlyUnmapped} />
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                  仅看未建任务
+                  仅看未建
                 </span>
               </Space>
+              <Tooltip title="强制清空元数据缓存并重新扫描源库与目标库最新表清单">
+                <Button
+                  size="small"
+                  loading={loading}
+                  icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                  onClick={() => void loadPreview(true)}
+                >
+                  刷新库表
+                </Button>
+              </Tooltip>
             </Space>
           </Col>
         </Row>
@@ -509,7 +592,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
               style={chipBtnStyle(tierFilter === 'UNMATCHED')}
               onClick={() => setTierFilter((prev) => (prev === 'UNMATCHED' ? 'ALL' : 'UNMATCHED'))}
             >
-              <StatusPill tone="neutral" mono>
+              <StatusPill tone={stats.unmatchedCount > 0 ? 'amber' : 'neutral'} mono>
                 未匹配 {stats.unmatchedCount}
               </StatusPill>
             </button>
@@ -525,6 +608,16 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
                 一并勾选疑似推荐 ({stats.fuzzyCount})
               </Button>
             )}
+            {stats.unmatchedCount > 0 && (
+              <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectUnmatchedToo}>
+                一并勾选未匹配 ({stats.unmatchedCount})
+              </Button>
+            )}
+            {stats.allUnmappedCount > 0 && (
+              <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectAllUnmapped}>
+                全选未建表 ({stats.allUnmappedCount})
+              </Button>
+            )}
             {selectedSources.length > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleClearSelection}>
                 清空勾选
@@ -532,6 +625,22 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
             )}
           </Space>
         </div>
+
+        {selectedNoTargetCount > 0 && (
+          <Alert
+            type="info"
+            showIcon
+            message={
+              <span>
+                已勾选 <span className="mono" style={{ fontWeight: 600 }}>{validSelectedCount}</span> 张源表（含{' '}
+                <span className="mono" style={{ fontWeight: 600 }}>{selectedWithTargetCount}</span> 张已指定目标表、
+                <span className="mono" style={{ fontWeight: 600 }}>{selectedNoTargetCount}</span> 张未指定目标表）；其中{' '}
+                <span className="mono" style={{ fontWeight: 600 }}>{selectedNoTargetCount}</span>{' '}
+                张未指定目标表的源表将创建为「停用态 · 待选目标表」骨架任务，后续可在映射编辑器中补选目标表并启用。
+              </span>
+            }
+          />
+        )}
 
         {duplicateTargets.length > 0 && (
           <Alert
@@ -578,12 +687,12 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
             onChange: (keys) => {
               const filtered = keys.map(String).filter((src) => {
                 const it = itemBySourceMap.get(src);
-                return !!it && !it.alreadyMapped && !it.ignored && !!targetOverrides[src];
+                return !!it && !it.alreadyMapped && !it.ignored;
               });
               setSelectedSources(filtered);
             },
             getCheckboxProps: (r: BatchPreviewItem) => ({
-              disabled: r.alreadyMapped || !!r.ignored || !targetOverrides[r.sourceTable],
+              disabled: r.alreadyMapped || !!r.ignored,
             }),
           }}
           columns={[
@@ -670,7 +779,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
                       disabled={r.alreadyMapped || !!r.ignored}
                       status={isDup ? 'warning' : undefined}
                       style={{ flex: 1, minWidth: 0 }}
-                      placeholder="请选择目标表"
+                      placeholder="留空则创建为待选目标表骨架任务"
                       value={currentTarget}
                       filterOption={filterDualOption}
                       optionRender={renderDualOption}
@@ -695,8 +804,6 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
                           if (!selectedSourceSet.has(r.sourceTable) && !r.alreadyMapped && !r.ignored) {
                             setSelectedSources((prev) => [...prev, r.sourceTable]);
                           }
-                        } else {
-                          setSelectedSources((prev) => prev.filter((s) => s !== r.sourceTable));
                         }
                       }}
                     />

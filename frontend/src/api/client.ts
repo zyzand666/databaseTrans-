@@ -14,6 +14,7 @@ import type {
   CloneProjectRequest,
   ColumnCoverageDetail,
   ColumnMeta,
+  DatasourceCacheRefreshResult,
   DdlExecuteResult,
   DdlSequencePreview,
   DdlSequenceSummary,
@@ -133,6 +134,8 @@ interface ApiCacheEntry<T = unknown> {
 const apiReadCache = new Map<string, ApiCacheEntry>();
 const apiInFlight = new Map<string, Promise<unknown>>();
 
+const META_CACHE_BUST_KEY = 'db_migrator_meta_cache_bust';
+
 export function invalidateApiCache(prefix?: string) {
   if (!prefix) {
     apiReadCache.clear();
@@ -143,6 +146,46 @@ export function invalidateApiCache(prefix?: string) {
       apiReadCache.delete(key);
     }
   }
+}
+
+export function invalidateMetadataReadCache(dsId?: string) {
+  if (dsId && dsId !== '*') {
+    invalidateApiCache(`meta:${dsId}:`);
+  } else {
+    invalidateApiCache('meta:');
+  }
+  for (const key of apiReadCache.keys()) {
+    if (
+      key.startsWith('project:') &&
+      (key.endsWith(':batch-preview') || key.includes(':coverage:'))
+    ) {
+      apiReadCache.delete(key);
+    }
+  }
+}
+
+function broadcastMetadataCacheBust(dsId?: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      META_CACHE_BUST_KEY,
+      JSON.stringify({ dsId: dsId ?? '*', ts: Date.now() })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e: StorageEvent) => {
+    if (e.key !== META_CACHE_BUST_KEY || !e.newValue) return;
+    try {
+      const parsed = JSON.parse(e.newValue) as { dsId?: string };
+      invalidateMetadataReadCache(parsed?.dsId);
+    } catch {
+      invalidateMetadataReadCache();
+    }
+  });
 }
 
 function dedupedGet<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, forceRefresh = false): Promise<T> {
@@ -257,6 +300,22 @@ export const api = {
   testDatasource: async (payload: Partial<MigDatasource>) => {
     const res = await unwrap<TestConnectionResult>(http.post('/datasources/test', payload));
     invalidateApiCache('datasources:');
+    return res;
+  },
+  refreshDatasourceCache: async (id: string) => {
+    const res = await unwrap<DatasourceCacheRefreshResult>(
+      http.post(`/datasources/${encodeURIComponent(id)}/refresh-cache`)
+    );
+    invalidateMetadataReadCache(id);
+    broadcastMetadataCacheBust(id);
+    return res;
+  },
+  refreshAllDatasourceCaches: async () => {
+    const res = await unwrap<DatasourceCacheRefreshResult>(
+      http.post('/datasources/refresh-cache-all')
+    );
+    invalidateMetadataReadCache();
+    broadcastMetadataCacheBust('*');
     return res;
   },
   listSchemas: (dsId: string, refresh = false, signal?: AbortSignal) =>
@@ -667,13 +726,19 @@ export const api = {
     dedupedGet(
       `project:${projectId}:batch-preview`,
       20000,
-      () => unwrap<BatchPreviewResult>(http.get(`/projects/${projectId}/jobs/batch-preview`, HEAVY_TIMEOUT)),
+      () =>
+        unwrap<BatchPreviewResult>(
+          http.get(
+            `/projects/${projectId}/jobs/batch-preview`,
+            forceRefresh ? { ...HEAVY_TIMEOUT, params: { refresh: true } } : HEAVY_TIMEOUT
+          )
+        ),
       forceRefresh
     ),
   batchGenerateJobs: async (
     projectId: string,
     payload: {
-      items: Array<{ sourceTable: string; targetTable: string; jobName?: string }>;
+      items: Array<{ sourceTable: string; targetTable?: string; jobName?: string }>;
       writeMode?: string;
       preCleanMode?: string;
       batchSize?: number;

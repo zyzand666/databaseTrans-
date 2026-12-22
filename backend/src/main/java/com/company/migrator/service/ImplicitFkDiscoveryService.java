@@ -194,16 +194,46 @@ public class ImplicitFkDiscoveryService {
         m.put(fullForm, fullForm);
     }
 
-    public void evictProjectCache(Long projectId) {
+    public int evictProjectCache(Long projectId) {
         if (projectId == null) {
-            return;
+            return 0;
         }
+        int evicted = 0;
         String prefix = projectId + "|";
         for (String key : new ArrayList<String>(discoverCache.keySet())) {
-            if (key.startsWith(prefix)) {
-                discoverCache.remove(key);
+            if (key.startsWith(prefix) && discoverCache.remove(key) != null) {
+                evicted++;
             }
         }
+        return evicted;
+    }
+
+    public Set<Long> evictAllProjectIds() {
+        Set<Long> evicted = new HashSet<Long>();
+        for (String key : new ArrayList<String>(discoverCache.keySet())) {
+            if (discoverCache.remove(key) != null && key != null) {
+                int sep = key.indexOf('|');
+                if (sep > 0) {
+                    try {
+                        evicted.add(Long.valueOf(key.substring(0, sep)));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        discoverCache.clear();
+        return evicted;
+    }
+
+    public int evictAllCaches() {
+        int evicted = 0;
+        for (String key : new ArrayList<String>(discoverCache.keySet())) {
+            if (discoverCache.remove(key) != null) {
+                evicted++;
+            }
+        }
+        discoverCache.clear();
+        return evicted;
     }
 
     /**

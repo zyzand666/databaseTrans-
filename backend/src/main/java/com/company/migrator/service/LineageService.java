@@ -112,6 +112,28 @@ public class LineageService {
         metaExecutor.shutdownNow();
     }
 
+    public boolean evictProjectCache(Long projectId) {
+        if (projectId == null) {
+            return false;
+        }
+        return graphCache.remove(projectId) != null;
+    }
+
+    public Set<Long> evictAllProjectIds() {
+        Set<Long> evicted = new HashSet<Long>();
+        for (Long pid : new ArrayList<Long>(graphCache.keySet())) {
+            if (graphCache.remove(pid) != null) {
+                evicted.add(pid);
+            }
+        }
+        graphCache.clear();
+        return evicted;
+    }
+
+    public int evictAllCaches() {
+        return evictAllProjectIds().size();
+    }
+
     public ProjectLineageGraph buildProjectLineage(Long projectId, boolean forceRefresh) {
         long startNs = System.nanoTime();
         MigProject project = projectService.getById(projectId);

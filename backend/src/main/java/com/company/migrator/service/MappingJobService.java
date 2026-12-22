@@ -314,11 +314,26 @@ public class MappingJobService {
         Set<String> targetSeen = new LinkedHashSet<String>();
         Set<String> writeModes = new LinkedHashSet<String>();
         boolean anyTruncate = false;
-        if (dsl.getTargets() != null) {
+        int mappedFieldCount = 0;
+        boolean anyBlankTarget = false;
+        boolean anyEmptyFields = false;
+        if (dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            anyBlankTarget = true;
+        } else {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
-                if (ts == null) continue;
-                if (!isBlank(ts.getTable()) && targetSeen.add(ts.getTable().trim())) {
+                if (ts == null) {
+                    anyBlankTarget = true;
+                    continue;
+                }
+                if (isBlank(ts.getTable())) {
+                    anyBlankTarget = true;
+                } else if (targetSeen.add(ts.getTable().trim())) {
                     targetTables.add(ts.getTable().trim());
+                }
+                int fmSize = ts.getFieldMappings() != null ? ts.getFieldMappings().size() : 0;
+                mappedFieldCount += fmSize;
+                if (fmSize == 0) {
+                    anyEmptyFields = true;
                 }
                 if (ts.getWriteStrategy() != null) {
                     if (!isBlank(ts.getWriteStrategy().getWriteMode())) {
@@ -331,6 +346,14 @@ public class MappingJobService {
             }
         }
         dto.setTargetTables(targetTables);
+        dto.setMappedFieldCount(Integer.valueOf(mappedFieldCount));
+        if (anyBlankTarget) {
+            dto.setConfigStatus("NEED_TARGET");
+        } else if (anyEmptyFields || mappedFieldCount == 0) {
+            dto.setConfigStatus("NEED_FIELDS");
+        } else {
+            dto.setConfigStatus("READY");
+        }
         if (writeModes.size() == 1) {
             dto.setWriteModeSummary(writeModes.iterator().next());
         } else if (writeModes.size() > 1) {
@@ -2006,24 +2029,36 @@ public class MappingJobService {
     }
 
     public BatchPreviewResult batchPreview(Long projectId) {
+        return batchPreview(projectId, false);
+    }
+
+    public BatchPreviewResult batchPreview(Long projectId, boolean forceRefresh) {
         MigProject project = projectService.getById(projectId);
+        if (forceRefresh) {
+            if (project.getSourceDsId() != null) {
+                metadataService.evictDatasourceCache(project.getSourceDsId());
+            }
+            if (project.getTargetDsId() != null) {
+                metadataService.evictDatasourceCache(project.getTargetDsId());
+            }
+        }
         List<TableSummary> srcTables;
         List<TableSummary> tgtTables;
         if (sharedIoExecutor != null) {
             try {
                 Future<List<TableSummary>> fSrc = sharedIoExecutor.submit(
-                        () -> metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false));
+                        () -> metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh));
                 Future<List<TableSummary>> fTgt = sharedIoExecutor.submit(
-                        () -> metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false));
+                        () -> metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), forceRefresh));
                 srcTables = fSrc.get();
                 tgtTables = fTgt.get();
             } catch (Exception e) {
-                srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false);
-                tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false);
+                srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh);
+                tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), forceRefresh);
             }
         } else {
-            srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), false);
-            tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), false);
+            srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh);
+            tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), forceRefresh);
         }
         CachedProjectDsls cachedDsls = getCachedParsedProjectDsls(projectId);
 
@@ -2134,72 +2169,35 @@ public class MappingJobService {
 
         List<MigMappingJob> jobsToInsert = new ArrayList<MigMappingJob>(req.getItems().size());
         List<MigMappingSnapshot> snapsToInsert = new ArrayList<MigMappingSnapshot>(req.getItems().size());
+        // 0 = normal ready job, 1 = 0-field skeleton (NEED_FIELDS), 2 = no-target skeleton (NEED_TARGET)
+        List<Integer> jobKinds = new ArrayList<Integer>(req.getItems().size());
         LocalDateTime batchNow = LocalDateTime.now();
 
         for (BatchGenerateItem item : req.getItems()) {
-            if (isBlank(item.getSourceTable()) || isBlank(item.getTargetTable())) {
+            if (item == null || isBlank(item.getSourceTable())) {
                 result.setSkippedCount(result.getSkippedCount() + 1);
                 continue;
             }
+            String srcTableTrimmed = item.getSourceTable().trim();
+            boolean hasTarget = !isBlank(item.getTargetTable());
+            String tgtTableTrimmed = hasTarget ? item.getTargetTable().trim() : "";
+            String itemLabel = hasTarget ? (srcTableTrimmed + " → " + tgtTableTrimmed) : srcTableTrimmed;
             try {
-                TableMeta srcMeta = prefetchedSrc.get(item.getSourceTable());
+                TableMeta srcMeta = prefetchedSrc.get(srcTableTrimmed);
                 if (srcMeta == null) {
-                    srcMeta = metadataService.inspectTable(project.getSourceDsId(), project.getSourceSchema(), item.getSourceTable());
+                    srcMeta = metadataService.inspectTable(project.getSourceDsId(), project.getSourceSchema(), srcTableTrimmed);
                 }
-                TableMeta tgtMeta = prefetchedTgt.get(item.getTargetTable());
-                if (tgtMeta == null) {
-                    tgtMeta = metadataService.inspectTable(project.getTargetDsId(), project.getTargetSchema(), item.getTargetTable());
-                }
-
                 if (srcMeta == null || srcMeta.getColumns() == null || srcMeta.getColumns().isEmpty()) {
                     result.setFailedCount(result.getFailedCount() + 1);
-                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
-                            + ": 源表不存在或未读取到任何字段");
+                    result.getErrors().add(itemLabel + ": 源表不存在或未读取到任何字段");
                     continue;
-                }
-                if (tgtMeta == null || tgtMeta.getColumns() == null || tgtMeta.getColumns().isEmpty()) {
-                    result.setFailedCount(result.getFailedCount() + 1);
-                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
-                            + ": 目标表在目标库中不存在或无可用字段，请先执行结构迁移(DDL)建表");
-                    continue;
-                }
-
-                List<ColBrief> srcBriefs = new ArrayList<ColBrief>();
-                for (ColumnMeta c : srcMeta.getColumns()) {
-                    ColBrief b = new ColBrief();
-                    b.setName("t0." + c.getName());
-                    b.setComment(c.getComment());
-                    b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
-                    srcBriefs.add(b);
-                }
-                List<ColBrief> tgtBriefs = new ArrayList<ColBrief>();
-                for (ColumnMeta c : tgtMeta.getColumns()) {
-                    ColBrief b = new ColBrief();
-                    b.setName(c.getName());
-                    b.setComment(c.getComment());
-                    b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
-                    tgtBriefs.add(b);
-                }
-                List<AutoMatchPair> matched = autoMatch(srcBriefs, tgtBriefs, item.getSourceTable(), item.getTargetTable());
-                if (matched.isEmpty()) {
-                    result.setFailedCount(result.getFailedCount() + 1);
-                    result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable()
-                            + ": 源表与目标表未自动匹配到任何同名或同义字段，请通过可视化编辑器手动配置");
-                    continue;
-                }
-
-                int fuzzyColCount = 0;
-                for (AutoMatchPair pair : matched) {
-                    if (pair.getScore() != null && pair.getScore() < SmartMetadataMatcher.TABLE_HIGH_CONFIDENCE) {
-                        fuzzyColCount++;
-                    }
                 }
 
                 MappingJobDsl dsl = new MappingJobDsl();
                 MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
                 base.setAlias("t0");
                 base.setSchema(project.getSourceSchema());
-                base.setTable(item.getSourceTable());
+                base.setTable(srcTableTrimmed);
                 base.setPkColumns(srcMeta.getPrimaryKeys() != null ? srcMeta.getPrimaryKeys() : new ArrayList<String>());
 
                 MappingJobDsl.SourceSpec srcSpec = new MappingJobDsl.SourceSpec();
@@ -2210,13 +2208,9 @@ public class MappingJobService {
                 MappingJobDsl.TargetTableSpec tgtSpec = new MappingJobDsl.TargetTableSpec();
                 tgtSpec.setTargetId("tgt_1");
                 tgtSpec.setSchema(project.getTargetSchema());
-                tgtSpec.setTable(item.getTargetTable());
+
                 MappingJobDsl.PkStrategySpec pkSpec = new MappingJobDsl.PkStrategySpec();
                 pkSpec.setMode("KEEP_SOURCE");
-                if (tgtMeta.getPrimaryKeys() != null && !tgtMeta.getPrimaryKeys().isEmpty()) {
-                    pkSpec.setPkColumn(tgtMeta.getPrimaryKeys().get(0));
-                }
-                tgtSpec.setPkStrategy(pkSpec);
 
                 MappingJobDsl.WriteStrategySpec ws = new MappingJobDsl.WriteStrategySpec();
                 ws.setWriteMode(writeMode);
@@ -2224,34 +2218,117 @@ public class MappingJobService {
                 ws.setBatchSize(batchSize);
                 tgtSpec.setWriteStrategy(ws);
 
-                Map<String, ColumnMeta> tgtColByName = new HashMap<String, ColumnMeta>();
-                for (ColumnMeta c : tgtMeta.getColumns()) {
-                    tgtColByName.put(c.getName().toLowerCase(), c);
-                }
-                boolean enableNullFallback = req.getDefaultNullFallback() == null || req.getDefaultNullFallback().booleanValue();
+                int jobKind;
+                int enabledFlag;
+                String baseJobName;
+                String changeNote;
+                String warningMsg = null;
 
-                List<MappingJobDsl.FieldMappingSpec> fieldMappings = new ArrayList<MappingJobDsl.FieldMappingSpec>();
-                for (AutoMatchPair pair : matched) {
-                    MappingJobDsl.FieldMappingSpec fm = new MappingJobDsl.FieldMappingSpec();
-                    fm.setTargetCol(pair.getTargetCol());
-                    fm.setMode("DIRECT");
-                    fm.setSourceCol(pair.getSourceCol());
-                    fm.setOnExceedLen("ERROR");
-                    if (enableNullFallback) {
-                        ColumnMeta tCol = tgtColByName.get(pair.getTargetCol().toLowerCase());
-                        if (tCol != null && !tCol.isNullable() && !tCol.isPrimaryKey()
-                                && isBlank(tCol.getDefaultValue()) && !tCol.isAutoIncrement()) {
-                            fm.getTransforms().add("NULL_TO_DEFAULT");
+                if (!hasTarget) {
+                    // Case 1: No-target skeleton (NEED_TARGET) — disabled draft so full batch run won't break
+                    tgtSpec.setTable("");
+                    tgtSpec.setPkStrategy(pkSpec);
+                    tgtSpec.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>());
+                    dsl.getTargets().add(tgtSpec);
+
+                    jobKind = 2;
+                    enabledFlag = 0;
+                    baseJobName = !isBlank(item.getJobName())
+                            ? item.getJobName().trim()
+                            : (srcTableTrimmed + "（待选目标表）");
+                    changeNote = "整库批量生成骨架（未指定目标表，待手工选择目标表与字段）";
+                } else {
+                    TableMeta tgtMeta = prefetchedTgt.get(tgtTableTrimmed);
+                    if (tgtMeta == null) {
+                        tgtMeta = metadataService.inspectTable(project.getTargetDsId(), project.getTargetSchema(), tgtTableTrimmed);
+                    }
+                    if (tgtMeta == null || tgtMeta.getColumns() == null || tgtMeta.getColumns().isEmpty()) {
+                        result.setFailedCount(result.getFailedCount() + 1);
+                        result.getErrors().add(itemLabel
+                                + ": 目标表在目标库中不存在或无可用字段，请先执行结构迁移(DDL)建表");
+                        continue;
+                    }
+
+                    tgtSpec.setTable(tgtTableTrimmed);
+                    if (tgtMeta.getPrimaryKeys() != null && !tgtMeta.getPrimaryKeys().isEmpty()) {
+                        pkSpec.setPkColumn(tgtMeta.getPrimaryKeys().get(0));
+                    }
+                    tgtSpec.setPkStrategy(pkSpec);
+
+                    List<ColBrief> srcBriefs = new ArrayList<ColBrief>();
+                    for (ColumnMeta c : srcMeta.getColumns()) {
+                        ColBrief b = new ColBrief();
+                        b.setName("t0." + c.getName());
+                        b.setComment(c.getComment());
+                        b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
+                        srcBriefs.add(b);
+                    }
+                    List<ColBrief> tgtBriefs = new ArrayList<ColBrief>();
+                    for (ColumnMeta c : tgtMeta.getColumns()) {
+                        ColBrief b = new ColBrief();
+                        b.setName(c.getName());
+                        b.setComment(c.getComment());
+                        b.setCanonicalType(c.getCanonicalType() != null ? c.getCanonicalType().name() : null);
+                        tgtBriefs.add(b);
+                    }
+                    List<AutoMatchPair> matched = autoMatch(srcBriefs, tgtBriefs, srcTableTrimmed, tgtTableTrimmed);
+
+                    baseJobName = !isBlank(item.getJobName())
+                            ? item.getJobName().trim()
+                            : (srcTableTrimmed + " → " + tgtTableTrimmed);
+
+                    if (matched.isEmpty()) {
+                        // Case 2: 0-field skeleton (NEED_FIELDS) — disabled draft for manual field configuration
+                        tgtSpec.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>());
+                        dsl.getTargets().add(tgtSpec);
+
+                        jobKind = 1;
+                        enabledFlag = 0;
+                        changeNote = "整库批量生成骨架（0 个自动匹配字段，待手工配置映射）";
+                    } else {
+                        // Case 3: Matched fields (READY) — enabled standard 1:1 job
+                        int fuzzyColCount = 0;
+                        for (AutoMatchPair pair : matched) {
+                            if (pair.getScore() != null && pair.getScore() < SmartMetadataMatcher.TABLE_HIGH_CONFIDENCE) {
+                                fuzzyColCount++;
+                            }
+                        }
+
+                        Map<String, ColumnMeta> tgtColByName = new HashMap<String, ColumnMeta>();
+                        for (ColumnMeta c : tgtMeta.getColumns()) {
+                            tgtColByName.put(c.getName().toLowerCase(), c);
+                        }
+                        boolean enableNullFallback = req.getDefaultNullFallback() == null || req.getDefaultNullFallback().booleanValue();
+
+                        List<MappingJobDsl.FieldMappingSpec> fieldMappings = new ArrayList<MappingJobDsl.FieldMappingSpec>();
+                        for (AutoMatchPair pair : matched) {
+                            MappingJobDsl.FieldMappingSpec fm = new MappingJobDsl.FieldMappingSpec();
+                            fm.setTargetCol(pair.getTargetCol());
+                            fm.setMode("DIRECT");
+                            fm.setSourceCol(pair.getSourceCol());
+                            fm.setOnExceedLen("ERROR");
+                            if (enableNullFallback) {
+                                ColumnMeta tCol = tgtColByName.get(pair.getTargetCol().toLowerCase());
+                                if (tCol != null && !tCol.isNullable() && !tCol.isPrimaryKey()
+                                        && isBlank(tCol.getDefaultValue()) && !tCol.isAutoIncrement()) {
+                                    fm.getTransforms().add("NULL_TO_DEFAULT");
+                                }
+                            }
+                            fieldMappings.add(fm);
+                        }
+                        tgtSpec.setFieldMappings(fieldMappings);
+                        dsl.getTargets().add(tgtSpec);
+
+                        jobKind = 0;
+                        enabledFlag = 1;
+                        changeNote = "整库批量生成 1:1 映射（匹配字段 " + fieldMappings.size() + " 个"
+                                + (fuzzyColCount > 0 ? "，含模糊推荐 " + fuzzyColCount + " 个" : "") + "）";
+                        if (fuzzyColCount > 0) {
+                            warningMsg = ": 包含 " + fuzzyColCount + " 个模糊/注释推荐字段，建议执行前抽检确认";
                         }
                     }
-                    fieldMappings.add(fm);
                 }
-                tgtSpec.setFieldMappings(fieldMappings);
-                dsl.getTargets().add(tgtSpec);
 
-                String baseJobName = !isBlank(item.getJobName())
-                        ? item.getJobName().trim()
-                        : (item.getSourceTable() + " → " + item.getTargetTable());
                 String finalJobName = baseJobName;
                 int suffix = 2;
                 while (usedNames.contains(finalJobName.toLowerCase())) {
@@ -2273,7 +2350,7 @@ public class MappingJobService {
                 job.setJobCode(jobCode);
                 job.setJobName(finalJobName);
                 job.setMappingType("ONE_TO_ONE");
-                job.setEnabled(1);
+                job.setEnabled(enabledFlag);
                 job.setVersion(1);
                 job.setDependsOnJson("[]");
                 job.setDslJson(dslJson);
@@ -2281,24 +2358,28 @@ public class MappingJobService {
                 job.setUpdatedAt(batchNow);
                 job.setDeleted(0);
                 jobsToInsert.add(job);
+                jobKinds.add(Integer.valueOf(jobKind));
 
                 MigMappingSnapshot snap = new MigMappingSnapshot();
                 snap.setId(IdWorker.getId());
                 snap.setJobId(jobId);
                 snap.setVersion(1);
                 snap.setDslJson(dslJson);
-                snap.setChangeNote("整库批量生成 1:1 映射（匹配字段 " + fieldMappings.size() + " 个"
-                        + (fuzzyColCount > 0 ? "，含模糊推荐 " + fuzzyColCount + " 个" : "") + "）");
+                snap.setChangeNote(changeNote);
                 snap.setCreatedBy("admin");
                 snap.setCreatedAt(batchNow);
                 snapsToInsert.add(snap);
 
-                if (fuzzyColCount > 0) {
-                    result.getWarnings().add(finalJobName + ": 包含 " + fuzzyColCount + " 个模糊/注释推荐字段，建议执行前抽检确认");
+                if (jobKind == 2) {
+                    result.getWarnings().add(finalJobName + ": 未指定目标表，已创建为停用骨架任务，请在映射编辑器中选择目标表并配置字段");
+                } else if (jobKind == 1) {
+                    result.getWarnings().add(finalJobName + ": 源表与目标表无自动匹配字段（0 列），已创建为停用骨架任务，请在映射编辑器中手工配置字段映射");
+                } else if (warningMsg != null) {
+                    result.getWarnings().add(finalJobName + warningMsg);
                 }
             } catch (Exception ex) {
                 result.setFailedCount(result.getFailedCount() + 1);
-                result.getErrors().add(item.getSourceTable() + " → " + item.getTargetTable() + ": " + ex.getMessage());
+                result.getErrors().add(itemLabel + ": " + ex.getMessage());
             }
         }
 
@@ -2324,8 +2405,14 @@ public class MappingJobService {
                     batchSession.flushStatements();
                     batchSession.commit();
                     result.setCreatedCount(jobsToInsert.size());
-                    for (MigMappingJob j : jobsToInsert) {
-                        result.getCreatedJobCodes().add(j.getJobCode());
+                    for (int i = 0; i < jobsToInsert.size(); i++) {
+                        result.getCreatedJobCodes().add(jobsToInsert.get(i).getJobCode());
+                        int k = jobKinds.get(i).intValue();
+                        if (k == 1) {
+                            result.setEmptyFieldCount(result.getEmptyFieldCount() + 1);
+                        } else if (k == 2) {
+                            result.setNoTargetCount(result.getNoTargetCount() + 1);
+                        }
                     }
                 } catch (Exception batchEx) {
                     batchSession.rollback();
@@ -2333,11 +2420,17 @@ public class MappingJobService {
                     for (int i = 0; i < jobsToInsert.size(); i++) {
                         MigMappingJob j = jobsToInsert.get(i);
                         MigMappingSnapshot s = snapsToInsert.get(i);
+                        int k = jobKinds.get(i).intValue();
                         try {
                             jobMapper.insert(j);
                             snapshotMapper.insert(s);
                             result.setCreatedCount(result.getCreatedCount() + 1);
                             result.getCreatedJobCodes().add(j.getJobCode());
+                            if (k == 1) {
+                                result.setEmptyFieldCount(result.getEmptyFieldCount() + 1);
+                            } else if (k == 2) {
+                                result.setNoTargetCount(result.getNoTargetCount() + 1);
+                            }
                         } catch (Exception rowEx) {
                             result.setFailedCount(result.getFailedCount() + 1);
                             result.getErrors().add(j.getJobName() + ": " + rowEx.getMessage());
@@ -2356,8 +2449,9 @@ public class MappingJobService {
         final Set<String> srcNames = new LinkedHashSet<String>();
         final Set<String> tgtNames = new LinkedHashSet<String>();
         for (BatchGenerateItem item : items) {
-            if (!isBlank(item.getSourceTable())) srcNames.add(item.getSourceTable());
-            if (!isBlank(item.getTargetTable())) tgtNames.add(item.getTargetTable());
+            if (item == null) continue;
+            if (!isBlank(item.getSourceTable())) srcNames.add(item.getSourceTable().trim());
+            if (!isBlank(item.getTargetTable())) tgtNames.add(item.getTargetTable().trim());
         }
         if (srcNames.isEmpty() && tgtNames.isEmpty()) {
             return;
@@ -2510,6 +2604,8 @@ public class MappingJobService {
         private int createdCount;
         private int skippedCount;
         private int failedCount;
+        private int emptyFieldCount;
+        private int noTargetCount;
         private List<String> createdJobCodes = new ArrayList<String>();
         private List<String> errors = new ArrayList<String>();
         private List<String> warnings = new ArrayList<String>();

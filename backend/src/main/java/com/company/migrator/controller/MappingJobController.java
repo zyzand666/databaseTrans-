@@ -942,8 +942,10 @@ public class MappingJobController {
     }
 
     @GetMapping("/api/projects/{projectId}/jobs/batch-preview")
-    public Result<MappingJobService.BatchPreviewResult> batchPreview(@PathVariable Long projectId) {
-        return Result.ok(mappingJobService.batchPreview(projectId));
+    public Result<MappingJobService.BatchPreviewResult> batchPreview(
+            @PathVariable Long projectId,
+            @RequestParam(defaultValue = "false") boolean refresh) {
+        return Result.ok(mappingJobService.batchPreview(projectId, refresh));
     }
 
     @PostMapping("/api/projects/{projectId}/jobs/batch-generate")
@@ -952,8 +954,9 @@ public class MappingJobController {
             @RequestBody MappingJobService.BatchGenerateReq req) {
         MappingJobService.BatchGenerateResult res = mappingJobService.batchGenerate(projectId, req);
         auditLogService.recordSuccess("JOB", "BATCH_GENERATE", "project#" + projectId, projectId,
-                String.format("整库批量生成 1:1 任务: 成功=%d, 跳过=%d, 失败=%d",
-                        res.getCreatedCount(), res.getSkippedCount(), res.getFailedCount()));
+                String.format("整库批量生成 1:1 任务: 成功=%d (0字段骨架=%d, 待选目标表骨架=%d), 跳过=%d, 失败=%d",
+                        res.getCreatedCount(), res.getEmptyFieldCount(), res.getNoTargetCount(),
+                        res.getSkippedCount(), res.getFailedCount()));
         return Result.ok(res);
     }
 

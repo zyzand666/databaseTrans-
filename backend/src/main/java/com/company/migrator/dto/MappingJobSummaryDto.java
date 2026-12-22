@@ -20,6 +20,8 @@ public class MappingJobSummaryDto extends MigMappingJob {
     private Boolean incrementalEnabled;
     private String lastRunStatus;
     private Long lastWriteRows;
+    private Integer mappedFieldCount;
+    private String configStatus; // READY | NEED_FIELDS | NEED_TARGET
 
     public static MappingJobSummaryDto from(MigMappingJob src) {
         MappingJobSummaryDto dto = new MappingJobSummaryDto();

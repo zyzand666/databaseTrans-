@@ -339,6 +339,8 @@ export interface MigMappingJob {
   incrementalEnabled?: boolean;
   lastRunStatus?: string;
   lastWriteRows?: number;
+  mappedFieldCount?: number;
+  configStatus?: 'READY' | 'NEED_FIELDS' | 'NEED_TARGET';
 }
 
 export type MappingJob = MigMappingJob;
@@ -722,9 +724,19 @@ export interface BatchGenerateResult {
   createdCount: number;
   skippedCount: number;
   failedCount: number;
+  emptyFieldCount?: number;
+  noTargetCount?: number;
   createdJobCodes: string[];
   errors: string[];
   warnings?: string[];
+}
+
+export interface DatasourceCacheRefreshResult {
+  datasourceId?: string;
+  datasourceName: string;
+  evictedMetadataCount: number;
+  evictedDerivedProjects: number;
+  refreshedAt: string;
 }
 
 export interface DdlTablePreview {

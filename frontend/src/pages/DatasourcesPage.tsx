@@ -25,6 +25,7 @@ import {
   Check,
   Copy,
   Database,
+  Eraser,
   Eye,
   FolderCog,
   FolderPlus,
@@ -32,6 +33,7 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   Wand2,
@@ -71,6 +73,8 @@ export default function DatasourcesPage() {
   const [editing, setEditing] = useState<MigDatasource | null>(null);
   const [testing, setTesting] = useState(false);
   const [testingRowId, setTestingRowId] = useState<string | null>(null);
+  const [refreshingCacheRowId, setRefreshingCacheRowId] = useState<string | null>(null);
+  const [refreshingAllCache, setRefreshingAllCache] = useState(false);
   const [batchTesting, setBatchTesting] = useState(false);
   const [batchTestProgress, setBatchTestProgress] = useState<{ done: number; total: number } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -716,6 +720,44 @@ export default function DatasourcesPage() {
     }
   };
 
+  const handleRefreshRowCache = async (record: MigDatasource) => {
+    setRefreshingCacheRowId(record.id);
+    try {
+      const res = await api.refreshDatasourceCache(record.id);
+      message.success(
+        `已清空「${res.datasourceName}」缓存（清理 ${res.evictedMetadataCount} 项元数据${
+          res.evictedDerivedProjects > 0 ? `及 ${res.evictedDerivedProjects} 个关联批次分析缓存` : ''
+        }），后续查询将实时读取最新库表`
+      );
+      if (metaDrawerDs?.id === record.id) {
+        await handleRefreshMetadataDrawer();
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '清空数据源缓存失败');
+    } finally {
+      setRefreshingCacheRowId(null);
+    }
+  };
+
+  const handleRefreshAllCaches = async () => {
+    setRefreshingAllCache(true);
+    try {
+      const res = await api.refreshAllDatasourceCaches();
+      message.success(
+        `已清空全部数据源缓存（清理 ${res.evictedMetadataCount} 项元数据${
+          res.evictedDerivedProjects > 0 ? `及 ${res.evictedDerivedProjects} 个关联批次分析缓存` : ''
+        }），后续查询将实时读取最新库表`
+      );
+      if (metaDrawerDs) {
+        await handleRefreshMetadataDrawer();
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '清空全部数据源缓存失败');
+    } finally {
+      setRefreshingAllCache(false);
+    }
+  };
+
   const handleInspectTable = async (tableName: string) => {
     if (!metaDrawerDs) return;
     const reqSeq = ++inspectReqSeqRef.current;
@@ -756,6 +798,16 @@ export default function DatasourcesPage() {
                 ? `测试中 (${batchTestProgress.done}/${batchTestProgress.total})`
                 : '批量测试全部连接'}
             </Button>
+            <Tooltip title="一键清空平台所有数据源的元数据缓存与关联分析缓存">
+              <Button
+                icon={<Eraser size={14} strokeWidth={1.8} />}
+                loading={refreshingAllCache}
+                disabled={datasources.length === 0}
+                onClick={() => void handleRefreshAllCaches()}
+              >
+                清空全部库缓存
+              </Button>
+            </Tooltip>
             <Button
               icon={<FolderCog size={14} strokeWidth={1.8} />}
               loading={reloadingDrivers}
@@ -919,7 +971,7 @@ export default function DatasourcesPage() {
           <Table
             rowKey="id"
             loading={loading}
-            scroll={{ x: 1260 }}
+            scroll={{ x: 1340 }}
             dataSource={filteredDatasources}
             pagination={{
               defaultPageSize: 10,
@@ -1099,7 +1151,7 @@ export default function DatasourcesPage() {
               },
               {
                 title: '操作',
-                width: 348,
+                width: 430,
                 fixed: 'right',
                 align: 'right',
                 render: (_: unknown, r: MigDatasource) => (
@@ -1122,6 +1174,17 @@ export default function DatasourcesPage() {
                     >
                       表结构
                     </Button>
+                    <Tooltip title="清空该库全部元数据缓存（Schema / 表清单 / 字段结构 / 索引 / 序列 / 血缘与体检），后续查询实时读取最新库表">
+                      <Button
+                        size="small"
+                        aria-label="清空该库元数据缓存"
+                        loading={refreshingCacheRowId === r.id}
+                        icon={<RotateCcw size={13} strokeWidth={1.8} />}
+                        onClick={() => void handleRefreshRowCache(r)}
+                      >
+                        刷缓存
+                      </Button>
+                    </Tooltip>
                     <Tooltip title="以此库为默认来源/目标快速新建迁移批次">
                       <Button
                         size="small"

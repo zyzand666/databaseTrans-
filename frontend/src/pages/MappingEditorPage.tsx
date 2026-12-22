@@ -36,6 +36,7 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  Database,
   Eye,
   Filter,
   GitMerge,
@@ -918,6 +919,7 @@ export default function MappingEditorPage() {
   }, []);
   const [unionTableColsMap, setUnionTableColsMap] = useState<Record<string, ColumnMeta[]>>({});
   const [targetColsMap, setTargetColsMap] = useState<Record<string, ColumnMeta[]>>({});
+  const targetColsMapRef = useRef<Record<string, ColumnMeta[]>>({});
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
   const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
   const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(
@@ -1446,6 +1448,7 @@ export default function MappingEditorPage() {
       const sc = t.schema || p.targetSchema;
       nextMap[t.table] = colsByKey.get(`${sc}::${t.table.toLowerCase()}`) || [];
     });
+    targetColsMapRef.current = nextMap;
     setTargetColsMap(nextMap);
     return firstErr;
   };
@@ -1518,6 +1521,7 @@ export default function MappingEditorPage() {
 
   useEffect(() => {
     if (!projectId || !jobId) return;
+    pendingAutoMatchAfterSwitchRef.current = false;
     setLoading(true);
     Promise.all([
       api.getProject(projectId),
@@ -3462,10 +3466,54 @@ export default function MappingEditorPage() {
       if (!isAuto) {
         const warnCount = validationSummaryRef.current.warnings.length;
         const errCount = validationSummaryRef.current.errors.length;
+        const hasValidTargetsAndFields =
+          Array.isArray(finalDsl.targets) &&
+          finalDsl.targets.length > 0 &&
+          finalDsl.targets.every((t) => Boolean(t.table?.trim())) &&
+          finalDsl.targets.every((t) => (t.fieldMappings?.length || 0) > 0);
         if (errCount > 0) {
           message.warning(`已强制保存版本快照 v${updated.version}（仍存在 ${errCount} 项错误，执行前请修正）`);
         } else if (options?.force) {
           message.warning(`已强制保存版本快照 v${updated.version}（跳过服务端严格校验，执行前请修正）`);
+        } else if (updated.enabled !== 1 && hasValidTargetsAndFields && projectRef.current) {
+          const projId = projectRef.current.id;
+          const toastKey = `enable-skeleton-${updated.id}-${Date.now()}`;
+          message.open({
+            key: toastKey,
+            type: warnCount > 0 ? 'warning' : 'success',
+            duration: 8,
+            content: (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <span>
+                  映射配置已保存（快照 v{updated.version}
+                  {warnCount > 0 ? `，另有 ${warnCount} 条风险提醒` : ''}），当前任务仍为停用状态
+                </span>
+                <Button
+                  type="primary"
+                  size="small"
+                  style={{ height: 22, padding: '0 8px', fontSize: 12 }}
+                  onClick={async () => {
+                    message.destroy(toastKey);
+                    try {
+                      await api.batchSetJobsEnabled(projId, [updated.id], 1);
+                      setJob((prev) => (prev && prev.id === updated.id ? { ...prev, enabled: 1 } : prev));
+                      if (jobRef.current && jobRef.current.id === updated.id) {
+                        jobRef.current = { ...jobRef.current, enabled: 1 };
+                      }
+                      setAllJobs((prev) =>
+                        prev.map((j) => (j.id === updated.id ? { ...j, enabled: 1 } : j))
+                      );
+                      message.success('已启用当前映射任务，现在可参与批量迁移执行');
+                    } catch (err: unknown) {
+                      message.error(err instanceof Error ? err.message : '启用任务失败');
+                    }
+                  }}
+                >
+                  立即启用
+                </Button>
+              </span>
+            ),
+          });
         } else if (warnCount > 0) {
           message.warning(`已保存版本快照 v${updated.version}（另有 ${warnCount} 条风险提醒，可点顶栏查看）`);
         } else {
@@ -5711,6 +5759,7 @@ export default function MappingEditorPage() {
       const curProj = projectRef.current;
       if (!curProj) return;
       setTableSwitchBusy(true);
+      let syncedJobName: string | null = null;
       try {
         const next = updateDsl((d) => {
           if (kind === 'source_base') {
@@ -5735,25 +5784,61 @@ export default function MappingEditorPage() {
                 d.targets[activeTargetIdx].fieldMappings = [];
               }
             }
+            const curName = (d.jobName || jobRef.current?.jobName || '').trim();
+            const needTargetSuffixRe = /（待选目标表）(?:\s*\(\d+\))?$/;
+            if (nextTable && needTargetSuffixRe.test(curName)) {
+              const srcPart = curName.replace(needTargetSuffixRe, '').trim();
+              if (srcPart) {
+                const baseCandidate = `${srcPart} → ${nextTable}`;
+                const dup = allJobs.some(
+                  (j) =>
+                    j.id !== jobRef.current?.id &&
+                    (j.jobName || '').trim().toLowerCase() === baseCandidate.toLowerCase()
+                );
+                syncedJobName =
+                  dup && jobRef.current?.jobCode
+                    ? `${baseCandidate} (${jobRef.current.jobCode})`
+                    : baseCandidate;
+                d.jobName = syncedJobName;
+              }
+            }
           }
           return d;
         });
         setTableSwitchConfirm(null);
+        if (syncedJobName) {
+          const finalSynced = syncedJobName;
+          const curId = jobRef.current?.id;
+          setJob((prev) => (prev ? { ...prev, jobName: finalSynced } : prev));
+          if (jobRef.current) {
+            jobRef.current = { ...jobRef.current, jobName: finalSynced };
+          }
+          if (curId) {
+            setAllJobs((prev) => prev.map((j) => (j.id === curId ? { ...j, jobName: finalSynced } : j)));
+          }
+          message.success(`已选定目标表「${nextTable}」，任务名已同步为「${finalSynced}」`);
+        }
         if (next) {
           if (clearAndAutoMatch) {
             pendingAutoMatchAfterSwitchRef.current = true;
           }
           if (kind === 'source_base') {
-            await refreshSourceColumnsRef.current(curProj, next);
+            const err = await refreshSourceColumnsRef.current(curProj, next);
+            if (err) {
+              pendingAutoMatchAfterSwitchRef.current = false;
+            }
           } else {
-            await refreshTargetColumnsRef.current(curProj, next.targets);
+            const err = await refreshTargetColumnsRef.current(curProj, next.targets);
+            if (err || (targetColsMapRef.current[nextTable]?.length || 0) === 0) {
+              pendingAutoMatchAfterSwitchRef.current = false;
+            }
           }
         }
       } finally {
         setTableSwitchBusy(false);
       }
     },
-    [activeTargetIdx, updateDsl]
+    [activeTargetIdx, allJobs, updateDsl]
   );
 
   // Trigger auto-match after table switch metadata has finished loading into React state
@@ -5781,7 +5866,8 @@ export default function MappingEditorPage() {
         setTableSwitchConfirm({ kind, nextTable, prevTable, mappingCount });
         return;
       }
-      void executeTableSwitch(kind, nextTable, false);
+      const autoMatchForFreshSkeleton = kind === 'target' && !prevTable && mappingCount === 0;
+      void executeTableSwitch(kind, nextTable, autoMatchForFreshSkeleton);
     },
     [activeTargetIdx, executeTableSwitch]
   );
@@ -9895,6 +9981,113 @@ export default function MappingEditorPage() {
                           >
                             取消选择
                           </Button>
+                        </div>
+                      )}
+
+                      {!currentTarget.table?.trim() && (
+                        <div
+                          style={{
+                            margin: '10px 12px 2px',
+                            padding: '14px 18px',
+                            borderRadius: 10,
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--status-amber-border)',
+                            boxShadow: 'var(--shadow-xs)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 14,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'flex-start',
+                              gap: 12,
+                              minWidth: 260,
+                              flex: '1 1 320px',
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: 34,
+                                height: 34,
+                                borderRadius: 8,
+                                background: 'var(--status-amber-soft)',
+                                border: '1px solid var(--status-amber-border)',
+                                color: 'var(--status-amber-text)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                                marginTop: 1,
+                              }}
+                            >
+                              <Database size={16} strokeWidth={1.8} />
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                  marginBottom: 4,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontWeight: 600,
+                                    fontSize: 'var(--fs-sm)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  当前任务尚未指定目标表
+                                </span>
+                                <StatusPill tone="amber">待选目标表</StatusPill>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-muted)',
+                                  lineHeight: 1.55,
+                                }}
+                              >
+                                请直接从右侧选择新库（<span className="mono">{project.targetSchema}</span>）目标表；选定后将自动加载列结构并尝试智能字段配对。
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <Select
+                              showSearch
+                              filterOption={filterDualOption}
+                              optionRender={renderDualOption}
+                              labelRender={renderTgtTableLabel}
+                              popupMatchSelectWidth={false}
+                              styles={{ popup: { root: { minWidth: 360, maxWidth: 480 } } }}
+                              loading={tgtTablesLoading}
+                              onOpenChange={(open) => open && refreshTgtTables()}
+                              style={{ width: 340, maxWidth: '100%' }}
+                              placeholder={`搜索并选择目标表（${project.targetSchema}）...`}
+                              value={currentTarget.table || undefined}
+                              options={tgtTableOptions}
+                              onChange={(tbl) => {
+                                if (tbl) {
+                                  requestTableSwitch('target', tbl);
+                                }
+                              }}
+                            />
+                            <Tooltip title="强制刷新目标库表清单">
+                              <Button
+                                icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                                loading={tgtTablesLoading}
+                                onClick={() => void refreshTgtTables(true, true)}
+                              >
+                                刷新表
+                              </Button>
+                            </Tooltip>
+                          </div>
                         </div>
                       )}
 

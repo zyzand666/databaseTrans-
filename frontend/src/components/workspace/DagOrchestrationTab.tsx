@@ -236,7 +236,7 @@ function extractSourceTargetSummary(j: MigMappingJob): {
   if (j.sourceSummary || (Array.isArray(j.targetTables) && j.targetTables.length > 0)) {
     return {
       sourceLabel: j.sourceSummary || '',
-      targetLabels: Array.isArray(j.targetTables) ? j.targetTables : [],
+      targetLabels: Array.isArray(j.targetTables) ? j.targetTables.filter(Boolean) : [],
     };
   }
   let sourceLabel = '';
@@ -255,7 +255,7 @@ function extractSourceTargetSummary(j: MigMappingJob): {
       } else if (dsl.source.baseTable) {
         sourceLabel = dsl.source.baseTable.table;
       }
-      targetLabels = (dsl.targets || []).map((t) => t.table);
+      targetLabels = (dsl.targets || []).map((t) => t.table).filter(Boolean);
     } catch {
       // ignore invalid DSL JSON
     }
@@ -343,6 +343,14 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
           <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
             v{job.version}
           </span>
+          {job.configStatus === 'NEED_TARGET' && (
+            <StatusPill tone="amber">待选目标表</StatusPill>
+          )}
+          {job.configStatus === 'NEED_FIELDS' && (
+            <StatusPill tone="amber">
+              {(job.mappedFieldCount ?? 0) > 0 ? '待配字段 (存在空表)' : '待配字段 (0列)'}
+            </StatusPill>
+          )}
           {disabled && <StatusPill tone="neutral">停用</StatusPill>}
         </Space>
       </div>
@@ -386,7 +394,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
                 {sourceLabel || '-'}
               </span>
             </div>
-            {targetLabels.length > 0 && (
+            {targetLabels.length > 0 ? (
               <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5, marginTop: 4 }}>
                 <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>目</span>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -406,7 +414,14 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
                   )}
                 </div>
               </div>
-            )}
+            ) : job.configStatus === 'NEED_TARGET' ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 4 }}>
+                <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>目</span>
+                <StatusPill tone="amber" style={{ padding: '1px 7px' }}>
+                  待选目标表
+                </StatusPill>
+              </div>
+            ) : null}
           </>
         ) : (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
@@ -954,6 +969,7 @@ export default function DagOrchestrationTab({
   const [keywordInput, setKeywordInput] = useState('');
   const [mappingTypeFilter, setMappingTypeFilter] = useState<string | undefined>(undefined);
   const [enabledFilter, setEnabledFilter] = useState<number | undefined>(undefined);
+  const [onlyNeedConfig, setOnlyNeedConfig] = useState(false);
 
   // Per-action loading states
   const [startingBatch, setStartingBatch] = useState(false);
@@ -1709,6 +1725,7 @@ export default function DagOrchestrationTab({
     setKeywordInput('');
     setMappingTypeFilter(undefined);
     setEnabledFilter(undefined);
+    setOnlyNeedConfig(false);
     loadDagSummary();
   }, [project.id]);
 
@@ -2397,6 +2414,10 @@ export default function DagOrchestrationTab({
   };
 
   const enabledCount = useMemo(() => jobs.filter((j) => j.enabled === 1).length, [jobs]);
+  const needConfigCount = useMemo(
+    () => jobs.filter((j) => j.configStatus === 'NEED_TARGET' || j.configStatus === 'NEED_FIELDS').length,
+    [jobs]
+  );
   const selectedEnabledIds = useMemo(() => {
     const idSet = new Set(selectedJobIds);
     return jobs.filter((j) => idSet.has(j.id) && j.enabled === 1).map((j) => j.id);
@@ -2418,13 +2439,14 @@ export default function DagOrchestrationTab({
     return sortedJobs.filter((j) => {
       if (mappingTypeFilter && j.mappingType !== mappingTypeFilter) return false;
       if (enabledFilter !== undefined && j.enabled !== enabledFilter) return false;
+      if (onlyNeedConfig && j.configStatus !== 'NEED_TARGET' && j.configStatus !== 'NEED_FIELDS') return false;
       if (!q) return true;
       const summary = jobSummaryMap.get(j.id);
       const sourceLabel = summary?.sourceLabel || '';
       const targetLabels = summary?.targetLabels || [];
       return matchesFuzzyFields([j.jobName, j.jobCode, sourceLabel, ...targetLabels], q);
     });
-  }, [sortedJobs, deferredKeywordInput, mappingTypeFilter, enabledFilter, jobSummaryMap]);
+  }, [sortedJobs, deferredKeywordInput, mappingTypeFilter, enabledFilter, onlyNeedConfig, jobSummaryMap]);
 
   const effectivePage = useMemo(() => {
     const maxPage = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
@@ -2811,6 +2833,33 @@ export default function DagOrchestrationTab({
                     { value: 0, label: '已停用' },
                   ]}
                 />
+                {(needConfigCount > 0 || onlyNeedConfig) && (
+                  <Tooltip title="筛选尚未选择目标表或尚未配置字段（0列）的骨架任务">
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setPage(1);
+                        setOnlyNeedConfig((prev) => !prev);
+                      }}
+                      style={
+                        onlyNeedConfig
+                          ? {
+                              borderColor: 'var(--status-amber)',
+                              background: 'var(--status-amber-soft)',
+                              color: 'var(--status-amber-text)',
+                              fontWeight: 600,
+                            }
+                          : {
+                              borderColor: 'var(--status-amber-border)',
+                              background: 'var(--bg-surface)',
+                              color: 'var(--status-amber-text)',
+                            }
+                      }
+                    >
+                      待配置 <span className="mono">({needConfigCount})</span>
+                    </Button>
+                  </Tooltip>
+                )}
               </Space>
               <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
                 {selectedJobIds.length > 0
@@ -2936,7 +2985,7 @@ export default function DagOrchestrationTab({
                       }}
                     >
                       <span>{r.jobCode}</span>
-                      {sourceLabel && targetLabels.length > 0 && (
+                      {sourceLabel && targetLabels.length > 0 ? (
                         <Tooltip title={`${sourceLabel} → ${targetLabels.join(', ')}`}>
                           <span
                             style={{
@@ -2950,7 +2999,21 @@ export default function DagOrchestrationTab({
                             · {sourceLabel} → {targetLabels.join(', ')}
                           </span>
                         </Tooltip>
-                      )}
+                      ) : sourceLabel && r.configStatus === 'NEED_TARGET' ? (
+                        <Tooltip title={`${sourceLabel} → 待选目标表（请点击右侧「映射」选择目标表）`}>
+                          <span
+                            style={{
+                              color: 'var(--status-amber-text)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              maxWidth: 135,
+                            }}
+                          >
+                            · {sourceLabel} → 待选目标表
+                          </span>
+                        </Tooltip>
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -2969,6 +3032,28 @@ export default function DagOrchestrationTab({
                     <StatusPill tone={MAPPING_TONE[t] || 'neutral'}>
                       {formatMappingType(t)}
                     </StatusPill>
+                    {r.configStatus === 'NEED_TARGET' && (
+                      <Tooltip title="尚未指定目标表，请点击右侧「映射」选择目标表并配置字段后启用">
+                        <span>
+                          <StatusPill tone="amber">待选目标表</StatusPill>
+                        </span>
+                      </Tooltip>
+                    )}
+                    {r.configStatus === 'NEED_FIELDS' && (
+                      <Tooltip
+                        title={
+                          (r.mappedFieldCount ?? 0) > 0
+                            ? '当前 1:N 多目标任务中仍有目标表未配置字段映射，请进入映射编辑器补齐后启用'
+                            : '尚未配置任何字段映射（0 列），请进入映射编辑器完成字段配对后启用'
+                        }
+                      >
+                        <span>
+                          <StatusPill tone="amber">
+                            {(r.mappedFieldCount ?? 0) > 0 ? '待配字段 (存在空表)' : '待配字段 (0列)'}
+                          </StatusPill>
+                        </span>
+                      </Tooltip>
+                    )}
                     {isTruncate && (
                       <Tooltip title="该任务执行前将 TRUNCATE 清空目标表数据，请谨慎核对">
                         <span>

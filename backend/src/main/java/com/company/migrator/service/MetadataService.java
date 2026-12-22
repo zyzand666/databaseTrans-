@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
@@ -60,6 +61,7 @@ public class MetadataService {
     private final DialectRegistry dialectRegistry;
     private final Map<String, CacheEntry<?>> cache = new ConcurrentHashMap<String, CacheEntry<?>>();
     private final Map<String, Object> keyLocks = new ConcurrentHashMap<String, Object>();
+    private final AtomicLong cacheEpoch = new AtomicLong(0L);
 
     @Autowired(required = false)
     @Qualifier("controlPlaneIoExecutor")
@@ -73,11 +75,34 @@ public class MetadataService {
         this.dialectRegistry = dialectRegistry;
     }
 
-    public void evictDatasourceCache(Long dsId) {
-        if (dsId == null) return;
+    public int evictDatasourceCache(Long dsId) {
+        if (dsId == null) {
+            return 0;
+        }
+        cacheEpoch.incrementAndGet();
         String prefix = dsId + "|";
         String token = "|" + dsId + "|";
-        cache.keySet().removeIf(k -> k.startsWith(prefix) || k.contains(token));
+        int evicted = 0;
+        for (String k : new ArrayList<String>(cache.keySet())) {
+            if (k.startsWith(prefix) || k.contains(token)) {
+                if (cache.remove(k) != null) {
+                    evicted++;
+                }
+            }
+        }
+        return evicted;
+    }
+
+    public int evictAllCaches() {
+        cacheEpoch.incrementAndGet();
+        int evicted = 0;
+        for (String k : new ArrayList<String>(cache.keySet())) {
+            if (cache.remove(k) != null) {
+                evicted++;
+            }
+        }
+        cache.clear();
+        return evicted;
     }
 
     public List<String> listSchemas(Long dsId) {
@@ -101,11 +126,12 @@ public class MetadataService {
                     return (List<String>) hit.value;
                 }
             }
+            long startEpoch = cacheEpoch.get();
             MigDatasource ds = datasourceService.getEntityRaw(dsId);
             DbDialect dialect = dialectRegistry.get(ds.getDbType());
             try (Connection conn = dsManager.getConnection(ds)) {
                 List<String> res = dialect.metadataInspector().listSchemas(conn);
-                putCache(key, res, System.currentTimeMillis() + CACHE_TTL_MS);
+                putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取 Schema 列表失败: " + e.getMessage(), e);
@@ -137,9 +163,10 @@ public class MetadataService {
                     return (List<TableSummary>) hit.value;
                 }
             }
+            long startEpoch = cacheEpoch.get();
             try (Connection conn = dsManager.getConnection(ds)) {
                 List<TableSummary> res = dialect.metadataInspector().listTables(conn, s);
-                putCache(key, res, System.currentTimeMillis() + CACHE_TTL_MS);
+                putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表清单失败: " + e.getMessage(), e);
@@ -192,9 +219,10 @@ public class MetadataService {
                     return fastHit;
                 }
             }
+            long startEpoch = cacheEpoch.get();
             try (Connection conn = dsManager.getConnection(ds)) {
                 TableMeta res = dialect.metadataInspector().inspectTable(conn, s, table);
-                putCache(key, res, System.currentTimeMillis() + CACHE_TTL_MS);
+                putCacheIfFresh(key, res, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
                 return res;
             } catch (Exception e) {
                 throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取表结构失败: " + e.getMessage(), e);
@@ -262,6 +290,7 @@ public class MetadataService {
             return result;
         }
 
+        long startEpoch = cacheEpoch.get();
         Map<String, TableMeta> fetchedByUpper = new HashMap<String, TableMeta>();
         String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
         boolean fastSucceeded = false;
@@ -282,7 +311,7 @@ public class MetadataService {
             TableMeta meta = fetchedByUpper.get(u);
             if (meta != null && meta.getColumns() != null && !meta.getColumns().isEmpty()) {
                 String cacheKey = dsId + "|table|" + sUpper + "|" + u;
-                putCache(cacheKey, meta, expireAt);
+                putCacheIfFresh(cacheKey, meta, expireAt, startEpoch);
                 for (String reqKey : upperToRequested.getOrDefault(u, Collections.singletonList(tbl))) {
                     result.put(reqKey, meta);
                 }
@@ -300,7 +329,7 @@ public class MetadataService {
                 log.debug("Fast batch catalog confirmed {} tables absent on {}, skipping per-table fallback (skipFlag={})",
                         stillMissing.size(), dbType, skipPerTableFallback);
                 for (String tbl : stillMissing) {
-                    putCache(dsId + "|table|" + sUpper + "|" + tbl.toUpperCase(), MISSING_TABLE_SENTINEL, negExpireAt);
+                    putCacheIfFresh(dsId + "|table|" + sUpper + "|" + tbl.toUpperCase(), MISSING_TABLE_SENTINEL, negExpireAt, startEpoch);
                 }
             } else {
                 if (fastSucceeded) {
@@ -313,12 +342,12 @@ public class MetadataService {
                     try (Connection conn = dsManager.getConnection(ds)) {
                         TableMeta meta = dialect.metadataInspector().inspectTable(conn, s, tbl);
                         if (meta != null && meta.getColumns() != null && !meta.getColumns().isEmpty()) {
-                            putCache(dsId + "|table|" + sUpper + "|" + u, meta, expireAt);
+                            putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, meta, expireAt, startEpoch);
                             for (String reqKey : upperToRequested.getOrDefault(u, Collections.singletonList(tbl))) {
                                 result.put(reqKey, meta);
                             }
                         } else {
-                            putCache(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt);
+                            putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt, startEpoch);
                         }
                     } catch (Exception ignored) {
                     }
@@ -357,12 +386,12 @@ public class MetadataService {
                         String u = tbl.toUpperCase();
                         TableMeta meta = fallbackOut.get(u);
                         if (meta != null) {
-                            putCache(dsId + "|table|" + sUpper + "|" + u, meta, expireAt);
+                            putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, meta, expireAt, startEpoch);
                             for (String reqKey : upperToRequested.getOrDefault(u, Collections.<String>emptyList())) {
                                 result.put(reqKey, meta);
                             }
                         } else {
-                            putCache(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt);
+                            putCacheIfFresh(dsId + "|table|" + sUpper + "|" + u, MISSING_TABLE_SENTINEL, negExpireAt, startEpoch);
                         }
                     }
                 }
@@ -1058,6 +1087,13 @@ public class MetadataService {
         return t.isEmpty() ? null : t;
     }
 
+    private void putCacheIfFresh(String key, Object value, long expiresAtMs, long startEpoch) {
+        if (cacheEpoch.get() != startEpoch) {
+            return;
+        }
+        putCache(key, value, expiresAtMs);
+    }
+
     private void putCache(String key, Object value, long expiresAtMs) {
         if (cache.size() >= MAX_CACHE_ENTRIES) {
             long now = System.currentTimeMillis();
@@ -1116,6 +1152,7 @@ public class MetadataService {
             return resultByUpper;
         }
 
+        long startEpoch = cacheEpoch.get();
         String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
         Map<String, List<SecondaryIndexMeta>> fetchedByUpper = new HashMap<String, List<SecondaryIndexMeta>>();
         boolean batchOk = false;
@@ -1140,7 +1177,7 @@ public class MetadataService {
             List<SecondaryIndexMeta> normalized = (list != null && !list.isEmpty())
                     ? Collections.unmodifiableList(list)
                     : Collections.<SecondaryIndexMeta>emptyList();
-            putCache(dsId + "|idx|" + sUpper + "|" + u, normalized, expireAt);
+            putCacheIfFresh(dsId + "|idx|" + sUpper + "|" + u, normalized, expireAt, startEpoch);
             resultByUpper.put(u, normalized);
         }
         return resultByUpper;
@@ -1778,6 +1815,7 @@ public class MetadataService {
                     return (List<SequenceObjectMeta>) hit.value;
                 }
             }
+            long startEpoch = cacheEpoch.get();
             String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
             List<SequenceObjectMeta> res = new ArrayList<SequenceObjectMeta>();
             try (Connection conn = dsManager.getConnection(ds)) {
@@ -1790,7 +1828,7 @@ public class MetadataService {
                 log.warn("Failed to inspect sequences for dsId={} ({}): {}", dsId, dbType, e.getMessage());
             }
             List<SequenceObjectMeta> immutable = Collections.unmodifiableList(res);
-            putCache(key, immutable, System.currentTimeMillis() + CACHE_TTL_MS);
+            putCacheIfFresh(key, immutable, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
             return immutable;
         }
     }
@@ -1967,8 +2005,9 @@ public class MetadataService {
                 return (PrecheckReport) hit.value;
             }
         }
+        long startEpoch = cacheEpoch.get();
         PrecheckReport report = computeProjectPrecheck(project);
-        putCache(cacheKey, report, System.currentTimeMillis() + CACHE_TTL_MS);
+        putCacheIfFresh(cacheKey, report, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
         return report;
     }
 
@@ -2118,6 +2157,15 @@ public class MetadataService {
             set.add(trimmed.toUpperCase());
         }
         return new ArrayList<String>(set);
+    }
+
+    @Data
+    public static class CacheRefreshResult {
+        private Long datasourceId;
+        private String datasourceName;
+        private int evictedMetadataCount;
+        private int evictedDerivedProjects;
+        private String refreshedAt;
     }
 
     @Data
