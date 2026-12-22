@@ -24,6 +24,7 @@ import SystemBrandingModal, {
   resolveBrandToneShadow,
   resolveLogoMarkFontSize,
 } from './components/SystemBrandingModal';
+import ConnectionPoolDrawer from './components/ConnectionPoolDrawer';
 
 const OverviewMonitorPage = lazy(() => import('./pages/OverviewMonitorPage'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -404,6 +405,7 @@ const AppVersionPill = React.memo(function AppVersionPill() {
 
 const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { collapsed: boolean }) {
   const { info: sysInfo, online: sysOnline } = useSysSnapshot();
+  const [poolDrawerOpen, setPoolDrawerOpen] = useState(false);
 
   useEffect(() => {
     triggerRefreshSysInfo(false, false);
@@ -413,10 +415,16 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
         triggerRefreshSysInfo(false, false);
       }
     };
+    const onOpenDrawer = () => setPoolDrawerOpen(true);
+    const onPoolsChanged = () => triggerRefreshSysInfo(true, false);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('db-migrator:open-pool-drawer', onOpenDrawer);
+    window.addEventListener('db-migrator:pools-changed', onPoolsChanged);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('db-migrator:open-pool-drawer', onOpenDrawer);
+      window.removeEventListener('db-migrator:pools-changed', onPoolsChanged);
     };
   }, []);
 
@@ -425,70 +433,187 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
       ? Math.min(100, Math.round((sysInfo.heapUsedMb / sysInfo.heapMaxMb) * 100))
       : 0;
 
+  const ps = sysInfo?.poolSummary;
+  const poolMax = ps && ps.maxPoolSize > 0 ? ps.maxPoolSize : 0;
+  const poolActivePct = ps && poolMax > 0 ? Math.min(100, Math.round((ps.activeConnections / poolMax) * 100)) : 0;
+  const poolIdlePct = ps && poolMax > 0 ? Math.min(100 - poolActivePct, Math.round((ps.idleConnections / poolMax) * 100)) : 0;
+  const poolWaiting = ps?.threadsAwaitingConnection ?? 0;
+  const poolHot = poolWaiting > 0 || poolActivePct >= 80;
+
   const engineTooltip = sysOnline
     ? sysInfo
-      ? `服务运行中 · JDK ${sysInfo.javaVersion} · 内存 ${sysInfo.heapUsedMb}/${sysInfo.heapMaxMb}M (${heapPct}%) · 存储 ${sysInfo.metaStoreDbType || 'H2'} · 工作目录: ${sysInfo.workDir}`
-      : '服务运行中'
+      ? `服务运行中 · 内存 ${sysInfo.heapUsedMb}/${sysInfo.heapMaxMb}M (${heapPct}%) · 存储 ${sysInfo.metaStoreDbType || 'H2'}${
+          ps
+            ? ` · 连接池 ${ps.poolCount} 个 (${ps.activeConnections}活/${ps.idleConnections}闲/${ps.maxPoolSize}上限${
+                poolWaiting > 0 ? `，排队 ${poolWaiting}` : ''
+              })`
+            : ''
+        } · 点击查看实时连接池监控`
+      : '服务运行中 · 点击查看实时连接池监控'
     : '后端服务连接断开，正在每 15 秒自动重连检查';
+
+  const handleOpenPoolDrawer = () => setPoolDrawerOpen(true);
 
   if (collapsed) {
     return (
-      <Tooltip placement="right" title={engineTooltip}>
-        <div className="geist-engine-collapsed" aria-label={sysOnline ? '服务运行中' : '服务离线'}>
-          <span
-            className={`geist-pill-dot${sysOnline ? ' is-pulse' : ''}`}
-            style={{ color: sysOnline ? (heapPct > 80 ? 'var(--status-amber)' : 'var(--status-green)') : 'var(--status-red)' }}
-          />
-        </div>
-      </Tooltip>
+      <>
+        <Tooltip placement="right" title={engineTooltip}>
+          <div
+            className="geist-engine-collapsed is-clickable"
+            role="button"
+            tabIndex={0}
+            aria-label={sysOnline ? '查看数据库连接池监控' : '服务离线'}
+            onClick={handleOpenPoolDrawer}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                handleOpenPoolDrawer();
+              }
+            }}
+          >
+            <span
+              className={`geist-pill-dot${sysOnline ? ' is-pulse' : ''}`}
+              style={{
+                color: !sysOnline
+                  ? 'var(--status-red)'
+                  : poolWaiting > 0
+                    ? 'var(--status-red)'
+                    : heapPct > 80 || poolActivePct >= 80
+                      ? 'var(--status-amber)'
+                      : 'var(--status-green)',
+              }}
+            />
+          </div>
+        </Tooltip>
+        <ConnectionPoolDrawer
+          open={poolDrawerOpen}
+          onClose={() => setPoolDrawerOpen(false)}
+          onPoolChanged={() => triggerRefreshSysInfo(true, false)}
+        />
+      </>
     );
   }
   if (!sysInfo && sysOnline) return null;
   return (
-    <Tooltip placement="right" title={engineTooltip}>
-      <div className="geist-engine-card">
-        <div className="geist-engine-row">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span
-              className={`geist-pill-dot${sysOnline ? ' is-pulse' : ''}`}
-              style={{ color: sysOnline ? 'var(--status-green)' : 'var(--status-red)' }}
-            />
-            {sysOnline ? '服务运行中' : '服务已断开'}
-          </span>
-          {sysInfo && (
-            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-              JDK {sysInfo.javaVersion}
-            </span>
-          )}
-        </div>
-        {sysInfo && (
-          <>
-            <div className="geist-engine-bar">
-              <div
-                className="geist-engine-bar-fill"
+    <>
+      <Tooltip placement="right" title={engineTooltip}>
+        <div
+          className="geist-engine-card is-clickable"
+          role="button"
+          tabIndex={0}
+          aria-label="点击查看数据库连接池实时监控"
+          onClick={handleOpenPoolDrawer}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleOpenPoolDrawer();
+            }
+          }}
+        >
+          <div className="geist-engine-row">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span
+                className={`geist-pill-dot${sysOnline ? ' is-pulse' : ''}`}
                 style={{
-                  width: `${heapPct}%`,
-                  background: !sysOnline
+                  color: !sysOnline
                     ? 'var(--status-red)'
-                    : heapPct > 80
+                    : poolWaiting > 0
                       ? 'var(--status-red)'
-                      : 'var(--brand-primary)',
+                      : 'var(--status-green)',
                 }}
               />
-            </div>
-            <div
-              className="mono"
-              style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--fs-xs)' }}
-            >
-              <span>
-                内存 {sysInfo.heapUsedMb}/{sysInfo.heapMaxMb}M
+              {sysOnline ? '服务运行中' : '服务已断开'}
+            </span>
+            {ps && (
+              <span
+                className="mono"
+                style={{
+                  fontSize: 'calc(var(--fs-xs) - 0.5px)',
+                  fontWeight: 600,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background:
+                    poolWaiting > 0
+                      ? 'var(--status-red-soft)'
+                      : poolHot
+                        ? 'var(--status-amber-soft)'
+                        : 'var(--brand-soft)',
+                  color:
+                    poolWaiting > 0
+                      ? 'var(--status-red-text)'
+                      : poolHot
+                        ? 'var(--status-amber-text)'
+                        : 'var(--brand-text)',
+                }}
+              >
+                {poolWaiting > 0 ? `排队 ${poolWaiting} · ${ps.poolCount}池` : `${ps.poolCount} 个连接池`}
               </span>
-              <span>存储 {sysInfo.metaStoreDbType || 'H2'}</span>
-            </div>
-          </>
-        )}
-      </div>
-    </Tooltip>
+            )}
+          </div>
+          {sysInfo && (
+            <>
+              <div
+                className="mono"
+                style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--fs-xs)', marginTop: 4 }}
+              >
+                <span>
+                  内存 {sysInfo.heapUsedMb}/{sysInfo.heapMaxMb}M
+                </span>
+                <span>存储 {sysInfo.metaStoreDbType || 'H2'}</span>
+              </div>
+              <div className="geist-engine-bar" style={{ margin: '4px 0 7px' }}>
+                <div
+                  className="geist-engine-bar-fill"
+                  style={{
+                    width: `${heapPct}%`,
+                    background: !sysOnline
+                      ? 'var(--status-red)'
+                      : heapPct > 80
+                        ? 'var(--status-red)'
+                        : 'var(--brand-primary)',
+                  }}
+                />
+              </div>
+              {ps && (
+                <>
+                  <div
+                    className="mono"
+                    style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--fs-xs)' }}
+                  >
+                    <span>
+                      连接 <strong style={{ color: 'var(--text-primary)' }}>{ps.activeConnections}</strong>活/{ps.idleConnections}闲/{ps.maxPoolSize}
+                    </span>
+                    <span style={{ color: 'var(--brand-primary)', fontWeight: 550 }}>详情 ↗</span>
+                  </div>
+                  <div className="pool-stacked-bar" style={{ height: 5, marginTop: 4 }}>
+                    {poolActivePct > 0 && (
+                      <div
+                        className="pool-stacked-seg"
+                        style={{
+                          width: `${poolActivePct}%`,
+                          background: poolWaiting > 0 ? 'var(--status-red)' : poolHot ? 'var(--status-amber)' : 'var(--brand-primary)',
+                        }}
+                      />
+                    )}
+                    {poolIdlePct > 0 && (
+                      <div
+                        className="pool-stacked-seg"
+                        style={{ width: `${poolIdlePct}%`, background: '#93c5fd' }}
+                      />
+                    )}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </Tooltip>
+      <ConnectionPoolDrawer
+        open={poolDrawerOpen}
+        onClose={() => setPoolDrawerOpen(false)}
+        onPoolChanged={() => triggerRefreshSysInfo(true, false)}
+      />
+    </>
   );
 });
 

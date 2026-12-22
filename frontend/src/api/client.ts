@@ -14,6 +14,7 @@ import type {
   CloneProjectRequest,
   ColumnCoverageDetail,
   ColumnMeta,
+  ConnectionPoolsSnapshot,
   DatasourceCacheRefreshResult,
   DdlExecuteResult,
   DdlSequencePreview,
@@ -355,6 +356,9 @@ export const api = {
       forceRefresh
     );
   },
+  getConnectionPools: () => unwrap<ConnectionPoolsSnapshot>(http.get('/system/pools')),
+  evictConnectionPool: (dsId: string) =>
+    unwrap<ConnectionPoolsSnapshot>(http.post(`/system/pools/${dsId}/evict`)),
   getSystemBranding: () => unwrap<SystemBranding>(http.get('/system/branding')),
   updateSystemBranding: (payload: {
     projectName?: string;

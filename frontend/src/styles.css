@@ -360,6 +360,28 @@ body,
   border: 1px solid var(--border-default);
   font-size: var(--fs-xs);
   color: var(--text-muted);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.geist-engine-card.is-clickable {
+  cursor: pointer;
+}
+
+.geist-engine-card.is-clickable:hover {
+  border-color: var(--brand-border);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 2.5px rgba(79, 70, 229, 0.12);
+}
+
+.geist-engine-collapsed.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.geist-engine-collapsed.is-clickable:hover {
+  border-color: var(--brand-border);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 2.5px rgba(79, 70, 229, 0.12);
 }
 
 .geist-engine-row {
@@ -7043,4 +7065,96 @@ button.shard-cell {
 
 .ant-switch.job-enable-switch .ant-switch-handle::before {
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
+}
+
+/* 数据库连接池实时监控抽屉与分段进度条 */
+.pool-stacked-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border-muted);
+  overflow: hidden;
+  display: flex;
+  width: 100%;
+}
+
+.pool-stacked-seg {
+  height: 100%;
+  transition: width 0.28s ease, background-color 0.2s ease;
+}
+
+.pool-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pool-kpi-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-xs);
+}
+
+.pool-kpi-label {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.pool-kpi-val {
+  font-size: var(--fs-xl);
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.pool-kpi-sub {
+  font-size: calc(var(--fs-xs) - 1px);
+  color: var(--text-subtle);
+  margin-top: 3px;
+}
+
+.pool-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.pool-item-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pool-item-card.is-alert {
+  border-color: var(--status-red-border);
+  background: var(--status-red-soft);
+}
+
+.pool-item-card.is-standby {
+  background: var(--bg-subtle);
+  border-style: dashed;
+}
+
+.pool-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pool-item-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
 }

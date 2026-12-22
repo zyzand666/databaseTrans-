@@ -8,10 +8,12 @@ import com.company.migrator.entity.MigDatasource;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
@@ -132,6 +134,61 @@ public class DynamicDataSourceManager {
             closeQuietly(removed.hikari);
         }
         sshTunnelManager.closeTunnel(datasourceId);
+    }
+
+    /**
+     * 零数据库查询开销采集当前所有已激活的动态业务数据源 HikariCP 连接池实时状态。
+     */
+    public Map<Long, PoolRuntimeStats> snapshotPools() {
+        Map<Long, PoolRuntimeStats> out = new LinkedHashMap<Long, PoolRuntimeStats>();
+        for (Map.Entry<Long, ManagedPool> entry : pools.entrySet()) {
+            Long dsId = entry.getKey();
+            ManagedPool mp = entry.getValue();
+            if (dsId == null || mp == null || mp.hikari == null || mp.hikari.isClosed()) {
+                continue;
+            }
+            boolean sshAlive = mp.sshEnabled && sshTunnelManager.isTunnelAlive(dsId);
+            out.put(dsId, extractPoolStats(dsId, mp.hikari, mp.sshEnabled, sshAlive));
+        }
+        return out;
+    }
+
+    public int getConfiguredDynamicMaxPoolSize() {
+        int poolSize = properties != null ? properties.getMaxPoolSize() : 40;
+        return Math.max(10, poolSize);
+    }
+
+    public static PoolRuntimeStats extractPoolStats(Long dsId, HikariDataSource hikari,
+                                                    boolean sshEnabled, boolean sshAlive) {
+        PoolRuntimeStats stats = new PoolRuntimeStats();
+        stats.setDatasourceId(dsId);
+        stats.setSshEnabled(sshEnabled);
+        stats.setSshAlive(sshAlive);
+        if (hikari == null) {
+            stats.setInitialized(false);
+            return stats;
+        }
+        boolean closed = hikari.isClosed();
+        stats.setInitialized(!closed);
+        stats.setPoolName(hikari.getPoolName());
+        stats.setMaxPoolSize(hikari.getMaximumPoolSize());
+        stats.setMinIdle(hikari.getMinimumIdle());
+        stats.setConnectionTimeoutMs(hikari.getConnectionTimeout());
+        stats.setIdleTimeoutMs(hikari.getIdleTimeout());
+        stats.setMaxLifetimeMs(hikari.getMaxLifetime());
+        if (!closed) {
+            try {
+                HikariPoolMXBean mx = hikari.getHikariPoolMXBean();
+                if (mx != null) {
+                    stats.setActiveConnections(Math.max(0, mx.getActiveConnections()));
+                    stats.setIdleConnections(Math.max(0, mx.getIdleConnections()));
+                    stats.setTotalConnections(Math.max(0, mx.getTotalConnections()));
+                    stats.setThreadsAwaitingConnection(Math.max(0, mx.getThreadsAwaitingConnection()));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return stats;
     }
 
     public TestConnectionResult testConnection(String dbType, String jdbcUrl, String driverClass,
@@ -578,6 +635,24 @@ public class DynamicDataSourceManager {
             this.signature = signature;
             this.sshEnabled = sshEnabled;
         }
+    }
+
+    @Data
+    public static class PoolRuntimeStats {
+        private Long datasourceId;
+        private boolean initialized;
+        private String poolName;
+        private int activeConnections;
+        private int idleConnections;
+        private int totalConnections;
+        private int maxPoolSize;
+        private int minIdle;
+        private int threadsAwaitingConnection;
+        private long connectionTimeoutMs;
+        private long idleTimeoutMs;
+        private long maxLifetimeMs;
+        private boolean sshEnabled;
+        private boolean sshAlive;
     }
 
     @Data

@@ -133,6 +133,7 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'RESET_BRANDING', label: '恢复默认品牌', tone: 'neutral', modules: ['SYSTEM'] },
   { code: 'UPDATE_TUNING', label: '更新性能调优', tone: 'blue', modules: ['SYSTEM'] },
   { code: 'RESET_TUNING', label: '恢复默认调优', tone: 'neutral', modules: ['SYSTEM'] },
+  { code: 'EVICT_POOL', label: '释放连接池', tone: 'amber', modules: ['SYSTEM'] },
   { code: 'SWITCH_STORAGE', label: '切换系统存储库', tone: 'amber', modules: ['META_STORE'] },
   { code: 'UPDATE_CONFIG', label: '更新策略配置', tone: 'blue', modules: ['MCP', 'META_BACKUP'] },
   { code: 'CREATE_MANUAL', label: '手动创建备份', tone: 'green', modules: ['META_BACKUP'] },

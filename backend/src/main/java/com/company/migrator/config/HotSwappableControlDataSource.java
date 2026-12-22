@@ -42,6 +42,10 @@ public class HotSwappableControlDataSource extends AbstractDataSource {
         return cfg != null && cfg.getDbType() != null ? cfg.getDbType().toUpperCase() : "H2";
     }
 
+    public HikariDataSource getActivePool() {
+        return this.delegate;
+    }
+
     public synchronized void hotSwap(HikariDataSource nextPool, MetaStoreConfig nextConfig) {
         HikariDataSource old = this.delegate;
         this.delegate = nextPool;

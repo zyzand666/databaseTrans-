@@ -39,6 +39,7 @@ import {
 import { api } from '../api/client';
 import type {
   ColumnMeta,
+  ConnectionPoolItem,
   DialectDescriptor,
   DriverListPayload,
   MigDatasource,
@@ -68,6 +69,7 @@ function formatNativeType(c: ColumnMeta): string {
 
 export default function DatasourcesPage() {
   const [datasources, setDatasources] = useState<MigDatasource[]>([]);
+  const [poolByDsId, setPoolByDsId] = useState<Record<string, ConnectionPoolItem>>({});
   const [drivers, setDrivers] = useState<DriverListPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [reloadingDrivers, setReloadingDrivers] = useState(false);
@@ -117,12 +119,26 @@ export default function DatasourcesPage() {
       payload.extParamsJson || '',
     ]);
 
+  const loadPoolsQuietly = async () => {
+    try {
+      const snap = await api.getConnectionPools();
+      const map: Record<string, ConnectionPoolItem> = {};
+      (snap.datasources || []).forEach((item) => {
+        if (item.datasourceId) map[item.datasourceId] = item;
+      });
+      setPoolByDsId(map);
+    } catch {
+      // ignore non-critical pool status fetch error
+    }
+  };
+
   const loadAll = async (forceRefresh = false) => {
     setLoading(true);
     try {
       const [dsList, drv] = await Promise.all([api.listDatasources(forceRefresh), api.listDrivers()]);
       setDatasources(dsList);
       setDrivers(drv);
+      void loadPoolsQuietly();
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '加载数据库连接失败');
     } finally {
@@ -133,6 +149,7 @@ export default function DatasourcesPage() {
   const reloadDatasourcesOnly = async () => {
     try {
       setDatasources(await api.listDatasources(true));
+      void loadPoolsQuietly();
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '刷新数据库连接列表失败');
     }
@@ -140,6 +157,11 @@ export default function DatasourcesPage() {
 
   useEffect(() => {
     loadAll();
+    const onPoolsChanged = () => void loadPoolsQuietly();
+    window.addEventListener('db-migrator:pools-changed', onPoolsChanged);
+    return () => {
+      window.removeEventListener('db-migrator:pools-changed', onPoolsChanged);
+    };
   }, []);
 
   const sshSummaryMap = useMemo(() => {
@@ -1109,7 +1131,49 @@ export default function DatasourcesPage() {
                         未测试
                       </StatusPill>
                     );
-                  return <Tooltip title={testTip}>{pill}</Tooltip>;
+                  const pool = poolByDsId[r.id];
+                  const poolTip = pool?.initialized
+                    ? `连接池已激活：活跃 ${pool.activeConnections} · 空闲 ${pool.idleConnections} · 已建 ${pool.totalConnections}/${pool.maxPoolSize}${
+                        pool.threadsAwaitingConnection > 0 ? ` · 排队 ${pool.threadsAwaitingConnection}` : ''
+                      }（点击打开实时监控）`
+                    : '连接池待机（懒加载，查询或迁移时自动建立；点击查看全局连接池）';
+                  const poolTone =
+                    pool?.initialized
+                      ? pool.threadsAwaitingConnection > 0
+                        ? 'red'
+                        : pool.activeConnections > 0
+                          ? 'blue'
+                          : 'neutral'
+                      : 'neutral';
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                      <Tooltip title={testTip}>{pill}</Tooltip>
+                      {pool && (
+                        <Tooltip title={poolTip}>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            style={{ cursor: 'pointer', display: 'inline-flex' }}
+                            onClick={() => window.dispatchEvent(new CustomEvent('db-migrator:open-pool-drawer'))}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                window.dispatchEvent(new CustomEvent('db-migrator:open-pool-drawer'));
+                              }
+                            }}
+                          >
+                            <StatusPill tone={poolTone} mono style={{ fontSize: 'calc(var(--fs-xs) - 1px)' }}>
+                              {pool.initialized
+                                ? pool.threadsAwaitingConnection > 0
+                                  ? `排队 ${pool.threadsAwaitingConnection} · ${pool.activeConnections}/${pool.maxPoolSize}`
+                                  : `池 ${pool.activeConnections}活/${pool.idleConnections}闲`
+                                : '池待机'}
+                            </StatusPill>
+                          </span>
+                        </Tooltip>
+                      )}
+                    </div>
+                  );
                 },
               },
               {

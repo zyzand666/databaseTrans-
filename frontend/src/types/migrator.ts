@@ -819,6 +819,49 @@ export interface SystemBranding {
   customized: boolean;
 }
 
+export interface PoolSummary {
+  poolCount: number;
+  dynamicPoolCount: number;
+  configuredDatasourceCount?: number;
+  activeConnections: number;
+  idleConnections: number;
+  totalConnections: number;
+  maxPoolSize: number;
+  threadsAwaitingConnection: number;
+}
+
+export interface ConnectionPoolItem {
+  kind: 'CONTROL_PLANE' | 'DATASOURCE';
+  datasourceId?: string;
+  name: string;
+  role?: string;
+  dbType: string;
+  host?: string;
+  port?: number;
+  schema?: string;
+  storageType?: string;
+  initialized: boolean;
+  poolName?: string;
+  activeConnections: number;
+  idleConnections: number;
+  totalConnections: number;
+  maxPoolSize: number;
+  minIdle: number;
+  threadsAwaitingConnection: number;
+  connectionTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  maxLifetimeMs?: number;
+  sshEnabled?: boolean;
+  sshAlive?: boolean;
+}
+
+export interface ConnectionPoolsSnapshot {
+  capturedAt: number;
+  summary: PoolSummary;
+  controlPlane: ConnectionPoolItem;
+  datasources: ConnectionPoolItem[];
+}
+
 export interface SystemInfo {
   appName: string;
   version: string;
@@ -837,6 +880,7 @@ export interface SystemInfo {
   metaStoreSchema?: string;
   metaStoreTablePrefix?: string;
   branding?: SystemBranding;
+  poolSummary?: PoolSummary;
 }
 
 export interface MetaStoreConfig {
