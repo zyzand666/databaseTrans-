@@ -110,6 +110,7 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'EXECUTE_CREATE_INDEX', label: '执行建索引 DDL', tone: 'amber', modules: ['DDL'] },
   { code: 'EXECUTE_CREATE_SEQUENCE', label: '执行建序列 DDL', tone: 'amber', modules: ['DDL'] },
   { code: 'EXECUTE_ALTER_TABLE', label: '执行改表 DDL', tone: 'amber', modules: ['DDL'] },
+  { code: 'EXECUTE_DROP_TABLE', label: '执行删表 DDL', tone: 'red', modules: ['DDL'] },
   { code: 'EXECUTE_ALL', label: '执行全量 DDL', tone: 'amber', modules: ['DDL'] },
   // 脏数据处置
   { code: 'FIX_RETRY', label: '修补并重放', tone: 'blue', modules: ['DIRTY'] },
@@ -139,6 +140,8 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'RESTORE_FULL', label: '全量恢复备份', tone: 'amber', modules: ['META_BACKUP'] },
   { code: 'RESTORE_SELECTIVE', label: '选择性恢复备份', tone: 'amber', modules: ['META_BACKUP'] },
   // AI / MCP & 鉴权
+  { code: 'VERIFY', label: '管理密码校验', tone: 'green', modules: ['ADMIN_AUTH'] },
+  { code: 'VERIFY_FAIL', label: '管理密码校验失败', tone: 'red', modules: ['ADMIN_AUTH'] },
   { code: 'ACCESS_DENIED', label: '访问被拒绝', tone: 'red', modules: ['MCP', 'ADMIN_AUTH'] },
   { code: 'DENIED', label: '只读策略拦截', tone: 'red', modules: ['MCP', 'ADMIN_AUTH'] },
   { code: 'MIG_QUERY_PLATFORM', label: 'MCP·查平台概览', tone: 'neutral', modules: ['MCP'] },
