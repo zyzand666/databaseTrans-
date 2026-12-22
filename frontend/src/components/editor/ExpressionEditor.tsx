@@ -995,6 +995,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       {modalOpen && (
       <Modal
         open={modalOpen}
+        keyboard={false}
         title={
           <Space size={8}>
             <span>

@@ -5,13 +5,16 @@ import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.spi.DbDialect;
 import java.io.IOException;
 import java.io.Reader;
+import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -130,56 +133,91 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         Map<String, Object> foundRow = null;
         try (Connection conn = dsManager.getConnection(targetDs)) {
-            if (defaultSchema != null && !defaultSchema.trim().isEmpty()) {
-                SourceSqlBuilder.applySessionSchema(conn,
-                        targetDs != null ? targetDs.getDbType() : null, defaultSchema);
-            }
-            try (PreparedStatement ps = conn.prepareStatement(trimmedSql)) {
-                try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
-                try { ps.setMaxRows(1); } catch (Throwable ignored) {}
-                try { ps.setFetchSize(1); } catch (Throwable ignored) {}
-                if (params != null) {
-                    for (int i = 0; i < params.length; i++) {
-                        Object p = params[i];
-                        if (p == null) {
-                            ps.setNull(i + 1, Types.VARCHAR);
-                        } else {
-                            ps.setObject(i + 1, p);
+            boolean origReadOnly = false;
+            boolean readOnlyChanged = false;
+            String origSchema = null;
+            boolean schemaChanged = false;
+            String dbType = targetDs != null ? targetDs.getDbType() : null;
+            try {
+                try {
+                    origReadOnly = conn.isReadOnly();
+                    if (!origReadOnly) {
+                        conn.setReadOnly(true);
+                        readOnlyChanged = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (defaultSchema != null && !defaultSchema.trim().isEmpty()) {
+                    origSchema = safeGetSchema(conn);
+                    if (origSchema == null || !origSchema.equalsIgnoreCase(defaultSchema.trim())) {
+                        SourceSqlBuilder.applySessionSchema(conn, dbType, defaultSchema);
+                        schemaChanged = true;
+                    }
+                }
+                try (PreparedStatement ps = conn.prepareStatement(trimmedSql)) {
+                    try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+                    try { ps.setMaxRows(1); } catch (Throwable ignored) {}
+                    try { ps.setFetchSize(1); } catch (Throwable ignored) {}
+                    if (params != null) {
+                        for (int i = 0; i < params.length; i++) {
+                            Object p = params[i];
+                            if (p == null) {
+                                try {
+                                    ps.setObject(i + 1, null);
+                                } catch (SQLException nullEx) {
+                                    ps.setNull(i + 1, Types.NULL);
+                                }
+                            } else {
+                                ps.setObject(i + 1, p);
+                            }
+                        }
+                    }
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            ResultSetMetaData rsmd = rs.getMetaData();
+                            int colCount = rsmd.getColumnCount();
+                            Map<String, Object> rowMap = new LinkedHashMap<String, Object>(colCount * 3);
+                            // First pass: preserve exact column order so row.values().iterator().next() is always column 1
+                            String[] labels = new String[colCount];
+                            Object[] values = new Object[colCount];
+                            for (int i = 1; i <= colCount; i++) {
+                                String label = rsmd.getColumnLabel(i);
+                                if (label == null || label.trim().isEmpty()) {
+                                    label = rsmd.getColumnName(i);
+                                }
+                                if (label == null || label.trim().isEmpty()) {
+                                    label = "COL_" + i;
+                                }
+                                labels[i - 1] = label.trim();
+                                values[i - 1] = readCellSafely(rs, i, rsmd.getColumnType(i));
+                                rowMap.put(labels[i - 1], values[i - 1]);
+                            }
+                            // Second pass: add UPPER and lower case aliases for cross-dialect convenience
+                            for (int i = 0; i < colCount; i++) {
+                                String up = labels[i].toUpperCase(Locale.ROOT);
+                                String low = labels[i].toLowerCase(Locale.ROOT);
+                                if (!rowMap.containsKey(up)) {
+                                    rowMap.put(up, values[i]);
+                                }
+                                if (!rowMap.containsKey(low)) {
+                                    rowMap.put(low, values[i]);
+                                }
+                            }
+                            foundRow = Collections.unmodifiableMap(rowMap);
                         }
                     }
                 }
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) {
-                        ResultSetMetaData rsmd = rs.getMetaData();
-                        int colCount = rsmd.getColumnCount();
-                        Map<String, Object> rowMap = new LinkedHashMap<String, Object>(colCount * 3);
-                        // First pass: preserve exact column order so row.values().iterator().next() is always column 1
-                        String[] labels = new String[colCount];
-                        Object[] values = new Object[colCount];
-                        for (int i = 1; i <= colCount; i++) {
-                            String label = rsmd.getColumnLabel(i);
-                            if (label == null || label.trim().isEmpty()) {
-                                label = rsmd.getColumnName(i);
-                            }
-                            if (label == null || label.trim().isEmpty()) {
-                                label = "COL_" + i;
-                            }
-                            labels[i - 1] = label.trim();
-                            values[i - 1] = readCellSafely(rs, i);
-                            rowMap.put(labels[i - 1], values[i - 1]);
-                        }
-                        // Second pass: add UPPER and lower case aliases for cross-dialect convenience
-                        for (int i = 0; i < colCount; i++) {
-                            String up = labels[i].toUpperCase(Locale.ROOT);
-                            String low = labels[i].toLowerCase(Locale.ROOT);
-                            if (!rowMap.containsKey(up)) {
-                                rowMap.put(up, values[i]);
-                            }
-                            if (!rowMap.containsKey(low)) {
-                                rowMap.put(low, values[i]);
-                            }
-                        }
-                        foundRow = Collections.unmodifiableMap(rowMap);
+            } finally {
+                if (schemaChanged && origSchema != null && !origSchema.trim().isEmpty()) {
+                    try {
+                        SourceSqlBuilder.applySessionSchema(conn, dbType, origSchema);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (readOnlyChanged) {
+                    try {
+                        conn.setReadOnly(origReadOnly);
+                    } catch (Throwable ignored) {
                     }
                 }
             }
@@ -192,6 +230,21 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         cache.put(cacheKey, foundRow != null ? foundRow : NULL_SENTINEL);
         return foundRow;
+    }
+
+    private static String safeGetSchema(Connection conn) {
+        if (conn == null) return null;
+        try {
+            String sc = conn.getSchema();
+            if (sc != null && !sc.trim().isEmpty()) return sc.trim();
+        } catch (Throwable ignored) {
+        }
+        try {
+            String cat = conn.getCatalog();
+            if (cat != null && !cat.trim().isEmpty()) return cat.trim();
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     static void validateReadOnlyTargetQuery(String sql) {
@@ -210,6 +263,8 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                 sb.append('\u0001');
                 if (p == null) {
                     sb.append(PARAM_NULL_MARKER);
+                } else if (p instanceof byte[]) {
+                    sb.append("B64:").append(Base64.getEncoder().encodeToString((byte[]) p));
                 } else {
                     sb.append(p.getClass().getSimpleName()).append(':').append(p);
                 }
@@ -221,7 +276,22 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     private static Object readCellSafely(ResultSet rs, int index) throws SQLException {
+        return readCellSafely(rs, index, Types.OTHER);
+    }
+
+    private static Object readCellSafely(ResultSet rs, int index, int jdbcType) throws SQLException {
+        if (jdbcType == Types.TIMESTAMP || jdbcType == Types.TIMESTAMP_WITH_TIMEZONE) {
+            Timestamp ts = rs.getTimestamp(index);
+            return ts;
+        }
+        if (jdbcType == Types.DATE) {
+            Timestamp ts = rs.getTimestamp(index);
+            return ts != null ? ts : rs.getDate(index);
+        }
         Object val = rs.getObject(index);
+        if (val == null) {
+            return null;
+        }
         if (val instanceof Clob) {
             Clob clob = (Clob) val;
             try (Reader r = clob.getCharacterStream()) {
@@ -236,6 +306,23 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             } catch (IOException ioEx) {
                 throw new SQLException("读取目标库 CLOB 字段失败: " + ioEx.getMessage(), ioEx);
             }
+        }
+        if (val instanceof Blob) {
+            Blob blob = (Blob) val;
+            long len = blob.length();
+            if (len <= 0L) return new byte[0];
+            return blob.getBytes(1L, (int) Math.min(len, 1024L * 1024L));
+        }
+        String clsName = val.getClass().getName();
+        if (clsName.startsWith("oracle.sql.TIMESTAMP") || clsName.startsWith("oracle.sql.TIMESTAMPTZ")) {
+            try {
+                Timestamp ts = rs.getTimestamp(index);
+                if (ts != null) return ts;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (clsName.startsWith("oracle.sql.ROWID") || clsName.contains("PGobject")) {
+            return rs.getString(index);
         }
         return val;
     }

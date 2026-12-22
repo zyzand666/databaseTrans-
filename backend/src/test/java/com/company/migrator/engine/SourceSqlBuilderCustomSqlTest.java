@@ -148,12 +148,18 @@ class SourceSqlBuilderCustomSqlTest {
                 Assertions.assertFalse(rs.next());
             }
 
-            // Diagnose ambiguous column in JOIN ON when alias is omitted
+            // Diagnose ambiguous column in JOIN ON when alias is omitted (both Oracle ORA-00918 and H2 Ambiguous column name)
             join.setOn("t0.ID = j1.MAIN_ID AND STATUS = '1'");
             String diag = SourceSqlBuilder.formatSourceSqlErrorHint(
                     new RuntimeException("ORA-00918: 未明确定义列"), spec, "PUBLIC", conn, h2.metadataInspector());
             Assertions.assertTrue(diag.contains("STATUS"));
             Assertions.assertTrue(diag.contains("t0/j1"));
+
+            String diagH2 = SourceSqlBuilder.formatSourceSqlErrorHint(
+                    new RuntimeException("Ambiguous column name \"STATUS\" [90059-214]"), spec, "PUBLIC", conn, h2.metadataInspector());
+            Assertions.assertTrue(diagH2.contains("STATUS"));
+            Assertions.assertTrue(diagH2.contains("t0/j1"));
+            Assertions.assertTrue(SourceSqlBuilder.isDuplicateColumnError(new RuntimeException("Ambiguous column name \"CUST_ID\"")));
         }
     }
 

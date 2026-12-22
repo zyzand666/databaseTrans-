@@ -11,6 +11,7 @@ import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -51,6 +52,12 @@ public class GlobalExceptionHandler {
                 ? "不支持的请求方式，请检查接口调用方法"
                 : "不支持的请求方式「" + method + "」，请检查接口调用方法";
         return Result.fail(ErrorCode.INVALID_PARAM, msg);
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public Result<Void> handleMaxUploadSize(MaxUploadSizeExceededException e) {
+        log.warn("Uploaded file exceeds max limit: {}", e.getMessage());
+        return Result.fail(ErrorCode.INVALID_PARAM, "上传文件超过大小上限（最大支持 64MB），建议上传 .json.gz 压缩备份文件");
     }
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException.class)

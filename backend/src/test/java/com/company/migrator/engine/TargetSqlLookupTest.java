@@ -133,6 +133,13 @@ class TargetSqlLookupTest {
                 TargetLookupCache.validateReadOnlyTargetQuery("DELETE FROM LON_RATING_INFO WHERE CLTNO = ?"));
         Assertions.assertThrows(Exception.class, () ->
                 TargetLookupCache.validateReadOnlyTargetQuery("SELECT 1 FROM DUAL; DROP TABLE T"));
+        // Quoted identifier containing single-quote must NOT bypass writable CTE / DML detection
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyTargetQuery(
+                        "WITH x AS (SELECT 1 AS \"a'\"), d AS (DELETE FROM LON_RATING_INFO RETURNING *) SELECT '1' AS \"b'\" FROM d"));
+        // Oracle alternative quote syntax q'[...]' must be rejected
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyTargetQuery("SELECT q'[hello]' FROM DUAL"));
         Assertions.assertDoesNotThrow(() ->
                 TargetLookupCache.validateReadOnlyTargetQuery(
                         "SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY TO_DATE(ENDDATE, 'yyyy-MM-dd') DESC"));

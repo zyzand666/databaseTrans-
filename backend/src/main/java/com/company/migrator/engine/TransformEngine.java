@@ -2296,7 +2296,7 @@ public class TransformEngine {
     private static final Set<String> FORBIDDEN_INTERNAL_VARS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
                     "__instance__", "__env__", "__exp__", "__args__",
-                    "__seq", "__dicts", "__idMapStore", "__targetLookup"
+                    "__seq", "__dicts", "__idmapstore", "__targetlookup"
             )));
     private static final Pattern FORBIDDEN_REFLECTION_PROP = Pattern.compile(
             "(?i)(?:^|\\.)(?:classloader|protectiondomain|declaredmethods|declaredfields)(?:\\.|$)");
@@ -2314,8 +2314,8 @@ public class TransformEngine {
                 continue;
             }
             int dot = v.indexOf('.');
-            String root = dot > 0 ? v.substring(0, dot) : v;
-            if (FORBIDDEN_INTERNAL_VARS.contains(root)) {
+            String root = (dot > 0 ? v.substring(0, dot) : v).toLowerCase(java.util.Locale.ROOT);
+            if (FORBIDDEN_INTERNAL_VARS.contains(root) || root.startsWith("__")) {
                 throw new SecurityException("Expression references forbidden internal variable: " + v);
             }
             if (FORBIDDEN_REFLECTION_PROP.matcher(v).find()) {
@@ -2471,6 +2471,16 @@ public class TransformEngine {
                                                     List<Map<String, Object>> sampleRows,
                                                     Map<String, Map<String, String>> dicts,
                                                     List<MappingJobDsl.ContextVarSpec> contextVars) {
+        return evalExpressionSandbox(expr, mode, sampleRows, dicts, contextVars, null, null);
+    }
+
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts,
+                                                    List<MappingJobDsl.ContextVarSpec> contextVars,
+                                                    TargetLookupProvider targetLookup,
+                                                    IdMapStore idMapStore) {
         List<ExprEvalItem> out = new ArrayList<ExprEvalItem>();
         String trimmed = expr != null ? expr.trim() : "";
         if (trimmed.isEmpty()) {
@@ -2519,6 +2529,7 @@ public class TransformEngine {
                 for (Map.Entry<String, Object> e : rawRow.entrySet()) {
                     if (e.getKey() == null) continue;
                     String k = e.getKey();
+                    if (k.startsWith("__")) continue;
                     env.put(k, e.getValue());
                     env.put(k.toUpperCase(), e.getValue());
                     env.put(k.toLowerCase(), e.getValue());
@@ -2540,6 +2551,12 @@ public class TransformEngine {
             }
             env.put("__seq", seqView);
             env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
+            if (targetLookup != null) {
+                env.put("__targetLookup", targetLookup);
+            }
+            if (idMapStore != null) {
+                env.put("__idMapStore", idMapStore);
+            }
             Map<String, Object> ctxMap = new LinkedHashMap<String, Object>();
             Map<String, String> rowCtxErrors = new LinkedHashMap<String, String>(ctxCompileErrors);
             env.put("$ctx", ctxMap);

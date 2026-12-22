@@ -167,9 +167,12 @@ function findUnknownExprVariables(
   if (data.explodeItemAlias) {
     known.add(data.explodeItemAlias.toLowerCase());
   }
+  const declaredCtxPrefixes: string[] = [];
   for (const cv of data.contextVars || []) {
     if (cv.name) {
-      known.add(`$ctx.${cv.name}`.toLowerCase());
+      const base = `$ctx.${cv.name}`.toLowerCase();
+      known.add(base);
+      declaredCtxPrefixes.push(`${base}.`);
     }
   }
 
@@ -177,6 +180,7 @@ function findUnknownExprVariables(
   for (const v of variables) {
     const low = v.toLowerCase();
     if (known.has(low)) continue;
+    if (declaredCtxPrefixes.some((p) => low.startsWith(p))) continue;
     if (low.startsWith('string.') || low.startsWith('math.') || low.startsWith('seq.')) continue;
     unknown.push(v);
   }

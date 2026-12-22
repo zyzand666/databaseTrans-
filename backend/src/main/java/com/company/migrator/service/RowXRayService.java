@@ -2179,6 +2179,12 @@ public class RowXRayService {
                 if (cv != null && exprUsesTargetLookup(cv.getExpr())) return true;
             }
         }
+        if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
+            if (exprUsesTargetLookup(dsl.getIdMappingOutput().getOldKeyExpr())
+                    || exprUsesTargetLookup(dsl.getIdMappingOutput().getNewKeyExpr())) {
+                return true;
+            }
+        }
         if (dsl.getTargets() != null) {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                 if (ts == null) continue;

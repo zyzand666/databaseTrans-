@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { Tooltip } from 'antd';
 import { AlertTriangle, Sparkles } from 'lucide-react';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import {
   EditorView,
   keymap,
@@ -200,12 +200,13 @@ function findAmbiguousBareColumns(
   let i = 0;
   while (i < len) {
     const ch = text[i];
-    // Skip single-quoted literals
-    if (ch === "'") {
+    // Skip single-quoted literals and double-quoted/backtick identifiers
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
       i++;
       while (i < len) {
-        if (text[i] === "'") {
-          if (i + 1 < len && text[i + 1] === "'") {
+        if (text[i] === q) {
+          if (i + 1 < len && text[i + 1] === q) {
             i += 2;
             continue;
           }
@@ -283,6 +284,9 @@ export default function SqlClauseInput({
 }: SqlClauseInputProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const placeholderCompRef = useRef<Compartment>(new Compartment());
+  const readOnlyCompRef = useRef<Compartment>(new Compartment());
+  const lastEmittedRef = useRef<string>(value || '');
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const tablesRef = useRef(tables);
@@ -400,7 +404,9 @@ export default function SqlClauseInput({
                   selection: { anchor: from + insert.length },
                 });
                 window.setTimeout(() => {
-                  startCompletion(view);
+                  if (viewRef.current === view) {
+                    startCompletion(view);
+                  }
                 }, 0);
               },
             });
@@ -480,8 +486,8 @@ export default function SqlClauseInput({
         syntaxHighlighting(lightClauseHighlight),
         lightClauseTheme,
         EditorView.lineWrapping,
-        EditorState.readOnly.of(disabled),
-        cmPlaceholder(placeholder || ''),
+        readOnlyCompRef.current.of(EditorState.readOnly.of(disabled)),
+        placeholderCompRef.current.of(cmPlaceholder(placeholder || '')),
         tooltips({ position: 'fixed', parent: document.body }),
         autocompletion({
           override: [completionSource],
@@ -499,7 +505,9 @@ export default function SqlClauseInput({
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            onChangeRef.current(update.state.doc.toString());
+            const nextStr = update.state.doc.toString();
+            lastEmittedRef.current = nextStr;
+            onChangeRef.current(nextStr);
           }
         }),
       ],
@@ -513,15 +521,29 @@ export default function SqlClauseInput({
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [placeholder, disabled]);
+  }, []);
 
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    view.dispatch({
+      effects: [
+        placeholderCompRef.current.reconfigure(cmPlaceholder(placeholder || '')),
+        readOnlyCompRef.current.reconfigure(EditorState.readOnly.of(disabled)),
+      ],
+    });
+  }, [placeholder, disabled]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || view.composing) return;
+    const incoming = value || '';
+    if (incoming === lastEmittedRef.current) return;
     const currentDoc = view.state.doc.toString();
-    if (currentDoc !== (value || '')) {
+    if (currentDoc !== incoming) {
+      lastEmittedRef.current = incoming;
       view.dispatch({
-        changes: { from: 0, to: currentDoc.length, insert: value || '' },
+        changes: { from: 0, to: currentDoc.length, insert: incoming },
       });
     }
   }, [value]);

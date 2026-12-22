@@ -2975,14 +2975,16 @@ button.shard-cell {
 }
 
 .cm-tooltip-autocomplete {
-  overflow: hidden !important;
+  overflow: visible !important;
   min-width: 280px;
-  max-width: 440px;
+  max-width: 460px;
 }
 
 .cm-tooltip-autocomplete > ul {
   max-height: 300px !important;
   padding: 4px !important;
+  border-radius: var(--radius-md);
+  overflow-x: hidden !important;
   font-family: var(--font-sans) !important;
   contain: layout style;
 }
@@ -3031,7 +3033,10 @@ button.shard-cell {
   font-family: var(--font-mono);
   font-weight: 500;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+  flex: 0 1 auto;
 }
 
 .cm-completionDetail {
@@ -5340,6 +5345,11 @@ button.shard-cell {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+}
+
+.meta-backup-kpi-time .geist-kpi-value {
+  white-space: nowrap;
+  font-size: clamp(16px, 1.45vw, 20px);
 }
 
 .table-selected-label {

@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
+import java.io.StringReader;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -83,6 +84,7 @@ public class MetaBackupService {
     public static final String BACKUP_FILE_PREFIX = "migzyz_backup_";
     public static final String BACKUP_GZ_SUFFIX = ".json.gz";
     public static final String BACKUP_JSON_SUFFIX = ".json";
+    private static final long MAX_UNCOMPRESSED_BACKUP_BYTES = 128L * 1024L * 1024L;
 
     private static final DateTimeFormatter FILE_TS_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS");
     private static final DateTimeFormatter DISPLAY_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -140,6 +142,7 @@ public class MetaBackupService {
     private volatile String lastBackupId;
     private volatile String lastContentSha256;
 
+    private final Object debounceLock = new Object();
     private ScheduledFuture<?> periodicFuture;
     private ScheduledFuture<?> changeDebounceFuture;
     private volatile String pendingChangeReason;
@@ -202,7 +205,7 @@ public class MetaBackupService {
         if (!cfg.isEnabled() || !cfg.isBackupOnChange()) {
             return;
         }
-        synchronized (this) {
+        synchronized (debounceLock) {
             this.pendingChangeReason = (reason != null && !reason.trim().isEmpty())
                     ? reason.trim() : "配置变更自动快照";
             if (changeDebounceFuture != null && !changeDebounceFuture.isDone()) {
@@ -258,6 +261,7 @@ public class MetaBackupService {
         next.setBackupOnChange(req.isBackupOnChange());
         next.setChangeDebounceSeconds(clamp(req.getChangeDebounceSeconds() > 0 ? req.getChangeDebounceSeconds() : 30, 5, 600));
         String rawDir = req.getBackupDir() != null ? req.getBackupDir().trim() : "";
+        validateSafeBackupDir(rawDir);
         next.setBackupDir(rawDir);
         next.setUpdatedAt(LocalDateTime.now().format(DISPLAY_TS_FMT));
 
@@ -363,14 +367,18 @@ public class MetaBackupService {
 
             byte[] jsonBytes = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(archive);
             Path tmpFile = backupDir.resolve("." + backupId + ".tmp");
-            try (OutputStream fos = Files.newOutputStream(tmpFile);
-                 GZIPOutputStream gzos = new GZIPOutputStream(fos)) {
-                gzos.write(jsonBytes);
-            }
             try {
-                Files.move(tmpFile, finalFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException atomicEx) {
-                Files.move(tmpFile, finalFile, StandardCopyOption.REPLACE_EXISTING);
+                try (OutputStream fos = Files.newOutputStream(tmpFile);
+                     GZIPOutputStream gzos = new GZIPOutputStream(fos)) {
+                    gzos.write(jsonBytes);
+                }
+                try {
+                    Files.move(tmpFile, finalFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicEx) {
+                    Files.move(tmpFile, finalFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                try { Files.deleteIfExists(tmpFile); } catch (IOException ignored) {}
             }
 
             long fileSize = Files.size(finalFile);
@@ -617,17 +625,22 @@ public class MetaBackupService {
 
             byte[] pretty = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(archive);
             Path tmp = dir.resolve("." + backupId + ".tmp");
-            try (OutputStream fos = Files.newOutputStream(tmp);
-                 GZIPOutputStream gzos = new GZIPOutputStream(fos)) {
-                gzos.write(pretty);
+            try {
+                try (OutputStream fos = Files.newOutputStream(tmp);
+                     GZIPOutputStream gzos = new GZIPOutputStream(fos)) {
+                    gzos.write(pretty);
+                }
+                Files.move(tmp, finalFile, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
             }
-            Files.move(tmp, finalFile, StandardCopyOption.REPLACE_EXISTING);
             long size = Files.size(finalFile);
-            pruneOldBackups(dir, cfg.getMaxRetainCount());
+            long mtime = Files.getLastModifiedTime(finalFile).toMillis();
+            pruneOldBackups(dir, cfg.getMaxRetainCount(), finalFile.getFileName().toString());
 
             BackupRecordVo rec = toRecordVo(archive, finalFile.getFileName().toString(), size);
             entryCache.put(finalFile.getFileName().toString(),
-                    new CachedBackupEntry(Files.getLastModifiedTime(finalFile).toMillis(), size, rec));
+                    new CachedBackupEntry(mtime, size, rec));
 
             auditLogService.recordSuccess("META_BACKUP", "UPLOAD", backupId, null,
                     String.format("上传导入离线核心配置备份 %s（共 %d 条记录）", origName, summary.getTotalRows()));
@@ -747,7 +760,7 @@ public class MetaBackupService {
                             continue;
                         }
                         String qualified = MetaStoreSchemaInitializer.qualifyTable(dbType, schema, tbl);
-                        long count = upsertTableRowsById(conn, qualified, dbType, rows, reviveDeleted);
+                        long count = upsertTableRowsById(conn, tbl, qualified, dbType, rows, reviveDeleted);
                         result.getTableCounts().put(tbl.toUpperCase(Locale.ROOT), count);
                         totalRestored += count;
                     }
@@ -969,19 +982,7 @@ public class MetaBackupService {
     private Object readJsonSafeValue(ResultSet rs, int idx, int jdbcType) throws SQLException {
         if (jdbcType == Types.CLOB || jdbcType == Types.NCLOB) {
             Clob clob = rs.getClob(idx);
-            if (clob == null) return null;
-            try (Reader r = clob.getCharacterStream()) {
-                if (r == null) return null;
-                StringBuilder sb = new StringBuilder();
-                char[] buf = new char[4096];
-                int n;
-                while ((n = r.read(buf)) >= 0) {
-                    sb.append(buf, 0, n);
-                }
-                return sb.toString();
-            } catch (IOException ioEx) {
-                throw new SQLException("Failed to read CLOB column: " + ioEx.getMessage(), ioEx);
-            }
+            return readClobText(clob);
         }
         if (jdbcType == Types.TIMESTAMP || jdbcType == Types.TIMESTAMP_WITH_TIMEZONE || jdbcType == Types.DATE) {
             Timestamp ts = rs.getTimestamp(idx);
@@ -991,7 +992,7 @@ public class MetaBackupService {
         Object obj = rs.getObject(idx);
         if (obj == null) return null;
         if (obj instanceof Clob) {
-            return readJsonSafeValue(rs, idx, Types.CLOB);
+            return readClobText((Clob) obj);
         }
         if (obj instanceof Timestamp) {
             return ((Timestamp) obj).toLocalDateTime().format(ROW_TS_FMT);
@@ -1037,6 +1038,22 @@ public class MetaBackupService {
         return cols;
     }
 
+    private static String readClobText(Clob clob) throws SQLException {
+        if (clob == null) return null;
+        try (Reader r = clob.getCharacterStream()) {
+            if (r == null) return null;
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[4096];
+            int n;
+            while ((n = r.read(buf)) >= 0) {
+                sb.append(buf, 0, n);
+            }
+            return sb.toString();
+        } catch (IOException ioEx) {
+            throw new SQLException("Failed to read CLOB column: " + ioEx.getMessage(), ioEx);
+        }
+    }
+
     private long insertTableRows(Connection conn, String qualifiedTable, String dbType,
                                  List<Map<String, Object>> rows) throws SQLException {
         if (rows == null || rows.isEmpty()) {
@@ -1046,7 +1063,22 @@ public class MetaBackupService {
         if (tgtCols.isEmpty()) {
             return 0L;
         }
-        List<String> colNames = new ArrayList<String>(tgtCols.keySet());
+        // Only write columns that actually exist in the backup archive so future NOT NULL DEFAULT columns keep defaults
+        Set<String> presentKeys = new LinkedHashSet<String>();
+        for (Map<String, Object> row : rows) {
+            if (row != null) {
+                presentKeys.addAll(row.keySet());
+            }
+        }
+        List<String> colNames = new ArrayList<String>();
+        for (String tc : tgtCols.keySet()) {
+            if (presentKeys.contains(tc)) {
+                colNames.add(tc);
+            }
+        }
+        if (colNames.isEmpty()) {
+            return 0L;
+        }
         StringBuilder colsSql = new StringBuilder();
         StringBuilder phSql = new StringBuilder();
         for (int i = 0; i < colNames.size(); i++) {
@@ -1082,7 +1114,7 @@ public class MetaBackupService {
         return inserted;
     }
 
-    private long upsertTableRowsById(Connection conn, String qualifiedTable, String dbType,
+    private long upsertTableRowsById(Connection conn, String tableName, String qualifiedTable, String dbType,
                                      List<Map<String, Object>> rows, boolean reviveDeleted) throws SQLException {
         if (rows == null || rows.isEmpty()) {
             return 0L;
@@ -1091,10 +1123,19 @@ public class MetaBackupService {
         if (tgtCols.isEmpty() || !tgtCols.containsKey("id")) {
             return 0L;
         }
-        List<String> allCols = new ArrayList<String>(tgtCols.keySet());
+        Set<String> presentKeys = new LinkedHashSet<String>();
+        for (Map<String, Object> r : rows) {
+            if (r != null) presentKeys.addAll(r.keySet());
+        }
+        List<String> allCols = new ArrayList<String>();
         List<String> nonIdCols = new ArrayList<String>();
-        for (String c : allCols) {
+        for (String c : tgtCols.keySet()) {
+            if (!presentKeys.contains(c)) continue;
+            allCols.add(c);
             if (!"id".equals(c)) nonIdCols.add(c);
+        }
+        if (!allCols.contains("id")) {
+            return 0L;
         }
 
         String existsSql = "SELECT COUNT(1) FROM " + qualifiedTable + " WHERE id = ?";
@@ -1118,10 +1159,20 @@ public class MetaBackupService {
         String updateSql = "UPDATE " + qualifiedTable + " SET " + setSql + " WHERE id = ?";
 
         long affected = 0L;
+        // Deduplicate natural unique keys within the same selective batch (prefer active rows over deleted rows)
+        List<Map<String, Object>> orderedRows = new ArrayList<Map<String, Object>>(rows);
+        orderedRows.sort(new Comparator<Map<String, Object>>() {
+            @Override
+            public int compare(Map<String, Object> a, Map<String, Object> b) {
+                return Integer.compare(asInt(a.get("deleted"), 0), asInt(b.get("deleted"), 0));
+            }
+        });
+        Set<String> seenNaturalKeys = new HashSet<String>();
+
         try (PreparedStatement existsPs = conn.prepareStatement(existsSql);
              PreparedStatement insertPs = conn.prepareStatement(insertSql);
              PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
-            for (Map<String, Object> rawRow : rows) {
+            for (Map<String, Object> rawRow : orderedRows) {
                 Object idVal = rawRow.get("id");
                 if (idVal == null) continue;
                 Map<String, Object> row = reviveDeleted && rawRow.containsKey("deleted")
@@ -1129,6 +1180,14 @@ public class MetaBackupService {
                 if (reviveDeleted && row.containsKey("deleted")) {
                     row.put("deleted", 0);
                 }
+
+                String natKey = buildNaturalUniqueKey(tableName, row);
+                if (natKey != null && !seenNaturalKeys.add(natKey)) {
+                    continue;
+                }
+
+                // Resolve natural unique key conflicts with existing rows carrying a different id
+                resolveNaturalUniqueConflict(conn, tableName, qualifiedTable, dbType, tgtCols, row, idVal);
 
                 bindTypedParam(existsPs, 1, idVal, tgtCols.get("id"), dbType);
                 boolean exists = false;
@@ -1155,6 +1214,66 @@ public class MetaBackupService {
             }
         }
         return affected;
+    }
+
+    private static String buildNaturalUniqueKey(String tableName, Map<String, Object> row) {
+        if ("migzyz_project".equalsIgnoreCase(tableName)) {
+            return "P|" + row.get("project_code") + "|" + asInt(row.get("deleted"), 0);
+        }
+        if ("migzyz_mapping_job".equalsIgnoreCase(tableName)) {
+            return "J|" + row.get("project_id") + "|" + row.get("job_code") + "|" + asInt(row.get("deleted"), 0);
+        }
+        if ("migzyz_job_watermark".equalsIgnoreCase(tableName)) {
+            return "W|" + row.get("project_id") + "|" + row.get("job_id");
+        }
+        if ("migzyz_exec_batch".equalsIgnoreCase(tableName)) {
+            return "B|" + row.get("batch_no");
+        }
+        return null;
+    }
+
+    /**
+     * Prevents unique-index violations during SELECTIVE restore when the target DB already holds
+     * a different-ID row sharing the same business unique key (project_code / job_code / watermark / batch_no).
+     */
+    private void resolveNaturalUniqueConflict(Connection conn, String tableName, String qualifiedTable, String dbType,
+                                              Map<String, Integer> tgtCols, Map<String, Object> row, Object targetId)
+            throws SQLException {
+        if ("migzyz_project".equalsIgnoreCase(tableName) && row.get("project_code") != null) {
+            String sql = "DELETE FROM " + qualifiedTable + " WHERE project_code = ? AND deleted = ? AND id <> ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                bindTypedParam(ps, 1, row.get("project_code"), tgtCols.get("project_code"), dbType);
+                bindTypedParam(ps, 2, asInt(row.get("deleted"), 0), tgtCols.get("deleted"), dbType);
+                bindTypedParam(ps, 3, targetId, tgtCols.get("id"), dbType);
+                ps.executeUpdate();
+            }
+        } else if ("migzyz_mapping_job".equalsIgnoreCase(tableName)
+                && row.get("project_id") != null && row.get("job_code") != null) {
+            String sql = "DELETE FROM " + qualifiedTable + " WHERE project_id = ? AND job_code = ? AND deleted = ? AND id <> ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                bindTypedParam(ps, 1, row.get("project_id"), tgtCols.get("project_id"), dbType);
+                bindTypedParam(ps, 2, row.get("job_code"), tgtCols.get("job_code"), dbType);
+                bindTypedParam(ps, 3, asInt(row.get("deleted"), 0), tgtCols.get("deleted"), dbType);
+                bindTypedParam(ps, 4, targetId, tgtCols.get("id"), dbType);
+                ps.executeUpdate();
+            }
+        } else if ("migzyz_job_watermark".equalsIgnoreCase(tableName)
+                && row.get("project_id") != null && row.get("job_id") != null) {
+            String sql = "DELETE FROM " + qualifiedTable + " WHERE project_id = ? AND job_id = ? AND id <> ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                bindTypedParam(ps, 1, row.get("project_id"), tgtCols.get("project_id"), dbType);
+                bindTypedParam(ps, 2, row.get("job_id"), tgtCols.get("job_id"), dbType);
+                bindTypedParam(ps, 3, targetId, tgtCols.get("id"), dbType);
+                ps.executeUpdate();
+            }
+        } else if ("migzyz_exec_batch".equalsIgnoreCase(tableName) && row.get("batch_no") != null) {
+            String sql = "DELETE FROM " + qualifiedTable + " WHERE batch_no = ? AND id <> ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                bindTypedParam(ps, 1, row.get("batch_no"), tgtCols.get("batch_no"), dbType);
+                bindTypedParam(ps, 2, targetId, tgtCols.get("id"), dbType);
+                ps.executeUpdate();
+            }
+        }
     }
 
     private void bindTypedParam(PreparedStatement ps, int idx, Object val, int jdbcType, String dbType) throws SQLException {
@@ -1197,7 +1316,8 @@ public class MetaBackupService {
             }
             return;
         }
-        if (jdbcType == Types.DOUBLE || jdbcType == Types.FLOAT || jdbcType == Types.REAL) {
+        if (jdbcType == Types.DOUBLE || jdbcType == Types.FLOAT || jdbcType == Types.REAL
+                || jdbcType == 100 || jdbcType == 101) { // Oracle BINARY_FLOAT (100) / BINARY_DOUBLE (101)
             if (val instanceof Number) {
                 ps.setDouble(idx, ((Number) val).doubleValue());
             } else {
@@ -1215,7 +1335,12 @@ public class MetaBackupService {
             }
             return;
         }
-        ps.setString(idx, String.valueOf(val));
+        String text = String.valueOf(val);
+        if (jdbcType == Types.CLOB || jdbcType == Types.NCLOB || jdbcType == Types.LONGVARCHAR) {
+            ps.setCharacterStream(idx, new StringReader(text), text.length());
+            return;
+        }
+        ps.setString(idx, text);
     }
 
     private static int mapNullType(int jdbcType, String dbType) {
@@ -1227,7 +1352,8 @@ public class MetaBackupService {
                 return Types.TIMESTAMP;
             }
             if (jdbcType == Types.BIGINT || jdbcType == Types.INTEGER || jdbcType == Types.SMALLINT
-                    || jdbcType == Types.DECIMAL || jdbcType == Types.NUMERIC || jdbcType == Types.DOUBLE) {
+                    || jdbcType == Types.DECIMAL || jdbcType == Types.NUMERIC || jdbcType == Types.DOUBLE
+                    || jdbcType == 100 || jdbcType == 101) {
                 return Types.NUMERIC;
             }
             return Types.VARCHAR;
@@ -1460,6 +1586,33 @@ public class MetaBackupService {
         return removed;
     }
 
+    private void validateSafeBackupDir(String rawDir) {
+        if (rawDir == null || rawDir.isEmpty()) {
+            return;
+        }
+        if (rawDir.startsWith("\\\\") || rawDir.startsWith("//")) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "不支持直接配置未挂载的 UNC 网络路径，请挂载为本地盘符后再配置");
+        }
+        Path candidate;
+        try {
+            candidate = Paths.get(rawDir).toAbsolutePath().normalize();
+        } catch (Exception e) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "备份目录路径格式不合法: " + e.getMessage());
+        }
+        Path workRoot = workDirManager.getWorkDir().toAbsolutePath().normalize();
+        if (candidate.equals(workRoot)) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "备份目录不能与工作根目录（./data）重合，请使用子目录（如 ./data/backups）或其他独立目录");
+        }
+        String normLower = candidate.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+        if (normLower.equals("/") || normLower.matches("^[a-z]:/?$")
+                || normLower.startsWith("c:/windows") || normLower.startsWith("/etc")
+                || normLower.startsWith("/usr") || normLower.startsWith("/bin")
+                || normLower.startsWith("/proc") || normLower.startsWith("/sys")) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "禁止将系统敏感目录或磁盘根目录设为备份目录");
+        }
+    }
+
     private Path resolveExistingBackupFile(String backupId) {
         if (backupId == null || backupId.trim().isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "backupId 不能为空");
@@ -1469,15 +1622,30 @@ public class MetaBackupService {
                 || !SAFE_BACKUP_ID_PATTERN.matcher(clean).matches()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "非法的备份 ID: " + clean);
         }
-        Path dir = resolveBackupDir(getEffectiveConfig()).toAbsolutePath().normalize();
         String base = stripExt(clean);
+        if (!base.startsWith(BACKUP_FILE_PREFIX)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "非法的备份文件命名（仅允许访问平台生成的备份文件）: " + clean);
+        }
+        Path dir = resolveBackupDir(getEffectiveConfig()).toAbsolutePath().normalize();
+        Path realDir;
+        try {
+            realDir = Files.exists(dir) ? dir.toRealPath() : dir;
+        } catch (IOException e) {
+            realDir = dir;
+        }
         Path gz = dir.resolve(base + BACKUP_GZ_SUFFIX).normalize();
         if (gz.startsWith(dir) && Files.isRegularFile(gz)) {
-            return gz;
+            try {
+                if (gz.toRealPath().startsWith(realDir)) return gz;
+            } catch (IOException ignored) {
+            }
         }
         Path plain = dir.resolve(base + BACKUP_JSON_SUFFIX).normalize();
         if (plain.startsWith(dir) && Files.isRegularFile(plain)) {
-            return plain;
+            try {
+                if (plain.toRealPath().startsWith(realDir)) return plain;
+            } catch (IOException ignored) {
+            }
         }
         throw new BizException(ErrorCode.NOT_FOUND, "备份文件不存在: " + clean);
     }
@@ -1490,7 +1658,10 @@ public class MetaBackupService {
             rawIn.reset();
             InputStream effective = (n == 2 && header[0] == (byte) 0x1f && header[1] == (byte) 0x8b)
                     ? new GZIPInputStream(rawIn) : rawIn;
-            return objectMapper.readValue(effective, BackupArchive.class);
+            byte[] bounded = readStreamWithLimit(effective, MAX_UNCOMPRESSED_BACKUP_BYTES);
+            return objectMapper.readValue(bounded, BackupArchive.class);
+        } catch (BizException be) {
+            throw be;
         } catch (Exception e) {
             throw new BizException(ErrorCode.ENGINE_ERR, "读取备份归档失败 (" + file.getFileName() + "): " + e.getMessage(), e);
         }
@@ -1601,15 +1772,25 @@ public class MetaBackupService {
     }
 
     private static byte[] gunzipBytes(byte[] gz) throws IOException {
-        try (GZIPInputStream gzis = new GZIPInputStream(new ByteArrayInputStream(gz));
-             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = gzis.read(buf)) >= 0) {
-                baos.write(buf, 0, n);
-            }
-            return baos.toByteArray();
+        try (GZIPInputStream gzis = new GZIPInputStream(new ByteArrayInputStream(gz))) {
+            return readStreamWithLimit(gzis, MAX_UNCOMPRESSED_BACKUP_BYTES);
         }
+    }
+
+    private static byte[] readStreamWithLimit(InputStream in, long maxBytes) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        long total = 0L;
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            total += n;
+            if (total > maxBytes) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "备份文件解压后体积超过安全上限（最大允许 " + (maxBytes / (1024L * 1024L)) + "MB）");
+            }
+            baos.write(buf, 0, n);
+        }
+        return baos.toByteArray();
     }
 
     private static String normalizeTrigger(String trigger) {

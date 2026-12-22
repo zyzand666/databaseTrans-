@@ -218,13 +218,11 @@ public class ShardPipelineWorker {
                         try (ResultSet rs = ps.executeQuery()) {
                             ResultSetMetaData rsmd = rs.getMetaData();
                             int colCount = rsmd.getColumnCount();
-                            List<String> colNames = new ArrayList<String>(colCount);
+                            List<String> colNames = SourceSqlBuilder.extractUniqueColumnLabels(
+                                    rsmd, compiledSource.getColumnAliases());
                             List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colCount);
                             ColumnMeta[] colMetasArr = new ColumnMeta[colCount];
                             for (int i = 1; i <= colCount; i++) {
-                                String name = i <= compiledSource.getColumnAliases().size()
-                                        ? compiledSource.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
-                                colNames.add(name);
                                 ColumnMeta cm = i <= compiledSource.getColumnMetas().size()
                                         ? compiledSource.getColumnMetas().get(i - 1) : null;
                                 colMetasArr[i - 1] = cm;

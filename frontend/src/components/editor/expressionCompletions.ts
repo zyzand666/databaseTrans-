@@ -147,10 +147,10 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
   {
     name: 'targetRow',
     shortName: 'targetRow',
-    signature: "targetRow('SELECT 列1, 列2 FROM 新库表 WHERE 列=? ORDER BY ... DESC', 参数1, ...)",
+    signature: "targetRow('SELECT 列1, 列2 FROM 新库表 WHERE ...', 参数...)",
     template: "targetRow(\"SELECT | FROM 新库表 WHERE 列 = ? ORDER BY 排序列 DESC\", 参数)",
-    detail: '新库自定义 SQL 查单行（多列复用）',
-    desc: '在目标库执行只读参数化 SELECT（自动取首行、带 5 万条 LRU 缓存），返回整行 Map（列名大小写均可用）。推荐写入 $ctx 变量后多个字段同时引用，如 $ctx.r.RATING_NBR。',
+    detail: '新库 SQL 查单行',
+    desc: '在目标库执行只读参数化 SELECT（自动取首行、带 5 万条 LRU 缓存），返回整行 Map（列名大小写均可用）。推荐写入 $ctx 变量后多个字段同时引用，如 $ctx.rating.RATING_NBR。',
     example: "targetRow(\"SELECT RATING_NBR, CREDIT_LEVEL FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)",
     group: 'platform',
     featured: true,
@@ -159,9 +159,9 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
   {
     name: 'targetSql',
     shortName: 'targetSql',
-    signature: "targetSql('SELECT 列 FROM 新库表 WHERE 条件=? ORDER BY ... DESC', 参数1, ...)",
+    signature: "targetSql('SELECT 列 FROM 新库表 WHERE ...', 参数...)",
     template: "targetSql(\"SELECT | FROM 新库表 WHERE 列 = ? ORDER BY 排序列 DESC\", 参数)",
-    detail: '新库自定义 SQL 查单值',
+    detail: '新库 SQL 查单值',
     desc: '在目标库执行只读参数化 SELECT（支持多条件、JOIN、排序、聚合，自动取第 1 行第 1 列并带 5 万条 LRU 缓存），适合同时关联老库与新库计算单个字段。',
     example: "targetSql(\"SELECT RATING_NBR FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)",
     group: 'platform',
@@ -1811,9 +1811,12 @@ export function findUnknownVariables(
   if (data.explodeItemAlias) {
     known.add(data.explodeItemAlias.toLowerCase());
   }
+  const declaredCtxPrefixes: string[] = [];
   for (const cv of data.contextVars || []) {
     if (cv.name) {
-      known.add(`$ctx.${cv.name}`.toLowerCase());
+      const base = `$ctx.${cv.name}`.toLowerCase();
+      known.add(base);
+      declaredCtxPrefixes.push(`${base}.`);
     }
   }
 
@@ -1821,6 +1824,7 @@ export function findUnknownVariables(
   for (const v of variables) {
     const low = v.toLowerCase();
     if (known.has(low)) continue;
+    if (declaredCtxPrefixes.some((p) => low.startsWith(p))) continue;
     if (low.startsWith('string.') || low.startsWith('math.') || low.startsWith('seq.')) continue;
     unknown.push(v);
   }

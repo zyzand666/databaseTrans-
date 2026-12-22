@@ -198,6 +198,23 @@ class MetaBackupServiceTest {
                 Assertions.assertEquals("客户主表映射", queryJobName(pool, 101L));
                 Assertions.assertEquals("账户表映射_同事刚改", queryJobName(pool, 102L));
                 Assertions.assertEquals(1L, queryCount(pool, "migzyz_mapping_snapshot"));
+
+                // Also test selective restore when another row holds the same (project_id, job_code) with a DIFFERENT id
+                try (Connection conn = pool.getConnection(); Statement st = conn.createStatement()) {
+                    st.execute("DELETE FROM migzyz_mapping_job WHERE id = 101");
+                    st.execute("INSERT INTO migzyz_mapping_job (id, project_id, job_code, job_name, mapping_type, dsl_json, version, deleted) "
+                            + "VALUES (999, 10, 'JOB_CUST', '新建同名任务', 'ONE_TO_ONE', '{}', 1, 0)");
+                }
+                MetaBackupService.RestoreResult rrConflict = svc.restoreBackup(snap.getBackupId(), req);
+                Assertions.assertEquals(1L, rrConflict.getTableCounts().get("MIGZYZ_MAPPING_JOB").longValue());
+                Assertions.assertEquals("客户主表映射", queryJobName(pool, 101L));
+                Assertions.assertNull(queryJobName(pool, 999L));
+
+                // Reject non-prefixed arbitrary file download/delete and unsafe workDir root as backupDir
+                Assertions.assertThrows(Exception.class, () -> svc.downloadBackup("meta-store", true));
+                MetaBackupService.BackupConfig badCfg = new MetaBackupService.BackupConfig();
+                badCfg.setBackupDir(tempDir.toAbsolutePath().toString());
+                Assertions.assertThrows(Exception.class, () -> svc.updateConfig(badCfg));
             } finally {
                 svc.shutdown();
             }

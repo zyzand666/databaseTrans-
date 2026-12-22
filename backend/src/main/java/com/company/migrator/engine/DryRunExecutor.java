@@ -113,27 +113,7 @@ public class DryRunExecutor {
             if (needsIdLookup) {
                 dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
             }
-            List<Map<String, Object>> effectiveRows = rows;
-            if (lookupCache != null || dryIdMap != null) {
-                List<Map<String, Object>> srcRows = (rows != null && !rows.isEmpty())
-                        ? rows : Collections.singletonList(Collections.<String, Object>emptyMap());
-                List<Map<String, Object>> enriched = new ArrayList<Map<String, Object>>(srcRows.size());
-                for (Map<String, Object> r : srcRows) {
-                    Map<String, Object> copy = new LinkedHashMap<String, Object>();
-                    if (r != null) {
-                        copy.putAll(r);
-                    }
-                    if (lookupCache != null) {
-                        copy.put("__targetLookup", lookupCache);
-                    }
-                    if (dryIdMap != null) {
-                        copy.put("__idMapStore", dryIdMap);
-                    }
-                    enriched.add(copy);
-                }
-                effectiveRows = enriched;
-            }
-            return transformEngine.evalExpressionSandbox(expr, mode, effectiveRows, dicts, contextVars);
+            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, dryIdMap);
         } finally {
             if (dryIdMap != null) {
                 dryIdMap.close();
@@ -349,6 +329,15 @@ public class DryRunExecutor {
                         ctx, sandboxWrite, sandboxRowsByTarget, result);
             } catch (Exception sampleEx) {
                 if (isCustomSqlMode && !applyOuterSniper && SourceSqlBuilder.isDuplicateColumnError(sampleEx)) {
+                    result.getSourceRows().clear();
+                    result.getErrors().clear();
+                    sandboxRowsByTarget.clear();
+                    for (TargetPreview tp : result.getTargets().values()) {
+                        tp.getPreviewRows().clear();
+                        tp.getPreviewRowsBySourceRow().clear();
+                        tp.getSkippedSourceRows().clear();
+                        tp.setSkippedCount(0);
+                    }
                     result.setSampleSql(baseSql);
                     runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
                             ctx, sandboxWrite, sandboxRowsByTarget, result);
@@ -413,11 +402,7 @@ public class DryRunExecutor {
     }
 
     private String sanitizeSampleWhere(String rawWhere) {
-        String s = rawWhere.trim();
-        if (s.length() >= 5 && s.regionMatches(true, 0, "WHERE", 0, 5)
-                && (s.length() == 5 || Character.isWhitespace(s.charAt(5)))) {
-            s = s.substring(5).trim();
-        }
+        String s = SourceSqlBuilder.normalizeWhereFragment(rawWhere);
         if (s.isEmpty()) {
             return null;
         }

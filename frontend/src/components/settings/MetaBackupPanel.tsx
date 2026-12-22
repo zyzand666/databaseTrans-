@@ -24,6 +24,8 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Download,
   FolderOpen,
@@ -33,6 +35,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   ShieldCheck,
   Trash2,
   Upload,
@@ -88,6 +91,9 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
   const [uploading, setUploading] = useState(false);
   const [form] = Form.useForm<MetaBackupConfig>();
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const onCountChangeRef = useRef(onCountChange);
+  onCountChangeRef.current = onCountChange;
+  const inspectReqSeqRef = useRef(0);
 
   // Restore drawer state
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -96,6 +102,8 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
   const [restoreMode, setRestoreMode] = useState<'SELECTIVE' | 'FULL'>('SELECTIVE');
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+  const [drawerSearch, setDrawerSearch] = useState('');
+  const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>([]);
   const [includeDatasources, setIncludeDatasources] = useState(true);
   const [includeDicts, setIncludeDicts] = useState(true);
   const [includeSnapshots, setIncludeSnapshots] = useState(true);
@@ -111,7 +119,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
       try {
         const res = await api.getMetaBackups();
         setOverview(res);
-        onCountChange?.(res.backupCount, res.config?.maxRetainCount || 100);
+        onCountChangeRef.current?.(res.backupCount, res.config?.maxRetainCount || 100);
         if (syncForm && res.config) {
           form.setFieldsValue({
             enabled: res.config.enabled,
@@ -128,7 +136,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
         setLoading(false);
       }
     },
-    [form, onCountChange]
+    [form]
   );
 
   useEffect(() => {
@@ -196,22 +204,36 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
   };
 
   const openInspectDrawer = async (rec: MetaBackupRecord) => {
+    const seq = ++inspectReqSeqRef.current;
     setDrawerOpen(true);
     setDetail(null);
     setLastRestoreResult(null);
     setRestoreMode('SELECTIVE');
     setSelectedProjectIds([]);
     setSelectedJobIds([]);
+    setDrawerSearch('');
+    setExpandedProjectIds([]);
+    setIncludeDatasources(true);
+    setIncludeDicts(true);
+    setIncludeSnapshots(true);
+    setIncludeBatches(false);
+    setReviveDeleted(true);
     setFullConfirmText('');
     setDetailLoading(true);
     try {
       const d = await api.inspectMetaBackup(rec.backupId);
+      if (inspectReqSeqRef.current !== seq) return;
       setDetail(d);
+      // Expand first 3 projects by default so users see job items immediately without heavy DOM bloat
+      setExpandedProjectIds((d.projects || []).slice(0, 3).map((p) => String(p.id)));
     } catch (e: unknown) {
+      if (inspectReqSeqRef.current !== seq) return;
       message.error(e instanceof Error ? e.message : '读取备份详情失败');
       setDrawerOpen(false);
     } finally {
-      setDetailLoading(false);
+      if (inspectReqSeqRef.current === seq) {
+        setDetailLoading(false);
+      }
     }
   };
 
@@ -265,10 +287,51 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
   const maxRetain = overview?.config?.maxRetainCount || 100;
   const backupCount = overview?.backupCount || 0;
 
-  const selectedSelectiveCount = useMemo(
-    () => selectedProjectIds.length + selectedJobIds.length,
-    [selectedProjectIds, selectedJobIds]
-  );
+  const selectedProjectSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
+  const selectedJobSet = useMemo(() => new Set(selectedJobIds), [selectedJobIds]);
+  const expandedProjectSet = useMemo(() => new Set(expandedProjectIds), [expandedProjectIds]);
+
+  const effectiveSelectedJobCount = useMemo(() => {
+    if (!detail) return selectedJobIds.length;
+    const jobIdsCovered = new Set<string>(selectedJobIds);
+    detail.projects.forEach((p) => {
+      if (selectedProjectSet.has(String(p.id))) {
+        p.jobs.forEach((j) => jobIdsCovered.add(String(j.id)));
+      }
+    });
+    return jobIdsCovered.size;
+  }, [detail, selectedJobIds, selectedProjectSet]);
+
+  const selectedSelectiveCount = selectedProjectIds.length + selectedJobIds.length;
+
+  const filteredDrawerProjects = useMemo(() => {
+    const projects = detail?.projects || [];
+    const q = drawerSearch.trim().toLowerCase();
+    if (!q) return projects;
+    return projects
+      .map((p) => {
+        const projHit =
+          (p.name || '').toLowerCase().includes(q) ||
+          (p.projectCode || '').toLowerCase().includes(q);
+        if (projHit) return p;
+        const matchedJobs = p.jobs.filter(
+          (j) =>
+            (j.jobCode || '').toLowerCase().includes(q) ||
+            (j.name || '').toLowerCase().includes(q)
+        );
+        if (matchedJobs.length > 0) {
+          return { ...p, jobs: matchedJobs };
+        }
+        return null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [detail, drawerSearch]);
+
+  const toggleProjectExpanded = (pid: string) => {
+    setExpandedProjectIds((prev) =>
+      prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]
+    );
+  };
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -302,6 +365,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
           label="最近备份时间"
           value={overview?.lastRunTime ? overview.lastRunTime.slice(5, 16) : '暂无'}
           valueTone={overview?.lastRunStatus === 'FAILED' ? 'red' : 'default'}
+          className="meta-backup-kpi-time"
           icon={<Clock size={15} strokeWidth={1.8} />}
           sub={overview?.lastRunMessage || '等待首次备份落盘'}
         />
@@ -493,7 +557,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
         <Table<MetaBackupRecord>
           size="small"
           loading={loading}
-          rowKey="backupId"
+          rowKey="fileName"
           dataSource={overview?.backups || []}
           pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'] }}
           locale={{ emptyText: '暂无历史备份，点击上方「立即备份」生成首份核心配置快照' }}
@@ -501,10 +565,10 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
             {
               title: '备份时间',
               dataIndex: 'createdAt',
-              width: 168,
+              width: 162,
               render: (v: string, rec) => (
                 <div>
-                  <div className="mono" style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
+                  <div className="mono" style={{ fontWeight: 500, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
                     {v || '-'}
                   </div>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
@@ -517,7 +581,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
             {
               title: '触发方式与说明',
               dataIndex: 'trigger',
-              width: 240,
+              width: 186,
               render: (tr: string, rec) => (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                   <div>{renderTriggerPill(tr)}</div>
@@ -526,7 +590,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                       style={{
                         fontSize: 'var(--fs-xs)',
                         color: 'var(--text-muted)',
-                        maxWidth: 220,
+                        maxWidth: 170,
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
@@ -554,7 +618,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                     <StatusPill tone="neutral" mono>
                       {s?.batchCount ?? 0} 批次
                     </StatusPill>
-                    <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                    <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
                       共 {s?.totalRows ?? 0} 行
                     </span>
                   </Space>
@@ -564,9 +628,13 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
             {
               title: '体积',
               dataIndex: 'fileSizeBytes',
-              width: 88,
+              width: 108,
               align: 'right',
-              render: (sz: number) => <span className="mono">{formatBytes(sz)}</span>,
+              render: (sz: number) => (
+                <span className="mono" style={{ whiteSpace: 'nowrap' }}>
+                  {formatBytes(sz)}
+                </span>
+              ),
             },
             {
               title: '操作',
@@ -663,7 +731,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                 >
                   {restoreMode === 'FULL'
                     ? '确认全量覆盖恢复核心 9 表'
-                    : `安全合并恢复已选（${selectedProjectIds.length} 项目 / ${selectedJobIds.length} 映射）`}
+                    : `安全合并恢复已选（${selectedProjectIds.length} 项目 · 含 ${effectiveSelectedJobCount} 映射）`}
                 </Button>
               </Space>
             </div>
@@ -784,19 +852,19 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
 
             {/* Projects & Mapping Jobs Checklist */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                 <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
                   快照内包含的迁移项目与表映射（{detail.projects.length} 个项目 · {detail.record.summary.mappingJobCount} 个映射 · {detail.record.summary.batchCount} 个批次）
                 </span>
                 {restoreMode === 'SELECTIVE' && detail.projects.length > 0 && (
-                  <Space size={6}>
+                  <Space size={8}>
                     <Button
                       size="small"
                       type="link"
                       style={{ padding: 0 }}
-                      onClick={() => setSelectedProjectIds(detail.projects.map((p) => String(p.id)))}
+                      onClick={() => setSelectedProjectIds(filteredDrawerProjects.map((p) => String(p.id)))}
                     >
-                      全选项目
+                      全选当前项目
                     </Button>
                     <Button
                       size="small"
@@ -813,7 +881,18 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                 )}
               </div>
 
-              {detail.projects.length === 0 ? (
+              {detail.projects.length > 0 && (
+                <Input
+                  size="small"
+                  allowClear
+                  prefix={<Search size={13} color="var(--text-subtle)" />}
+                  value={drawerSearch}
+                  onChange={(e) => setDrawerSearch(e.target.value)}
+                  placeholder="搜索项目名称 / 编码 / 表映射任务编码或名称..."
+                />
+              )}
+
+              {filteredDrawerProjects.length === 0 ? (
                 <div
                   style={{
                     padding: 24,
@@ -824,12 +903,13 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                     fontSize: 'var(--fs-xs)',
                   }}
                 >
-                  该备份快照中暂无迁移项目记录
+                  {drawerSearch.trim() ? '未匹配到符合搜索条件的项目或表映射' : '该备份快照中暂无迁移项目记录'}
                 </div>
               ) : (
-                detail.projects.map((prj) => {
+                filteredDrawerProjects.map((prj) => {
                   const pid = String(prj.id);
-                  const prjChecked = selectedProjectIds.includes(pid);
+                  const prjChecked = selectedProjectSet.has(pid);
+                  const isExpanded = Boolean(drawerSearch.trim()) || expandedProjectSet.has(pid);
                   return (
                     <div
                       key={pid}
@@ -849,10 +929,28 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 8,
-                          borderBottom: prj.jobs.length > 0 ? '1px solid var(--border-muted)' : 'none',
+                          borderBottom: isExpanded && prj.jobs.length > 0 ? '1px solid var(--border-muted)' : 'none',
                         }}
                       >
                         <Space size={8} wrap>
+                          {prj.jobs.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleProjectExpanded(pid)}
+                              aria-label={isExpanded ? '折叠映射列表' : '展开映射列表'}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                padding: 0,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                cursor: 'pointer',
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                            </button>
+                          )}
                           {restoreMode === 'SELECTIVE' && (
                             <Checkbox
                               checked={prjChecked}
@@ -873,11 +971,11 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                         </Space>
                       </div>
 
-                      {prj.jobs.length > 0 && (
+                      {isExpanded && prj.jobs.length > 0 && (
                         <div style={{ padding: '6px 12px', display: 'flex', flexDirection: 'column', gap: 4, background: 'var(--bg-surface)' }}>
                           {prj.jobs.map((j) => {
                             const jid = String(j.id);
-                            const jobChecked = prjChecked || selectedJobIds.includes(jid);
+                            const jobChecked = prjChecked || selectedJobSet.has(jid);
                             return (
                               <div
                                 key={jid}

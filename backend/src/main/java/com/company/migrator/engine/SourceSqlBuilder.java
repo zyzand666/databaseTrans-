@@ -724,8 +724,11 @@ public class SourceSqlBuilder {
                 String lower = msg.toLowerCase(Locale.ROOT);
                 if (lower.contains("ora-00918")
                         || lower.contains("column ambiguously defined")
+                        || lower.contains("ambiguous column")
                         || lower.contains("未明确定义列")
                         || lower.contains("列定义不明确")
+                        || lower.contains("不明确的列")
+                        || lower.contains("有歧义")
                         || lower.contains("specified more than once")
                         || lower.contains("duplicate column")
                         || lower.contains("is ambiguous")) {
@@ -774,25 +777,34 @@ public class SourceSqlBuilder {
             freq.put(k, c == null ? 1 : c + 1);
         }
 
+        // Pre-reserve all existing bare names so disambiguated names never collide with later original columns
+        Set<String> reservedLower = new HashSet<String>();
+        for (String rn : rawNames) {
+            reservedLower.add(rn.toLowerCase(Locale.ROOT));
+        }
+
         List<String> unique = new ArrayList<String>(colCount);
-        Set<String> usedLower = new HashSet<String>();
+        Set<String> emittedLower = new HashSet<String>();
         for (int i = 0; i < colCount; i++) {
             String base = rawNames.get(i);
             String lower = base.toLowerCase(Locale.ROOT);
-            if (usedLower.add(lower)) {
+            if (emittedLower.add(lower)) {
                 unique.add(base);
                 continue;
             }
             String tbl = tableNames.get(i);
             String candidate = (!tbl.isEmpty() ? (tbl + "_" + base) : (base + "_2"));
-            if (usedLower.contains(candidate.toLowerCase(Locale.ROOT))) {
+            if (reservedLower.contains(candidate.toLowerCase(Locale.ROOT))
+                    || emittedLower.contains(candidate.toLowerCase(Locale.ROOT))) {
                 int seq = 2;
                 String prefix = !tbl.isEmpty() ? (tbl + "_" + base) : base;
                 do {
                     candidate = prefix + "_" + (seq++);
-                } while (usedLower.contains(candidate.toLowerCase(Locale.ROOT)));
+                } while (reservedLower.contains(candidate.toLowerCase(Locale.ROOT))
+                        || emittedLower.contains(candidate.toLowerCase(Locale.ROOT)));
             }
-            usedLower.add(candidate.toLowerCase(Locale.ROOT));
+            emittedLower.add(candidate.toLowerCase(Locale.ROOT));
+            reservedLower.add(candidate.toLowerCase(Locale.ROOT));
             unique.add(candidate);
         }
         return unique;
@@ -840,6 +852,35 @@ public class SourceSqlBuilder {
         int i = 0;
         while (i < len) {
             char c = sql.charAt(i);
+            // Reject Oracle alternative quote syntax q'[...]' / Q'{...}' to prevent parser differentials
+            if ((c == 'q' || c == 'Q') && i + 1 < len && sql.charAt(i + 1) == '\''
+                    && (i == 0 || !isSqlIdentPart(sql.charAt(i - 1)))) {
+                throw new BizException(ErrorCode.DSL_INVALID,
+                        fieldName + " does not allow Oracle alternative quote syntax (q'...')");
+            }
+            // Parse double-quoted and backtick-quoted identifiers properly so single quotes inside "a'" never hide DML
+            if (c == '"' || c == '`') {
+                char q = c;
+                i++;
+                boolean closed = false;
+                while (i < len) {
+                    if (sql.charAt(i) == q) {
+                        if (i + 1 < len && sql.charAt(i + 1) == q) {
+                            i += 2;
+                            continue;
+                        }
+                        closed = true;
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                if (!closed) {
+                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed quoted identifier");
+                }
+                out.append(" \"\" ");
+                continue;
+            }
             if (c == '\'') {
                 i++;
                 boolean closed = false;
@@ -1197,8 +1238,11 @@ public class SourceSqlBuilder {
         String lower = raw.toLowerCase(Locale.ROOT);
         if (lower.contains("ora-00918")
                 || lower.contains("column ambiguously defined")
+                || lower.contains("ambiguous column")
                 || lower.contains("未明确定义列")
                 || lower.contains("列定义不明确")
+                || lower.contains("不明确的列")
+                || lower.contains("有歧义")
                 || lower.contains("specified more than once")
                 || lower.contains("duplicate column")
                 || lower.contains("is ambiguous")) {
@@ -1419,6 +1463,19 @@ public class SourceSqlBuilder {
                 return fallback;
             }
 
+            // Bail out cleanly if FROM clause uses JOIN ... USING (...) to avoid ORA-25154
+            for (int i = fromIdx + 1; i < tokens.size(); i++) {
+                SqlToken tk = tokens.get(i);
+                if (tk.depth == 0 && !tk.quoted) {
+                    if ("WHERE".equals(tk.upper) || "GROUP".equals(tk.upper) || "ORDER".equals(tk.upper)) {
+                        break;
+                    }
+                    if ("USING".equals(tk.upper)) {
+                        return fallback;
+                    }
+                }
+            }
+
             // Parse FROM ... JOIN ... table bindings
             List<CustomTableBinding> bindings = parseFromBindings(tokens, fromIdx + 1);
             if (bindings.isEmpty()) {
@@ -1467,9 +1524,18 @@ public class SourceSqlBuilder {
                     if (inspector == null || conn == null) {
                         return fallback;
                     }
-                    SqlToken qualTok = item.get(0);
-                    String qualUnquoted = unquoteIdent(qualTok.text);
-                    CustomTableBinding matched = findBindingByQualifier(bindings, qualUnquoted);
+                    String refPrefix;
+                    String qualUnquoted;
+                    String schemaFilter = null;
+                    if (item.size() == 5) {
+                        schemaFilter = unquoteIdent(item.get(0).text);
+                        qualUnquoted = unquoteIdent(item.get(2).text);
+                        refPrefix = item.get(0).text + "." + item.get(2).text;
+                    } else {
+                        qualUnquoted = unquoteIdent(item.get(0).text);
+                        refPrefix = item.get(0).text;
+                    }
+                    CustomTableBinding matched = findBindingByQualifier(bindings, qualUnquoted, schemaFilter);
                     if (matched == null || matched.subquery || matched.table == null || matched.table.isEmpty()) {
                         return fallback;
                     }
@@ -1477,7 +1543,6 @@ public class SourceSqlBuilder {
                     if (tm == null || tm.getColumns() == null || tm.getColumns().isEmpty()) {
                         return fallback;
                     }
-                    String refPrefix = qualTok.text;
                     String logicalPrefix = matched.aliasLogical != null && !matched.aliasLogical.isEmpty()
                             ? matched.aliasLogical : qualUnquoted;
                     for (ColumnMeta cm : tm.getColumns()) {
@@ -1523,13 +1588,10 @@ public class SourceSqlBuilder {
             List<ColumnMeta> outMetas = new ArrayList<ColumnMeta>(expanded.size());
             List<String> renamedHints = new ArrayList<String>();
             Set<String> usedOutLower = new HashSet<String>();
-            // Pre-reserve all unique (non-duplicate) explicit names so generated disambiguated names never collide with them
+            // Pre-reserve ALL existing bare column names so generated aliases never steal any column's original name
             for (ExpandedProjCol col : expanded) {
                 if (col.bareOutName != null && !col.bareOutName.isEmpty()) {
-                    Integer cnt = freqLower.get(col.bareOutName.toLowerCase(Locale.ROOT));
-                    if (cnt != null && cnt == 1) {
-                        usedOutLower.add(col.bareOutName.toLowerCase(Locale.ROOT));
-                    }
+                    usedOutLower.add(col.bareOutName.toLowerCase(Locale.ROOT));
                 }
             }
 
@@ -1666,9 +1728,17 @@ public class SourceSqlBuilder {
         return tm;
     }
 
-    private static CustomTableBinding findBindingByQualifier(List<CustomTableBinding> bindings, String qual) {
+    private static CustomTableBinding findBindingByQualifier(List<CustomTableBinding> bindings, String qual, String schemaFilter) {
         if (qual == null || qual.isEmpty()) {
             return null;
+        }
+        if (schemaFilter != null && !schemaFilter.isEmpty()) {
+            for (CustomTableBinding b : bindings) {
+                if (b.schema != null && b.schema.equalsIgnoreCase(schemaFilter)
+                        && b.table != null && b.table.equalsIgnoreCase(qual)) {
+                    return b;
+                }
+            }
         }
         for (CustomTableBinding b : bindings) {
             if (b.aliasLogical != null && b.aliasLogical.equalsIgnoreCase(qual)) {
@@ -1688,11 +1758,25 @@ public class SourceSqlBuilder {
     }
 
     private static boolean isQualifiedStar(List<SqlToken> item) {
-        return item.size() == 3
-                && !item.get(0).symbol
-                && item.get(1).symbol && ".".equals(item.get(1).text)
-                && item.get(2).symbol && "*".equals(item.get(2).text);
+        if (item.size() == 3) {
+            return !item.get(0).symbol
+                    && item.get(1).symbol && ".".equals(item.get(1).text)
+                    && item.get(2).symbol && "*".equals(item.get(2).text);
+        }
+        if (item.size() == 5) {
+            return !item.get(0).symbol
+                    && item.get(1).symbol && ".".equals(item.get(1).text)
+                    && !item.get(2).symbol
+                    && item.get(3).symbol && ".".equals(item.get(3).text)
+                    && item.get(4).symbol && "*".equals(item.get(4).text);
+        }
+        return false;
     }
+
+    private static final Set<String> NON_IMPLICIT_ALIAS_WORDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "END", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES", "SECOND", "SECONDS",
+            "MONTH", "MONTHS", "YEAR", "YEARS", "ZONE", "TIME", "NULL", "TRUE", "FALSE"
+    )));
 
     private static ExpandedProjCol parseExplicitProjectionItem(String rawSql, List<SqlToken> item) {
         if (item.isEmpty()) {
@@ -1712,9 +1796,11 @@ public class SourceSqlBuilder {
             return new ExpandedProjCol(exprPart, origText, alias, qual, false, true, null);
         }
         // Detect implicit trailing alias without AS: e.g. "a.ID my_id" or "NVL(a.X, 0) my_x"
-        if (n >= 2 && item.get(n - 1).depth == 0 && !item.get(n - 1).symbol
-                && !SQL_CLAUSE_STOP_KEYWORDS.contains(item.get(n - 1).upper)
-                && !"END".equals(item.get(n - 1).upper)) {
+        SqlToken lastTok = item.get(n - 1);
+        boolean lastIsStringLiteral = lastTok.quoted && lastTok.text.startsWith("'");
+        if (n >= 2 && lastTok.depth == 0 && !lastTok.symbol && !lastIsStringLiteral
+                && !SQL_CLAUSE_STOP_KEYWORDS.contains(lastTok.upper)
+                && !NON_IMPLICIT_ALIAS_WORDS.contains(lastTok.upper)) {
             SqlToken prev = item.get(n - 2);
             boolean prevIsDotOrOp = prev.symbol && (".".equals(prev.text) || "+".equals(prev.text)
                     || "-".equals(prev.text) || "*".equals(prev.text) || "/".equals(prev.text)
@@ -1722,14 +1808,20 @@ public class SourceSqlBuilder {
             if (!prevIsDotOrOp && (!prev.symbol || ")".equals(prev.text))) {
                 // Only treat as implicit alias if prev is not a keyword like DISTINCT / CASE / ELSE / NOT
                 if (prev.quoted || ")".equals(prev.text) || !SQL_EXPR_KEYWORDS.contains(prev.upper)) {
-                    String alias = unquoteIdent(item.get(n - 1).text);
+                    String alias = unquoteIdent(lastTok.text);
                     String exprPart = rawSql.substring(itemStart, prev.end).trim();
                     String qual = extractLeadingQualifier(item.subList(0, n - 1));
                     return new ExpandedProjCol(exprPart, origText, alias, qual, false, true, null);
                 }
             }
         }
-        // Simple column reference: "alias.COL" or "schema.tbl.COL" or "COL"
+        // Simple column reference: "schema.tbl.COL", "alias.COL", or "COL"
+        if (n == 5 && !item.get(0).symbol && item.get(1).symbol && ".".equals(item.get(1).text)
+                && !item.get(2).symbol && item.get(3).symbol && ".".equals(item.get(3).text) && !item.get(4).symbol) {
+            String qual = unquoteIdent(item.get(2).text);
+            String col = unquoteIdent(item.get(4).text);
+            return new ExpandedProjCol(origText, origText, col, qual, false, false, null);
+        }
         if (n == 3 && !item.get(0).symbol && item.get(1).symbol && ".".equals(item.get(1).text) && !item.get(2).symbol) {
             String qual = unquoteIdent(item.get(0).text);
             String col = unquoteIdent(item.get(2).text);

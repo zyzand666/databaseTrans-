@@ -8,6 +8,10 @@ server:
 spring:
   application:
     name: db-migrator-app
+  servlet:
+    multipart:
+      max-file-size: 64MB
+      max-request-size: 70MB
   datasource:
     url: jdbc:h2:file:${migrator.work-dir:./data}/mig_meta;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;AUTO_SERVER=FALSE
     driver-class-name: org.h2.Driver

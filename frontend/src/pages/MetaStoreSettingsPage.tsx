@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -187,6 +187,17 @@ export default function MetaStoreSettingsPage() {
   const [copiedSql, setCopiedSql] = useState(false);
   const ddlInitializedRef = useRef(false);
   const [backupBadge, setBackupBadge] = useState<{ count: number; maxRetain: number } | null>(null);
+
+  const handleBackupCountChange = useCallback((count: number, maxRetain: number) => {
+    setBackupBadge((prev) =>
+      prev && prev.count === count && prev.maxRetain === maxRetain ? prev : { count, maxRetain }
+    );
+  }, []);
+
+  const handleBackupRestored = useCallback(() => {
+    void loadAll(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     api
@@ -1697,8 +1708,8 @@ export default function MetaStoreSettingsPage() {
           {/* 2. AUTO-BACKUP & RESTORE TAB */}
           {activeTab === 'backup' && (
             <MetaBackupPanel
-              onRestored={() => void loadAll(false)}
-              onCountChange={(count, maxRetain) => setBackupBadge({ count, maxRetain })}
+              onRestored={handleBackupRestored}
+              onCountChange={handleBackupCountChange}
             />
           )}
 

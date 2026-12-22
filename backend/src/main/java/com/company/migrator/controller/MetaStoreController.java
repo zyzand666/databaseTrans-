@@ -118,6 +118,9 @@ public class MetaStoreController {
         if (file == null || file.isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "请选择要上传的备份文件 (.json / .json.gz)");
         }
+        if (file.getSize() > 64L * 1024L * 1024L) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "备份文件超过 64MB 上限");
+        }
         try {
             return Result.ok(metaBackupService.uploadBackup(file.getOriginalFilename(), file.getBytes()));
         } catch (IOException e) {
