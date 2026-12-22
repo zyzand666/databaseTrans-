@@ -348,15 +348,28 @@ const BrandingModalHost = React.memo(function BrandingModalHost({
 type SysSnapshot = { info: SystemInfo | null; online: boolean };
 let latestSysSnapshot: SysSnapshot = { info: null, online: true };
 let sysInFlight = false;
+let sysPendingForceRefresh = false;
+let lastPoolSummaryFp = '';
 const sysListeners = new Set<() => void>();
 
 function notifySysListeners() {
   sysListeners.forEach((fn) => fn());
 }
 
+function poolSummaryFingerprint(info?: SystemInfo | null): string {
+  const ps = info?.poolSummary;
+  if (!ps) return '';
+  return `${ps.poolCount}|${ps.dynamicPoolCount}|${ps.activeConnections}|${ps.idleConnections}|${ps.totalConnections}|${ps.maxPoolSize}|${ps.threadsAwaitingConnection}`;
+}
+
 function triggerRefreshSysInfo(force = false, isFullscreenEditor = false) {
   if (!force && (document.hidden || isFullscreenEditor)) return;
-  if (sysInFlight) return;
+  if (sysInFlight) {
+    if (force) {
+      sysPendingForceRefresh = true;
+    }
+    return;
+  }
   sysInFlight = true;
   const needCountsForProjects =
     typeof window !== 'undefined' &&
@@ -365,11 +378,17 @@ function triggerRefreshSysInfo(force = false, isFullscreenEditor = false) {
   api
     .getSystemInfo(needCountsForProjects, force)
     .then((info) => {
+      const nextFp = poolSummaryFingerprint(info);
+      const poolChanged = lastPoolSummaryFp !== '' && nextFp !== lastPoolSummaryFp;
+      lastPoolSummaryFp = nextFp;
       latestSysSnapshot = { info, online: true };
       if (info?.branding) {
         applyBrandingUpdate(info.branding);
       }
       notifySysListeners();
+      if (poolChanged && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('db-migrator:pools-synced'));
+      }
     })
     .catch(() => {
       if (latestSysSnapshot.online) {
@@ -379,6 +398,10 @@ function triggerRefreshSysInfo(force = false, isFullscreenEditor = false) {
     })
     .finally(() => {
       sysInFlight = false;
+      if (sysPendingForceRefresh) {
+        sysPendingForceRefresh = false;
+        triggerRefreshSysInfo(true, false);
+      }
     });
 }
 
@@ -435,8 +458,14 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
 
   const ps = sysInfo?.poolSummary;
   const poolMax = ps && ps.maxPoolSize > 0 ? ps.maxPoolSize : 0;
-  const poolActivePct = ps && poolMax > 0 ? Math.min(100, Math.round((ps.activeConnections / poolMax) * 100)) : 0;
-  const poolIdlePct = ps && poolMax > 0 ? Math.min(100 - poolActivePct, Math.round((ps.idleConnections / poolMax) * 100)) : 0;
+  const rawPoolActivePct = ps && poolMax > 0 ? Math.round((ps.activeConnections / poolMax) * 100) : 0;
+  const poolActivePct =
+    ps && poolMax > 0 && ps.activeConnections > 0 ? Math.min(100, Math.max(2, rawPoolActivePct)) : 0;
+  const rawPoolIdlePct = ps && poolMax > 0 ? Math.round((ps.idleConnections / poolMax) * 100) : 0;
+  const poolIdlePct =
+    ps && poolMax > 0 && ps.idleConnections > 0
+      ? Math.min(100 - poolActivePct, Math.max(2, rawPoolIdlePct))
+      : 0;
   const poolWaiting = ps?.threadsAwaitingConnection ?? 0;
   const poolHot = poolWaiting > 0 || poolActivePct >= 80;
 

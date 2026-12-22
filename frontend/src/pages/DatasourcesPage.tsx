@@ -159,8 +159,10 @@ export default function DatasourcesPage() {
     loadAll();
     const onPoolsChanged = () => void loadPoolsQuietly();
     window.addEventListener('db-migrator:pools-changed', onPoolsChanged);
+    window.addEventListener('db-migrator:pools-synced', onPoolsChanged);
     return () => {
       window.removeEventListener('db-migrator:pools-changed', onPoolsChanged);
+      window.removeEventListener('db-migrator:pools-synced', onPoolsChanged);
     };
   }, []);
 
@@ -570,6 +572,7 @@ export default function DatasourcesPage() {
       }
       setModalOpen(false);
       await reloadDatasourcesOnly();
+      window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '保存失败');
     } finally {
@@ -644,6 +647,7 @@ export default function DatasourcesPage() {
       if (reqSeq === inspectReqSeqRef.current) {
         setTableLoading(false);
       }
+      window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
     }
   };
 
@@ -661,6 +665,7 @@ export default function DatasourcesPage() {
       message.error(e instanceof Error ? e.message : '查询表列表失败');
     } finally {
       setTableLoading(false);
+      window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
     }
   };
 
@@ -702,6 +707,7 @@ export default function DatasourcesPage() {
       message.error(e instanceof Error ? e.message : '刷新表结构失败');
     } finally {
       setTableLoading(false);
+      window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
     }
   };
 
@@ -1231,6 +1237,7 @@ export default function DatasourcesPage() {
                           await api.deleteDatasource(r.id);
                           message.success(`已删除数据库连接「${r.name}」`);
                           reloadDatasourcesOnly();
+                          window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
                         } catch (e: unknown) {
                           message.error(e instanceof Error ? e.message : '删除失败');
                         }

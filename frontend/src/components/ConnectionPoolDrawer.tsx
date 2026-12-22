@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Drawer, Empty, Popconfirm, Space, Spin, Switch, Tooltip, message } from 'antd';
+import { Button, Drawer, Empty, Popconfirm, Space, Spin, Switch, message } from 'antd';
 import { Activity, Database, HardDrive, RefreshCw, Shield, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionPoolItem, ConnectionPoolsSnapshot } from '../types/migrator';
@@ -27,8 +27,11 @@ function formatDurationMs(ms?: number): string {
 
 function PoolBar({ item }: { item: ConnectionPoolItem }) {
   const max = Math.max(1, item.maxPoolSize || 1);
-  const activePct = Math.min(100, Math.round((item.activeConnections / max) * 100));
-  const idlePct = Math.min(100 - activePct, Math.round((item.idleConnections / max) * 100));
+  const rawActivePct = Math.round((item.activeConnections / max) * 100);
+  const activePct = item.activeConnections > 0 ? Math.min(100, Math.max(2, rawActivePct)) : 0;
+  const rawIdlePct = Math.round((item.idleConnections / max) * 100);
+  const idlePct =
+    item.idleConnections > 0 ? Math.min(100 - activePct, Math.max(2, rawIdlePct)) : 0;
   const isWaiting = item.threadsAwaitingConnection > 0;
   const isHigh = !isWaiting && activePct >= 80;
   const activeColor = isWaiting
@@ -163,6 +166,7 @@ export default function ConnectionPoolDrawer({
             {!item.initialized && <StatusPill tone="neutral">未激活 · 懒加载</StatusPill>}
             {!isControlPlane && item.initialized && item.datasourceId && (
               <Popconfirm
+                placement="left"
                 title={`释放「${item.name}」连接池？`}
                 description="将关闭当前 HikariCP 连接池及关联 SSH 隧道，不影响配置，下次访问时自动重建。"
                 okText="确认释放"
@@ -170,17 +174,16 @@ export default function ConnectionPoolDrawer({
                 okButtonProps={{ danger: true }}
                 onConfirm={() => handleEvict(item)}
               >
-                <Tooltip title="手动关闭并释放该数据源的活跃连接池（用于排障或重置长连接）">
-                  <Button
-                    size="small"
-                    type="text"
-                    danger
-                    loading={evictingId === item.datasourceId}
-                    icon={<Trash2 size={13} strokeWidth={1.8} />}
-                  >
-                    释放
-                  </Button>
-                </Tooltip>
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  aria-label={`释放 ${item.name} 连接池`}
+                  loading={evictingId === item.datasourceId}
+                  icon={<Trash2 size={13} strokeWidth={1.8} />}
+                >
+                  释放
+                </Button>
               </Popconfirm>
             )}
           </div>
@@ -310,7 +313,7 @@ export default function ConnectionPoolDrawer({
               <div className="pool-kpi-label">已激活连接池</div>
               <div className="pool-kpi-val mono">{summary?.poolCount ?? 0}</div>
               <div className="pool-kpi-sub mono">
-                管控 1 + 业务 {summary?.dynamicPoolCount ?? 0}/{summary?.configuredDatasourceCount ?? 0}
+                管控 {ctrl?.initialized ? 1 : 0} + 业务 {summary?.dynamicPoolCount ?? 0}/{summary?.configuredDatasourceCount ?? 0}
               </div>
             </div>
           </div>
