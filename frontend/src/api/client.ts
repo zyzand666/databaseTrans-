@@ -1021,6 +1021,8 @@ export const api = {
     },
     signal?: AbortSignal
   ) => unwrap<AuditPageResult>(http.get('/audit-logs/page', { params, signal })),
+  listAuditActions: (module?: string) =>
+    unwrap<string[]>(http.get('/audit-logs/actions', { params: module ? { module } : undefined })),
   getClientIp: () => unwrap<{ clientIp: string }>(http.get('/audit-logs/client-ip')),
 
   // Migration Coverage Audit (Table & Column Lineage)

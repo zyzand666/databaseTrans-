@@ -4,6 +4,7 @@ import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.Result;
 import com.company.migrator.service.AuditLogService;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -33,6 +34,11 @@ public class AuditLogController {
             @RequestParam(defaultValue = "20") int pageSize) {
         return Result.ok(auditLogService.pageLogs(
                 clientIp, module, action, status, keyword, startTime, endTime, page, pageSize));
+    }
+
+    @GetMapping("/actions")
+    public Result<List<String>> actions(@RequestParam(required = false) String module) {
+        return Result.ok(auditLogService.listDistinctActions(module));
     }
 
     @GetMapping("/client-ip")

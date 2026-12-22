@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button, Card, Col, DatePicker, Input, Row, Select, Space, Table, Tooltip, message } from 'antd';
 import { Check, Copy, Download, ExternalLink, RefreshCw, RotateCcw, Search, ShieldCheck } from 'lucide-react';
@@ -21,6 +21,7 @@ const MODULE_OPTIONS = [
   { value: 'DICT', label: '代码字典 (DICT)' },
   { value: 'MCP', label: 'AI / MCP 接入 (MCP)' },
   { value: 'META_STORE', label: '系统存储库 (META_STORE)' },
+  { value: 'META_BACKUP', label: '配置备份 (META_BACKUP)' },
   { value: 'SYSTEM', label: '系统配置 (SYSTEM)' },
   { value: 'CHAOS_SCAN', label: '雷区体检 (CHAOS_SCAN)' },
   { value: 'ADMIN_AUTH', label: '管理鉴权 (ADMIN_AUTH)' },
@@ -38,6 +39,7 @@ const MODULE_TONE: Record<string, PillTone> = {
   DICT: 'neutral',
   MCP: 'blue',
   META_STORE: 'green',
+  META_BACKUP: 'green',
   SYSTEM: 'neutral',
   CHAOS_SCAN: 'amber',
   ADMIN_AUTH: 'violet',
@@ -55,15 +57,148 @@ const MODULE_LABEL: Record<string, string> = {
   DICT: '代码字典',
   MCP: 'AI / MCP',
   META_STORE: '系统存储库',
+  META_BACKUP: '配置备份',
   SYSTEM: '系统配置',
   CHAOS_SCAN: '雷区体检',
   ADMIN_AUTH: '管理鉴权',
 };
 
+interface ActionMeta {
+  code: string;
+  label: string;
+  tone: PillTone;
+  modules: string[];
+}
+
+const ACTION_CATALOG: ActionMeta[] = [
+  // 通用与生命周期
+  { code: 'CREATE', label: '新建', tone: 'green', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT'] },
+  { code: 'UPDATE', label: '更新', tone: 'blue', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT'] },
+  { code: 'DELETE', label: '删除', tone: 'red', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT', 'META_BACKUP'] },
+  { code: 'CLONE', label: '克隆', tone: 'violet', modules: ['PROJECT', 'JOB'] },
+  { code: 'RESTORE', label: '回收站恢复', tone: 'green', modules: ['PROJECT', 'JOB'] },
+  { code: 'PURGE', label: '永久删除', tone: 'red', modules: ['PROJECT'] },
+  { code: 'CLEAR_RECYCLE_BIN', label: '清空回收站', tone: 'red', modules: ['PROJECT'] },
+  { code: 'ROLLBACK', label: '快照回滚', tone: 'amber', modules: ['JOB'] },
+  // 批量与导入导出
+  { code: 'BATCH_ENABLE', label: '批量启用', tone: 'green', modules: ['JOB'] },
+  { code: 'BATCH_DISABLE', label: '批量停用', tone: 'amber', modules: ['JOB'] },
+  { code: 'BATCH_DELETE', label: '批量删除', tone: 'red', modules: ['JOB'] },
+  { code: 'BATCH_RESTORE', label: '批量恢复', tone: 'green', modules: ['JOB'] },
+  { code: 'BATCH_UPDATE_CONFIG', label: '批量改配置', tone: 'blue', modules: ['JOB'] },
+  { code: 'BATCH_GENERATE', label: '整库批量生成', tone: 'violet', modules: ['JOB'] },
+  { code: 'EXPORT', label: '导出配置', tone: 'neutral', modules: ['JOB', 'DICT'] },
+  { code: 'IMPORT', label: '导入配置', tone: 'blue', modules: ['JOB', 'DICT'] },
+  { code: 'EXPORT_EXCEL', label: '导出 Excel', tone: 'neutral', modules: ['JOB'] },
+  { code: 'IMPORT_EXCEL', label: '导入 Excel', tone: 'blue', modules: ['JOB'] },
+  { code: 'IMPORT_TEMPLATE', label: '导入迁移模板', tone: 'blue', modules: ['PROJECT'] },
+  // 审阅 / 盘点 / 血缘 / 缓存
+  { code: 'FIELD_REVIEW', label: '字段审阅', tone: 'blue', modules: ['JOB'] },
+  { code: 'EXPORT_FIELD_REVIEWS', label: '导出审阅清单', tone: 'neutral', modules: ['JOB'] },
+  { code: 'MARK_IGNORE_TABLES', label: '标记无需迁移表', tone: 'amber', modules: ['PROJECT'] },
+  { code: 'UNMARK_IGNORE_TABLES', label: '恢复待迁表', tone: 'green', modules: ['PROJECT'] },
+  { code: 'APPLY_IMPLICIT_FK_DEPS', label: '应用隐式外键依赖', tone: 'violet', modules: ['PROJECT'] },
+  { code: 'REFRESH_CACHE', label: '刷新元数据缓存', tone: 'blue', modules: ['DATASOURCE'] },
+  { code: 'REFRESH_CACHE_ALL', label: '刷新全部缓存', tone: 'blue', modules: ['DATASOURCE'] },
+  // 执行控制
+  { code: 'START', label: '启动迁移', tone: 'green', modules: ['BATCH'] },
+  { code: 'PAUSE', label: '暂停迁移', tone: 'amber', modules: ['BATCH'] },
+  { code: 'RESUME', label: '断点续传恢复', tone: 'blue', modules: ['BATCH'] },
+  { code: 'CANCEL', label: '取消迁移', tone: 'red', modules: ['BATCH'] },
+  // 结构迁移 DDL
+  { code: 'EXECUTE_CREATE_TABLE', label: '执行建表 DDL', tone: 'amber', modules: ['DDL'] },
+  { code: 'EXECUTE_CREATE_INDEX', label: '执行建索引 DDL', tone: 'amber', modules: ['DDL'] },
+  { code: 'EXECUTE_CREATE_SEQUENCE', label: '执行建序列 DDL', tone: 'amber', modules: ['DDL'] },
+  { code: 'EXECUTE_ALTER_TABLE', label: '执行改表 DDL', tone: 'amber', modules: ['DDL'] },
+  { code: 'EXECUTE_ALL', label: '执行全量 DDL', tone: 'amber', modules: ['DDL'] },
+  // 脏数据处置
+  { code: 'FIX_RETRY', label: '修补并重放', tone: 'blue', modules: ['DIRTY'] },
+  { code: 'IGNORE', label: '忽略脏数据', tone: 'neutral', modules: ['DIRTY'] },
+  { code: 'BATCH_IGNORE', label: '批量忽略脏数据', tone: 'neutral', modules: ['DIRTY'] },
+  { code: 'BATCH_RETRY', label: '批量重放脏数据', tone: 'blue', modules: ['DIRTY'] },
+  { code: 'RETRY_ALL', label: '一键重放全部脏数据', tone: 'blue', modules: ['DIRTY'] },
+  { code: 'RETRANSFORM_REPLAY', label: '按新规则重算重放', tone: 'violet', modules: ['DIRTY'] },
+  { code: 'BATCH_PATCH_REPLAY', label: '批量列补丁重放', tone: 'violet', modules: ['DIRTY'] },
+  // 核验 / 体检 / 水位线
+  { code: 'RUN_VERIFY', label: '执行数据核验', tone: 'blue', modules: ['VERIFY'] },
+  { code: 'BUCKET_VERIFY', label: '分桶指纹核验', tone: 'blue', modules: ['VERIFY'] },
+  { code: 'BUCKET_REPAIR', label: '分桶差异修复', tone: 'violet', modules: ['VERIFY'] },
+  { code: 'EXPORT_REPORT', label: '导出验收报告', tone: 'neutral', modules: ['VERIFY'] },
+  { code: 'EXPORT_CSV', label: '导出核验 CSV', tone: 'neutral', modules: ['VERIFY'] },
+  { code: 'APPLY_FIXES', label: '应用体检修复', tone: 'violet', modules: ['CHAOS_SCAN'] },
+  { code: 'RESET', label: '重置增量水位线', tone: 'amber', modules: ['WATERMARK'] },
+  // 系统 / 存储库 / 备份
+  { code: 'UPDATE_BRANDING', label: '更新品牌名称', tone: 'blue', modules: ['SYSTEM'] },
+  { code: 'RESET_BRANDING', label: '恢复默认品牌', tone: 'neutral', modules: ['SYSTEM'] },
+  { code: 'UPDATE_TUNING', label: '更新性能调优', tone: 'blue', modules: ['SYSTEM'] },
+  { code: 'RESET_TUNING', label: '恢复默认调优', tone: 'neutral', modules: ['SYSTEM'] },
+  { code: 'SWITCH_STORAGE', label: '切换系统存储库', tone: 'amber', modules: ['META_STORE'] },
+  { code: 'UPDATE_CONFIG', label: '更新策略配置', tone: 'blue', modules: ['MCP', 'META_BACKUP'] },
+  { code: 'CREATE_MANUAL', label: '手动创建备份', tone: 'green', modules: ['META_BACKUP'] },
+  { code: 'UPLOAD', label: '上传备份文件', tone: 'blue', modules: ['META_BACKUP'] },
+  { code: 'RESTORE_FULL', label: '全量恢复备份', tone: 'amber', modules: ['META_BACKUP'] },
+  { code: 'RESTORE_SELECTIVE', label: '选择性恢复备份', tone: 'amber', modules: ['META_BACKUP'] },
+  // AI / MCP & 鉴权
+  { code: 'ACCESS_DENIED', label: '访问被拒绝', tone: 'red', modules: ['MCP', 'ADMIN_AUTH'] },
+  { code: 'DENIED', label: '只读策略拦截', tone: 'red', modules: ['MCP', 'ADMIN_AUTH'] },
+  { code: 'MIG_QUERY_PLATFORM', label: 'MCP·查平台概览', tone: 'neutral', modules: ['MCP'] },
+  { code: 'MIG_INSPECT_METADATA', label: 'MCP·探查元数据', tone: 'neutral', modules: ['MCP'] },
+  { code: 'MIG_QUERY_PROJECTS_AND_DICTS', label: 'MCP·查项目与字典', tone: 'neutral', modules: ['MCP'] },
+  { code: 'MIG_QUERY_JOBS', label: 'MCP·查映射任务', tone: 'neutral', modules: ['MCP'] },
+  { code: 'MIG_QUERY_RUNTIME_AND_AUDIT', label: 'MCP·查运行与审计', tone: 'neutral', modules: ['MCP'] },
+  { code: 'MIG_DESIGN_AND_DRYRUN', label: 'MCP·智能设计与试跑', tone: 'blue', modules: ['MCP'] },
+  { code: 'MIG_UPSERT_PROJECT', label: 'MCP·建改项目', tone: 'blue', modules: ['MCP'] },
+  { code: 'MIG_UPSERT_DICT', label: 'MCP·建改字典', tone: 'blue', modules: ['MCP'] },
+  { code: 'MIG_CREATE_MAPPING_JOB', label: 'MCP·新建任务', tone: 'green', modules: ['MCP'] },
+  { code: 'MIG_UPDATE_MAPPING_JOB', label: 'MCP·修改任务', tone: 'blue', modules: ['MCP'] },
+  { code: 'MIG_BATCH_GENERATE_JOBS', label: 'MCP·批量生成任务', tone: 'violet', modules: ['MCP'] },
+];
+
+const ACTION_META_MAP: Record<string, ActionMeta> = Object.fromEntries(
+  ACTION_CATALOG.map((item) => [item.code, item])
+);
+
+function getActionLabel(action?: string): string {
+  if (!action) return '-';
+  const upper = action.trim().toUpperCase();
+  const meta = ACTION_META_MAP[upper];
+  if (meta) return meta.label;
+  if (upper.startsWith('EXECUTE_')) {
+    return `执行 ${upper.slice('EXECUTE_'.length)}`;
+  }
+  if (upper.startsWith('RESTORE_')) {
+    return `恢复备份 (${upper.slice('RESTORE_'.length)})`;
+  }
+  if (upper.startsWith('MIG_')) {
+    return `MCP·${upper.slice('MIG_'.length).toLowerCase()}`;
+  }
+  return action;
+}
+
+function getActionTone(action?: string): PillTone {
+  if (!action) return 'neutral';
+  const upper = action.trim().toUpperCase();
+  const meta = ACTION_META_MAP[upper];
+  if (meta) return meta.tone;
+  if (upper.includes('DELETE') || upper.includes('PURGE') || upper.includes('CANCEL') || upper.includes('DENIED')) {
+    return 'red';
+  }
+  if (upper.includes('CREATE') || upper.includes('START') || upper.includes('RESTORE') || upper.includes('ENABLE')) {
+    return 'green';
+  }
+  if (upper.includes('EXECUTE') || upper.includes('DISABLE') || upper.includes('PAUSE') || upper.includes('RESET')) {
+    return 'amber';
+  }
+  if (upper.includes('UPDATE') || upper.includes('IMPORT') || upper.includes('VERIFY') || upper.includes('RETRY')) {
+    return 'blue';
+  }
+  return 'neutral';
+}
+
 interface AuditFilters {
   clientIp: string;
   module?: string;
-  action: string;
+  action?: string;
   status?: string;
   keyword: string;
 }
@@ -71,7 +206,7 @@ interface AuditFilters {
 const EMPTY_FILTERS: AuditFilters = {
   clientIp: '',
   module: undefined,
-  action: '',
+  action: undefined,
   status: undefined,
   keyword: '',
 };
@@ -101,6 +236,7 @@ export default function AuditLogsPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [myIp, setMyIp] = useState<string>('');
+  const [observedActions, setObservedActions] = useState<string[]>([]);
   const [draftFilters, setDraftFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [timeRange, setTimeRange] = useState<RangePickerValue>(null);
@@ -126,7 +262,7 @@ export default function AuditLogsPage() {
       const res = await api.pageAuditLogs({
         clientIp: active.clientIp.trim() || undefined,
         module: active.module,
-        action: active.action.trim() || undefined,
+        action: active.action?.trim() || undefined,
         status: active.status || undefined,
         keyword: active.keyword.trim() || undefined,
         startTime,
@@ -149,6 +285,54 @@ export default function AuditLogsPage() {
     api.getClientIp().then((r) => setMyIp(r.clientIp)).catch(() => {});
     loadLogs(1, pageSize, EMPTY_FILTERS, null);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listAuditActions(draftFilters.module)
+      .then((list) => {
+        if (active) {
+          setObservedActions(Array.isArray(list) ? list : []);
+        }
+      })
+      .catch(() => {
+        if (active) setObservedActions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [draftFilters.module]);
+
+  const actionOptions = useMemo(() => {
+    const selectedModule = draftFilters.module;
+    const seen = new Set<string>();
+    const list: { value: string; label: string; searchText: string }[] = [];
+    const pushCode = (code: string) => {
+      const upper = code.trim().toUpperCase();
+      if (!upper || seen.has(upper)) return;
+      seen.add(upper);
+      const cn = getActionLabel(upper);
+      const display = cn !== upper ? `${cn} (${upper})` : upper;
+      list.push({
+        value: upper,
+        label: display,
+        searchText: `${cn} ${upper}`.toLowerCase(),
+      });
+    };
+
+    for (const item of ACTION_CATALOG) {
+      if (!selectedModule || item.modules.includes(selectedModule)) {
+        pushCode(item.code);
+      }
+    }
+    for (const code of observedActions) {
+      pushCode(code);
+    }
+    if (draftFilters.action) {
+      pushCode(draftFilters.action);
+    }
+    return list;
+  }, [draftFilters.module, draftFilters.action, observedActions]);
 
   const appliedTimeParams = formatTimeRangeParams(appliedTimeRange);
   const hasTimeRange = Boolean(appliedTimeParams.startTime || appliedTimeParams.endTime);
@@ -196,7 +380,11 @@ export default function AuditLogsPage() {
         r.createdAt ? r.createdAt.replace('T', ' ').slice(0, 19) : '',
         r.clientIp || '',
         `${r.module || ''}${MODULE_LABEL[r.module] ? ` (${MODULE_LABEL[r.module]})` : ''}`,
-        r.action || '',
+        r.action
+          ? getActionLabel(r.action) !== r.action
+            ? `${getActionLabel(r.action)} (${r.action})`
+            : r.action
+          : '',
         r.resourceName || '',
         r.status === 'SUCCESS' ? '成功' : r.status === 'FAILED' ? '失败' : r.status || '',
         r.projectId || '',
@@ -223,7 +411,7 @@ export default function AuditLogsPage() {
       `时间: ${r.createdAt ? r.createdAt.replace('T', ' ').slice(0, 19) : '-'}`,
       `终端IP: ${r.clientIp}`,
       `模块: ${r.module} (${MODULE_LABEL[r.module] || r.module})`,
-      `动作: ${r.action}`,
+      `动作: ${getActionLabel(r.action)} (${r.action})`,
       `操作对象: ${r.resourceName || '-'}`,
       `结果: ${r.status}`,
       ...(r.projectId ? [`关联迁移批次ID: ${r.projectId}`] : []),
@@ -320,7 +508,16 @@ export default function AuditLogsPage() {
               placeholder="按功能模块筛选"
               value={draftFilters.module}
               onChange={(v) => {
-                const next = { ...draftFilters, module: v };
+                const keepAction =
+                  draftFilters.action &&
+                  (!v ||
+                    !ACTION_META_MAP[draftFilters.action] ||
+                    ACTION_META_MAP[draftFilters.action].modules.includes(v));
+                const next: AuditFilters = {
+                  ...draftFilters,
+                  module: v,
+                  action: keepAction ? draftFilters.action : undefined,
+                };
                 setDraftFilters(next);
                 loadLogs(1, pageSize, next);
               }}
@@ -328,20 +525,28 @@ export default function AuditLogsPage() {
             />
           </Col>
           <Col xs={24} sm={12} lg={5}>
-            <Input
-              className="mono"
+            <Select
               allowClear
-              placeholder="按动作筛选（如 EXECUTE）"
-              value={draftFilters.action}
-              onChange={(e) => {
-                const val = e.target.value;
-                const next = { ...draftFilters, action: val };
-                setDraftFilters(next);
-                if (val === '' && appliedFilters.action !== '') {
-                  loadLogs(1, pageSize, next);
-                }
+              showSearch
+              style={{ width: '100%' }}
+              listHeight={380}
+              popupMatchSelectWidth={false}
+              styles={{ popup: { root: { minWidth: 260, maxWidth: 400 } } }}
+              placeholder="按操作动作筛选"
+              optionFilterProp="label"
+              filterOption={(input, option) => {
+                const q = input.trim().toLowerCase();
+                if (!q) return true;
+                const item = option as { label?: string; value?: string; searchText?: string } | undefined;
+                return (item?.searchText || `${item?.label || ''} ${item?.value || ''}`.toLowerCase()).includes(q);
               }}
-              onPressEnter={handleSearch}
+              value={draftFilters.action}
+              onChange={(v) => {
+                const next: AuditFilters = { ...draftFilters, action: v };
+                setDraftFilters(next);
+                loadLogs(1, pageSize, next);
+              }}
+              options={actionOptions}
             />
           </Col>
           <Col xs={24} sm={12} lg={4}>
@@ -420,6 +625,11 @@ export default function AuditLogsPage() {
             <StatusPill tone="neutral" mono>
               共 {total.toLocaleString()} 条
             </StatusPill>
+            {appliedFilters.action && (
+              <StatusPill tone={getActionTone(appliedFilters.action)}>
+                动作：{getActionLabel(appliedFilters.action)}
+              </StatusPill>
+            )}
             {appliedFilters.status && (
               <StatusPill tone={appliedFilters.status === 'SUCCESS' ? 'green' : 'red'}>
                 执行结果：{appliedFilters.status === 'SUCCESS' ? '仅成功' : '仅失败'}
@@ -588,26 +798,28 @@ export default function AuditLogsPage() {
             {
               title: '动作',
               dataIndex: 'action',
-              width: 164,
+              width: 152,
               ellipsis: true,
-              render: (v: string) => (
-                <Tooltip title={v} placement="topLeft">
-                  <span
-                    className="code-inline"
-                    style={{
-                      fontSize: 'var(--fs-xs)',
-                      display: 'inline-block',
-                      maxWidth: '100%',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      verticalAlign: 'bottom',
-                    }}
-                  >
-                    {v}
-                  </span>
-                </Tooltip>
-              ),
+              render: (v: string) => {
+                const label = getActionLabel(v);
+                return (
+                  <Tooltip title={label !== v ? `${label} (${v})` : v} placement="topLeft">
+                    <span style={{ display: 'inline-flex', maxWidth: '100%' }}>
+                      <StatusPill
+                        tone={getActionTone(v)}
+                        style={{
+                          maxWidth: '100%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {label}
+                      </StatusPill>
+                    </span>
+                  </Tooltip>
+                );
+              },
             },
             {
               title: '操作对象',

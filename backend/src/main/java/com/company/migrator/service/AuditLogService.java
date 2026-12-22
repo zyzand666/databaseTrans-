@@ -1,6 +1,7 @@
 package com.company.migrator.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ClientIpUtil;
@@ -12,9 +13,11 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -172,8 +175,7 @@ public class AuditLogService {
             qw.eq(MigAuditLog::getModule, module.trim().toUpperCase(Locale.ROOT));
         }
         if (StringUtils.hasText(action)) {
-            String actionPattern = "%" + escapeLikePattern(action.trim().toUpperCase(Locale.ROOT)) + "%";
-            qw.apply("UPPER(action) LIKE {0} ESCAPE '!'", actionPattern);
+            qw.apply("UPPER(action) = {0}", action.trim().toUpperCase(Locale.ROOT));
         }
         if (StringUtils.hasText(status)) {
             qw.eq(MigAuditLog::getStatus, status.trim().toUpperCase(Locale.ROOT));
@@ -204,6 +206,30 @@ public class AuditLogService {
         res.setPage(safePage);
         res.setPageSize(safeSize);
         return res;
+    }
+
+    public List<String> listDistinctActions(String module) {
+        QueryWrapper<MigAuditLog> qw = new QueryWrapper<MigAuditLog>();
+        qw.select("DISTINCT action");
+        if (StringUtils.hasText(module)) {
+            qw.eq("module", module.trim().toUpperCase(Locale.ROOT));
+        }
+        qw.isNotNull("action");
+        qw.orderByAsc("action");
+        List<Object> raw = auditLogMapper.selectObjs(qw);
+        Set<String> seen = new LinkedHashSet<String>();
+        if (raw != null) {
+            for (Object item : raw) {
+                if (item == null) {
+                    continue;
+                }
+                String s = item.toString().trim().toUpperCase(Locale.ROOT);
+                if (!s.isEmpty()) {
+                    seen.add(s);
+                }
+            }
+        }
+        return new ArrayList<String>(seen);
     }
 
     private static String escapeLikePattern(String raw) {
