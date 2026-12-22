@@ -89,6 +89,7 @@ import InlineDictControl from '../components/editor/InlineDictControl';
 import InlineSampleCell from '../components/editor/InlineSampleCell';
 import type { QuickDictSeedItem } from '../components/editor/QuickDictCreateModal';
 import SourceProfileBadge from '../components/editor/SourceProfileBadge';
+import SqlClauseInput, { type SqlClauseTableContext } from '../components/editor/SqlClauseInput';
 
 const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
 const ExpressionEditor = lazy(() => import('../components/editor/ExpressionEditor'));
@@ -1145,7 +1146,12 @@ export default function MappingEditorPage() {
 
   // Source SQL Preview Modal
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewData, setPreviewData] = useState<{ sql: string; columns: string[]; rows: Record<string, unknown>[] } | null>(null);
+  const [previewData, setPreviewData] = useState<{
+    sql: string;
+    columns: string[];
+    rows: Record<string, unknown>[];
+    disambiguatedColumns?: string[];
+  } | null>(null);
 
   // Snapshots Drawer
   const [snapOpen, setSnapOpen] = useState(false);
@@ -6458,22 +6464,66 @@ export default function MappingEditorPage() {
                                 表说明：{srcTableCommentMap[j.table.toLowerCase()]}
                               </div>
                             )}
-                            <Input
-                              size="small"
-                              className="mono"
-                              addonBefore="ON"
-                              value={j.on}
-                              placeholder="t0.CUST_ID = j1.CUST_ID"
-                              onChange={(e) =>
-                                updateDsl(
-                                  (d) => {
-                                    d.source.joins![idx].on = e.target.value;
-                                    return d;
-                                  },
-                                  { groupKey: `joinOn_${idx}` }
-                                )
+                            {(() => {
+                              const joinOnTables: SqlClauseTableContext[] = [];
+                              const baseAlias = (dsl.source.baseTable?.alias || 't0').trim();
+                              const baseTbl = (dsl.source.baseTable?.table || '').trim();
+                              if (baseTbl && baseAlias) {
+                                const bPrefix = `${baseAlias.toLowerCase()}.`;
+                                joinOnTables.push({
+                                  alias: baseAlias,
+                                  tableName: baseTbl,
+                                  comment: srcTableCommentMap[baseTbl.toLowerCase()],
+                                  roleLabel: '主表',
+                                  columns: srcColumns
+                                    .filter((c) => c.name.toLowerCase().startsWith(bPrefix))
+                                    .map((c) => ({
+                                      name: c.name.slice(baseAlias.length + 1),
+                                      comment: c.comment,
+                                      nativeType: c.nativeType,
+                                      primaryKey: c.primaryKey,
+                                    })),
+                                });
                               }
-                            />
+                              (dsl.source.joins || []).slice(0, idx + 1).forEach((js, ji) => {
+                                const ja = (js.alias || '').trim();
+                                const jt = (js.table || '').trim();
+                                if (!ja || !jt) return;
+                                const jPrefix = `${ja.toLowerCase()}.`;
+                                joinOnTables.push({
+                                  alias: ja,
+                                  tableName: jt,
+                                  comment: srcTableCommentMap[jt.toLowerCase()],
+                                  roleLabel: `关联表#${ji + 1}`,
+                                  columns: srcColumns
+                                    .filter((c) => c.name.toLowerCase().startsWith(jPrefix))
+                                    .map((c) => ({
+                                      name: c.name.slice(ja.length + 1),
+                                      comment: c.comment,
+                                      nativeType: c.nativeType,
+                                      primaryKey: c.primaryKey,
+                                    })),
+                                });
+                              });
+                              return (
+                                <SqlClauseInput
+                                  prefixLabel="ON"
+                                  requireAlias
+                                  tables={joinOnTables}
+                                  value={j.on || ''}
+                                  placeholder="支持多条件，如 t0.CUST_ID = j1.CUST_ID AND j1.STATUS = '1'"
+                                  onChange={(nextVal) =>
+                                    updateDsl(
+                                      (d) => {
+                                        d.source.joins![idx].on = nextVal;
+                                        return d;
+                                      },
+                                      { groupKey: `joinOn_${idx}` }
+                                    )
+                                  }
+                                />
+                              );
+                            })()}
                             {(() => {
                               const suggestions = !j.on?.trim() ? suggestJoinOnConditions(dsl, idx, srcColumns) : [];
                               if (suggestions.length === 0) return null;
@@ -6714,28 +6764,46 @@ export default function MappingEditorPage() {
                             <div
                               style={{
                                 display: 'flex',
-                                alignItems: 'center',
+                                alignItems: 'flex-start',
                                 justifyContent: 'space-between',
                                 gap: 6,
                                 marginBottom: 6,
                               }}
                             >
-                              <Input
-                                size="small"
-                                className="mono"
-                                addonBefore="WHERE"
-                                value={u.whereClause}
-                                placeholder="可选过滤条件，如 STATUS = '1'"
-                                onChange={(e) =>
-                                  updateDsl(
-                                    (d) => {
-                                      d.source.unionSources![idx].whereClause = e.target.value;
-                                      return d;
-                                    },
-                                    { groupKey: `unionWhere_${idx}` }
-                                  )
-                                }
-                              />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <SqlClauseInput
+                                  prefixLabel="WHERE"
+                                  requireAlias={false}
+                                  tables={
+                                    u.table
+                                      ? [
+                                          {
+                                            tableName: u.table,
+                                            comment: srcTableCommentMap[u.table.toLowerCase()],
+                                            roleLabel: `源表#${idx + 1}`,
+                                            columns: tblCols.map((c) => ({
+                                              name: c.name,
+                                              comment: c.comment,
+                                              nativeType: c.nativeType,
+                                              primaryKey: c.primaryKey,
+                                            })),
+                                          },
+                                        ]
+                                      : []
+                                  }
+                                  value={u.whereClause || ''}
+                                  placeholder="可选过滤条件，如 STATUS = '1' AND DEL_FLAG = '0'"
+                                  onChange={(nextVal) =>
+                                    updateDsl(
+                                      (d) => {
+                                        d.source.unionSources![idx].whereClause = nextVal;
+                                        return d;
+                                      },
+                                      { groupKey: `unionWhere_${idx}` }
+                                    )
+                                  }
+                                />
+                              </div>
                               {tblCols.length > 0 && (
                                 <span
                                   className="mono"
@@ -6744,6 +6812,7 @@ export default function MappingEditorPage() {
                                     color: 'var(--text-subtle)',
                                     whiteSpace: 'nowrap',
                                     flexShrink: 0,
+                                    marginTop: 5,
                                   }}
                                 >
                                   {tblCols.length}列
@@ -7013,28 +7082,81 @@ export default function MappingEditorPage() {
             >
               {showSourceAdvanced && (
                 <Space direction="vertical" style={{ width: '100%' }} size={12}>
-                  {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
-                    <div>
-                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-                        数据过滤条件（WHERE，留空则迁移全表）
+                  {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (() => {
+                    const isJoinMode = dsl.source.mode === 'JOIN';
+                    const whereTables: SqlClauseTableContext[] = [];
+                    const baseAlias = (dsl.source.baseTable?.alias || 't0').trim();
+                    const baseTbl = (dsl.source.baseTable?.table || '').trim();
+                    if (baseTbl) {
+                      const bPrefix = `${baseAlias.toLowerCase()}.`;
+                      const baseCols = srcColumns
+                        .filter((c) =>
+                          isJoinMode ? c.name.toLowerCase().startsWith(bPrefix) : true
+                        )
+                        .map((c) => ({
+                          name: c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name,
+                          comment: c.comment,
+                          nativeType: c.nativeType,
+                          primaryKey: c.primaryKey,
+                        }));
+                      whereTables.push({
+                        alias: isJoinMode ? baseAlias : undefined,
+                        tableName: baseTbl,
+                        comment: srcTableCommentMap[baseTbl.toLowerCase()],
+                        roleLabel: '主表',
+                        columns: baseCols,
+                      });
+                    }
+                    if (isJoinMode) {
+                      (dsl.source.joins || []).forEach((js, ji) => {
+                        const ja = (js.alias || '').trim();
+                        const jt = (js.table || '').trim();
+                        if (!ja || !jt) return;
+                        const jPrefix = `${ja.toLowerCase()}.`;
+                        whereTables.push({
+                          alias: ja,
+                          tableName: jt,
+                          comment: srcTableCommentMap[jt.toLowerCase()],
+                          roleLabel: `关联表#${ji + 1}`,
+                          columns: srcColumns
+                            .filter((c) => c.name.toLowerCase().startsWith(jPrefix))
+                            .map((c) => ({
+                              name: c.name.slice(ja.length + 1),
+                              comment: c.comment,
+                              nativeType: c.nativeType,
+                              primaryKey: c.primaryKey,
+                            })),
+                        });
+                      });
+                    }
+                    return (
+                      <div>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                          数据过滤条件（WHERE，支持多条件与字段补全，留空则迁移全表）
+                        </div>
+                        <SqlClauseInput
+                          prefixLabel="WHERE"
+                          requireAlias={isJoinMode}
+                          tables={whereTables}
+                          value={dsl.source.whereClause || ''}
+                          placeholder={
+                            isJoinMode
+                              ? `如 ${baseAlias}.STATUS = '1' AND ...（输入别名. 或列名自动补全）`
+                              : "如 STATUS = '1' AND DEL_FLAG = '0'（输入列名或注释自动补全）"
+                          }
+                          onChange={(nextVal) =>
+                            updateDsl(
+                              (d) => {
+                                d.source.whereClause = nextVal;
+                                return d;
+                              },
+                              { groupKey: 'sourceWhere' }
+                            )
+                          }
+                        />
                       </div>
-                      <Input
-                        size="small"
-                        className="mono"
-                        value={dsl.source.whereClause}
-                        placeholder="如 STATUS = '1'（可选）"
-                        onChange={(e) =>
-                          updateDsl(
-                            (d) => {
-                              d.source.whereClause = e.target.value;
-                              return d;
-                            },
-                            { groupKey: 'sourceWhere' }
-                          )
-                        }
-                      />
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {(dsl.source.mode === 'SINGLE' || dsl.source.mode === 'JOIN') && (
                     <div
@@ -9982,6 +10104,27 @@ export default function MappingEditorPage() {
       >
         {previewData && (
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            {previewData.disambiguatedColumns && previewData.disambiguatedColumns.length > 0 && (
+              <Alert
+                type="success"
+                showIcon
+                style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+                message={
+                  <span>
+                    已自动为{' '}
+                    <strong className="mono">{previewData.disambiguatedColumns.length}</strong>{' '}
+                    个多表同名字段追加表别名区分（
+                    <span className="mono">
+                      {previewData.disambiguatedColumns.slice(0, 6).join('、')}
+                      {previewData.disambiguatedColumns.length > 6
+                        ? ` 等 ${previewData.disambiguatedColumns.length} 列`
+                        : ''}
+                    </span>
+                    ），无需手改 SELECT *
+                  </span>
+                }
+              />
+            )}
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 500 }}>

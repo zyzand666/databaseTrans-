@@ -11,15 +11,21 @@ import com.company.migrator.spi.model.TableMeta;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +44,19 @@ public class SourceSqlBuilder {
             + "|\\bFOR\\s+UPDATE\\b"
             + "|\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b"
             + "|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
+    private static final Pattern LEADING_ON_PATTERN = Pattern.compile("(?i)^ON(?:\\s+|(?=\\())");
+    private static final Pattern LEADING_WHERE_PATTERN = Pattern.compile("(?i)^WHERE(?:\\s+|(?=\\())");
+    private static final Set<String> SQL_CLAUSE_STOP_KEYWORDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "ON", "WHERE", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL", "JOIN",
+            "USING", "GROUP", "ORDER", "HAVING", "LIMIT", "FETCH", "OFFSET", "UNION", "INTERSECT",
+            "MINUS", "EXCEPT", "START", "CONNECT", "FOR", "WINDOW", "QUALIFY", "SET", "INTO", "AS"
+    )));
+    private static final Set<String> SQL_EXPR_KEYWORDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE",
+            "BETWEEN", "LIKE", "ILIKE", "ESCAPE", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+            "CAST", "AS", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS",
+            "SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_TIME", "USER", "ROWNUM", "DUAL"
+    )));
 
     public static class CompiledSourceSql {
         private final String sql;
@@ -45,15 +64,23 @@ public class SourceSqlBuilder {
         private final List<ColumnMeta> columnMetas;
         private final List<String> pkColumnAliases;
         private final Map<String, String> physicalAliasMap;
+        private final List<String> disambiguatedColumns;
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases) {
-            this(sql, columnAliases, columnMetas, pkColumnAliases, Collections.<String, String>emptyMap());
+            this(sql, columnAliases, columnMetas, pkColumnAliases, Collections.<String, String>emptyMap(), Collections.<String>emptyList());
         }
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
                                  Map<String, String> physicalAliasMap) {
+            this(sql, columnAliases, columnMetas, pkColumnAliases, physicalAliasMap, Collections.<String>emptyList());
+        }
+
+        public CompiledSourceSql(String sql, List<String> columnAliases,
+                                 List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
+                                 Map<String, String> physicalAliasMap,
+                                 List<String> disambiguatedColumns) {
             this.sql = sql;
             this.columnAliases = columnAliases;
             this.columnMetas = columnMetas;
@@ -61,6 +88,9 @@ public class SourceSqlBuilder {
             this.physicalAliasMap = physicalAliasMap != null
                     ? Collections.unmodifiableMap(new LinkedHashMap<String, String>(physicalAliasMap))
                     : Collections.<String, String>emptyMap();
+            this.disambiguatedColumns = disambiguatedColumns != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(disambiguatedColumns))
+                    : Collections.<String>emptyList();
         }
 
         public String getSql() { return sql; }
@@ -68,6 +98,7 @@ public class SourceSqlBuilder {
         public List<ColumnMeta> getColumnMetas() { return columnMetas; }
         public List<String> getPkColumnAliases() { return pkColumnAliases; }
         public Map<String, String> getPhysicalAliasMap() { return physicalAliasMap; }
+        public List<String> getDisambiguatedColumns() { return disambiguatedColumns; }
 
         /**
          * Resolves logical column alias (e.g. "t0.VERY_LONG_ORACLE_COLUMN_NAME") to its physical SQL alias
@@ -116,7 +147,7 @@ public class SourceSqlBuilder {
             }
             validateReadOnlySql(custom, "CUSTOM_SQL", "CUSTOM_SQL must be a single read-only SELECT statement");
             applySessionSchema(conn, null, defaultSchema);
-            return new CompiledSourceSql(custom.trim(), new ArrayList<String>(), new ArrayList<ColumnMeta>(), new ArrayList<String>());
+            return disambiguateCustomSql(custom.trim(), defaultSchema, conn, inspector, quoter);
         }
 
         if ("UNION".equals(mode)) {
@@ -159,9 +190,10 @@ public class SourceSqlBuilder {
                     }
                 }
                 sb.append(" FROM ").append(quoter.qualifyTable(sc, u.getTable()));
-                if (u.getWhereClause() != null && !u.getWhereClause().trim().isEmpty()) {
-                    validateReadOnlyFragment(u.getWhereClause(), "unionSources[].whereClause");
-                    sb.append(" WHERE ").append(u.getWhereClause().trim());
+                String unionWhere = normalizeWhereFragment(u.getWhereClause());
+                if (!unionWhere.isEmpty()) {
+                    validateReadOnlyFragment(unionWhere, "unionSources[].whereClause");
+                    sb.append(" WHERE ").append(unionWhere);
                 }
             }
             return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>());
@@ -188,8 +220,11 @@ public class SourceSqlBuilder {
                 String jAlias = validateSafeAlias(
                         (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + jIdx++),
                         "source.joins[].alias");
+                if (!knownAliases.add(jAlias.toLowerCase())) {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            "关联表别名「" + jAlias + "」与主表或其他关联表重复，请修改为唯一别名");
+                }
                 validatedJoinAliases.add(jAlias);
-                knownAliases.add(jAlias.toLowerCase());
             }
         }
 
@@ -209,6 +244,7 @@ public class SourceSqlBuilder {
         List<ColumnMeta> metas = new ArrayList<ColumnMeta>();
         List<String> pkAliases = new ArrayList<String>();
         Map<String, String> physicalAliasMap = new LinkedHashMap<String, String>();
+        Set<String> usedPhysicalAliasesLower = new HashSet<String>();
         int totalCandidateCols = baseMeta.getColumns().size();
 
         for (ColumnMeta cm : baseMeta.getColumns()) {
@@ -218,7 +254,7 @@ public class SourceSqlBuilder {
             }
             if (selectCols.length() > 0) selectCols.append(", ");
             String aliasCol = baseAlias + "." + cm.getName();
-            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
+            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource, usedPhysicalAliasesLower);
             selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
                     .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
             aliases.add(aliasCol);
@@ -245,7 +281,7 @@ public class SourceSqlBuilder {
                     }
                     if (selectCols.length() > 0) selectCols.append(", ");
                     String aliasCol = jAlias + "." + cm.getName();
-                    String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
+                    String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource, usedPhysicalAliasesLower);
                     selectCols.append(jAlias).append(".").append(quoter.quoteIdentifier(cm.getName()))
                             .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
                     aliases.add(aliasCol);
@@ -255,10 +291,15 @@ public class SourceSqlBuilder {
                 String joinKw = "LEFT JOIN";
                 if ("INNER_JOIN".equalsIgnoreCase(j.getType())) joinKw = "INNER JOIN";
                 else if ("RIGHT_JOIN".equalsIgnoreCase(j.getType())) joinKw = "RIGHT JOIN";
-                validateReadOnlyFragment(j.getOn(), "joins[].on");
+                String normalizedOn = normalizeJoinOnFragment(j.getOn());
+                if (normalizedOn.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            "第 " + (ji + 1) + " 张关联表（" + j.getTable() + " / " + jAlias + "）缺少 ON 关联条件");
+                }
+                validateReadOnlyFragment(normalizedOn, "joins[].on");
                 fromClause.append(" ").append(joinKw).append(" ")
                         .append(quoter.qualifyTable(jSchema, j.getTable())).append(" ").append(jAlias)
-                        .append(" ON ").append(j.getOn());
+                        .append(" ON ").append(normalizedOn);
             }
         }
 
@@ -274,7 +315,7 @@ public class SourceSqlBuilder {
                 }
             }
             String aliasCol = baseAlias + "." + pick.getName();
-            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource);
+            String physicalAlias = resolveProjectionPhysicalAlias(aliasCol, aliases.size(), oracleSource, usedPhysicalAliasesLower);
             selectCols.append(baseAlias).append(".").append(quoter.quoteIdentifier(pick.getName()))
                     .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
             aliases.add(aliasCol);
@@ -288,9 +329,10 @@ public class SourceSqlBuilder {
         }
 
         StringBuilder sql = new StringBuilder("SELECT ").append(selectCols).append(fromClause);
-        if (source.getWhereClause() != null && !source.getWhereClause().trim().isEmpty()) {
-            validateReadOnlyFragment(source.getWhereClause(), "source.whereClause");
-            sql.append(" WHERE ").append(source.getWhereClause().trim());
+        String normalizedWhere = normalizeWhereFragment(source.getWhereClause());
+        if (!normalizedWhere.isEmpty()) {
+            validateReadOnlyFragment(normalizedWhere, "source.whereClause");
+            sql.append(" WHERE ").append(normalizedWhere);
         }
         return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases, physicalAliasMap);
     }
@@ -609,9 +651,10 @@ public class SourceSqlBuilder {
                 }
             }
             sb.append(" FROM ").append(quoter.qualifyTable(resolvedSchemas.get(i), u.getTable()));
-            if (u.getWhereClause() != null && !u.getWhereClause().trim().isEmpty()) {
-                validateReadOnlyFragment(u.getWhereClause(), "unionSources[].whereClause");
-                sb.append(" WHERE ").append(u.getWhereClause().trim());
+            String alignedUnionWhere = normalizeWhereFragment(u.getWhereClause());
+            if (!alignedUnionWhere.isEmpty()) {
+                validateReadOnlyFragment(alignedUnionWhere, "unionSources[].whereClause");
+                sb.append(" WHERE ").append(alignedUnionWhere);
             }
         }
         return new CompiledSourceSql(sb.toString(), aliases, metas, new ArrayList<String>(), physicalAliasMap);
@@ -626,14 +669,133 @@ public class SourceSqlBuilder {
     }
 
     private static String resolveProjectionPhysicalAlias(String logicalAlias, int colIndex, boolean isOracle) {
-        if (logicalAlias == null) {
-            return "c_" + colIndex;
+        return resolveProjectionPhysicalAlias(logicalAlias, colIndex, isOracle, null);
+    }
+
+    private static String resolveProjectionPhysicalAlias(String logicalAlias, int colIndex, boolean isOracle, Set<String> usedLower) {
+        String candidate;
+        if (logicalAlias == null || logicalAlias.getBytes(StandardCharsets.UTF_8).length > MAX_SAFE_ALIAS_BYTES) {
+            candidate = "c_" + colIndex;
+        } else {
+            candidate = logicalAlias;
         }
-        // Only shorten when the identifier exceeds the 30-byte Oracle 11g hard limit
-        if (logicalAlias.getBytes(StandardCharsets.UTF_8).length > MAX_SAFE_ALIAS_BYTES) {
-            return "c_" + colIndex;
+        if (usedLower != null) {
+            String key = candidate.toLowerCase(Locale.ROOT);
+            if (!usedLower.add(key)) {
+                int seq = colIndex;
+                do {
+                    candidate = "c_" + (seq++);
+                } while (!usedLower.add(candidate.toLowerCase(Locale.ROOT)));
+            }
         }
-        return logicalAlias;
+        return candidate;
+    }
+
+    public static String normalizeJoinOnFragment(String rawOn) {
+        if (rawOn == null) {
+            return "";
+        }
+        String s = rawOn.trim();
+        Matcher m = LEADING_ON_PATTERN.matcher(s);
+        if (m.find()) {
+            s = s.substring(m.end()).trim();
+        }
+        return s;
+    }
+
+    public static String normalizeWhereFragment(String rawWhere) {
+        if (rawWhere == null) {
+            return "";
+        }
+        String s = rawWhere.trim();
+        Matcher m = LEADING_WHERE_PATTERN.matcher(s);
+        if (m.find()) {
+            s = s.substring(m.end()).trim();
+        }
+        return s;
+    }
+
+    public static boolean isDuplicateColumnError(Throwable ex) {
+        Throwable cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 6) {
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("ora-00918")
+                        || lower.contains("column ambiguously defined")
+                        || lower.contains("未明确定义列")
+                        || lower.contains("列定义不明确")
+                        || lower.contains("specified more than once")
+                        || lower.contains("duplicate column")
+                        || lower.contains("is ambiguous")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    /**
+     * Extracts unique column labels from ResultSetMetaData when executing un-wrapped CUSTOM_SQL queries
+     * that return duplicate column names across JOINed tables.
+     */
+    public static List<String> extractUniqueColumnLabels(ResultSetMetaData rsmd, List<String> compiledAliases) throws SQLException {
+        int colCount = rsmd.getColumnCount();
+        List<String> rawNames = new ArrayList<String>(colCount);
+        List<String> tableNames = new ArrayList<String>(colCount);
+        Map<String, Integer> freq = new HashMap<String, Integer>();
+        for (int i = 1; i <= colCount; i++) {
+            String name = (compiledAliases != null && i <= compiledAliases.size() && compiledAliases.get(i - 1) != null
+                    && !compiledAliases.get(i - 1).trim().isEmpty())
+                    ? compiledAliases.get(i - 1).trim()
+                    : rsmd.getColumnLabel(i);
+            if (name == null || name.trim().isEmpty()) {
+                name = rsmd.getColumnName(i);
+            }
+            if (name == null || name.trim().isEmpty()) {
+                name = "COL_" + i;
+            }
+            name = name.trim();
+            rawNames.add(name);
+            String tbl = "";
+            try {
+                String t = rsmd.getTableName(i);
+                if (t != null && !t.trim().isEmpty()) {
+                    tbl = t.trim();
+                }
+            } catch (Throwable ignored) {
+            }
+            tableNames.add(tbl);
+            String k = name.toLowerCase(Locale.ROOT);
+            Integer c = freq.get(k);
+            freq.put(k, c == null ? 1 : c + 1);
+        }
+
+        List<String> unique = new ArrayList<String>(colCount);
+        Set<String> usedLower = new HashSet<String>();
+        for (int i = 0; i < colCount; i++) {
+            String base = rawNames.get(i);
+            String lower = base.toLowerCase(Locale.ROOT);
+            if (usedLower.add(lower)) {
+                unique.add(base);
+                continue;
+            }
+            String tbl = tableNames.get(i);
+            String candidate = (!tbl.isEmpty() ? (tbl + "_" + base) : (base + "_2"));
+            if (usedLower.contains(candidate.toLowerCase(Locale.ROOT))) {
+                int seq = 2;
+                String prefix = !tbl.isEmpty() ? (tbl + "_" + base) : base;
+                do {
+                    candidate = prefix + "_" + (seq++);
+                } while (usedLower.contains(candidate.toLowerCase(Locale.ROOT)));
+            }
+            usedLower.add(candidate.toLowerCase(Locale.ROOT));
+            unique.add(candidate);
+        }
+        return unique;
     }
 
     private static boolean isOracleSource(Connection conn, SqlQuoter quoter) {
@@ -1018,13 +1180,35 @@ public class SourceSqlBuilder {
      * columns from JOIN + SELECT *, or ORA-00942 table/view not found across schemas).
      */
     public static String formatCustomSqlErrorHint(Throwable ex, String sourceSchema) {
+        return formatSourceSqlErrorHint(ex, null, sourceSchema, null, null);
+    }
+
+    /**
+     * Appends actionable Chinese guidance for common JOIN / CUSTOM_SQL execution errors
+     * (e.g., ORA-00918 ambiguous columns in JOIN ON/WHERE or duplicate output columns in CUSTOM_SQL,
+     * or ORA-00942 table/view not found across schemas).
+     */
+    public static String formatSourceSqlErrorHint(Throwable ex,
+                                                  MappingJobDsl.SourceSpec source,
+                                                  String sourceSchema,
+                                                  Connection conn,
+                                                  MetadataInspector inspector) {
         String raw = ex != null && ex.getMessage() != null ? ex.getMessage().trim() : "未知 SQL 执行异常";
-        String lower = raw.toLowerCase();
+        String lower = raw.toLowerCase(Locale.ROOT);
         if (lower.contains("ora-00918")
                 || lower.contains("column ambiguously defined")
                 || lower.contains("未明确定义列")
+                || lower.contains("列定义不明确")
                 || lower.contains("specified more than once")
-                || lower.contains("duplicate column")) {
+                || lower.contains("duplicate column")
+                || lower.contains("is ambiguous")) {
+            if (source != null && "JOIN".equalsIgnoreCase(source.getMode())) {
+                String joinDiag = diagnoseAmbiguousJoinColumns(source, sourceSchema, conn, inspector);
+                if (!joinDiag.isEmpty()) {
+                    return raw + "（提示：" + joinDiag + "）";
+                }
+                return raw + "（提示：多表关联的 ON 或 WHERE 条件中存在未加表别名的同名字段，请给同名列加上表别名区分，例如 t0.STATUS = '1' 或 j1.STATUS = '1'）";
+            }
             return raw + "（提示：自定义 SQL 输出存在重名列，如多表 JOIN 使用 SELECT * 导致同名字段冲突；请显式指定列名并为重名列起不同 AS 别名，例如 SELECT fs.*, fb.COL_X AS FB_COL_X ...）";
         }
         if (lower.contains("ora-00942") || lower.contains("表或视图不存在") || lower.contains("table or view does not exist")) {
@@ -1032,6 +1216,738 @@ public class SourceSqlBuilder {
             return raw + "（提示：系统已自动按项目来源 Schema「" + sc + "」解析无前缀表名；请确认表名拼写、登录账号对该表的查询权限，跨 Schema 表请显式写 SCHEMA.表名）";
         }
         return raw;
+    }
+
+    private static String diagnoseAmbiguousJoinColumns(MappingJobDsl.SourceSpec source,
+                                                       String defaultSchema,
+                                                       Connection conn,
+                                                       MetadataInspector inspector) {
+        if (source == null || source.getBaseTable() == null || inspector == null || conn == null) {
+            return "";
+        }
+        try {
+            Map<String, List<String>> colToAliases = new LinkedHashMap<String, List<String>>();
+            String baseAlias = (source.getBaseTable().getAlias() != null && !source.getBaseTable().getAlias().trim().isEmpty())
+                    ? source.getBaseTable().getAlias().trim() : "t0";
+            String baseSchema = resolveSchema(source.getBaseTable().getSchema(), defaultSchema);
+            TableMeta baseMeta = inspector.inspectTable(conn, baseSchema, source.getBaseTable().getTable());
+            if (baseMeta != null && baseMeta.getColumns() != null) {
+                for (ColumnMeta cm : baseMeta.getColumns()) {
+                    colToAliases.computeIfAbsent(cm.getName().toLowerCase(Locale.ROOT), k -> new ArrayList<String>()).add(baseAlias);
+                }
+            }
+            if (source.getJoins() != null) {
+                int idx = 1;
+                for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                    if (j == null || j.getTable() == null || j.getTable().trim().isEmpty()) continue;
+                    String ja = (j.getAlias() != null && !j.getAlias().trim().isEmpty()) ? j.getAlias().trim() : ("t" + idx++);
+                    String js = resolveSchema(j.getSchema(), defaultSchema);
+                    TableMeta jm = inspector.inspectTable(conn, js, j.getTable());
+                    if (jm != null && jm.getColumns() != null) {
+                        for (ColumnMeta cm : jm.getColumns()) {
+                            colToAliases.computeIfAbsent(cm.getName().toLowerCase(Locale.ROOT), k -> new ArrayList<String>()).add(ja);
+                        }
+                    }
+                }
+            }
+            StringBuilder combined = new StringBuilder();
+            if (source.getJoins() != null) {
+                for (MappingJobDsl.JoinSpec j : source.getJoins()) {
+                    if (j != null && j.getOn() != null) {
+                        combined.append(' ').append(j.getOn());
+                    }
+                }
+            }
+            if (source.getWhereClause() != null) {
+                combined.append(' ').append(source.getWhereClause());
+            }
+            String stripped = stripSqlLiteralsAndComments(combined.toString(), "join_diag");
+            Set<String> ambiguousHits = new LinkedHashSet<String>();
+            Pattern identPat = Pattern.compile("(?<![A-Za-z0-9_$.])([A-Za-z_][A-Za-z0-9_]*)(?!\\s*\\()(?![A-Za-z0-9_$.])");
+            Matcher m = identPat.matcher(stripped);
+            while (m.find()) {
+                String tok = m.group(1);
+                String up = tok.toUpperCase(Locale.ROOT);
+                if (SQL_EXPR_KEYWORDS.contains(up)) continue;
+                List<String> owners = colToAliases.get(tok.toLowerCase(Locale.ROOT));
+                if (owners != null && owners.size() >= 2) {
+                    ambiguousHits.add(tok + "（存在于 " + String.join("/", owners) + "）");
+                }
+            }
+            if (!ambiguousHits.isEmpty()) {
+                return "多表关联的 ON / WHERE 条件中存在未加表别名的同名列：" + String.join("、", ambiguousHits)
+                        + "，请加上表别名区分（例如 " + baseAlias + ".列名）";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    // ==================== CUSTOM_SQL Auto-Disambiguation for Multi-Table JOINs ====================
+
+    private static final class SqlToken {
+        final String text;
+        final String upper;
+        final int start;
+        final int end;
+        final int depth;
+        final boolean quoted;
+        final boolean symbol;
+
+        SqlToken(String text, int start, int end, int depth, boolean quoted, boolean symbol) {
+            this.text = text;
+            this.upper = quoted ? text : text.toUpperCase(Locale.ROOT);
+            this.start = start;
+            this.end = end;
+            this.depth = depth;
+            this.quoted = quoted;
+            this.symbol = symbol;
+        }
+    }
+
+    private static final class CustomTableBinding {
+        final String schema;
+        final String table;
+        final String aliasRaw;     // raw token as written in SQL (e.g. fs or "fs")
+        final String aliasLogical; // unquoted alias for matching & naming (e.g. fs)
+        final boolean subquery;
+
+        CustomTableBinding(String schema, String table, String aliasRaw, String aliasLogical, boolean subquery) {
+            this.schema = schema;
+            this.table = table;
+            this.aliasRaw = aliasRaw;
+            this.aliasLogical = aliasLogical;
+            this.subquery = subquery;
+        }
+    }
+
+    private static final class ExpandedProjCol {
+        final String exprSql;        // SQL expression without final AS alias (or original full item when unchanged)
+        final String originalItem;   // original projection text if from explicit item
+        final String bareOutName;    // unquoted output column name
+        final String tableQualifier; // preferred table alias prefix for disambiguation (e.g. fb)
+        final boolean fromStar;
+        final boolean hasExplicitAlias;
+        final ColumnMeta meta;
+
+        ExpandedProjCol(String exprSql, String originalItem, String bareOutName, String tableQualifier,
+                        boolean fromStar, boolean hasExplicitAlias, ColumnMeta meta) {
+            this.exprSql = exprSql;
+            this.originalItem = originalItem;
+            this.bareOutName = bareOutName;
+            this.tableQualifier = tableQualifier;
+            this.fromStar = fromStar;
+            this.hasExplicitAlias = hasExplicitAlias;
+            this.meta = meta;
+        }
+    }
+
+    /**
+     * Automatically detects duplicate output columns in top-level CUSTOM_SQL multi-table JOIN queries
+     * (such as {@code SELECT * FROM A a LEFT JOIN B b ON ...}, {@code SELECT a.*, b.* FROM ...},
+     * or {@code SELECT a.ID, b.ID FROM ...}) and rewrites the top-level SELECT list with explicit,
+     * unique column aliases (e.g., {@code b."ID" AS "b_ID"}) so preview/probe/dry-run/execution
+     * never fail with ORA-00918 / duplicate column errors.
+     * Queries without duplicate columns, CTEs, set operations, or unresolvable subqueries are left untouched.
+     */
+    static CompiledSourceSql disambiguateCustomSql(String rawSql, String defaultSchema,
+                                                   Connection conn, MetadataInspector inspector,
+                                                   SqlQuoter quoter) {
+        CompiledSourceSql fallback = new CompiledSourceSql(
+                rawSql, new ArrayList<String>(), new ArrayList<ColumnMeta>(), new ArrayList<String>());
+        if (rawSql == null || rawSql.trim().isEmpty() || quoter == null) {
+            return fallback;
+        }
+        try {
+            List<SqlToken> tokens = tokenizeSql(rawSql);
+            if (tokens.isEmpty()) {
+                return fallback;
+            }
+            // Only rewrite simple top-level SELECT ... FROM ... (skip WITH CTEs and top-level UNION/INTERSECT/MINUS/EXCEPT)
+            if (!"SELECT".equals(tokens.get(0).upper) || tokens.get(0).quoted) {
+                return fallback;
+            }
+            int fromIdx = -1;
+            for (int i = 1; i < tokens.size(); i++) {
+                SqlToken tk = tokens.get(i);
+                if (tk.depth == 0 && !tk.quoted) {
+                    if ("UNION".equals(tk.upper) || "INTERSECT".equals(tk.upper)
+                            || "MINUS".equals(tk.upper) || "EXCEPT".equals(tk.upper)) {
+                        return fallback;
+                    }
+                    if ("FROM".equals(tk.upper) && fromIdx < 0) {
+                        fromIdx = i;
+                    }
+                }
+            }
+            if (fromIdx <= 1) {
+                return fallback;
+            }
+
+            int projStartTok = 1;
+            // Preserve SELECT DISTINCT / ALL / TOP N
+            while (projStartTok < fromIdx && tokens.get(projStartTok).depth == 0 && !tokens.get(projStartTok).quoted) {
+                String u = tokens.get(projStartTok).upper;
+                if ("DISTINCT".equals(u) || "ALL".equals(u) || "UNIQUE".equals(u)) {
+                    projStartTok++;
+                } else {
+                    break;
+                }
+            }
+            if (projStartTok >= fromIdx) {
+                return fallback;
+            }
+
+            // Split top-level projection items by depth-0 commas
+            List<List<SqlToken>> projItems = new ArrayList<List<SqlToken>>();
+            List<SqlToken> cur = new ArrayList<SqlToken>();
+            for (int i = projStartTok; i < fromIdx; i++) {
+                SqlToken tk = tokens.get(i);
+                if (tk.depth == 0 && tk.symbol && ",".equals(tk.text)) {
+                    if (!cur.isEmpty()) {
+                        projItems.add(cur);
+                        cur = new ArrayList<SqlToken>();
+                    }
+                } else {
+                    cur.add(tk);
+                }
+            }
+            if (!cur.isEmpty()) {
+                projItems.add(cur);
+            }
+            if (projItems.isEmpty()) {
+                return fallback;
+            }
+
+            // Parse FROM ... JOIN ... table bindings
+            List<CustomTableBinding> bindings = parseFromBindings(tokens, fromIdx + 1);
+            if (bindings.isEmpty()) {
+                return fallback;
+            }
+
+            boolean hasAnyStar = false;
+            for (List<SqlToken> item : projItems) {
+                if (isBareStar(item) || isQualifiedStar(item)) {
+                    hasAnyStar = true;
+                    break;
+                }
+            }
+            // Fast path: single-table SELECT * needs no disambiguation
+            if (hasAnyStar && bindings.size() <= 1 && projItems.size() == 1) {
+                return fallback;
+            }
+
+            // Load metadata lazily only for tables whose columns need star expansion
+            Map<String, TableMeta> metaByBindingKey = new HashMap<String, TableMeta>();
+            List<ExpandedProjCol> expanded = new ArrayList<ExpandedProjCol>();
+
+            for (List<SqlToken> item : projItems) {
+                if (isBareStar(item)) {
+                    if (inspector == null || conn == null) {
+                        return fallback;
+                    }
+                    for (CustomTableBinding b : bindings) {
+                        if (b.subquery || b.table == null || b.table.isEmpty()) {
+                            return fallback;
+                        }
+                        TableMeta tm = loadBindingTableMeta(b, defaultSchema, conn, inspector, metaByBindingKey);
+                        if (tm == null || tm.getColumns() == null || tm.getColumns().isEmpty()) {
+                            return fallback;
+                        }
+                        String refPrefix = b.aliasRaw != null && !b.aliasRaw.isEmpty()
+                                ? b.aliasRaw : quoter.quoteIdentifier(b.table);
+                        String logicalPrefix = b.aliasLogical != null && !b.aliasLogical.isEmpty()
+                                ? b.aliasLogical : b.table;
+                        for (ColumnMeta cm : tm.getColumns()) {
+                            String colExpr = refPrefix + "." + quoter.quoteIdentifier(cm.getName());
+                            expanded.add(new ExpandedProjCol(colExpr, null, cm.getName(), logicalPrefix, true, false, cm));
+                        }
+                    }
+                } else if (isQualifiedStar(item)) {
+                    if (inspector == null || conn == null) {
+                        return fallback;
+                    }
+                    SqlToken qualTok = item.get(0);
+                    String qualUnquoted = unquoteIdent(qualTok.text);
+                    CustomTableBinding matched = findBindingByQualifier(bindings, qualUnquoted);
+                    if (matched == null || matched.subquery || matched.table == null || matched.table.isEmpty()) {
+                        return fallback;
+                    }
+                    TableMeta tm = loadBindingTableMeta(matched, defaultSchema, conn, inspector, metaByBindingKey);
+                    if (tm == null || tm.getColumns() == null || tm.getColumns().isEmpty()) {
+                        return fallback;
+                    }
+                    String refPrefix = qualTok.text;
+                    String logicalPrefix = matched.aliasLogical != null && !matched.aliasLogical.isEmpty()
+                            ? matched.aliasLogical : qualUnquoted;
+                    for (ColumnMeta cm : tm.getColumns()) {
+                        String colExpr = refPrefix + "." + quoter.quoteIdentifier(cm.getName());
+                        expanded.add(new ExpandedProjCol(colExpr, null, cm.getName(), logicalPrefix, true, false, cm));
+                    }
+                } else {
+                    ExpandedProjCol parsedItem = parseExplicitProjectionItem(rawSql, item);
+                    if (parsedItem == null) {
+                        return fallback;
+                    }
+                    expanded.add(parsedItem);
+                }
+            }
+
+            if (expanded.isEmpty()) {
+                return fallback;
+            }
+
+            // Check if any duplicate output column names exist (case-insensitive)
+            Map<String, Integer> freqLower = new HashMap<String, Integer>();
+            for (ExpandedProjCol col : expanded) {
+                if (col.bareOutName != null && !col.bareOutName.isEmpty()) {
+                    String k = col.bareOutName.toLowerCase(Locale.ROOT);
+                    Integer prev = freqLower.get(k);
+                    freqLower.put(k, prev == null ? 1 : prev + 1);
+                }
+            }
+            boolean hasDuplicate = false;
+            for (Integer cnt : freqLower.values()) {
+                if (cnt != null && cnt > 1) {
+                    hasDuplicate = true;
+                    break;
+                }
+            }
+            if (!hasDuplicate) {
+                return fallback;
+            }
+
+            // Rewrite projection list with unique, readable aliases for duplicate columns
+            StringBuilder projBuf = new StringBuilder();
+            List<String> outAliases = new ArrayList<String>(expanded.size());
+            List<ColumnMeta> outMetas = new ArrayList<ColumnMeta>(expanded.size());
+            List<String> renamedHints = new ArrayList<String>();
+            Set<String> usedOutLower = new HashSet<String>();
+            // Pre-reserve all unique (non-duplicate) explicit names so generated disambiguated names never collide with them
+            for (ExpandedProjCol col : expanded) {
+                if (col.bareOutName != null && !col.bareOutName.isEmpty()) {
+                    Integer cnt = freqLower.get(col.bareOutName.toLowerCase(Locale.ROOT));
+                    if (cnt != null && cnt == 1) {
+                        usedOutLower.add(col.bareOutName.toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+
+            Set<String> emittedLower = new HashSet<String>();
+            for (int i = 0; i < expanded.size(); i++) {
+                ExpandedProjCol col = expanded.get(i);
+                if (i > 0) {
+                    projBuf.append(", ");
+                }
+                String baseName = (col.bareOutName != null && !col.bareOutName.isEmpty()) ? col.bareOutName : ("COL_" + (i + 1));
+                String baseLower = baseName.toLowerCase(Locale.ROOT);
+                Integer cnt = freqLower.get(baseLower);
+                boolean isDup = cnt != null && cnt > 1;
+
+                if (!isDup) {
+                    emittedLower.add(baseLower);
+                    if (col.fromStar) {
+                        projBuf.append(col.exprSql).append(" AS ").append(quoter.quoteIdentifier(baseName));
+                    } else {
+                        projBuf.append(col.originalItem);
+                    }
+                    outAliases.add(baseName);
+                    outMetas.add(cloneMetaWithName(col.meta, baseName));
+                } else if (!emittedLower.contains(baseLower)) {
+                    // First occurrence of a duplicate column keeps its original name for backward compatibility
+                    emittedLower.add(baseLower);
+                    usedOutLower.add(baseLower);
+                    if (col.fromStar) {
+                        projBuf.append(col.exprSql).append(" AS ").append(quoter.quoteIdentifier(baseName));
+                    } else {
+                        projBuf.append(col.originalItem);
+                    }
+                    outAliases.add(baseName);
+                    outMetas.add(cloneMetaWithName(col.meta, baseName));
+                } else {
+                    // Subsequent duplicate occurrence gets table-alias-prefixed unique alias (e.g. fb_ID)
+                    String uniqueAlias = buildUniqueDisambiguatedAlias(col.tableQualifier, baseName, usedOutLower);
+                    emittedLower.add(uniqueAlias.toLowerCase(Locale.ROOT));
+                    usedOutLower.add(uniqueAlias.toLowerCase(Locale.ROOT));
+                    projBuf.append(col.exprSql).append(" AS ").append(quoter.quoteIdentifier(uniqueAlias));
+                    outAliases.add(uniqueAlias);
+                    outMetas.add(cloneMetaWithName(col.meta, uniqueAlias));
+                    String srcLabel = (col.tableQualifier != null && !col.tableQualifier.isEmpty())
+                            ? (col.tableQualifier + "." + baseName) : baseName;
+                    renamedHints.add(srcLabel + " → " + uniqueAlias);
+                }
+            }
+
+            int replaceStart = tokens.get(projStartTok).start;
+            int replaceEnd = tokens.get(fromIdx - 1).end;
+            String rewrittenSql = rawSql.substring(0, replaceStart) + projBuf.toString() + rawSql.substring(replaceEnd);
+            log.info("Auto-disambiguated {} duplicate column(s) in CUSTOM_SQL JOIN: {}", renamedHints.size(), renamedHints);
+            return new CompiledSourceSql(rewrittenSql, outAliases, outMetas, new ArrayList<String>(),
+                    Collections.<String, String>emptyMap(), renamedHints);
+        } catch (Throwable ex) {
+            log.debug("CUSTOM_SQL auto-disambiguation skipped, keeping original SQL: {}", ex.getMessage());
+            return fallback;
+        }
+    }
+
+    private static ColumnMeta cloneMetaWithName(ColumnMeta src, String name) {
+        if (src == null) {
+            return null;
+        }
+        ColumnMeta cm = new ColumnMeta();
+        cm.setName(name);
+        cm.setNativeType(src.getNativeType());
+        cm.setCanonicalType(src.getCanonicalType());
+        cm.setLength(src.getLength());
+        cm.setPrecision(src.getPrecision());
+        cm.setScale(src.getScale());
+        cm.setNullable(src.isNullable());
+        cm.setPrimaryKey(src.isPrimaryKey());
+        cm.setAutoIncrement(src.isAutoIncrement());
+        cm.setComment(src.getComment());
+        cm.setDefaultValue(src.getDefaultValue());
+        return cm;
+    }
+
+    private static String buildUniqueDisambiguatedAlias(String qualifier, String baseName, Set<String> usedLower) {
+        String cleanQual = qualifier != null ? qualifier.replaceAll("[^A-Za-z0-9_]", "") : "";
+        String candidateBase = !cleanQual.isEmpty() ? (cleanQual + "_" + baseName) : baseName;
+        String candidate = clampAliasToMaxBytes(candidateBase, "");
+        if (!usedLower.contains(candidate.toLowerCase(Locale.ROOT))) {
+            return candidate;
+        }
+        int seq = 2;
+        while (true) {
+            String suffix = "_" + (seq++);
+            String next = clampAliasToMaxBytes(candidateBase, suffix);
+            if (!usedLower.contains(next.toLowerCase(Locale.ROOT))) {
+                return next;
+            }
+        }
+    }
+
+    private static String clampAliasToMaxBytes(String base, String suffix) {
+        String full = base + suffix;
+        if (full.getBytes(StandardCharsets.UTF_8).length <= MAX_SAFE_ALIAS_BYTES) {
+            return full;
+        }
+        int suffixBytes = suffix.getBytes(StandardCharsets.UTF_8).length;
+        int maxBaseBytes = Math.max(1, MAX_SAFE_ALIAS_BYTES - suffixBytes);
+        StringBuilder sb = new StringBuilder();
+        int used = 0;
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            int cb = String.valueOf(c).getBytes(StandardCharsets.UTF_8).length;
+            if (used + cb > maxBaseBytes) {
+                break;
+            }
+            sb.append(c);
+            used += cb;
+        }
+        return sb.toString() + suffix;
+    }
+
+    private static TableMeta loadBindingTableMeta(CustomTableBinding b, String defaultSchema,
+                                                  Connection conn, MetadataInspector inspector,
+                                                  Map<String, TableMeta> cache) throws SQLException {
+        String sc = resolveSchema(b.schema, defaultSchema);
+        String key = (sc != null ? sc.toLowerCase(Locale.ROOT) : "") + "::" + b.table.toLowerCase(Locale.ROOT);
+        if (cache.containsKey(key)) {
+            return cache.get(key);
+        }
+        TableMeta tm = inspector.inspectTable(conn, sc, b.table);
+        if ((tm == null || tm.getColumns() == null || tm.getColumns().isEmpty()) && !b.table.equals(b.table.toUpperCase(Locale.ROOT))) {
+            TableMeta upper = inspector.inspectTable(conn, sc, b.table.toUpperCase(Locale.ROOT));
+            if (upper != null && upper.getColumns() != null && !upper.getColumns().isEmpty()) {
+                tm = upper;
+            }
+        }
+        cache.put(key, tm);
+        return tm;
+    }
+
+    private static CustomTableBinding findBindingByQualifier(List<CustomTableBinding> bindings, String qual) {
+        if (qual == null || qual.isEmpty()) {
+            return null;
+        }
+        for (CustomTableBinding b : bindings) {
+            if (b.aliasLogical != null && b.aliasLogical.equalsIgnoreCase(qual)) {
+                return b;
+            }
+        }
+        for (CustomTableBinding b : bindings) {
+            if (b.table != null && b.table.equalsIgnoreCase(qual)) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isBareStar(List<SqlToken> item) {
+        return item.size() == 1 && item.get(0).symbol && "*".equals(item.get(0).text);
+    }
+
+    private static boolean isQualifiedStar(List<SqlToken> item) {
+        return item.size() == 3
+                && !item.get(0).symbol
+                && item.get(1).symbol && ".".equals(item.get(1).text)
+                && item.get(2).symbol && "*".equals(item.get(2).text);
+    }
+
+    private static ExpandedProjCol parseExplicitProjectionItem(String rawSql, List<SqlToken> item) {
+        if (item.isEmpty()) {
+            return null;
+        }
+        int itemStart = item.get(0).start;
+        int itemEnd = item.get(item.size() - 1).end;
+        String origText = rawSql.substring(itemStart, itemEnd).trim();
+
+        // Detect explicit "AS alias" at depth 0
+        int n = item.size();
+        if (n >= 3 && item.get(n - 2).depth == 0 && !item.get(n - 2).quoted && "AS".equals(item.get(n - 2).upper)
+                && !item.get(n - 1).symbol) {
+            String alias = unquoteIdent(item.get(n - 1).text);
+            String exprPart = rawSql.substring(itemStart, item.get(n - 3).end).trim();
+            String qual = extractLeadingQualifier(item.subList(0, n - 2));
+            return new ExpandedProjCol(exprPart, origText, alias, qual, false, true, null);
+        }
+        // Detect implicit trailing alias without AS: e.g. "a.ID my_id" or "NVL(a.X, 0) my_x"
+        if (n >= 2 && item.get(n - 1).depth == 0 && !item.get(n - 1).symbol
+                && !SQL_CLAUSE_STOP_KEYWORDS.contains(item.get(n - 1).upper)
+                && !"END".equals(item.get(n - 1).upper)) {
+            SqlToken prev = item.get(n - 2);
+            boolean prevIsDotOrOp = prev.symbol && (".".equals(prev.text) || "+".equals(prev.text)
+                    || "-".equals(prev.text) || "*".equals(prev.text) || "/".equals(prev.text)
+                    || "||".equals(prev.text));
+            if (!prevIsDotOrOp && (!prev.symbol || ")".equals(prev.text))) {
+                // Only treat as implicit alias if prev is not a keyword like DISTINCT / CASE / ELSE / NOT
+                if (prev.quoted || ")".equals(prev.text) || !SQL_EXPR_KEYWORDS.contains(prev.upper)) {
+                    String alias = unquoteIdent(item.get(n - 1).text);
+                    String exprPart = rawSql.substring(itemStart, prev.end).trim();
+                    String qual = extractLeadingQualifier(item.subList(0, n - 1));
+                    return new ExpandedProjCol(exprPart, origText, alias, qual, false, true, null);
+                }
+            }
+        }
+        // Simple column reference: "alias.COL" or "schema.tbl.COL" or "COL"
+        if (n == 3 && !item.get(0).symbol && item.get(1).symbol && ".".equals(item.get(1).text) && !item.get(2).symbol) {
+            String qual = unquoteIdent(item.get(0).text);
+            String col = unquoteIdent(item.get(2).text);
+            return new ExpandedProjCol(origText, origText, col, qual, false, false, null);
+        }
+        if (n == 1 && !item.get(0).symbol) {
+            String col = unquoteIdent(item.get(0).text);
+            return new ExpandedProjCol(origText, origText, col, "", false, false, null);
+        }
+        // Complex unnamed expression (e.g. COALESCE(...)): preserve as-is without forcing rename
+        return new ExpandedProjCol(origText, origText, "", "", false, false, null);
+    }
+
+    private static String extractLeadingQualifier(List<SqlToken> exprTokens) {
+        if (exprTokens.size() == 3 && !exprTokens.get(0).symbol
+                && exprTokens.get(1).symbol && ".".equals(exprTokens.get(1).text)
+                && !exprTokens.get(2).symbol) {
+            return unquoteIdent(exprTokens.get(0).text);
+        }
+        return "";
+    }
+
+    private static List<CustomTableBinding> parseFromBindings(List<SqlToken> tokens, int startIdx) {
+        List<CustomTableBinding> list = new ArrayList<CustomTableBinding>();
+        int i = startIdx;
+        int n = tokens.size();
+        boolean expectingTable = true;
+        while (i < n) {
+            SqlToken tk = tokens.get(i);
+            if (tk.depth == 0 && !tk.quoted) {
+                if ("WHERE".equals(tk.upper) || "GROUP".equals(tk.upper) || "HAVING".equals(tk.upper)
+                        || "ORDER".equals(tk.upper) || "LIMIT".equals(tk.upper) || "FETCH".equals(tk.upper)
+                        || "OFFSET".equals(tk.upper) || "START".equals(tk.upper) || "CONNECT".equals(tk.upper)
+                        || "FOR".equals(tk.upper) || "UNION".equals(tk.upper) || "INTERSECT".equals(tk.upper)
+                        || "MINUS".equals(tk.upper) || "EXCEPT".equals(tk.upper)) {
+                    break;
+                }
+                if ("JOIN".equals(tk.upper)) {
+                    expectingTable = true;
+                    i++;
+                    continue;
+                }
+                if (tk.symbol && ",".equals(tk.text)) {
+                    expectingTable = true;
+                    i++;
+                    continue;
+                }
+            }
+            if (!expectingTable) {
+                i++;
+                continue;
+            }
+            // Expect a table reference or subquery at depth 0
+            if (tk.depth == 0 && tk.symbol && "(".equals(tk.text)) {
+                // Skip subquery (...)
+                int subEnd = i + 1;
+                while (subEnd < n && !(tokens.get(subEnd).depth == 0 && tokens.get(subEnd).symbol && ")".equals(tokens.get(subEnd).text))) {
+                    subEnd++;
+                }
+                i = subEnd + 1;
+                String aliasRaw = "";
+                String aliasLogical = "";
+                if (i < n && tokens.get(i).depth == 0 && !tokens.get(i).quoted && "AS".equals(tokens.get(i).upper)) {
+                    i++;
+                }
+                if (i < n && tokens.get(i).depth == 0 && !tokens.get(i).symbol && !SQL_CLAUSE_STOP_KEYWORDS.contains(tokens.get(i).upper)) {
+                    aliasRaw = tokens.get(i).text;
+                    aliasLogical = unquoteIdent(aliasRaw);
+                    i++;
+                }
+                list.add(new CustomTableBinding(null, null, aliasRaw, aliasLogical, true));
+                expectingTable = false;
+                continue;
+            }
+            if (tk.depth == 0 && !tk.symbol && !SQL_CLAUSE_STOP_KEYWORDS.contains(tk.upper)) {
+                String part1 = unquoteIdent(tk.text);
+                String schema = null;
+                String table = part1;
+                String tableRaw = tk.text;
+                i++;
+                if (i + 1 < n && tokens.get(i).depth == 0 && tokens.get(i).symbol && ".".equals(tokens.get(i).text)
+                        && !tokens.get(i + 1).symbol) {
+                    schema = part1;
+                    table = unquoteIdent(tokens.get(i + 1).text);
+                    tableRaw = tokens.get(i + 1).text;
+                    i += 2;
+                }
+                String aliasRaw = tableRaw;
+                String aliasLogical = table;
+                if (i < n && tokens.get(i).depth == 0 && !tokens.get(i).quoted && "AS".equals(tokens.get(i).upper)) {
+                    i++;
+                    if (i < n && tokens.get(i).depth == 0 && !tokens.get(i).symbol) {
+                        aliasRaw = tokens.get(i).text;
+                        aliasLogical = unquoteIdent(aliasRaw);
+                        i++;
+                    }
+                } else if (i < n && tokens.get(i).depth == 0 && !tokens.get(i).symbol
+                        && (tokens.get(i).quoted || !SQL_CLAUSE_STOP_KEYWORDS.contains(tokens.get(i).upper))) {
+                    aliasRaw = tokens.get(i).text;
+                    aliasLogical = unquoteIdent(aliasRaw);
+                    i++;
+                }
+                list.add(new CustomTableBinding(schema, table, aliasRaw, aliasLogical, false));
+                expectingTable = false;
+                continue;
+            }
+            i++;
+        }
+        return list;
+    }
+
+    private static String unquoteIdent(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.length() >= 2) {
+            char first = t.charAt(0);
+            char last = t.charAt(t.length() - 1);
+            if ((first == '"' && last == '"') || (first == '`' && last == '`')) {
+                String q = String.valueOf(first);
+                return t.substring(1, t.length() - 1).replace(q + q, q);
+            }
+        }
+        return t;
+    }
+
+    private static List<SqlToken> tokenizeSql(String sql) {
+        List<SqlToken> out = new ArrayList<SqlToken>();
+        int len = sql.length();
+        int i = 0;
+        int depth = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            // Line comment --
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') i++;
+                continue;
+            }
+            // Block comment /* ... */
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = Math.min(len, i + 2);
+                continue;
+            }
+            // Single-quoted string literal
+            if (c == '\'') {
+                int start = i++;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                out.add(new SqlToken(sql.substring(start, i), start, i, depth, true, false));
+                continue;
+            }
+            // Double-quoted or backtick identifier
+            if (c == '"' || c == '`') {
+                char q = c;
+                int start = i++;
+                while (i < len) {
+                    if (sql.charAt(i) == q) {
+                        if (i + 1 < len && sql.charAt(i + 1) == q) {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                out.add(new SqlToken(sql.substring(start, i), start, i, depth, true, false));
+                continue;
+            }
+            if (c == '(') {
+                out.add(new SqlToken("(", i, i + 1, depth, false, true));
+                depth++;
+                i++;
+                continue;
+            }
+            if (c == ')') {
+                depth = Math.max(0, depth - 1);
+                out.add(new SqlToken(")", i, i + 1, depth, false, true));
+                i++;
+                continue;
+            }
+            if (c == ',' || c == '.' || c == '*') {
+                out.add(new SqlToken(String.valueOf(c), i, i + 1, depth, false, true));
+                i++;
+                continue;
+            }
+            if (c == '|' && i + 1 < len && sql.charAt(i + 1) == '|') {
+                out.add(new SqlToken("||", i, i + 2, depth, false, true));
+                i += 2;
+                continue;
+            }
+            if (Character.isLetter(c) || c == '_' || Character.isDigit(c) || c == '$') {
+                int start = i++;
+                while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
+                    i++;
+                }
+                out.add(new SqlToken(sql.substring(start, i), start, i, depth, false, false));
+                continue;
+            }
+            out.add(new SqlToken(String.valueOf(c), i, i + 1, depth, false, true));
+            i++;
+        }
+        return out;
     }
 
     private static ColumnMeta findCol(TableMeta tm, String colName) {

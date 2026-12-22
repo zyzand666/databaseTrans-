@@ -868,39 +868,63 @@ public class MappingJobController {
             String previewSql = srcDialect.sqlQuoter().wrapLimit(compiled.getSql(), limit);
             List<String> columns = new ArrayList<String>();
             List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
-            try (Statement st = conn.createStatement()) {
-                try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
-                try { st.setMaxRows(limit); } catch (Throwable ignored) {}
-                try { st.setFetchSize(limit); } catch (Throwable ignored) {}
-                try (ResultSet rs = st.executeQuery(previewSql)) {
-                    ResultSetMetaData rsmd = rs.getMetaData();
-                    int colCount = rsmd.getColumnCount();
-                    for (int i = 1; i <= colCount; i++) {
-                        String name = i <= compiled.getColumnAliases().size()
-                                ? compiled.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
-                        columns.add(name);
-                    }
-                    while (rs.next()) {
-                        Map<String, Object> row = new LinkedHashMap<String, Object>();
-                        for (int i = 1; i <= colCount; i++) {
-                            ColumnMeta cm = i <= compiled.getColumnMetas().size()
-                                    ? compiled.getColumnMetas().get(i - 1) : null;
-                            row.put(columns.get(i - 1), srcDialect.typeMapper().readValue(rs, i, cm));
-                        }
-                        rows.add(row);
-                    }
+            boolean isCustomSql = "CUSTOM_SQL".equalsIgnoreCase(req.getSource().getMode());
+            try {
+                executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+            } catch (Exception firstEx) {
+                if (isCustomSql && SourceSqlBuilder.isDuplicateColumnError(firstEx)) {
+                    columns.clear();
+                    rows.clear();
+                    previewSql = compiled.getSql();
+                    executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                } else {
+                    throw new BizException(ErrorCode.ENGINE_ERR,
+                            "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                    firstEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
+                            firstEx);
                 }
             }
             Map<String, Object> res = new LinkedHashMap<String, Object>();
             res.put("sql", previewSql);
             res.put("columns", columns);
             res.put("rows", rows);
+            if (compiled.getDisambiguatedColumns() != null && !compiled.getDisambiguatedColumns().isEmpty()) {
+                res.put("disambiguatedColumns", compiled.getDisambiguatedColumns());
+            }
             return Result.ok(res);
         } catch (BizException be) {
             throw be;
         } catch (Exception e) {
             throw new BizException(ErrorCode.ENGINE_ERR,
-                    "源端 SQL 预览失败: " + SourceSqlBuilder.formatCustomSqlErrorHint(e, project.getSourceSchema()), e);
+                    "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                            e, req.getSource(), project.getSourceSchema(), null, null), e);
+        }
+    }
+
+    private void executePreviewQuery(Connection conn, String sql, int limit,
+                                     SourceSqlBuilder.CompiledSourceSql compiled,
+                                     DbDialect srcDialect,
+                                     List<String> columns,
+                                     List<Map<String, Object>> rows) throws java.sql.SQLException {
+        try (Statement st = conn.createStatement()) {
+            try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
+            try { st.setMaxRows(limit); } catch (Throwable ignored) {}
+            try { st.setFetchSize(limit); } catch (Throwable ignored) {}
+            try (ResultSet rs = st.executeQuery(sql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int colCount = rsmd.getColumnCount();
+                List<String> uniqueCols = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiled.getColumnAliases());
+                columns.addAll(uniqueCols);
+                while (rows.size() < limit && rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<String, Object>();
+                    for (int i = 1; i <= colCount; i++) {
+                        ColumnMeta cm = i <= compiled.getColumnMetas().size()
+                                ? compiled.getColumnMetas().get(i - 1) : null;
+                        row.put(columns.get(i - 1), srcDialect.typeMapper().readValue(rs, i, cm));
+                    }
+                    rows.add(row);
+                }
+            }
         }
     }
 

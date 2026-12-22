@@ -109,28 +109,14 @@ public class McpSemanticAnalyzer {
                         sourceSpec, project.getSourceSchema(), conn,
                         srcDialect.metadataInspector(), srcDialect.sqlQuoter());
                 String probeSql = srcDialect.sqlQuoter().wrapLimit(compiled.getSql(), 1);
-                try (Statement st = conn.createStatement()) {
-                    try { st.setQueryTimeout(PROFILE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
-                    try { st.setMaxRows(1); } catch (Throwable ignored) {}
-                    try (ResultSet rs = st.executeQuery(probeSql)) {
-                        ResultSetMetaData rsmd = rs.getMetaData();
-                        int count = rsmd.getColumnCount();
-                        for (int i = 1; i <= count; i++) {
-                            String label = rsmd.getColumnLabel(i);
-                            if (isBlank(label)) label = rsmd.getColumnName(i);
-                            if (isBlank(label)) continue;
-                            ColumnMeta cm = new ColumnMeta();
-                            cm.setName(label.trim());
-                            cm.setNativeType(rsmd.getColumnTypeName(i));
-                            cm.setCanonicalType(mapJdbcToCanonical(rsmd.getColumnType(i)));
-                            int prec = rsmd.getPrecision(i);
-                            int disp = rsmd.getColumnDisplaySize(i);
-                            cm.setLength(prec > 0 ? prec : Math.max(0, disp));
-                            cm.setPrecision(Math.max(0, prec));
-                            cm.setScale(Math.max(0, rsmd.getScale(i)));
-                            cm.setNullable(rsmd.isNullable(i) != ResultSetMetaData.columnNoNulls);
-                            cols.add(cm);
-                        }
+                try {
+                    probeColumnsFromSql(conn, probeSql, compiled, cols);
+                } catch (Exception firstEx) {
+                    if (SourceSqlBuilder.isDuplicateColumnError(firstEx)) {
+                        cols.clear();
+                        probeColumnsFromSql(conn, compiled.getSql(), compiled, cols);
+                    } else {
+                        throw firstEx;
                     }
                 }
             } finally {
@@ -138,6 +124,40 @@ public class McpSemanticAnalyzer {
             }
         }
         return cols;
+    }
+
+    private static void probeColumnsFromSql(Connection conn, String sql,
+                                            SourceSqlBuilder.CompiledSourceSql compiled,
+                                            List<ColumnMeta> cols) throws Exception {
+        try (Statement st = conn.createStatement()) {
+            try { st.setQueryTimeout(PROFILE_QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+            try { st.setMaxRows(1); } catch (Throwable ignored) {}
+            try { st.setFetchSize(1); } catch (Throwable ignored) {}
+            try (ResultSet rs = st.executeQuery(sql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int count = rsmd.getColumnCount();
+                List<String> uniqueLabels = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiled.getColumnAliases());
+                for (int i = 1; i <= count; i++) {
+                    String label = uniqueLabels.get(i - 1);
+                    if (isBlank(label)) continue;
+                    ColumnMeta cm = new ColumnMeta();
+                    cm.setName(label.trim());
+                    cm.setNativeType(rsmd.getColumnTypeName(i));
+                    cm.setCanonicalType(mapJdbcToCanonical(rsmd.getColumnType(i)));
+                    int prec = rsmd.getPrecision(i);
+                    int disp = rsmd.getColumnDisplaySize(i);
+                    cm.setLength(prec > 0 ? prec : Math.max(0, disp));
+                    cm.setPrecision(Math.max(0, prec));
+                    cm.setScale(Math.max(0, rsmd.getScale(i)));
+                    cm.setNullable(rsmd.isNullable(i) != ResultSetMetaData.columnNoNulls);
+                    if (i <= compiled.getColumnMetas().size() && compiled.getColumnMetas().get(i - 1) != null
+                            && !isBlank(compiled.getColumnMetas().get(i - 1).getComment())) {
+                        cm.setComment(compiled.getColumnMetas().get(i - 1).getComment());
+                    }
+                    cols.add(cm);
+                }
+            }
+        }
     }
 
     private static com.company.migrator.spi.model.CanonicalType mapJdbcToCanonical(int jdbcType) {

@@ -339,37 +339,17 @@ public class DryRunExecutor {
             String sampleSql = srcDialect.sqlQuoter().wrapLimit(baseSql, limit);
             result.setSampleSql(sampleSql);
 
-            try (Statement st = srcConn.createStatement()) {
-                try { st.setQueryTimeout(30); } catch (Throwable ignored) {}
-                try { st.setMaxRows(limit); } catch (Throwable ignored) {}
-                try (ResultSet rs = st.executeQuery(sampleSql)) {
-                ResultSetMetaData rsmd = rs.getMetaData();
-                int colCount = rsmd.getColumnCount();
-                List<String> colNames = new ArrayList<String>();
-                List<CanonicalType> colTypes = new ArrayList<CanonicalType>();
-                for (int i = 1; i <= colCount; i++) {
-                    String name = i <= compiled.getColumnAliases().size()
-                            ? compiled.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
-                    colNames.add(name);
-                    colTypes.add(i <= compiled.getColumnMetas().size()
-                            ? compiled.getColumnMetas().get(i - 1).getCanonicalType() : CanonicalType.STRING);
-                }
-                RowSchema rowSchema = new RowSchema(colNames, colTypes);
-                result.setSourceColumns(colNames);
-
-                TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
-
-                int rowNum = 0;
-                while (rs.next()) {
-                    rowNum++;
-                    RowData row = new RowData(colCount);
-                    for (int i = 1; i <= colCount; i++) {
-                        ColumnMeta cm = i <= compiled.getColumnMetas().size() ? compiled.getColumnMetas().get(i - 1) : null;
-                        row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, cm));
-                    }
-                    result.getSourceRows().add(row.toMap(rowSchema));
-                    evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
-                }
+            boolean isCustomSqlMode = effectiveSource != null && "CUSTOM_SQL".equalsIgnoreCase(effectiveSource.getMode());
+            try {
+                runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                        ctx, sandboxWrite, sandboxRowsByTarget, result);
+            } catch (Exception sampleEx) {
+                if (isCustomSqlMode && !applyOuterSniper && SourceSqlBuilder.isDuplicateColumnError(sampleEx)) {
+                    result.setSampleSql(baseSql);
+                    runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                            ctx, sandboxWrite, sandboxRowsByTarget, result);
+                } else {
+                    throw sampleEx;
                 }
             }
         }
@@ -381,6 +361,49 @@ public class DryRunExecutor {
         } finally {
             if (dryIdMap != null) {
                 dryIdMap.close();
+            }
+        }
+    }
+
+    private void runDryRunSampleQuery(Connection srcConn, String sampleSql, int limit,
+                                      SourceSqlBuilder.CompiledSourceSql compiled,
+                                      MappingJobDsl dsl,
+                                      Map<String, List<ColumnMeta>> targetColMetas,
+                                      DbDialect srcDialect,
+                                      DbDialect tgtDialect,
+                                      TransformEngine.TransformContext ctx,
+                                      boolean sandboxWrite,
+                                      Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
+                                      DryRunResult result) throws Exception {
+        try (Statement st = srcConn.createStatement()) {
+            try { st.setQueryTimeout(30); } catch (Throwable ignored) {}
+            try { st.setMaxRows(limit); } catch (Throwable ignored) {}
+            try { st.setFetchSize(limit); } catch (Throwable ignored) {}
+            try (ResultSet rs = st.executeQuery(sampleSql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int colCount = rsmd.getColumnCount();
+                List<String> colNames = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiled.getColumnAliases());
+                List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colCount);
+                for (int i = 1; i <= colCount; i++) {
+                    colTypes.add(i <= compiled.getColumnMetas().size() && compiled.getColumnMetas().get(i - 1) != null
+                            ? compiled.getColumnMetas().get(i - 1).getCanonicalType() : CanonicalType.STRING);
+                }
+                RowSchema rowSchema = new RowSchema(colNames, colTypes);
+                result.setSourceColumns(colNames);
+
+                TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+
+                int rowNum = 0;
+                while (rowNum < limit && rs.next()) {
+                    rowNum++;
+                    RowData row = new RowData(colCount);
+                    for (int i = 1; i <= colCount; i++) {
+                        ColumnMeta cm = i <= compiled.getColumnMetas().size() ? compiled.getColumnMetas().get(i - 1) : null;
+                        row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, cm));
+                    }
+                    result.getSourceRows().add(row.toMap(rowSchema));
+                    evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+                }
             }
         }
     }

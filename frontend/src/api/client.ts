@@ -586,7 +586,7 @@ export const api = {
       )
     ),
   previewSource: (projectId: string, source: MappingJobDsl['source'], limit = 10) =>
-    unwrap<{ sql: string; columns: string[]; rows: Record<string, unknown>[] }>(
+    unwrap<{ sql: string; columns: string[]; rows: Record<string, unknown>[]; disambiguatedColumns?: string[] }>(
       http.post('/jobs/preview-source', { projectId, source, limit })
     ),
   listSnapshots: (jobId: string) => unwrap<MigMappingSnapshot[]>(http.get(`/jobs/${jobId}/snapshots`)),

@@ -5237,6 +5237,111 @@ button.shard-cell {
   color: #fafafa;
 }
 
+/* =========================================================
+   Inline SQL Clause Input (Geist Light — JOIN ON / WHERE)
+   ========================================================= */
+.sql-clause-shell {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sql-clause-shell:hover {
+  border-color: var(--border-strong);
+}
+
+.sql-clause-shell:focus-within {
+  border-color: #18181b;
+  box-shadow: 0 0 0 2px rgba(24, 24, 27, 0.08);
+}
+
+.sql-clause-shell.is-disabled {
+  background: var(--bg-subtle);
+  opacity: 0.72;
+}
+
+.sql-clause-prefix {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  background: var(--bg-subtle);
+  border-right: 1px solid var(--border-default);
+  border-radius: 5px 0 0 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.sql-clause-cm-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.sql-clause-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  border: none;
+  border-left: 1px solid var(--border-default);
+  border-radius: 0 5px 5px 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.sql-clause-trigger-btn:hover {
+  background: var(--bg-subtle);
+  color: #18181b;
+}
+
+.sql-clause-ambig-bar {
+  margin-top: 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--status-amber-soft, #fffbeb);
+  border: 1px solid var(--status-amber-border, #fde68a);
+  font-size: 11px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sql-clause-ambig-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #92400e;
+}
+
+.sql-clause-ambig-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.sql-clause-ambig-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
 .table-selected-label {
   display: inline-flex;
   align-items: baseline;

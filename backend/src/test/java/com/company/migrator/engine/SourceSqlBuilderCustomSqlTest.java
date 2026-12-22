@@ -2,10 +2,14 @@ package com.company.migrator.engine;
 
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.spi.impl.generic.GenericSqlQuoter;
+import com.company.migrator.spi.impl.generic.H2Dialect;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.List;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -38,6 +42,118 @@ class SourceSqlBuilderCustomSqlTest {
                 Assertions.assertEquals("CT-2026-001", rs.getString("CONTRACT_NO"));
                 Assertions.assertEquals("流动资金贷款", rs.getString("BIZ_NAME"));
             }
+        }
+    }
+
+    @Test
+    void testCustomSqlLeftJoinSelectStarAutoDisambiguatesDuplicateColumns() throws Exception {
+        String url = "jdbc:h2:mem:custom_sql_disambig_test_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        H2Dialect h2 = new H2Dialect();
+        try (Connection conn = DriverManager.getConnection(url, "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE SCHEMA HZYH");
+                st.execute("CREATE TABLE HZYH.FB_CONTRACTS (BID VARCHAR(32), STATUS VARCHAR(16), CONTRACT_NO VARCHAR(64))");
+                st.execute("CREATE TABLE HZYH.FB_BUSINESS (BID VARCHAR(32), STATUS VARCHAR(16), BIZ_NAME VARCHAR(64))");
+                st.execute("INSERT INTO HZYH.FB_CONTRACTS VALUES ('B001', 'A', 'CT-2026-001')");
+                st.execute("INSERT INTO HZYH.FB_BUSINESS VALUES ('B001', 'B', '流动资金贷款')");
+            }
+
+            // 1. SELECT * with LEFT JOIN & duplicate BID/STATUS columns
+            MappingJobDsl.SourceSpec specStar = new MappingJobDsl.SourceSpec();
+            specStar.setMode("CUSTOM_SQL");
+            specStar.setCustomSql("SELECT * FROM FB_CONTRACTS fs LEFT JOIN FB_BUSINESS fb ON fs.BID = fb.BID");
+
+            SourceSqlBuilder.CompiledSourceSql compiledStar = SourceSqlBuilder.build(
+                    specStar, "HZYH", conn, h2.metadataInspector(), h2.sqlQuoter());
+            Assertions.assertFalse(compiledStar.getDisambiguatedColumns().isEmpty());
+            Assertions.assertTrue(compiledStar.getColumnAliases().contains("BID"));
+            Assertions.assertTrue(compiledStar.getColumnAliases().contains("fb_BID"));
+            Assertions.assertTrue(compiledStar.getColumnAliases().contains("STATUS"));
+            Assertions.assertTrue(compiledStar.getColumnAliases().contains("fb_STATUS"));
+
+            // Must execute cleanly even when wrapped in subquery via wrapLimit (no duplicate column error)
+            String wrapped = h2.sqlQuoter().wrapLimit(compiledStar.getSql(), 10);
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(wrapped)) {
+                Assertions.assertTrue(rs.next());
+                Assertions.assertEquals("B001", rs.getString("BID"));
+                Assertions.assertEquals("A", rs.getString("STATUS"));
+                Assertions.assertEquals("B001", rs.getString("fb_BID"));
+                Assertions.assertEquals("B", rs.getString("fb_STATUS"));
+                Assertions.assertEquals("流动资金贷款", rs.getString("BIZ_NAME"));
+            }
+
+            // 2. Explicit duplicate columns without aliases: SELECT fs.BID, fb.BID, fs.STATUS, fb.STATUS
+            MappingJobDsl.SourceSpec specExplicit = new MappingJobDsl.SourceSpec();
+            specExplicit.setMode("CUSTOM_SQL");
+            specExplicit.setCustomSql("SELECT fs.BID, fb.BID, fs.STATUS, fb.STATUS FROM FB_CONTRACTS fs LEFT JOIN FB_BUSINESS fb ON fs.BID = fb.BID");
+            SourceSqlBuilder.CompiledSourceSql compiledExp = SourceSqlBuilder.build(
+                    specExplicit, "HZYH", conn, h2.metadataInspector(), h2.sqlQuoter());
+            String wrappedExp = h2.sqlQuoter().wrapLimit(compiledExp.getSql(), 10);
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(wrappedExp)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                List<String> labels = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiledExp.getColumnAliases());
+                Assertions.assertEquals(4, labels.size());
+                Assertions.assertEquals("BID", labels.get(0));
+                Assertions.assertEquals("fb_BID", labels.get(1));
+                Assertions.assertEquals("STATUS", labels.get(2));
+                Assertions.assertEquals("fb_STATUS", labels.get(3));
+            }
+        }
+    }
+
+    @Test
+    void testJoinModeMultiConditionOnAndLeadingKeywordNormalization() throws Exception {
+        String url = "jdbc:h2:mem:join_multi_on_test_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        H2Dialect h2 = new H2Dialect();
+        try (Connection conn = DriverManager.getConnection(url, "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE T_MAIN (ID INT PRIMARY KEY, STATUS VARCHAR(8), NAME VARCHAR(32))");
+                st.execute("CREATE TABLE T_EXT (ID INT PRIMARY KEY, MAIN_ID INT, STATUS VARCHAR(8), TAG VARCHAR(32))");
+                st.execute("INSERT INTO T_MAIN VALUES (1, '1', 'Alice'), (2, '0', 'Bob')");
+                st.execute("INSERT INTO T_EXT VALUES (10, 1, '1', 'VIP'), (11, 1, '0', 'OLD')");
+            }
+
+            MappingJobDsl.SourceSpec spec = new MappingJobDsl.SourceSpec();
+            spec.setMode("JOIN");
+            MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+            base.setSchema("PUBLIC");
+            base.setTable("T_MAIN");
+            base.setAlias("t0");
+            spec.setBaseTable(base);
+
+            MappingJobDsl.JoinSpec join = new MappingJobDsl.JoinSpec();
+            join.setType("LEFT_JOIN");
+            join.setSchema("PUBLIC");
+            join.setTable("T_EXT");
+            join.setAlias("j1");
+            // Multi-condition ON with parentheses and accidental leading "ON "
+            join.setOn("ON (t0.ID = j1.MAIN_ID AND j1.STATUS = '1')");
+            spec.setJoins(Collections.singletonList(join));
+            // Accidental leading "WHERE "
+            spec.setWhereClause("WHERE t0.STATUS = '1'");
+
+            SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
+                    spec, "PUBLIC", conn, h2.metadataInspector(), h2.sqlQuoter());
+            Assertions.assertFalse(compiled.getSql().toUpperCase().contains("ON ON"));
+            Assertions.assertFalse(compiled.getSql().toUpperCase().contains("WHERE WHERE"));
+
+            String previewSql = h2.sqlQuoter().wrapLimit(compiled.getSql(), 10);
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(previewSql)) {
+                Assertions.assertTrue(rs.next());
+                Assertions.assertEquals("Alice", rs.getString("t0.NAME"));
+                Assertions.assertEquals("VIP", rs.getString("j1.TAG"));
+                Assertions.assertFalse(rs.next());
+            }
+
+            // Diagnose ambiguous column in JOIN ON when alias is omitted
+            join.setOn("t0.ID = j1.MAIN_ID AND STATUS = '1'");
+            String diag = SourceSqlBuilder.formatSourceSqlErrorHint(
+                    new RuntimeException("ORA-00918: 未明确定义列"), spec, "PUBLIC", conn, h2.metadataInspector());
+            Assertions.assertTrue(diag.contains("STATUS"));
+            Assertions.assertTrue(diag.contains("t0/j1"));
         }
     }
 
