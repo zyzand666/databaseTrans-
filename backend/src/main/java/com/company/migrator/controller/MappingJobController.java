@@ -99,7 +99,7 @@ public class MappingJobController {
             @PathVariable Long projectId,
             @RequestParam(defaultValue = "false") boolean includeDsl) {
         return Result.ok(includeDsl
-                ? mappingJobService.listByProject(projectId)
+                ? mappingJobService.listFullEnrichedByProject(projectId)
                 : mappingJobService.listSummaryByProject(projectId));
     }
 
@@ -122,16 +122,21 @@ public class MappingJobController {
     @GetMapping("/api/projects/{projectId}/field-reviews")
     public Result<MappingJobService.ProjectFieldReviewResponse> listProjectFieldReviews(
             @PathVariable Long projectId,
-            @RequestParam(defaultValue = "all") String scope) {
-        return Result.ok(mappingJobService.listProjectFieldReviews(projectId, scope));
+            @RequestParam(defaultValue = "all") String scope,
+            @RequestParam(required = false) Long jobId,
+            @RequestParam(required = false) String keyword) {
+        return Result.ok(mappingJobService.listProjectFieldReviews(projectId, scope, jobId, keyword));
     }
 
     @PutMapping("/api/jobs/{jobId}/field-reviews/resolve")
     public Result<MappingJobService.FieldReviewResolveResult> resolveJobFieldReviews(
             @PathVariable Long jobId,
-            @RequestBody FieldReviewResolveReq req) {
-        List<MappingJobService.FieldReviewResolveItemReq> items = req != null ? req.getItems() : null;
-        MappingJobService.FieldReviewResolveResult res = mappingJobService.resolveJobFieldReviews(jobId, items);
+            @RequestBody(required = false) FieldReviewResolveReq req) {
+        if (req == null || req.getItems() == null || req.getItems().isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "待更新字段审阅项不能为空");
+        }
+        MappingJobService.FieldReviewResolveResult res = mappingJobService.resolveJobFieldReviews(
+                jobId, req.getItems(), req.getProjectId(), req.getExpectedVersion());
         if (res.getUpdatedCount() > 0) {
             try {
                 MigMappingJob summary = mappingJobService.getSummaryById(jobId);
@@ -146,10 +151,16 @@ public class MappingJobController {
     @GetMapping("/api/projects/{projectId}/field-reviews/export")
     public ResponseEntity<byte[]> exportProjectFieldReviews(
             @PathVariable Long projectId,
-            @RequestParam(defaultValue = "all") String scope) {
-        MappingJobService.FieldReviewExportBinary bin = mappingJobService.exportProjectFieldReviewsExcel(projectId, scope);
+            @RequestParam(defaultValue = "all") String scope,
+            @RequestParam(required = false) Long jobId,
+            @RequestParam(required = false) String keyword) {
+        MappingJobService.FieldReviewExportBinary bin = mappingJobService.exportProjectFieldReviewsExcel(
+                projectId, scope, jobId, keyword);
+        String filterDetail = "scope=" + scope
+                + (jobId != null ? (", jobId=" + jobId) : "")
+                + (keyword != null && !keyword.trim().isEmpty() ? (", keyword=" + keyword.trim()) : "");
         auditLogService.recordSuccess("JOB", "EXPORT_FIELD_REVIEWS", "project#" + projectId, projectId,
-                "导出字段审阅评审清单 " + bin.getItemCount() + " 条 (scope=" + scope + ")");
+                "导出字段审阅评审清单 " + bin.getItemCount() + " 条 (" + filterDetail + ")");
         String rawName = bin.getFileName() != null && !bin.getFileName().trim().isEmpty()
                 ? bin.getFileName().trim() : "field_review_checklist.xlsx";
         String asciiFallback = rawName.replaceAll("[^A-Za-z0-9._\\-]", "_");
@@ -1154,6 +1165,8 @@ public class MappingJobController {
 
     @Data
     public static class FieldReviewResolveReq {
+        private Long projectId;
+        private Integer expectedVersion;
         private List<MappingJobService.FieldReviewResolveItemReq> items =
                 new ArrayList<MappingJobService.FieldReviewResolveItemReq>();
     }

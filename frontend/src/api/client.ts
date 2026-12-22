@@ -646,7 +646,7 @@ export const api = {
     invalidateApiCache('system:info:');
     return res;
   },
-  listProjectFieldReviews: (projectId: string, scope: 'all' | 'pending' | 'remarked' = 'all') =>
+  listProjectFieldReviews: (projectId: string, scope: 'all' | 'pending' | 'ai_draft' | 'remarked' = 'all') =>
     unwrap<ProjectFieldReviewResponse>(
       http.get(`/projects/${encodeURIComponent(projectId)}/field-reviews`, {
         params: { scope },
@@ -655,10 +655,15 @@ export const api = {
   resolveJobFieldReviews: async (
     jobId: string,
     items: FieldReviewResolveItemReq[],
-    projectId?: string
+    projectId?: string,
+    expectedVersion?: number
   ) => {
     const res = await unwrap<FieldReviewResolveResult>(
-      http.put(`/jobs/${encodeURIComponent(jobId)}/field-reviews/resolve`, { items })
+      http.put(`/jobs/${encodeURIComponent(jobId)}/field-reviews/resolve`, {
+        items,
+        ...(projectId ? { projectId } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      })
     );
     if (projectId) invalidateApiCache(`project:${projectId}:`);
     else invalidateApiCache('project:');
@@ -666,13 +671,18 @@ export const api = {
   },
   exportProjectFieldReviewsExcel: (
     projectId: string,
-    scope: 'all' | 'pending' | 'remarked' = 'all',
-    fallbackFileName?: string
+    scope: 'all' | 'pending' | 'ai_draft' | 'remarked' = 'all',
+    fallbackFileName?: string,
+    filters?: { jobId?: string; keyword?: string }
   ) =>
     downloadBinaryResponse(
       http.get(`/projects/${encodeURIComponent(projectId)}/field-reviews/export`, {
         ...HEAVY_TIMEOUT,
-        params: { scope },
+        params: {
+          scope,
+          ...(filters?.jobId ? { jobId: filters.jobId } : {}),
+          ...(filters?.keyword && filters.keyword.trim() ? { keyword: filters.keyword.trim() } : {}),
+        },
         responseType: 'blob',
       }),
       fallbackFileName || 'field_review_checklist.xlsx',

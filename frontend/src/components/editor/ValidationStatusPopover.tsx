@@ -19,6 +19,7 @@ interface ValidationStatusPopoverProps {
   serverLintLoading?: boolean;
   onRunServerLint?: () => void;
   onJumpToTargetCol?: (targetTable?: string, targetCol?: string) => void;
+  onLocatePendingField?: (targetIdx: number, rowIdx: number, targetCol?: string) => void;
   onAddDependsOn?: (jobCodeOrId: string) => void;
 }
 
@@ -36,6 +37,7 @@ export default function ValidationStatusPopover({
   serverLintLoading = false,
   onRunServerLint,
   onJumpToTargetCol,
+  onLocatePendingField,
   onAddDependsOn,
 }: ValidationStatusPopoverProps) {
   const { errors, warnings, issues } = summary;
@@ -67,7 +69,10 @@ export default function ValidationStatusPopover({
     if (!dsl || !Array.isArray(dsl.targets)) return [];
     const list: Array<{
       key: string;
+      targetIdx: number;
+      rowIdx: number;
       targetTable: string;
+      rawTargetCol: string;
       targetCol: string;
       status: 'PENDING' | 'AI_DRAFT';
       remark: string;
@@ -78,7 +83,10 @@ export default function ValidationStatusPopover({
         if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
           list.push({
             key: `pending_${tIdx}_${rIdx}_${fm.targetCol || rIdx}`,
+            targetIdx: tIdx,
+            rowIdx: rIdx,
             targetTable: tableName,
+            rawTargetCol: fm.targetCol || '',
             targetCol: fm.targetCol || `第 ${rIdx + 1} 行`,
             status: fm.reviewStatus,
             remark: (fm.remark || '').trim(),
@@ -99,14 +107,19 @@ export default function ValidationStatusPopover({
       <div className="fm-review-val-group">
         <div className="fm-review-val-head">
           <Flag size={13} strokeWidth={2} />
-          <span>待确认字段提示（{pendingCount} 项，不阻断保存）</span>
+          <span>待确认字段提示（<span className="mono">{pendingCount}</span> 项，不阻断保存）</span>
         </div>
         <div className="fm-review-val-items">
           {pendingReviewFields.map((item) => {
-            const canJump = Boolean(onJumpToTargetCol);
+            const canJump = Boolean(onLocatePendingField || onJumpToTargetCol);
             const handleJump = () => {
-              if (!onJumpToTargetCol) return;
-              onJumpToTargetCol(item.targetTable, item.targetCol);
+              if (onLocatePendingField) {
+                onLocatePendingField(item.targetIdx, item.rowIdx, item.rawTargetCol || undefined);
+              } else if (onJumpToTargetCol) {
+                onJumpToTargetCol(item.targetTable, item.rawTargetCol || undefined);
+              } else {
+                return;
+              }
               onOpenChange(false);
             };
             return (
@@ -129,8 +142,10 @@ export default function ValidationStatusPopover({
                 }
               >
                 <div className="val-issue-top">
-                  <span className="fm-review-val-scope mono">
-                    {item.targetTable}.{item.targetCol}
+                  <span className="fm-review-val-scope-wrap">
+                    <span className="fm-review-val-scope mono" title={`${item.targetTable}.${item.targetCol}`}>
+                      {item.targetTable}.{item.targetCol}
+                    </span>
                     <span className={`fm-review-val-tag ${item.status === 'AI_DRAFT' ? 'is-aidraft' : 'is-pending'}`}>
                       {item.status === 'AI_DRAFT' ? 'AI待核' : '待确认'}
                     </span>
@@ -300,6 +315,7 @@ export default function ValidationStatusPopover({
       ) : (
         <div className="val-popover-scroll">
           {errCount > 0 && renderIssueList(errors, 'error')}
+          {renderPendingReviewGroup()}
           {warnCount > 0 && renderIssueList(warnings, 'warning')}
           {serverLintResult && serverLintResult.issues.length > 0 && (
             <div className="val-issue-group">
@@ -391,7 +407,6 @@ export default function ValidationStatusPopover({
               </div>
             </div>
           )}
-          {renderPendingReviewGroup()}
         </div>
       )}
     </div>
@@ -399,9 +414,9 @@ export default function ValidationStatusPopover({
 
   const triggerAriaLabel =
     totalErrCount > 0
-      ? `映射配置体检：${totalErrCount} 项错误${totalWarnCount > 0 ? `，${totalWarnCount} 项提醒` : ''}，点击查看详情`
+      ? `映射配置体检：${totalErrCount} 项错误${totalWarnCount > 0 ? `，${totalWarnCount} 项提醒` : ''}${pendingCount > 0 ? `，${pendingCount} 列待确认` : ''}，点击查看详情`
       : totalWarnCount > 0
-        ? `映射配置体检：${totalWarnCount} 项提醒，点击查看详情`
+        ? `映射配置体检：${totalWarnCount} 项提醒${pendingCount > 0 ? `，${pendingCount} 列待确认` : ''}，点击查看详情`
         : pendingCount > 0
           ? `映射配置体检：配置通过，${pendingCount} 列待确认，点击查看详情`
           : '映射配置体检：校验通过，点击查看详情';
@@ -426,12 +441,22 @@ export default function ValidationStatusPopover({
                 · <span className="mono">{totalWarnCount}</span> 提醒
               </span>
             )}
+            {pendingCount > 0 && (
+              <span className="fm-review-val-pill-hint">
+                · <span className="mono">{pendingCount}</span>待确认
+              </span>
+            )}
           </Space>
         ) : totalWarnCount > 0 ? (
           <Space size={5}>
             <AlertTriangle size={13} strokeWidth={2} />
             <span className="mono">{totalWarnCount}</span>
             <span>项提醒</span>
+            {pendingCount > 0 && (
+              <span className="fm-review-val-pill-hint">
+                · <span className="mono">{pendingCount}</span>待确认
+              </span>
+            )}
           </Space>
         ) : pendingCount > 0 ? (
           <Space size={5}>

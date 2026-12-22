@@ -1169,13 +1169,16 @@ public class ExcelMappingService {
             }
 
             // 5. Parse Sheet 2: Field mappings
+            boolean[] fieldSheetReviewCols = new boolean[]{false, false};
             if (sFields == null) {
                 preview.getGlobalIssues().add(issue("ERROR", SHEET_FIELDS, null, null,
                         "未找到「字段映射明细」工作表，无法读取字段级映射规则"));
             } else {
                 parseFieldsSheet(sFields, formatter, draftByCodeUpper, singleJobShorthand, project,
-                        preview.getGlobalIssues(), workbookBlockingErrors);
+                        preview.getGlobalIssues(), workbookBlockingErrors, fieldSheetReviewCols);
             }
+            preview.setHasReviewStatusCol(Boolean.valueOf(fieldSheetReviewCols[0]));
+            preview.setHasRemarkCol(Boolean.valueOf(fieldSheetReviewCols[1]));
 
             // 6. Finalize UNION branch order BEFORE collecting referenced tables so live DB preflight inspects UNION_TABLEs too!
             Set<String> allSrcTables = new LinkedHashSet<String>();
@@ -1282,6 +1285,8 @@ public class ExcelMappingService {
                 item.setAutoFixes(d.autoFixes);
                 item.setIssues(d.issues);
                 item.setDsl(d.dsl);
+                item.setHasReviewStatusCol(Boolean.valueOf(fieldSheetReviewCols[0]));
+                item.setHasRemarkCol(Boolean.valueOf(fieldSheetReviewCols[1]));
 
                 boolean hasError = false;
                 boolean hasWarn = false;
@@ -1830,7 +1835,8 @@ public class ExcelMappingService {
                                   ParsedJobDraft singleJobShorthand,
                                   MigProject project,
                                   List<ExcelImportIssue> globalIssues,
-                                  List<String> workbookBlockingErrors) {
+                                  List<String> workbookBlockingErrors,
+                                  boolean[] reviewColPresenceOut) {
         HeaderIndex hi = resolveHeaderIndex(sheet, fmt);
         if (hi == null) {
             globalIssues.add(issue("ERROR", SHEET_FIELDS, 1, null, "「字段映射明细」缺少表头行"));
@@ -1848,8 +1854,16 @@ public class ExcelMappingService {
         int colTransforms = hi.find(Arrays.asList("清洗规则", "转换规则", "transforms", "transform"), 10);
         int colDefault = hi.find(Arrays.asList("默认值", "缺省值", "defaultval", "default"), 11);
         int colExceed = hi.find(Arrays.asList("超长策略", "超长处理", "onexceedlen", "exceedlen"), 12);
-        int colReviewStatus = hi.find(Arrays.asList("核对状态", "审阅状态", "确认状态", "reviewstatus", "status"), 13);
-        int colRemark = hi.find(Arrays.asList("AI推理/业务说明", "业务说明", "批注/疑点说明", "批注", "备注", "说明", "remark", "comment", "notes"), 14);
+        int exactReviewStatusCol = hi.findExact(Arrays.asList("核对状态", "审阅状态", "确认状态", "reviewstatus", "status"));
+        int exactRemarkCol = hi.findExact(Arrays.asList("AI推理/业务说明", "业务说明", "批注/疑点说明", "批注", "备注", "说明", "remark", "comment", "notes"));
+        boolean hasReviewStatusCol = exactReviewStatusCol >= 0;
+        boolean hasRemarkCol = exactRemarkCol >= 0;
+        if (reviewColPresenceOut != null && reviewColPresenceOut.length >= 2) {
+            reviewColPresenceOut[0] = hasReviewStatusCol;
+            reviewColPresenceOut[1] = hasRemarkCol;
+        }
+        int colReviewStatus = hasReviewStatusCol ? exactReviewStatusCol : -1;
+        int colRemark = hasRemarkCol ? exactRemarkCol : -1;
 
         if (sheet.getLastRowNum() > MAX_SHEET_ROWS) {
             globalIssues.add(issue("WARN", SHEET_FIELDS, null, null,
@@ -1962,13 +1976,24 @@ public class ExcelMappingService {
             fm.setOnExceedLen(exceed);
 
             String reviewStatus = normalizeReviewStatusFromExcel(rawReviewStatus);
+            if (!rawReviewStatus.isEmpty() && reviewStatus == null) {
+                draft.issues.add(issue("WARN", SHEET_FIELDS, excelRow, "核对状态",
+                        "无法识别的核对状态「" + rawReviewStatus + "」，已按已确认处理"));
+                reviewStatus = "CONFIRMED";
+            }
             if (reviewStatus != null) {
                 fm.setReviewStatus(reviewStatus);
             }
             if (!rawRemark.isEmpty()) {
-                fm.setRemark(rawRemark.length() > 500 ? rawRemark.substring(0, 500) : rawRemark);
+                if (rawRemark.length() > 500) {
+                    fm.setRemark(MappingJobService.truncateSafeUtf16(rawRemark, 500));
+                    draft.issues.add(issue("WARN", SHEET_FIELDS, excelRow, "业务说明",
+                            "业务说明超过 500 字符，已自动截断"));
+                } else {
+                    fm.setRemark(rawRemark);
+                }
             }
-            if ((reviewStatus != null && !"CONFIRMED".equals(reviewStatus)) || !rawRemark.isEmpty()) {
+            if ((reviewStatus != null && !"CONFIRMED".equals(reviewStatus)) || !isBlank(fm.getRemark())) {
                 fm.setRemarkUpdatedAt(OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS)
                         .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
             }
@@ -3413,13 +3438,21 @@ public class ExcelMappingService {
                 }
                 normalizeDslSchemas(dsl, project);
 
-                // On OVERWRITE, preserve engine-level configs (splitConfig, incremental, runtimePolicy) and unchanged table-level schemas
+                // On OVERWRITE, preserve engine-level configs (splitConfig, incremental, runtimePolicy), unchanged table-level schemas,
+                // and existing field review metadata when the uploaded Excel lacks reviewStatus / remark columns
                 if ("OVERWRITE".equals(plan.action) && plan.existing != null && plan.existing.getId() != null) {
                     try {
                         MigMappingJob fullExisting = mappingJobService.getById(plan.existing.getId());
                         if (fullExisting != null && !isBlank(fullExisting.getDslJson())) {
                             MappingJobDsl oldDsl = mappingJobService.parseDsl(fullExisting.getDslJson());
-                            mergePreservedEngineConfigOnOverwrite(dsl, oldDsl);
+                            Boolean effectiveHasReviewStatus = plan.item.getHasReviewStatusCol() != null
+                                    ? plan.item.getHasReviewStatusCol() : req.getHasReviewStatusCol();
+                            Boolean effectiveHasRemark = plan.item.getHasRemarkCol() != null
+                                    ? plan.item.getHasRemarkCol() : req.getHasRemarkCol();
+                            mergePreservedEngineConfigOnOverwrite(
+                                    dsl, oldDsl,
+                                    Boolean.FALSE.equals(effectiveHasReviewStatus),
+                                    Boolean.FALSE.equals(effectiveHasRemark));
                         }
                     } catch (Exception ex) {
                         log.warn("OVERWRITE 读取存量任务 [{}] 引擎配置失败，已跳过合并: {}", plan.finalCode, ex.getMessage());
@@ -3687,10 +3720,17 @@ public class ExcelMappingService {
     }
 
     /**
-     * Preserves engine-level settings (splitConfig, incremental, runtimePolicy) and unchanged table-level schemas
-     * from existing DSL when overwriting a job via Excel import.
+     * Preserves engine-level settings (splitConfig, incremental, runtimePolicy), unchanged table-level schemas,
+     * and (for legacy Excel files missing reviewStatus/remark columns) field-level review metadata from existing DSL
+     * when overwriting a job via Excel import.
      */
     private static void mergePreservedEngineConfigOnOverwrite(MappingJobDsl newDsl, MappingJobDsl oldDsl) {
+        mergePreservedEngineConfigOnOverwrite(newDsl, oldDsl, false, false);
+    }
+
+    private static void mergePreservedEngineConfigOnOverwrite(
+            MappingJobDsl newDsl, MappingJobDsl oldDsl,
+            boolean preserveReviewStatus, boolean preserveRemark) {
         if (newDsl == null || oldDsl == null) return;
         if (oldDsl.getRuntimePolicy() != null) {
             newDsl.setRuntimePolicy(oldDsl.getRuntimePolicy());
@@ -3764,19 +3804,52 @@ public class ExcelMappingService {
         if (oldDsl.getTargets() != null && !oldDsl.getTargets().isEmpty()
                 && newDsl.getTargets() != null && !newDsl.getTargets().isEmpty()) {
             Map<String, String> oldTgtSchemas = new HashMap<String, String>();
+            Map<String, MappingJobDsl.FieldMappingSpec> oldFieldByTableColUpper =
+                    (preserveReviewStatus || preserveRemark)
+                            ? new HashMap<String, MappingJobDsl.FieldMappingSpec>() : null;
             for (MappingJobDsl.TargetTableSpec ot : oldDsl.getTargets()) {
-                if (ot != null && !isBlank(ot.getTable()) && !isBlank(ot.getSchema())) {
-                    String tblUp = ot.getTable().trim().toUpperCase(Locale.ROOT);
-                    if (!oldTgtSchemas.containsKey(tblUp)) {
-                        oldTgtSchemas.put(tblUp, ot.getSchema().trim());
+                if (ot == null || isBlank(ot.getTable())) continue;
+                String tblUp = ot.getTable().trim().toUpperCase(Locale.ROOT);
+                if (!isBlank(ot.getSchema()) && !oldTgtSchemas.containsKey(tblUp)) {
+                    oldTgtSchemas.put(tblUp, ot.getSchema().trim());
+                }
+                if (oldFieldByTableColUpper != null && ot.getFieldMappings() != null) {
+                    for (MappingJobDsl.FieldMappingSpec ofm : ot.getFieldMappings()) {
+                        if (ofm == null || isBlank(ofm.getTargetCol())) continue;
+                        String key = tblUp + "|" + ofm.getTargetCol().trim().toUpperCase(Locale.ROOT);
+                        if (!oldFieldByTableColUpper.containsKey(key)) {
+                            oldFieldByTableColUpper.put(key, ofm);
+                        }
                     }
                 }
             }
             for (MappingJobDsl.TargetTableSpec nt : newDsl.getTargets()) {
-                if (nt != null && !isBlank(nt.getTable())) {
-                    String preserved = oldTgtSchemas.get(nt.getTable().trim().toUpperCase(Locale.ROOT));
-                    if (preserved != null) {
-                        nt.setSchema(preserved);
+                if (nt == null || isBlank(nt.getTable())) continue;
+                String tblUp = nt.getTable().trim().toUpperCase(Locale.ROOT);
+                String preserved = oldTgtSchemas.get(tblUp);
+                if (preserved != null) {
+                    nt.setSchema(preserved);
+                }
+                if (oldFieldByTableColUpper != null && nt.getFieldMappings() != null) {
+                    for (MappingJobDsl.FieldMappingSpec nfm : nt.getFieldMappings()) {
+                        if (nfm == null || isBlank(nfm.getTargetCol())) continue;
+                        String key = tblUp + "|" + nfm.getTargetCol().trim().toUpperCase(Locale.ROOT);
+                        MappingJobDsl.FieldMappingSpec oldFm = oldFieldByTableColUpper.get(key);
+                        if (oldFm == null) continue;
+                        if (preserveReviewStatus) {
+                            nfm.setReviewStatus(oldFm.getReviewStatus());
+                        }
+                        if (preserveRemark) {
+                            nfm.setRemark(oldFm.getRemark());
+                        }
+                        if (preserveReviewStatus && preserveRemark) {
+                            nfm.setRemarkUpdatedAt(oldFm.getRemarkUpdatedAt());
+                        } else if (isBlank(nfm.getRemarkUpdatedAt()) && !isBlank(oldFm.getRemarkUpdatedAt())) {
+                            String curStatus = MappingJobService.normalizeFieldReviewStatus(nfm.getReviewStatus());
+                            if ("PENDING".equals(curStatus) || "AI_DRAFT".equals(curStatus) || !isBlank(nfm.getRemark())) {
+                                nfm.setRemarkUpdatedAt(oldFm.getRemarkUpdatedAt());
+                            }
+                        }
                     }
                 }
             }
@@ -3786,7 +3859,17 @@ public class ExcelMappingService {
     private static boolean startsWithFormulaTrigger(String s) {
         if (s == null || s.isEmpty()) return false;
         char c = s.charAt(0);
-        return c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r';
+        if (c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r' || c == '\n') {
+            return true;
+        }
+        String trimmed = s.trim();
+        if (!trimmed.isEmpty()) {
+            char tc = trimmed.charAt(0);
+            if (tc == '=' || tc == '+' || tc == '-' || tc == '@') {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static class WorkbookStyles {
@@ -3996,11 +4079,16 @@ public class ExcelMappingService {
         }
 
         int find(List<String> aliases, int fallbackCol) {
+            int exact = findExact(aliases);
+            return exact >= 0 ? exact : fallbackCol;
+        }
+
+        int findExact(List<String> aliases) {
             for (String a : aliases) {
                 Integer idx = byNormName.get(normalizeHeaderKey(a));
                 if (idx != null) return idx.intValue();
             }
-            return fallbackCol;
+            return -1;
         }
 
         String columnNameAt(int colIdx) {
@@ -5028,6 +5116,8 @@ public class ExcelMappingService {
         private List<ExcelImportIssue> issues = new ArrayList<ExcelImportIssue>();
         private MappingJobDsl dsl;
         private List<String> dependsOn = new ArrayList<String>();
+        private Boolean hasReviewStatusCol;
+        private Boolean hasRemarkCol;
     }
 
     @Data
@@ -5038,6 +5128,8 @@ public class ExcelMappingService {
         private int warningJobs;
         private int errorJobs;
         private int parsedDictCount;
+        private Boolean hasReviewStatusCol;
+        private Boolean hasRemarkCol;
         private List<ExcelImportIssue> globalIssues = new ArrayList<ExcelImportIssue>();
         private List<ExcelPreviewJobItem> jobs = new ArrayList<ExcelPreviewJobItem>();
         private List<DictService.DictGroupVo> dicts = new ArrayList<DictService.DictGroupVo>();
@@ -5050,6 +5142,8 @@ public class ExcelMappingService {
         private List<String> dependsOn = new ArrayList<String>();
         private MappingJobDsl dsl;
         private Boolean hasErrors;
+        private Boolean hasReviewStatusCol;
+        private Boolean hasRemarkCol;
     }
 
     @Data
@@ -5059,6 +5153,8 @@ public class ExcelMappingService {
         private String conflictStrategy = "RENAME"; // SKIP / OVERWRITE / RENAME
         private Boolean importDicts = Boolean.TRUE;
         private Boolean allowDraftOnError = Boolean.TRUE;
+        private Boolean hasReviewStatusCol;
+        private Boolean hasRemarkCol;
     }
 
     @Data

@@ -47,9 +47,9 @@ import type { ExpressionCompletionContextData } from './expressionCompletions';
 
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
 import FieldReviewPopover, {
-  formatDisplayReviewTime,
   normalizeFieldReviewStatus,
 } from './FieldReviewPopover';
+import { formatReviewTimestamp } from '../../utils/reviewTime';
 import InlineDictControl from './InlineDictControl';
 import InlineSampleCell from './InlineSampleCell';
 import type { MappingValidationIssue } from './mappingValidator';
@@ -81,7 +81,7 @@ export interface GridSourceColMeta {
 }
 
 export interface FieldMappingGridHandle {
-  scrollToRowByUid: (uid: string) => void;
+  scrollToRowByUid: (uid: string) => boolean;
   focusCell: (uid: string, col: GridEditCol) => void;
 }
 
@@ -580,13 +580,22 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               : '添加审阅标旗或批注'}
       </div>
       {hasRemark && (
-        <div style={{ marginTop: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word', opacity: 0.92 }}>
+        <div
+          style={{
+            marginTop: 3,
+            maxHeight: 220,
+            overflowY: 'auto',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            opacity: 0.92,
+          }}
+        >
           {trimmedRemark}
         </div>
       )}
       {fm.remarkUpdatedAt && (
         <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
-          更新于 {formatDisplayReviewTime(fm.remarkUpdatedAt)}
+          更新于 {formatReviewTimestamp(fm.remarkUpdatedAt, false)}
         </div>
       )}
     </div>
@@ -925,40 +934,39 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 fm={fm}
                 targetColLabel={fm.targetCol}
                 placement="bottomLeft"
+                tooltip={reviewTooltipTitle}
                 onChange={handleFieldReviewChange}
               >
-                <Tooltip title={reviewTooltipTitle}>
-                  <button
-                    type="button"
-                    className={`fm-review-inline-chip ${
-                      reviewStatus === 'PENDING'
-                        ? 'is-pending'
-                        : reviewStatus === 'AI_DRAFT'
-                          ? 'is-aidraft'
-                          : 'is-remarked'
-                    }`}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {reviewStatus === 'PENDING' ? (
-                      <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
-                    ) : reviewStatus === 'AI_DRAFT' ? (
-                      <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
-                    ) : (
-                      <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
-                    )}
-                    <span className="fm-review-inline-chip-text">
-                      {reviewStatus === 'PENDING'
+                <button
+                  type="button"
+                  className={`fm-review-inline-chip ${
+                    reviewStatus === 'PENDING'
+                      ? 'is-pending'
+                      : reviewStatus === 'AI_DRAFT'
+                        ? 'is-aidraft'
+                        : 'is-remarked'
+                  }`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {reviewStatus === 'PENDING' ? (
+                    <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                  ) : reviewStatus === 'AI_DRAFT' ? (
+                    <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
+                  )}
+                  <span className="fm-review-inline-chip-text">
+                    {reviewStatus === 'PENDING'
+                      ? hasRemark
+                        ? `待确认 · ${trimmedRemark}`
+                        : '待确认'
+                      : reviewStatus === 'AI_DRAFT'
                         ? hasRemark
-                          ? `待确认 · ${trimmedRemark}`
-                          : '待确认'
-                        : reviewStatus === 'AI_DRAFT'
-                          ? hasRemark
-                            ? `AI待核 · ${trimmedRemark}`
-                            : 'AI待核'
-                          : trimmedRemark}
-                    </span>
-                  </button>
-                </Tooltip>
+                          ? `AI待核 · ${trimmedRemark}`
+                          : 'AI待核'
+                        : trimmedRemark}
+                  </span>
+                </button>
               </FieldReviewPopover>
             ) : (
               <Tooltip title={reviewTooltipTitle}>
@@ -1216,57 +1224,40 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
       )}
 
       {/* 10. Review Flag + Quick Clone + Delete (Sticky right so actions stay accessible on horizontal scroll) */}
-      <div
-        className="fm-vcell fm-vcell-center"
-        style={{
-          position: 'sticky',
-          right: 0,
-          zIndex: 2,
-          paddingInline: 4,
-          background: hasErr
-            ? 'var(--status-red-soft)'
-            : hasWarn
-              ? 'var(--status-amber-soft)'
-              : isSelected
-                ? 'var(--accent-blue-soft)'
-                : 'var(--bg-surface)',
-          borderLeft: '1px solid var(--border-subtle)',
-        }}
-      >
+      <div className="fm-vcell fm-vcell-center fm-vcell-actions-sticky">
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
           {onChangeFieldReview && (
             <FieldReviewPopover
               fm={fm}
               targetColLabel={fm.targetCol}
               placement="leftTop"
+              tooltip={reviewTooltipTitle}
               onChange={handleFieldReviewChange}
             >
-              <Tooltip title={reviewTooltipTitle}>
-                <button
-                  type="button"
-                  className={`fm-review-action-btn ${
-                    reviewStatus === 'PENDING'
-                      ? 'is-pending'
-                      : reviewStatus === 'AI_DRAFT'
-                        ? 'is-aidraft'
-                        : hasRemark
-                          ? 'is-remarked'
-                          : 'is-empty'
-                  }`}
-                  aria-label={`审阅标旗与批注第 ${origIdx + 1} 行字段映射`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {reviewStatus === 'PENDING' ? (
-                    <Flag size={12} strokeWidth={2.1} />
-                  ) : reviewStatus === 'AI_DRAFT' ? (
-                    <Sparkles size={12} strokeWidth={2.1} />
-                  ) : hasRemark ? (
-                    <MessageSquareText size={12} strokeWidth={1.9} />
-                  ) : (
-                    <MessageSquarePlus size={12} strokeWidth={1.8} />
-                  )}
-                </button>
-              </Tooltip>
+              <button
+                type="button"
+                className={`fm-review-action-btn ${
+                  reviewStatus === 'PENDING'
+                    ? 'is-pending'
+                    : reviewStatus === 'AI_DRAFT'
+                      ? 'is-aidraft'
+                      : hasRemark
+                        ? 'is-remarked'
+                        : 'is-empty'
+                }`}
+                aria-label={`审阅标旗与批注第 ${origIdx + 1} 行字段映射`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {reviewStatus === 'PENDING' ? (
+                  <Flag size={12} strokeWidth={2.1} />
+                ) : reviewStatus === 'AI_DRAFT' ? (
+                  <Sparkles size={12} strokeWidth={2.1} />
+                ) : hasRemark ? (
+                  <MessageSquareText size={12} strokeWidth={1.9} />
+                ) : (
+                  <MessageSquarePlus size={12} strokeWidth={1.8} />
+                )}
+              </button>
             </FieldReviewPopover>
           )}
           {onDuplicateRow && (
@@ -1414,7 +1405,9 @@ const FieldMappingGrid = React.memo(
         const idx = rows.findIndex((r) => r.uid === uid);
         if (idx >= 0) {
           virtualizer.scrollToIndex(idx, { align: 'center', behavior: 'smooth' });
+          return true;
         }
+        return false;
       },
       focusCell: (uid: string, col: GridEditCol) => {
         const idx = rows.findIndex((r) => r.uid === uid);
@@ -1712,16 +1705,7 @@ const FieldMappingGrid = React.memo(
                   </Tooltip>
                 </div>
               )}
-              <div
-                className="fm-vhcell fm-vcell-center"
-                style={{
-                  position: 'sticky',
-                  right: 0,
-                  zIndex: 3,
-                  background: 'var(--bg-canvas)',
-                  borderLeft: '1px solid var(--border-subtle)',
-                }}
-              >
+              <div className="fm-vhcell fm-vcell-center fm-vhcell-actions-sticky">
                 操作
               </div>
             </div>

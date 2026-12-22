@@ -26,11 +26,8 @@ import type {
 } from '../../types/migrator';
 import type { MappingValidationSummary } from './mappingValidator';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
-import FieldReviewPopover, {
-  formatDisplayReviewTime,
-  formatReviewTimestamp,
-  normalizeFieldReviewStatus,
-} from './FieldReviewPopover';
+import FieldReviewPopover, { normalizeFieldReviewStatus } from './FieldReviewPopover';
+import { formatReviewTimestamp, nowReviewTimestamp } from '../../utils/reviewTime';
 
 export interface VisualSourceColumn {
   name: string;
@@ -58,7 +55,8 @@ interface VisualFieldMapperProps {
   onUpdateFieldMapping: (
     targetIdx: number,
     rowIdx: number,
-    patch: Partial<FieldMappingSpec>
+    patch: Partial<FieldMappingSpec>,
+    options?: { groupKey?: string }
   ) => void;
   onDeleteFieldMapping: (targetIdx: number, rowIdx: number) => void;
   onJumpToTableRow: (targetIdx: number, rowIdx: number) => void;
@@ -614,6 +612,92 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
     return null;
   }, [lockedFocus, allConnections]);
 
+  // P1-FE-2: Auto-clear lockedFocus when the focused edge/node disappears from visible sets (e.g. resolved in pending filter)
+  useEffect(() => {
+    if (!lockedFocus) return;
+    if (lockedFocus.kind === 'edge') {
+      if (!allConnections.some((c) => c.id === lockedFocus.key)) {
+        setLockedFocus(null);
+      }
+    } else if (lockedFocus.kind === 'target') {
+      const visible = visibleTargetGroups.some((g) =>
+        g.rows.some((r) => r.targetNodeKey === lockedFocus.key)
+      );
+      if (!visible) {
+        setLockedFocus(null);
+      }
+    } else if (lockedFocus.kind === 'source') {
+      const visible =
+        visibleSourceGroups.some((g) => g.cols.some((c) => `src:${c.name}` === lockedFocus.key)) ||
+        (lockedFocus.key === VIRTUAL_EXPR_KEY && showVirtualExpr) ||
+        (lockedFocus.key === VIRTUAL_CONST_KEY && showVirtualConst) ||
+        (lockedFocus.key === VIRTUAL_UNASSIGNED_KEY && showVirtualUnassigned);
+      if (!visible) {
+        setLockedFocus(null);
+      }
+    }
+  }, [
+    lockedFocus,
+    allConnections,
+    visibleTargetGroups,
+    visibleSourceGroups,
+    showVirtualExpr,
+    showVirtualConst,
+    showVirtualUnassigned,
+  ]);
+
+  useEffect(() => {
+    setHoverFocus(null);
+  }, [filterMode, scopeMode]);
+
+  // P1-FE-1: Local controlled draft for bottom X-Ray remark Input (commits on blur/Enter/debounce with groupKey to avoid flooding 30-step Undo stack)
+  const [remarkDraft, setRemarkDraft] = useState<string>('');
+  const remarkDebounceRef = useRef<number | null>(null);
+  const selectedConnKey = selectedConnection
+    ? `${selectedConnection.targetIdx}:${selectedConnection.rowIdx}:${selectedConnection.targetCol}`
+    : '';
+  const selectedConnRemark = selectedConnection?.fm.remark ?? '';
+
+  useEffect(() => {
+    if (remarkDebounceRef.current !== null) {
+      window.clearTimeout(remarkDebounceRef.current);
+      remarkDebounceRef.current = null;
+    }
+    setRemarkDraft(selectedConnRemark);
+  }, [selectedConnKey, selectedConnRemark]);
+
+  useEffect(() => {
+    return () => {
+      if (remarkDebounceRef.current !== null) {
+        window.clearTimeout(remarkDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const commitRemarkDraft = useCallback(
+    (conn: RenderedConnection, rawVal: string) => {
+      if (remarkDebounceRef.current !== null) {
+        window.clearTimeout(remarkDebounceRef.current);
+        remarkDebounceRef.current = null;
+      }
+      const trimmed = rawVal.trim();
+      const prevTrimmed = (conn.fm.remark || '').trim();
+      if (trimmed === prevTrimmed) return;
+      const curStatus = normalizeFieldReviewStatus(conn.fm.reviewStatus);
+      onUpdateFieldMapping(
+        conn.targetIdx,
+        conn.rowIdx,
+        {
+          remark: trimmed || undefined,
+          remarkUpdatedAt:
+            trimmed || curStatus !== 'CONFIRMED' ? nowReviewTimestamp() : undefined,
+        },
+        { groupKey: `visual-remark:${conn.targetIdx}:${conn.rowIdx}:${conn.targetCol}` }
+      );
+    },
+    [onUpdateFieldMapping]
+  );
+
   // Compute SVG bezier coordinates from live DOM anchor positions
   const recomputeLines = useCallback(() => {
     const stageEl = stageRef.current;
@@ -892,7 +976,14 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               onChange={(v) => setScopeMode(v as 'current' | 'all')}
               options={[
                 { value: 'current', label: '当前目标表' },
-                { value: 'all', label: `全部目标表 (${dsl.targets.length})` },
+                {
+                  value: 'all',
+                  label: (
+                    <span>
+                      全部目标表 (<span className="mono">{dsl.targets.length}</span>)
+                    </span>
+                  ),
+                },
               ]}
             />
           )}
@@ -905,8 +996,31 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               { value: 'mapped', label: '已连线' },
               { value: 'unmapped', label: '未连线' },
               { value: 'transform', label: '公式/字典' },
-              { value: 'pending', label: pendingReviewCount > 0 ? `待确认 ${pendingReviewCount}` : '待确认' },
-              { value: 'issues', label: `告警${stats.issues > 0 ? ` (${stats.issues})` : ''}` },
+              {
+                value: 'pending',
+                label:
+                  pendingReviewCount > 0 ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                      <span>待确认</span>
+                      <span className="mono" style={{ color: 'var(--status-amber-text)', fontWeight: 600 }}>
+                        {pendingReviewCount}
+                      </span>
+                    </span>
+                  ) : (
+                    '待确认'
+                  ),
+              },
+              {
+                value: 'issues',
+                label:
+                  stats.issues > 0 ? (
+                    <span>
+                      告警 (<span className="mono">{stats.issues}</span>)
+                    </span>
+                  ) : (
+                    '告警'
+                  ),
+              },
             ]}
           />
         </Space>
@@ -1493,13 +1607,21 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                                           : '字段备注'}
                                     </div>
                                     {rem && (
-                                      <div style={{ marginTop: 3, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                                      <div
+                                        style={{
+                                          marginTop: 3,
+                                          maxHeight: 220,
+                                          overflowY: 'auto',
+                                          whiteSpace: 'pre-wrap',
+                                          wordBreak: 'break-word',
+                                        }}
+                                      >
                                         {rem}
                                       </div>
                                     )}
                                     {primaryConn.fm.remarkUpdatedAt && (
                                       <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
-                                        更新于 {formatDisplayReviewTime(primaryConn.fm.remarkUpdatedAt)}
+                                        更新于 {formatReviewTimestamp(primaryConn.fm.remarkUpdatedAt, false)}
                                       </div>
                                     )}
                                   </div>
@@ -1623,9 +1745,14 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                   placeholder="常量值"
                   value={selectedConnection.fm.constVal ?? ''}
                   onChange={(e) =>
-                    onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, {
-                      constVal: e.target.value,
-                    })
+                    onUpdateFieldMapping(
+                      selectedConnection.targetIdx,
+                      selectedConnection.rowIdx,
+                      {
+                        constVal: e.target.value,
+                      },
+                      { groupKey: `visual-const:${selectedConnection.targetIdx}:${selectedConnection.rowIdx}` }
+                    )
                   }
                 />
               )}
@@ -1687,11 +1814,16 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               value={normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus)}
               onChange={(val) => {
                 const nextStatus = val as FieldReviewStatus;
-                const trimmed = (selectedConnection.fm.remark || '').trim();
+                const trimmed = remarkDraft.trim();
+                if (remarkDebounceRef.current !== null) {
+                  window.clearTimeout(remarkDebounceRef.current);
+                  remarkDebounceRef.current = null;
+                }
                 onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, {
                   reviewStatus: nextStatus,
+                  remark: trimmed || undefined,
                   remarkUpdatedAt:
-                    trimmed || nextStatus !== 'CONFIRMED' ? formatReviewTimestamp() : undefined,
+                    trimmed || nextStatus !== 'CONFIRMED' ? nowReviewTimestamp() : undefined,
                 });
               }}
               options={[
@@ -1707,25 +1839,35 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               allowClear
               maxLength={500}
               style={{ flex: 1, minWidth: 180, maxWidth: 420 }}
-              placeholder="记录映射疑点、临时方案或业务口径说明..."
-              value={selectedConnection.fm.remark ?? ''}
+              placeholder="记录映射疑点、临时方案或业务口径说明（失焦或回车保存）..."
+              value={remarkDraft}
               onChange={(e) => {
                 const val = e.target.value;
-                const curStatus = normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus);
-                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, {
-                  remark: val || undefined,
-                  remarkUpdatedAt:
-                    val.trim() || curStatus !== 'CONFIRMED' ? formatReviewTimestamp() : undefined,
-                });
+                setRemarkDraft(val);
+                if (remarkDebounceRef.current !== null) {
+                  window.clearTimeout(remarkDebounceRef.current);
+                }
+                const connSnapshot = selectedConnection;
+                remarkDebounceRef.current = window.setTimeout(() => {
+                  remarkDebounceRef.current = null;
+                  commitRemarkDraft(connSnapshot, val);
+                }, 550);
               }}
+              onBlur={() => commitRemarkDraft(selectedConnection, remarkDraft)}
+              onPressEnter={() => commitRemarkDraft(selectedConnection, remarkDraft)}
             />
             <FieldReviewPopover
+              key={`${selectedConnection.targetIdx}:${selectedConnection.rowIdx}:${selectedConnection.targetCol}:${selectedConnection.fm.reviewStatus || ''}:${selectedConnection.fm.remark || ''}`}
               fm={selectedConnection.fm}
               targetColLabel={`${selectedConnection.targetTable}.${selectedConnection.targetCol}`}
               placement="topRight"
-              onChange={(patch) =>
-                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, patch)
-              }
+              onChange={(patch) => {
+                if (remarkDebounceRef.current !== null) {
+                  window.clearTimeout(remarkDebounceRef.current);
+                  remarkDebounceRef.current = null;
+                }
+                onUpdateFieldMapping(selectedConnection.targetIdx, selectedConnection.rowIdx, patch);
+              }}
             >
               <Button size="small" icon={<MessageSquarePlus size={12} strokeWidth={1.9} />}>
                 批注卡
@@ -1733,7 +1875,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
             </FieldReviewPopover>
             {selectedConnection.fm.remarkUpdatedAt && (
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)', flexShrink: 0 }}>
-                {formatDisplayReviewTime(selectedConnection.fm.remarkUpdatedAt)}
+                {formatReviewTimestamp(selectedConnection.fm.remarkUpdatedAt, false)}
               </span>
             )}
           </div>

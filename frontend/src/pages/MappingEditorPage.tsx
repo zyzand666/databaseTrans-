@@ -38,6 +38,7 @@ import {
   ChevronUp,
   Copy,
   Database,
+  Eraser,
   Eye,
   Filter,
   Flag,
@@ -87,6 +88,8 @@ import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
 import EditorTopBar from '../components/editor/EditorTopBar';
 import type { ExpressionValidationReport } from '../components/editor/ExpressionEditor';
 import FieldMappingGrid, { type FieldMappingGridHandle } from '../components/editor/FieldMappingGrid';
+import { normalizeFieldReviewStatus } from '../components/editor/FieldReviewPopover';
+import { nowReviewTimestamp } from '../utils/reviewTime';
 import type { ExpressionCompletionContextData } from '../components/editor/expressionCompletions';
 import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
 import InlineDictControl from '../components/editor/InlineDictControl';
@@ -952,6 +955,7 @@ export default function MappingEditorPage() {
   const [flashingRowKey, setFlashingRowKey] = useState<string | null>(null);
   const [flashingSection, setFlashingSection] = useState<string | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const scrollRetryTimersRef = useRef<number[]>([]);
   const sectionFlashTimerRef = useRef<number | null>(null);
 
   // Field mapping virtualized grid search & filter
@@ -1067,6 +1071,7 @@ export default function MappingEditorPage() {
 
   // Multi-select batch editing & drag-and-drop row reordering
   const [selectedFieldUids, setSelectedFieldUids] = useState<string[]>([]);
+  const visibleRowUidSetRef = useRef<Set<string>>(new Set());
   const [batchTransformOpen, setBatchTransformOpen] = useState(false);
   const [batchTransformsDraft, setBatchTransformsDraft] = useState<string[]>([]);
   const [batchDefaultValOpen, setBatchDefaultValOpen] = useState(false);
@@ -2534,11 +2539,11 @@ export default function MappingEditorPage() {
 
   const handleBatchAddTransforms = (rules: string[]) => {
     const cleanRules = rules.map((r) => r.trim()).filter(Boolean);
-    if (cleanRules.length === 0 || selectedFieldUids.length === 0) {
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (cleanRules.length === 0 || selSet.size === 0) {
       message.warning('请先选择至少 1 条清洗规则');
       return;
     }
-    const selSet = new Set(selectedFieldUids);
     let updated = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -2573,8 +2578,8 @@ export default function MappingEditorPage() {
   };
 
   const handleBatchClearTransforms = () => {
-    if (selectedFieldUids.length === 0) return;
-    const selSet = new Set(selectedFieldUids);
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
     let cleared = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -2587,6 +2592,7 @@ export default function MappingEditorPage() {
       });
       return d;
     });
+    setBatchTransformOpen(false);
     message.info(
       cleared > 0
         ? `已清空 ${cleared} 个所选字段的清洗规则（可按 Ctrl+Z 撤销）`
@@ -2595,8 +2601,8 @@ export default function MappingEditorPage() {
   };
 
   const handleBatchSetDefaultVal = () => {
-    if (selectedFieldUids.length === 0) return;
-    const selSet = new Set(selectedFieldUids);
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
     let updated = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -2619,8 +2625,8 @@ export default function MappingEditorPage() {
   };
 
   const handleBatchSetExceedLen = (policy: 'TRUNCATE' | 'ERROR') => {
-    if (selectedFieldUids.length === 0) return;
-    const selSet = new Set(selectedFieldUids);
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
     let changed = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -2641,11 +2647,11 @@ export default function MappingEditorPage() {
   };
 
   const handleBatchSetReviewStatus = (status: 'PENDING' | 'CONFIRMED') => {
-    if (selectedFieldUids.length === 0) return;
-    const selSet = new Set(selectedFieldUids);
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
     const curList = dslRef.current?.targets[activeTargetIdx]?.fieldMappings || [];
     const targetCount = curList.filter(
-      (row) => selSet.has(getRowUid(row)) && (row.reviewStatus || 'CONFIRMED') !== status
+      (row) => selSet.has(getRowUid(row)) && normalizeFieldReviewStatus(row.reviewStatus) !== status
     ).length;
     if (targetCount === 0) {
       message.info(
@@ -2653,16 +2659,17 @@ export default function MappingEditorPage() {
       );
       return;
     }
-    const nowIso = new Date().toISOString();
+    const nowTs = nowReviewTimestamp();
     let changed = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
       list.forEach((row) => {
         if (!selSet.has(getRowUid(row))) return;
-        const curStatus: FieldReviewStatus = row.reviewStatus || 'CONFIRMED';
+        const curStatus = normalizeFieldReviewStatus(row.reviewStatus);
         if (curStatus !== status) {
           row.reviewStatus = status;
-          row.remarkUpdatedAt = nowIso;
+          const hasRem = Boolean((row.remark || '').trim());
+          row.remarkUpdatedAt = status !== 'CONFIRMED' || hasRem ? nowTs : undefined;
           changed += 1;
         }
       });
@@ -2675,9 +2682,45 @@ export default function MappingEditorPage() {
     );
   };
 
+  const handleBatchClearReviewRemarks = () => {
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
+    const curList = dslRef.current?.targets[activeTargetIdx]?.fieldMappings || [];
+    const targetCount = curList.filter(
+      (row) =>
+        selSet.has(getRowUid(row)) &&
+        (Boolean(row.remark?.trim()) ||
+          normalizeFieldReviewStatus(row.reviewStatus) !== 'CONFIRMED' ||
+          Boolean(row.remarkUpdatedAt))
+    ).length;
+    if (targetCount === 0) {
+      message.info('所选字段当前均已确认且无批注');
+      return;
+    }
+    let cleared = 0;
+    updateDsl((d) => {
+      const list = d.targets[activeTargetIdx]?.fieldMappings || [];
+      list.forEach((row) => {
+        if (!selSet.has(getRowUid(row))) return;
+        const hasSomething =
+          Boolean(row.remark?.trim()) ||
+          normalizeFieldReviewStatus(row.reviewStatus) !== 'CONFIRMED' ||
+          Boolean(row.remarkUpdatedAt);
+        if (hasSomething) {
+          row.reviewStatus = 'CONFIRMED';
+          delete row.remark;
+          delete row.remarkUpdatedAt;
+          cleared += 1;
+        }
+      });
+      return d;
+    });
+    message.success(`已清空 ${cleared} 个所选字段的批注并重置为「已确认」（可按 Ctrl+Z 撤销）`);
+  };
+
   const handleBatchDeleteSelected = () => {
-    if (selectedFieldUids.length === 0) return;
-    const selSet = new Set(selectedFieldUids);
+    const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (selSet.size === 0) return;
     let removed = 0;
     updateDsl((d) => {
       const before = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -2691,7 +2734,7 @@ export default function MappingEditorPage() {
       d.targets[activeTargetIdx].fieldMappings = kept;
       return d;
     });
-    setSelectedFieldUids([]);
+    setSelectedFieldUids((prev) => prev.filter((u) => !selSet.has(u)));
     if (removed > 0) {
       message.success(`已删除 ${removed} 行字段映射（可按 Ctrl+Z 立即撤销）`);
     }
@@ -3048,9 +3091,31 @@ export default function MappingEditorPage() {
     setFlashingRowKey(rowKey);
     if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => setFlashingRowKey(null), 2200);
-    window.setTimeout(() => {
-      fieldGridRef.current?.scrollToRowByUid(rowUid);
-    }, 90);
+    scrollRetryTimersRef.current.forEach((t) => window.clearTimeout(t));
+    scrollRetryTimersRef.current = [];
+    // Use rAF + short retries so virtualized grid finishes mounting/switching targets/clearing filters before scrolling
+    const attemptScroll = (retryDelays: number[]) => {
+      const ok = fieldGridRef.current?.scrollToRowByUid(rowUid) ?? false;
+      if (ok) {
+        // One extra gentle settle after virtualizer measures rows
+        if (retryDelays.length > 0) {
+          const settleTimer = window.setTimeout(() => {
+            fieldGridRef.current?.scrollToRowByUid(rowUid);
+          }, 120);
+          scrollRetryTimersRef.current.push(settleTimer);
+        }
+        return;
+      }
+      if (retryDelays.length === 0) return;
+      const [delay, ...rest] = retryDelays;
+      const timer = window.setTimeout(() => attemptScroll(rest), delay);
+      scrollRetryTimersRef.current.push(timer);
+    };
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        attemptScroll([60, 140, 260]);
+      });
+    });
   };
 
   const handleLocateIssue = (issue: MappingValidationIssue) => {
@@ -3145,9 +3210,18 @@ export default function MappingEditorPage() {
         if (!curDsl || curDsl.targets.length === 0) return;
 
         let resolvedTargetIdx = -1;
-        if (targetIdxParam !== null && targetIdxParam.trim() !== '') {
-          const parsedIdx = Number(targetIdxParam);
-          if (Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < curDsl.targets.length) {
+        const parsedIdx =
+          targetIdxParam !== null && targetIdxParam.trim() !== '' ? Number(targetIdxParam) : -1;
+        const hasValidParsedIdx =
+          Number.isInteger(parsedIdx) && parsedIdx >= 0 && parsedIdx < curDsl.targets.length;
+
+        if (hasValidParsedIdx) {
+          const cand = curDsl.targets[parsedIdx];
+          const tableMatches =
+            !targetTable ||
+            cand.table?.toLowerCase() === targetTable.toLowerCase() ||
+            cand.targetId?.toLowerCase() === targetTable.toLowerCase();
+          if (tableMatches) {
             resolvedTargetIdx = parsedIdx;
           }
         }
@@ -3157,6 +3231,9 @@ export default function MappingEditorPage() {
               t.table?.toLowerCase() === targetTable.toLowerCase() ||
               t.targetId?.toLowerCase() === targetTable.toLowerCase()
           );
+        }
+        if (resolvedTargetIdx < 0 && hasValidParsedIdx) {
+          resolvedTargetIdx = parsedIdx;
         }
         if (resolvedTargetIdx < 0 && targetCol) {
           const colLower = targetCol.toLowerCase();
@@ -3184,6 +3261,16 @@ export default function MappingEditorPage() {
           if (rowIdx >= 0) {
             scrollAndFlashFieldRow(resolvedTargetIdx, rowIdx);
             return;
+          }
+          // Fallback scan across targets if targetIdx shifted and targetCol lives in another target
+          for (let ti = 0; ti < curDsl.targets.length; ti++) {
+            const altIdx = (curDsl.targets[ti].fieldMappings || []).findIndex(
+              (fm) => fm.targetCol?.toLowerCase() === colLower
+            );
+            if (altIdx >= 0) {
+              scrollAndFlashFieldRow(ti, altIdx);
+              return;
+            }
           }
         }
 
@@ -3239,13 +3326,29 @@ export default function MappingEditorPage() {
   );
 
   const handleVisualUpdateField = useCallback(
-    (targetIdx: number, rowIdx: number, patch: Partial<FieldMappingSpec>) => {
-      updateDsl((draft) => {
-        const tgt = draft.targets[targetIdx];
-        if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
-        tgt.fieldMappings[rowIdx] = { ...tgt.fieldMappings[rowIdx], ...patch };
-        return draft;
-      });
+    (
+      targetIdx: number,
+      rowIdx: number,
+      patch: Partial<FieldMappingSpec>,
+      options?: { groupKey?: string }
+    ) => {
+      updateDsl(
+        (draft) => {
+          const tgt = draft.targets[targetIdx];
+          if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
+          const nextRow: FieldMappingSpec = { ...tgt.fieldMappings[rowIdx], ...patch };
+          if ('remark' in patch) {
+            const trimmed = patch.remark?.trim();
+            nextRow.remark = trimmed ? trimmed : undefined;
+          }
+          if ('remarkUpdatedAt' in patch) {
+            nextRow.remarkUpdatedAt = patch.remarkUpdatedAt || undefined;
+          }
+          tgt.fieldMappings[rowIdx] = nextRow;
+          return draft;
+        },
+        options
+      );
     },
     [updateDsl]
   );
@@ -3421,6 +3524,46 @@ export default function MappingEditorPage() {
   currentPayloadRef.current = currentPayload;
   autoSaveEnabledRef.current = autoSaveEnabled;
 
+  const syncJobStateWithDslReviewCounts = useCallback(
+    (updatedJob: MigMappingJob, latestDsl: MappingJobDsl) => {
+      let livePendingCount = 0;
+      let liveRemarkedCount = 0;
+      (latestDsl.targets || []).forEach((t) => {
+        (t.fieldMappings || []).forEach((fm) => {
+          if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
+            livePendingCount += 1;
+          }
+          if (fm.remark && fm.remark.trim().length > 0) {
+            liveRemarkedCount += 1;
+          }
+        });
+      });
+      const syncedJob: MigMappingJob = {
+        ...updatedJob,
+        pendingReviewFieldCount: livePendingCount,
+        remarkedFieldCount: liveRemarkedCount,
+      };
+      jobRef.current = syncedJob;
+      setJob(syncedJob);
+      setAllJobs((prev) =>
+        prev.map((j) =>
+          j.id === syncedJob.id
+            ? {
+                ...j,
+                jobName: syncedJob.jobName,
+                version: syncedJob.version,
+                enabled: syncedJob.enabled,
+                pendingReviewFieldCount: livePendingCount,
+                remarkedFieldCount: liveRemarkedCount,
+              }
+            : j
+        )
+      );
+      return syncedJob;
+    },
+    []
+  );
+
   const performSave = async (
     isAuto: boolean,
     options?: { force?: boolean; changeNote?: string }
@@ -3538,8 +3681,7 @@ export default function MappingEditorPage() {
         isAuto,
         Boolean(options?.force)
       );
-      jobRef.current = updated;
-      setJob(updated);
+      const syncedUpdated = syncJobStateWithDslReviewCounts(updated, finalDsl);
       lastSavedPayloadRef.current = payloadText;
       setSerializedPayload(payloadText);
       currentPayloadRef.current = payloadText;
@@ -3573,10 +3715,10 @@ export default function MappingEditorPage() {
           finalDsl.targets.every((t) => Boolean(t.table?.trim())) &&
           finalDsl.targets.every((t) => (t.fieldMappings?.length || 0) > 0);
         if (errCount > 0) {
-          message.warning(`已强制保存版本快照 v${updated.version}（仍存在 ${errCount} 项错误，执行前请修正）`);
+          message.warning(`已强制保存版本快照 v${syncedUpdated.version}（仍存在 ${errCount} 项错误，执行前请修正）`);
         } else if (options?.force) {
-          message.warning(`已强制保存版本快照 v${updated.version}（跳过服务端严格校验，执行前请修正）`);
-        } else if (updated.enabled !== 1 && hasValidTargetsAndFields && projectRef.current) {
+          message.warning(`已强制保存版本快照 v${syncedUpdated.version}（跳过服务端严格校验，执行前请修正）`);
+        } else if (syncedUpdated.enabled !== 1 && hasValidTargetsAndFields && projectRef.current) {
           const projId = projectRef.current.id;
           const toastKey = `enable-skeleton-${updated.id}-${Date.now()}`;
           message.open({
@@ -4251,6 +4393,9 @@ export default function MappingEditorPage() {
   // Keyboard shortcuts: Ctrl+S (save), Ctrl+F (focus field search), Alt+N (add row), Ctrl+Z/Y (Undo/Redo), Alt+[/] (prev/next job)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const eventTarget = e.target as HTMLElement | null;
+      if (eventTarget?.closest('.ant-popover')) return;
+
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '[' || e.key === ']')) {
         const jobs = shortcutCtxRef.current.allJobs;
         if (anyOverlayOpenRef.current || jobs.length <= 1 || !jobRef.current) return;
@@ -5169,7 +5314,26 @@ export default function MappingEditorPage() {
     srcColMetaMap,
   ]);
 
-  const selectedUidSet = useMemo(() => new Set(selectedFieldUids), [selectedFieldUids]);
+  // P0-1: Always constrain selectedFieldUids to currently visible rows so search/filter switches never silently mutate hidden rows
+  const visibleRowUidSet = useMemo(
+    () => new Set(filteredFieldRows.map((r) => r.uid)),
+    [filteredFieldRows]
+  );
+  visibleRowUidSetRef.current = visibleRowUidSet;
+
+  useEffect(() => {
+    setSelectedFieldUids((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => visibleRowUidSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleRowUidSet]);
+
+  const visibleSelectedFieldUids = useMemo(
+    () => selectedFieldUids.filter((u) => visibleRowUidSet.has(u)),
+    [selectedFieldUids, visibleRowUidSet]
+  );
+  const selectedUidSet = useMemo(() => new Set(visibleSelectedFieldUids), [visibleSelectedFieldUids]);
 
   const exprSampleRowsMemo = useMemo(
     () =>
@@ -5203,16 +5367,11 @@ export default function MappingEditorPage() {
 
   const handleGridToggleAllSelect = useCallback(
     (checked: boolean) => {
-      const visibleUids = filteredFieldRows.map((r) => r.uid);
-      setSelectedFieldUids((prev) => {
-        if (checked) {
-          const s = new Set(prev);
-          visibleUids.forEach((u) => s.add(u));
-          return Array.from(s);
-        }
-        const drop = new Set(visibleUids);
-        return prev.filter((u) => !drop.has(u));
-      });
+      if (checked) {
+        setSelectedFieldUids(filteredFieldRows.map((r) => r.uid));
+      } else {
+        setSelectedFieldUids([]);
+      }
     },
     [filteredFieldRows]
   );
@@ -5337,10 +5496,14 @@ export default function MappingEditorPage() {
           const trimmed = patch.remark?.trim();
           nextRow.remark = trimmed ? trimmed : undefined;
         }
-        nextRow.remarkUpdatedAt =
-          patch.remarkUpdatedAt !== undefined
-            ? patch.remarkUpdatedAt || undefined
-            : new Date().toISOString();
+        if ('remarkUpdatedAt' in patch) {
+          nextRow.remarkUpdatedAt = patch.remarkUpdatedAt || undefined;
+        } else {
+          const effectiveStatus = normalizeFieldReviewStatus(nextRow.reviewStatus);
+          const hasRem = Boolean((nextRow.remark || '').trim());
+          nextRow.remarkUpdatedAt =
+            hasRem || effectiveStatus !== 'CONFIRMED' ? nowReviewTimestamp() : undefined;
+        }
         return nextRow;
       });
     },
@@ -5653,6 +5816,11 @@ export default function MappingEditorPage() {
     const next = updateDsl((d) => {
       const cloned: TargetTableSpec = JSON.parse(JSON.stringify(srcTarget));
       cloned.targetId = `t_${d.targets.length + 1}_${Date.now().toString(36).slice(-3)}`;
+      (cloned.fieldMappings || []).forEach((fm) => {
+        delete fm.reviewStatus;
+        delete fm.remark;
+        delete fm.remarkUpdatedAt;
+      });
       d.targets.push(cloned);
       return d;
     });
@@ -5664,8 +5832,8 @@ export default function MappingEditorPage() {
 
   const handleBatchWrapExpr = useCallback(() => {
     const tpl = batchWrapExprTemplate.trim();
-    if (!tpl || selectedFieldUids.length === 0) return;
-    const sel = new Set(selectedFieldUids);
+    const sel = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (!tpl || sel.size === 0) return;
     let affected = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -5703,8 +5871,8 @@ export default function MappingEditorPage() {
   }, [activeTargetIdx, batchWrapExprTemplate, selectedFieldUids, updateDsl]);
 
   const handleBatchFindReplace = useCallback(() => {
-    if (!batchFindText || selectedFieldUids.length === 0) return;
-    const sel = new Set(selectedFieldUids);
+    const sel = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (!batchFindText || sel.size === 0) return;
     let affected = 0;
     updateDsl((d) => {
       const list = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -5728,8 +5896,8 @@ export default function MappingEditorPage() {
   }, [activeTargetIdx, batchFindText, batchReplaceText, selectedFieldUids, updateDsl]);
 
   const handleBatchBindDict = useCallback(() => {
-    if (!batchDictCodeDraft || selectedFieldUids.length === 0) return;
-    const sel = new Set(selectedFieldUids);
+    const sel = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (!batchDictCodeDraft || sel.size === 0) return;
     let affected = 0;
     let skippedNoSrc = 0;
     updateDsl((d) => {
@@ -5759,12 +5927,12 @@ export default function MappingEditorPage() {
   }, [activeTargetIdx, batchDictCodeDraft, selectedFieldUids, updateDsl]);
 
   const handleBatchTransferToTarget = useCallback(() => {
-    if (selectedFieldUids.length === 0 || !dslRef.current) return;
+    const sel = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
+    if (sel.size === 0 || !dslRef.current) return;
     if (batchMoveTargetIdx === activeTargetIdx || !dslRef.current.targets[batchMoveTargetIdx]) {
       message.warning('请选择其他目标表');
       return;
     }
-    const sel = new Set(selectedFieldUids);
     let moved = 0;
     let skippedDup = 0;
     const transferredUids = new Set<string>();
@@ -5783,7 +5951,13 @@ export default function MappingEditorPage() {
           return;
         }
         if (tKey) destExistingTargets.add(tKey);
-        destList.push(JSON.parse(JSON.stringify(r)));
+        const copiedRow: FieldMappingSpec = JSON.parse(JSON.stringify(r));
+        if (batchMoveCopyOnly) {
+          delete copiedRow.reviewStatus;
+          delete copiedRow.remark;
+          delete copiedRow.remarkUpdatedAt;
+        }
+        destList.push(copiedRow);
         transferredUids.add(getRowUid(r));
         moved += 1;
       });
@@ -6089,6 +6263,8 @@ export default function MappingEditorPage() {
     handleToggleJobEnabled,
     handleRunServerLint,
     handleJumpToDryRunColumn,
+    scrollAndFlashFieldRow,
+    handleViewModeChange,
     allJobs,
   });
   topBarRef.current = {
@@ -6106,6 +6282,8 @@ export default function MappingEditorPage() {
     handleToggleJobEnabled,
     handleRunServerLint,
     handleJumpToDryRunColumn,
+    scrollAndFlashFieldRow,
+    handleViewModeChange,
     allJobs,
   };
 
@@ -6156,6 +6334,12 @@ export default function MappingEditorPage() {
   }, []);
   const handleTopBarJumpToTargetCol = useCallback((targetTable?: string, targetCol?: string) => {
     topBarRef.current.handleJumpToDryRunColumn(targetTable || '', targetCol || '');
+  }, []);
+  const handleTopBarLocatePendingField = useCallback((targetIdx: number, rowIdx: number) => {
+    if (viewModeRef.current !== 'table') {
+      topBarRef.current.handleViewModeChange('table');
+    }
+    topBarRef.current.scrollAndFlashFieldRow(targetIdx, rowIdx);
   }, []);
   const handleTopBarAddDependsOn = useCallback(
     (jobCodeOrId: string) => {
@@ -6310,6 +6494,7 @@ export default function MappingEditorPage() {
         serverLintLoading={serverLintLoading}
         onRunServerLint={handleTopBarRunServerLint}
         onJumpToTargetCol={handleTopBarJumpToTargetCol}
+        onLocatePendingField={handleTopBarLocatePendingField}
         onAddDependsOn={handleTopBarAddDependsOn}
       />
 
@@ -8204,6 +8389,9 @@ export default function MappingEditorPage() {
                                   ? tCols.filter((c) => tMappedSet.has(c.name.toLowerCase())).length
                                   : (t.fieldMappings || []).length;
                               const tMissingReq = (validationSummary.missingNotNullByTarget.get(idx) || []).length;
+                              const tabPendingCount = (t.fieldMappings || []).filter(
+                                (fm) => fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT'
+                              ).length;
 
                               if (!isActiveTab) {
                                 const progressLabel =
@@ -8214,7 +8402,9 @@ export default function MappingEditorPage() {
                                     placement="bottom"
                                     title={`${t.table || `目标表 ${idx + 1}`}${tComment ? `：${tComment}` : ''} · 覆盖 ${progressLabel}${
                                       tMissingReq > 0 ? ` · 缺 ${tMissingReq} 个必填列` : ''
-                                    }${tabErrCount > 0 ? ` · ${tabErrCount} 项错误` : ''}`}
+                                    }${tabErrCount > 0 ? ` · ${tabErrCount} 项错误` : ''}${
+                                      tabPendingCount > 0 ? ` · ${tabPendingCount} 列待确认` : ''
+                                    }`}
                                   >
                                     <button
                                       type="button"
@@ -8250,6 +8440,16 @@ export default function MappingEditorPage() {
                                       )}
                                       {tMissingReq > 0 && (
                                         <span className="editor-micro-badge is-amber mono">缺{tMissingReq}必填</span>
+                                      )}
+                                      {tabPendingCount > 0 && (
+                                        <span
+                                          className="editor-micro-badge is-amber mono"
+                                          style={{ gap: 2 }}
+                                          title={`${tabPendingCount} 列待确认审阅`}
+                                        >
+                                          <Flag size={9} strokeWidth={2.3} />
+                                          {tabPendingCount}
+                                        </span>
                                       )}
                                       {t.rowExplode?.enabled && (
                                         <span className="editor-micro-badge is-violet">拆行</span>
@@ -8358,8 +8558,8 @@ export default function MappingEditorPage() {
                                     placement="bottom"
                                     title={
                                       tComment
-                                        ? `新库目标表：${t.table}（${tComment}）· 点击切换或克隆目标表`
-                                        : `新库目标表：${t.table || '未选择'} · 点击切换或克隆目标表`
+                                        ? `新库目标表：${t.table}（${tComment}）${tabPendingCount > 0 ? ` · ${tabPendingCount} 列待确认` : ''} · 点击切换或克隆目标表`
+                                        : `新库目标表：${t.table || '未选择'}${tabPendingCount > 0 ? ` · ${tabPendingCount} 列待确认` : ''} · 点击切换或克隆目标表`
                                     }
                                   >
                                     <button
@@ -8380,6 +8580,16 @@ export default function MappingEditorPage() {
                                       )}
                                       {tabErrCount > 0 && (
                                         <span className="editor-micro-badge is-red mono">{tabErrCount}错</span>
+                                      )}
+                                      {tabPendingCount > 0 && (
+                                        <span
+                                          className="editor-micro-badge is-amber mono"
+                                          style={{ gap: 2 }}
+                                          title={`${tabPendingCount} 列待确认审阅`}
+                                        >
+                                          <Flag size={9} strokeWidth={2.3} />
+                                          {tabPendingCount}
+                                        </span>
                                       )}
                                       {t.rowExplode?.enabled && (
                                         <span className="editor-micro-badge is-violet">拆行</span>
@@ -8955,13 +9165,13 @@ export default function MappingEditorPage() {
                                   ref={fieldSearchInputRef}
                                   size="small"
                                   allowClear
+                                  className="editor-cmd-search"
                                   value={fieldSearch}
                                   onChange={(e) => {
                                     setFieldSearch(e.target.value);
                                   }}
                                   prefix={<Search size={13} strokeWidth={1.8} color="var(--text-subtle)" />}
                                   placeholder="搜列名、注释、公式、备注 (Ctrl+F)"
-                                  style={{ width: 218 }}
                                 />
                                 <Segmented
                                   size="small"
@@ -8971,10 +9181,38 @@ export default function MappingEditorPage() {
                                     setFieldTablePage(1);
                                   }}
                                   options={[
-                                    { value: 'all', label: `全部 ${fieldFilterCounts.all}` },
-                                    { value: 'issues', label: `异常 ${fieldFilterCounts.issues}` },
-                                    { value: 'unmapped', label: `未映射 ${fieldFilterCounts.unmapped}` },
-                                    { value: 'formula_dict', label: `公式/字典 ${fieldFilterCounts.formulaDict}` },
+                                    {
+                                      value: 'all',
+                                      label: (
+                                        <span>
+                                          全部 <span className="mono">{fieldFilterCounts.all}</span>
+                                        </span>
+                                      ),
+                                    },
+                                    {
+                                      value: 'issues',
+                                      label: (
+                                        <span>
+                                          异常 <span className="mono">{fieldFilterCounts.issues}</span>
+                                        </span>
+                                      ),
+                                    },
+                                    {
+                                      value: 'unmapped',
+                                      label: (
+                                        <span>
+                                          未映射 <span className="mono">{fieldFilterCounts.unmapped}</span>
+                                        </span>
+                                      ),
+                                    },
+                                    {
+                                      value: 'formula_dict',
+                                      label: (
+                                        <span>
+                                          公式/字典 <span className="mono">{fieldFilterCounts.formulaDict}</span>
+                                        </span>
+                                      ),
+                                    },
                                     {
                                       value: 'pending',
                                       label:
@@ -8989,11 +9227,22 @@ export default function MappingEditorPage() {
                                             </span>
                                           </span>
                                         ) : (
-                                          '待确认 0'
+                                          <span>
+                                            待确认 <span className="mono">0</span>
+                                          </span>
                                         ),
                                     },
                                     ...(fieldFilterCounts.remarked > 0 || fieldFilterStatus === 'remarked'
-                                      ? [{ value: 'remarked', label: `批注 ${fieldFilterCounts.remarked}` }]
+                                      ? [
+                                          {
+                                            value: 'remarked',
+                                            label: (
+                                              <span>
+                                                批注 <span className="mono">{fieldFilterCounts.remarked}</span>
+                                              </span>
+                                            ),
+                                          },
+                                        ]
                                       : []),
                                   ]}
                                 />
@@ -9929,11 +10178,11 @@ export default function MappingEditorPage() {
                       {/* (Search, filter & inline sample controls merged into Row 2 command bar above) */}
 
                       {/* Multi-select Batch Action Bar for Field Rows */}
-                      {mappingViewMode === 'table' && selectedFieldUids.length > 0 && (
+                      {mappingViewMode === 'table' && visibleSelectedFieldUids.length > 0 && (
                         <div className="fm-batch-bar" role="region" aria-label="已选字段批量操作栏">
-                          <Space size={8} wrap>
+                          <div className="fm-batch-bar-actions">
                             <StatusPill tone="blue" mono>
-                              已选 {selectedFieldUids.length} 行
+                              已选 {visibleSelectedFieldUids.length} 行
                             </StatusPill>
                             <Popover
                               open={batchTransformOpen}
@@ -9943,7 +10192,7 @@ export default function MappingEditorPage() {
                               }}
                               trigger="click"
                               placement="bottomLeft"
-                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {selectedFieldUids.length} 行批量追加清洗规则</span>}
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {visibleSelectedFieldUids.length} 行批量追加 / 清空清洗规则</span>}
                               content={
                                 <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 10 }}>
                                   <Select
@@ -9955,28 +10204,29 @@ export default function MappingEditorPage() {
                                     onChange={setBatchTransformsDraft}
                                     options={TRANSFORM_OPTIONS}
                                   />
-                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                    <Button size="small" onClick={() => setBatchTransformOpen(false)}>
-                                      取消
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                    <Button size="small" type="text" danger onClick={handleBatchClearTransforms}>
+                                      清空已有清洗
                                     </Button>
-                                    <Button
-                                      size="small"
-                                      type="primary"
-                                      disabled={batchTransformsDraft.length === 0}
-                                      onClick={() => handleBatchAddTransforms(batchTransformsDraft)}
-                                    >
-                                      追加到所选行
-                                    </Button>
+                                    <Space size={6}>
+                                      <Button size="small" onClick={() => setBatchTransformOpen(false)}>
+                                        取消
+                                      </Button>
+                                      <Button
+                                        size="small"
+                                        type="primary"
+                                        disabled={batchTransformsDraft.length === 0}
+                                        onClick={() => handleBatchAddTransforms(batchTransformsDraft)}
+                                      >
+                                        追加到所选行
+                                      </Button>
+                                    </Space>
                                   </div>
                                 </div>
                               }
                             >
-                              <Button size="small">批量加清洗</Button>
+                              <Button size="small">清洗规则</Button>
                             </Popover>
-
-                            <Button size="small" onClick={handleBatchClearTransforms}>
-                              清空清洗
-                            </Button>
 
                             <Popover
                               open={batchDefaultValOpen}
@@ -9986,7 +10236,7 @@ export default function MappingEditorPage() {
                               }}
                               trigger="click"
                               placement="bottomLeft"
-                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {selectedFieldUids.length} 行批量设置默认值 / 常量值</span>}
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {visibleSelectedFieldUids.length} 行批量设置默认值 / 常量值</span>}
                               content={
                                 <div style={{ width: 280, display: 'flex', flexDirection: 'column', gap: 10 }}>
                                   <Input
@@ -10011,7 +10261,7 @@ export default function MappingEditorPage() {
                                 </div>
                               }
                             >
-                              <Button size="small">批量设默认值</Button>
+                              <Button size="small">设默认值</Button>
                             </Popover>
 
                             <Dropdown
@@ -10042,7 +10292,7 @@ export default function MappingEditorPage() {
                               trigger="click"
                               placement="topLeft"
                               autoAdjustOverflow
-                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>将已选 {selectedFieldUids.length} 行批量包装为公式</span>}
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>将已选 {visibleSelectedFieldUids.length} 行批量包装为公式</span>}
                               content={
                                 <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 8 }}>
                                   <Input
@@ -10078,7 +10328,7 @@ export default function MappingEditorPage() {
                                 </div>
                               }
                             >
-                              <Button size="small">包装为公式</Button>
+                              <Button size="small">包装公式</Button>
                             </Popover>
 
                             <Popover
@@ -10121,7 +10371,7 @@ export default function MappingEditorPage() {
                               trigger="click"
                               placement="topLeft"
                               autoAdjustOverflow
-                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为所选 {selectedFieldUids.length} 行批量绑定字典</span>}
+                              title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为所选 {visibleSelectedFieldUids.length} 行批量绑定字典</span>}
                               content={
                                 <div style={{ width: 280, display: 'flex', flexDirection: 'column', gap: 8 }}>
                                   <Select
@@ -10140,7 +10390,7 @@ export default function MappingEditorPage() {
                                 </div>
                               }
                             >
-                              <Button size="small">批量绑字典</Button>
+                              <Button size="small">绑字典</Button>
                             </Popover>
 
                             {dsl.targets.length > 1 && (
@@ -10156,7 +10406,7 @@ export default function MappingEditorPage() {
                                 trigger="click"
                                 placement="topLeft"
                                 autoAdjustOverflow
-                                title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>复制 / 移动所选 {selectedFieldUids.length} 行到其他目标表</span>}
+                                title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>复制 / 移动所选 {visibleSelectedFieldUids.length} 行到其他目标表</span>}
                                 content={
                                   <div style={{ width: 290, display: 'flex', flexDirection: 'column', gap: 8 }}>
                                     <Select
@@ -10188,24 +10438,37 @@ export default function MappingEditorPage() {
                                   </div>
                                 }
                               >
-                                <Button size="small">跨表复制/移动</Button>
+                                <Button size="small">跨表移动</Button>
                               </Popover>
                             )}
 
-                            <Button
-                              size="small"
-                              icon={<Flag size={12} strokeWidth={1.9} style={{ color: 'var(--status-amber-text)' }} />}
-                              onClick={() => handleBatchSetReviewStatus('PENDING')}
-                            >
-                              标为待确认
-                            </Button>
-                            <Button
-                              size="small"
-                              icon={<CheckCircle2 size={12} strokeWidth={1.9} style={{ color: 'var(--status-green-text)' }} />}
-                              onClick={() => handleBatchSetReviewStatus('CONFIRMED')}
-                            >
-                              标为已确认
-                            </Button>
+                            <span className="fm-batch-bar-sep" aria-hidden="true" />
+
+                            <Space.Compact size="small">
+                              <Button
+                                size="small"
+                                icon={<Flag size={12} strokeWidth={1.9} style={{ color: 'var(--status-amber-text)' }} />}
+                                onClick={() => handleBatchSetReviewStatus('PENDING')}
+                              >
+                                待确认
+                              </Button>
+                              <Button
+                                size="small"
+                                icon={<CheckCircle2 size={12} strokeWidth={1.9} style={{ color: 'var(--status-green-text)' }} />}
+                                onClick={() => handleBatchSetReviewStatus('CONFIRMED')}
+                              >
+                                已确认
+                              </Button>
+                              <Tooltip title="清空所选可见行的字段批注并重置为已确认">
+                                <Button
+                                  size="small"
+                                  icon={<Eraser size={12} strokeWidth={1.8} style={{ color: 'var(--text-muted)' }} />}
+                                  onClick={handleBatchClearReviewRemarks}
+                                >
+                                  清空批注
+                                </Button>
+                              </Tooltip>
+                            </Space.Compact>
 
                             <Button
                               size="small"
@@ -10213,13 +10476,14 @@ export default function MappingEditorPage() {
                               icon={<Trash2 size={12} strokeWidth={1.8} />}
                               onClick={handleBatchDeleteSelected}
                             >
-                              批量删除
+                              删除
                             </Button>
-                          </Space>
+                          </div>
 
                           <Button
                             size="small"
                             type="text"
+                            style={{ marginLeft: 'auto', flexShrink: 0 }}
                             icon={<X size={13} strokeWidth={2} />}
                             onClick={() => setSelectedFieldUids([])}
                           >
@@ -10336,7 +10600,7 @@ export default function MappingEditorPage() {
                       )}
 
                       {mappingViewMode === 'visual' ? (
-                        <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 10 }}>
+                        <div className="vfm-shell">
                           <Suspense
                             fallback={
                               <div style={{ padding: 48, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
@@ -10782,8 +11046,8 @@ export default function MappingEditorPage() {
             }}
             onRollback={async (s) => {
               const rolled = await api.rollbackSnapshot(job.id, s.id);
-              setJob(rolled);
               const parsed = normalizeJobDsl(JSON.parse(rolled.dslJson || '{}'));
+              syncJobStateWithDslReviewCounts(rolled, parsed);
               const canonicalJson = JSON.stringify(parsed, null, 2);
               dslRef.current = parsed;
               setDsl(parsed);

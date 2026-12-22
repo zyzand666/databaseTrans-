@@ -13,9 +13,13 @@ import {
   Tooltip,
   message,
 } from 'antd';
+import type { TextAreaRef } from 'antd/es/input/TextArea';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -30,12 +34,15 @@ import {
 import { api } from '../../api/client';
 import type {
   FieldReviewResolveItemReq,
+  FieldReviewScope,
   FieldReviewStatus,
+  MigMappingJob,
   ProjectFieldReviewItem,
   ProjectFieldReviewResponse,
 } from '../../types/migrator';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { sanitizeDownloadFileName } from '../../utils/jobPortability';
+import { formatReviewTimestamp } from '../../utils/reviewTime';
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
 
 export interface FieldReviewTrackerDrawerProps {
@@ -43,6 +50,7 @@ export interface FieldReviewTrackerDrawerProps {
   projectId: string;
   projectName?: string;
   initialJobFilter?: string | null;
+  jobs?: MigMappingJob[];
   onClose: () => void;
   onChanged?: () => void;
 }
@@ -74,11 +82,6 @@ function getItemKey(item: ProjectFieldReviewItem): string {
   return `${item.jobId}::${item.targetIdx}::${item.rowIdx}::${item.targetCol}`;
 }
 
-function formatDateTime(v?: string): string {
-  if (!v) return '-';
-  return v.replace('T', ' ').slice(0, 19);
-}
-
 function escapeMarkdownCell(val: string | undefined | null): string {
   if (!val) return '-';
   return val
@@ -87,9 +90,118 @@ function escapeMarkdownCell(val: string | undefined | null): string {
     .trim() || '-';
 }
 
+function ExpandableRemark({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const textRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [text]);
+
+  useEffect(() => {
+    const el = textRef.current;
+    if (!el || expanded) return;
+    const checkOverflow = () => {
+      if (!textRef.current) return;
+      setOverflowing(textRef.current.scrollHeight > textRef.current.clientHeight + 2);
+    };
+    checkOverflow();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(checkOverflow);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [text, expanded]);
+
+  const collapsedStyle: React.CSSProperties = expanded
+    ? {
+        fontSize: 'var(--fs-xs)',
+        color: 'var(--text-primary)',
+        lineHeight: 1.5,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+      }
+    : {
+        fontSize: 'var(--fs-xs)',
+        color: 'var(--text-primary)',
+        lineHeight: 1.5,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+        display: '-webkit-box',
+        WebkitLineClamp: 3,
+        WebkitBoxOrient: 'vertical',
+        overflow: 'hidden',
+      };
+
+  const contentNode = (
+    <div ref={textRef} style={collapsedStyle}>
+      <MessageSquareText
+        size={12}
+        strokeWidth={1.8}
+        color="var(--text-subtle)"
+        style={{ marginRight: 5, verticalAlign: '-2px', flexShrink: 0 }}
+      />
+      {text}
+    </div>
+  );
+
+  return (
+    <div>
+      {overflowing && !expanded ? (
+        <Tooltip
+          overlayStyle={{ maxWidth: 420 }}
+          title={
+            <div style={{ maxHeight: 280, overflowY: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+              {text}
+            </div>
+          }
+        >
+          {contentNode}
+        </Tooltip>
+      ) : (
+        contentNode
+      )}
+      {(overflowing || expanded) && (
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          style={{
+            marginTop: 2,
+            padding: '1px 0',
+            border: 'none',
+            background: 'transparent',
+            color: 'var(--accent-blue-text)',
+            fontSize: 'var(--fs-2xs)',
+            fontWeight: 550,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            cursor: 'pointer',
+          }}
+        >
+          {expanded ? (
+            <>
+              <span>收起</span>
+              <ChevronUp size={11} strokeWidth={2} />
+            </>
+          ) : (
+            <>
+              <span>展开全文</span>
+              <ChevronDown size={11} strokeWidth={2} />
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  );
+}
+
 interface InlineRemarkPopoverProps {
   item: ProjectFieldReviewItem;
   saving: boolean;
+  disabled?: boolean;
   onSave: (
     item: ProjectFieldReviewItem,
     nextStatus: FieldReviewStatus,
@@ -97,12 +209,16 @@ interface InlineRemarkPopoverProps {
   ) => Promise<void>;
 }
 
-function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps) {
+function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineRemarkPopoverProps) {
   const [open, setOpen] = useState(false);
   const [draftStatus, setDraftStatus] = useState<FieldReviewStatus>(item.reviewStatus || 'CONFIRMED');
   const [draftRemark, setDraftRemark] = useState(item.remark || '');
+  const textAreaRef = useRef<TextAreaRef | null>(null);
+
+  const isDisabled = disabled || saving;
 
   const handleOpenChange = (nextOpen: boolean) => {
+    if (nextOpen && isDisabled) return;
     if (nextOpen) {
       setDraftStatus(item.reviewStatus || 'CONFIRMED');
       setDraftRemark(item.remark || '');
@@ -110,17 +226,38 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
     setOpen(nextOpen);
   };
 
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setTimeout(() => {
+      textAreaRef.current?.focus({ cursor: 'end' });
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
   const handleAppendPhrase = (phrase: string) => {
-    setDraftRemark((prev) => {
-      const trimmed = prev.trim();
-      if (!trimmed) return phrase;
-      if (trimmed.includes(phrase)) return prev;
-      const joined = `${trimmed}；${phrase}`;
-      return joined.length <= 500 ? joined : trimmed;
-    });
+    if (isDisabled) return;
+    const trimmed = draftRemark.trim();
+    if (!trimmed) {
+      setDraftRemark(phrase);
+      textAreaRef.current?.focus({ cursor: 'end' });
+      return;
+    }
+    if (trimmed.includes(phrase)) {
+      textAreaRef.current?.focus({ cursor: 'end' });
+      return;
+    }
+    const joined = `${trimmed}；${phrase}`;
+    if (joined.length > 500) {
+      message.warning('批注内容已接近 500 字上限，无法继续追加快捷短语');
+      textAreaRef.current?.focus({ cursor: 'end' });
+      return;
+    }
+    setDraftRemark(joined);
+    textAreaRef.current?.focus({ cursor: 'end' });
   };
 
   const handleSubmit = async (overrideStatus?: FieldReviewStatus) => {
+    if (isDisabled) return;
     const statusToSave = overrideStatus ?? draftStatus;
     try {
       await onSave(item, statusToSave, draftRemark.trim());
@@ -130,6 +267,62 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
     }
   };
 
+  const showAiDraftOption = item.reviewStatus === 'AI_DRAFT' || draftStatus === 'AI_DRAFT';
+  const segmentedOptions = showAiDraftOption
+    ? [
+        {
+          value: 'AI_DRAFT',
+          label: (
+            <span className="fm-review-seg-opt is-aidraft">
+              <Sparkles size={11} strokeWidth={2.1} />
+              <span>AI待核</span>
+            </span>
+          ),
+        },
+        {
+          value: 'PENDING',
+          label: (
+            <span className="fm-review-seg-opt is-pending">
+              <Flag size={11} strokeWidth={2.1} />
+              <span>待确认</span>
+            </span>
+          ),
+        },
+        {
+          value: 'CONFIRMED',
+          label: (
+            <span className="fm-review-seg-opt is-confirmed">
+              <CheckCircle2 size={11} strokeWidth={2.1} />
+              <span>已确认</span>
+            </span>
+          ),
+        },
+      ]
+    : [
+        {
+          value: 'PENDING',
+          label: (
+            <span className="fm-review-seg-opt is-pending">
+              <Flag size={11} strokeWidth={2.1} />
+              <span>待确认</span>
+            </span>
+          ),
+        },
+        {
+          value: 'CONFIRMED',
+          label: (
+            <span className="fm-review-seg-opt is-confirmed">
+              <CheckCircle2 size={11} strokeWidth={2.1} />
+              <span>已确认</span>
+            </span>
+          ),
+        },
+      ];
+
+  const fullTargetTitle = `${item.targetTable}.${item.targetCol}`;
+  const formattedShortTime = item.remarkUpdatedAt ? formatReviewTimestamp(item.remarkUpdatedAt, false) : '';
+  const formattedFullTime = item.remarkUpdatedAt ? formatReviewTimestamp(item.remarkUpdatedAt, true) : '';
+
   return (
     <Popover
       open={open}
@@ -137,103 +330,96 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
       trigger="click"
       placement="left"
       destroyOnHidden
-      title={
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
-            {item.targetTable}.{item.targetCol}
-          </span>
-          {item.remarkUpdatedAt && (
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', fontWeight: 400 }}>
-              {formatDateTime(item.remarkUpdatedAt)}
-            </span>
-          )}
-        </div>
-      }
       content={
         <div
-          style={{ width: 340, display: 'flex', flexDirection: 'column', gap: 10 }}
+          className="fm-review-popover"
+          style={{ width: 344 }}
+          onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
+              e.stopPropagation();
               setOpen(false);
             }
           }}
         >
-          <div>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 5 }}>
-              审阅状态
+          <div className="fm-review-popover-head">
+            <div className="fm-review-popover-title-wrap">
+              {draftStatus === 'PENDING' ? (
+                <Flag size={13} strokeWidth={2.1} color="var(--status-amber-text)" style={{ flexShrink: 0 }} />
+              ) : draftStatus === 'AI_DRAFT' ? (
+                <Sparkles size={13} strokeWidth={2.1} color="var(--status-violet-text)" style={{ flexShrink: 0 }} />
+              ) : (
+                <MessageSquareText size={13} strokeWidth={2} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
+              )}
+              <span className="mono fm-review-popover-col" title={fullTargetTitle}>
+                {fullTargetTitle}
+              </span>
             </div>
-            <Segmented
-              block
-              size="small"
-              value={draftStatus}
-              onChange={(val) => setDraftStatus(val as FieldReviewStatus)}
-              options={[
-                { value: 'PENDING', label: '待确认' },
-                { value: 'AI_DRAFT', label: 'AI待核' },
-                { value: 'CONFIRMED', label: '已确认' },
-              ]}
-            />
+            {formattedShortTime && (
+              <span
+                className="mono fm-review-popover-time"
+                title={`最近更新：${formattedFullTime}`}
+              >
+                <Clock size={10} strokeWidth={2} />
+                <span>{formattedShortTime}</span>
+              </span>
+            )}
           </div>
 
+          <Segmented
+            block
+            size="small"
+            disabled={isDisabled}
+            value={draftStatus}
+            onChange={(val) => setDraftStatus(val as FieldReviewStatus)}
+            options={segmentedOptions}
+          />
+
           <div>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 5 }}>
-              字段批注 / 疑点说明
-            </div>
             <Input.TextArea
+              ref={textAreaRef}
               rows={3}
               maxLength={500}
               showCount
               value={draftRemark}
-              disabled={saving}
+              disabled={isDisabled}
               placeholder="记录映射疑点、业务口径或临时兜底说明（Ctrl+Enter 快速保存）..."
+              style={{ fontSize: 'var(--fs-xs)', resize: 'none' }}
               onChange={(e) => setDraftRemark(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !saving) {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isDisabled) {
                   e.preventDefault();
+                  e.stopPropagation();
                   void handleSubmit();
                 }
               }}
             />
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+          <div className="fm-review-phrases">
             {QUICK_REMARK_PHRASES.map((phrase) => (
               <button
                 key={phrase}
                 type="button"
-                disabled={saving}
+                className="fm-review-phrase-chip"
+                disabled={isDisabled}
                 onClick={() => handleAppendPhrase(phrase)}
-                style={{
-                  border: '1px solid var(--border-default)',
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)',
-                  borderRadius: 999,
-                  padding: '2px 8px',
-                  fontSize: 'var(--fs-2xs)',
-                  cursor: 'pointer',
-                }}
               >
                 + {phrase}
               </button>
             ))}
           </div>
 
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-              paddingTop: 6,
-              borderTop: '1px solid var(--border-muted)',
-            }}
-          >
+          <div className="fm-review-popover-foot">
             <Button
               size="small"
               type="text"
-              disabled={saving || !draftRemark}
-              onClick={() => setDraftRemark('')}
-              style={{ color: 'var(--text-muted)', paddingInline: 4 }}
+              disabled={isDisabled || !draftRemark}
+              onClick={() => {
+                setDraftRemark('');
+                textAreaRef.current?.focus();
+              }}
+              style={{ color: draftRemark ? 'var(--text-muted)' : undefined, paddingInline: 4 }}
             >
               清空备注
             </Button>
@@ -245,6 +431,7 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
                 <Button
                   size="small"
                   loading={saving}
+                  disabled={disabled && !saving}
                   onClick={() => void handleSubmit('CONFIRMED')}
                 >
                   保存并确认
@@ -254,6 +441,7 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
                 size="small"
                 type="primary"
                 loading={saving}
+                disabled={disabled && !saving}
                 onClick={() => void handleSubmit()}
               >
                 保存
@@ -263,8 +451,12 @@ function InlineRemarkPopover({ item, saving, onSave }: InlineRemarkPopoverProps)
         </div>
       }
     >
-      <Tooltip title="编辑审阅状态与批注">
-        <Button size="small" icon={<Pencil size={12} strokeWidth={1.8} />}>
+      <Tooltip title="编辑审阅状态与批注" open={open ? false : undefined}>
+        <Button
+          size="small"
+          disabled={isDisabled}
+          icon={<Pencil size={12} strokeWidth={1.8} />}
+        >
           批注
         </Button>
       </Tooltip>
@@ -277,6 +469,7 @@ export default function FieldReviewTrackerDrawer({
   projectId,
   projectName,
   initialJobFilter,
+  jobs,
   onClose,
   onChanged,
 }: FieldReviewTrackerDrawerProps) {
@@ -294,7 +487,18 @@ export default function FieldReviewTrackerDrawer({
   const [exportingExcel, setExportingExcel] = useState(false);
 
   const reqSeqRef = useRef(0);
+  const jobMetaCacheRef = useRef<Map<string, { jobId: string; jobCode: string; jobName: string }>>(new Map());
   const deferredKeyword = useDeferredValue(keyword);
+
+  // Sync job metadata cache from external jobs prop so single-job dropdown never exposes raw Snowflake IDs
+  useEffect(() => {
+    if (!jobs || jobs.length === 0) return;
+    for (const j of jobs) {
+      const meta = { jobId: j.id, jobCode: j.jobCode, jobName: j.jobName };
+      jobMetaCacheRef.current.set(j.id, meta);
+      if (j.jobCode) jobMetaCacheRef.current.set(j.jobCode, meta);
+    }
+  }, [jobs]);
 
   const loadReviews = useCallback(
     async (silent = false) => {
@@ -303,14 +507,12 @@ export default function FieldReviewTrackerDrawer({
       try {
         const res = await api.listProjectFieldReviews(projectId, 'all');
         if (seq !== reqSeqRef.current) return;
+        for (const it of res.items || []) {
+          const meta = { jobId: it.jobId, jobCode: it.jobCode, jobName: it.jobName };
+          jobMetaCacheRef.current.set(it.jobId, meta);
+          if (it.jobCode) jobMetaCacheRef.current.set(it.jobCode, meta);
+        }
         setData(res);
-        // Prune selected keys that are no longer pending/ai_draft
-        const selectableSet = new Set(
-          (res.items || [])
-            .filter((it) => it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT')
-            .map(getItemKey)
-        );
-        setSelectedKeys((prev) => prev.filter((k) => selectableSet.has(k)));
       } catch (e: unknown) {
         if (seq !== reqSeqRef.current) return;
         message.error(e instanceof Error ? e.message : '加载待确认与批注清单失败');
@@ -352,11 +554,61 @@ export default function FieldReviewTrackerDrawer({
         });
       }
     }
+
+    const ensureOptionForFilter = (filterKey?: string | null) => {
+      if (!filterKey) return;
+      if (map.has(filterKey)) return;
+      for (const entry of map.values()) {
+        if (entry.code === filterKey) return;
+      }
+      const fromProps = jobs?.find((j) => j.id === filterKey || j.jobCode === filterKey);
+      const cached = jobMetaCacheRef.current.get(filterKey);
+      const meta = fromProps
+        ? { jobId: fromProps.id, jobCode: fromProps.jobCode, jobName: fromProps.jobName }
+        : cached;
+      if (meta) {
+        map.set(filterKey, {
+          value: filterKey,
+          code: meta.jobCode,
+          label: `${meta.jobName} (${meta.jobCode})`,
+          pendingCnt: 0,
+          totalCnt: 0,
+        });
+      } else {
+        map.set(filterKey, {
+          value: filterKey,
+          code: filterKey,
+          label: '当前筛选任务',
+          pendingCnt: 0,
+          totalCnt: 0,
+        });
+      }
+    };
+
+    ensureOptionForFilter(initialJobFilter);
+    ensureOptionForFilter(jobFilter);
+
     return Array.from(map.values()).map((j) => ({
       value: j.value,
-      label: j.pendingCnt > 0 ? `${j.label} · ${j.pendingCnt}待确认` : `${j.label} · ${j.totalCnt}批注`,
+      label:
+        j.pendingCnt > 0
+          ? `${j.label} · ${j.pendingCnt}待确认`
+          : j.totalCnt > 0
+            ? `${j.label} · ${j.totalCnt}批注`
+            : `${j.label} · 已全部确认`,
     }));
-  }, [allItems]);
+  }, [allItems, jobs, initialJobFilter, jobFilter]);
+
+  const activeJobMeta = useMemo(() => {
+    if (!jobFilter) return null;
+    const fromItems = allItems.find((it) => it.jobId === jobFilter || it.jobCode === jobFilter);
+    if (fromItems) return { jobName: fromItems.jobName, jobCode: fromItems.jobCode };
+    const fromProps = jobs?.find((j) => j.id === jobFilter || j.jobCode === jobFilter);
+    if (fromProps) return { jobName: fromProps.jobName, jobCode: fromProps.jobCode };
+    const cached = jobMetaCacheRef.current.get(jobFilter);
+    if (cached) return { jobName: cached.jobName, jobCode: cached.jobCode };
+    return null;
+  }, [jobFilter, allItems, jobs]);
 
   const jobScopedItems = useMemo(() => {
     if (!jobFilter) return allItems;
@@ -400,11 +652,37 @@ export default function FieldReviewTrackerDrawer({
     });
   }, [jobScopedItems, filterTab, deferredKeyword]);
 
-  const handleLocateEditor = (item: ProjectFieldReviewItem) => {
-    onClose();
-    navigate(
-      `/projects/${projectId}/jobs/${item.jobId}/editor?targetIdx=${item.targetIdx}&targetCol=${encodeURIComponent(item.targetCol)}`
+  // Synchronize selectedKeys whenever filterTab, jobFilter, keyword or filteredItems changes
+  useEffect(() => {
+    const visibleSelectableKeys = new Set(
+      filteredItems
+        .filter((it) => it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT')
+        .map(getItemKey)
     );
+    setSelectedKeys((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((k) => visibleSelectableKeys.has(k));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [filteredItems, filterTab, jobFilter, keyword]);
+
+  const visibleSelectedTargets = useMemo(() => {
+    if (selectedKeys.length === 0) return [];
+    const keySet = new Set(selectedKeys);
+    return filteredItems.filter(
+      (it) =>
+        keySet.has(getItemKey(it)) &&
+        (it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT')
+    );
+  }, [filteredItems, selectedKeys]);
+
+  const handleLocateEditor = (item: ProjectFieldReviewItem) => {
+    const params = new URLSearchParams();
+    params.set('targetIdx', String(item.targetIdx));
+    if (item.targetTable) params.set('targetTable', item.targetTable);
+    if (item.targetCol) params.set('targetCol', item.targetCol);
+    onClose();
+    navigate(`/projects/${projectId}/jobs/${item.jobId}/editor?${params.toString()}`);
   };
 
   const handleQuickConfirm = async (item: ProjectFieldReviewItem) => {
@@ -414,6 +692,7 @@ export default function FieldReviewTrackerDrawer({
       const req: FieldReviewResolveItemReq = {
         targetIdx: item.targetIdx,
         targetTable: item.targetTable,
+        rowIdx: item.rowIdx,
         targetCol: item.targetCol,
         reviewStatus: 'CONFIRMED',
         keepExistingRemark: true,
@@ -440,6 +719,7 @@ export default function FieldReviewTrackerDrawer({
       const req: FieldReviewResolveItemReq = {
         targetIdx: item.targetIdx,
         targetTable: item.targetTable,
+        rowIdx: item.rowIdx,
         targetCol: item.targetCol,
         reviewStatus: nextStatus,
         remark: nextRemark,
@@ -458,24 +738,18 @@ export default function FieldReviewTrackerDrawer({
   };
 
   const handleBatchConfirm = async () => {
-    if (selectedKeys.length === 0) return;
-    const keySet = new Set(selectedKeys);
-    const targets = allItems.filter(
-      (it) =>
-        keySet.has(getItemKey(it)) &&
-        (it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT')
-    );
-    if (targets.length === 0) {
+    if (visibleSelectedTargets.length === 0) {
       setSelectedKeys([]);
       return;
     }
 
     const byJob = new Map<string, FieldReviewResolveItemReq[]>();
-    for (const it of targets) {
+    for (const it of visibleSelectedTargets) {
       const list = byJob.get(it.jobId) || [];
       list.push({
         targetIdx: it.targetIdx,
         targetTable: it.targetTable,
+        rowIdx: it.rowIdx,
         targetCol: it.targetCol,
         reviewStatus: 'CONFIRMED',
         keepExistingRemark: true,
@@ -517,19 +791,29 @@ export default function FieldReviewTrackerDrawer({
   };
 
   const handleExportExcel = async () => {
+    if (filteredItems.length === 0) {
+      message.info('当前筛选条件下暂无可导出的字段记录');
+      return;
+    }
     setExportingExcel(true);
     try {
-      const scope: 'all' | 'pending' | 'remarked' =
-        filterTab === 'PENDING' || filterTab === 'AI_DRAFT'
+      const scope: FieldReviewScope =
+        filterTab === 'PENDING'
           ? 'pending'
-          : filterTab === 'REMARKED'
-            ? 'remarked'
-            : 'all';
+          : filterTab === 'AI_DRAFT'
+            ? 'ai_draft'
+            : filterTab === 'REMARKED'
+              ? 'remarked'
+              : 'all';
       const baseName = sanitizeDownloadFileName(projectName || projectId || 'project');
       const fileName = await api.exportProjectFieldReviewsExcel(
         projectId,
         scope,
-        `${baseName}_field_reviews.xlsx`
+        `${baseName}_field_reviews.xlsx`,
+        {
+          jobId: jobFilter || undefined,
+          keyword: keyword.trim() || undefined,
+        }
       );
       message.success(`已导出评审清单 Excel：${fileName}`);
     } catch (e: unknown) {
@@ -558,7 +842,7 @@ export default function FieldReviewTrackerDrawer({
 
     const lines: string[] = [
       `### 字段映射审阅清单 — ${projectName || projectId}`,
-      `> 筛选范围：${scopeLabel}${jobFilter ? '（已按单个任务过滤）' : ''} · 共 ${filteredItems.length} 项（待确认 ${pendingCnt} · AI待核 ${aiCnt} · 含批注 ${remarkCnt}）`,
+      `> 筛选范围：${scopeLabel}${jobFilter ? `（已按单个任务过滤${activeJobMeta ? `：${activeJobMeta.jobName}` : ''}）` : ''} · 共 ${filteredItems.length} 项（待确认 ${pendingCnt} · AI待核 ${aiCnt} · 含批注 ${remarkCnt}）`,
       '',
       '| 任务名称 (编码) | 目标表.字段 | 映射方式 | 映射简览 | 审阅状态 | 批注说明 | 更新时间 |',
       '| --- | --- | --- | --- | --- | --- | --- |',
@@ -568,7 +852,7 @@ export default function FieldReviewTrackerDrawer({
       const modeLabel = MODE_BADGE[it.mode]?.label || it.mode || '-';
       const statusLabel = REVIEW_STATUS_LABEL[it.reviewStatus] || it.reviewStatus || '已确认';
       lines.push(
-        `| ${escapeMarkdownCell(`${it.jobName} (${it.jobCode})`)} | \`${escapeMarkdownCell(`${it.targetTable}.${it.targetCol}`)}\` | ${escapeMarkdownCell(modeLabel)} | \`${escapeMarkdownCell(it.sourceSummary)}\` | ${statusLabel} | ${escapeMarkdownCell(it.remark)} | ${formatDateTime(it.remarkUpdatedAt)} |`
+        `| ${escapeMarkdownCell(`${it.jobName} (${it.jobCode})`)} | \`${escapeMarkdownCell(`${it.targetTable}.${it.targetCol}`)}\` | ${escapeMarkdownCell(modeLabel)} | \`${escapeMarkdownCell(it.sourceSummary)}\` | ${statusLabel} | ${escapeMarkdownCell(it.remark)} | ${formatReviewTimestamp(it.remarkUpdatedAt) || '-'} |`
       );
     }
 
@@ -590,7 +874,8 @@ export default function FieldReviewTrackerDrawer({
     }
     if (status === 'AI_DRAFT') {
       return (
-        <StatusPill tone="violet" dot>
+        <StatusPill tone="violet">
+          <Sparkles size={10} strokeWidth={2} />
           AI待核
         </StatusPill>
       );
@@ -602,10 +887,15 @@ export default function FieldReviewTrackerDrawer({
     );
   };
 
-  const pendingCount = data?.totalPendingCount ?? 0;
-  const aiDraftCount = data?.totalAiDraftCount ?? 0;
-  const remarkedCount = data?.totalRemarkedCount ?? 0;
-  const jobCount = data?.totalJobCount ?? 0;
+  const isSingleJobScoped = Boolean(jobFilter);
+  const projectPendingCount = data?.totalPendingCount ?? 0;
+  const projectAiDraftCount = data?.totalAiDraftCount ?? 0;
+  const projectRemarkedCount = data?.totalRemarkedCount ?? 0;
+  const projectJobCount = data?.totalJobCount ?? 0;
+
+  const displayPendingCount = isSingleJobScoped ? tabCounts.pending : projectPendingCount;
+  const displayAiDraftCount = isSingleJobScoped ? tabCounts.aiDraft : projectAiDraftCount;
+  const displayRemarkedCount = isSingleJobScoped ? tabCounts.remarked : projectRemarkedCount;
 
   return (
     <Drawer
@@ -620,8 +910,10 @@ export default function FieldReviewTrackerDrawer({
           {projectName && (
             <StatusPill tone="neutral">{projectName}</StatusPill>
           )}
-          {jobFilter && (
-            <StatusPill tone="blue">单任务过滤中</StatusPill>
+          {isSingleJobScoped && (
+            <StatusPill tone="blue">
+              单任务过滤：{activeJobMeta ? activeJobMeta.jobName : '当前任务'}
+            </StatusPill>
           )}
         </Space>
       }
@@ -637,14 +929,23 @@ export default function FieldReviewTrackerDrawer({
               复制 Markdown
             </Button>
           </Tooltip>
-          <Button
-            size="small"
-            icon={<Download size={13} strokeWidth={1.8} />}
-            loading={exportingExcel}
-            onClick={() => void handleExportExcel()}
+          <Tooltip
+            title={
+              filteredItems.length === 0
+                ? '当前筛选条件下暂无可导出记录'
+                : '按当前筛选口径（状态页签 / 任务 / 关键字）导出评审清单 Excel'
+            }
           >
-            导出 Excel 清单
-          </Button>
+            <Button
+              size="small"
+              icon={<Download size={13} strokeWidth={1.8} />}
+              loading={exportingExcel}
+              disabled={filteredItems.length === 0}
+              onClick={() => void handleExportExcel()}
+            >
+              导出 Excel 清单
+            </Button>
+          </Tooltip>
           <Tooltip title="重新拉取全项目字段审阅与批注清单">
             <Button
               size="small"
@@ -657,46 +958,103 @@ export default function FieldReviewTrackerDrawer({
           </Tooltip>
         </Space>
       }
+      footer={
+        visibleSelectedTargets.length > 0 ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 10,
+            }}
+          >
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+              已勾选{' '}
+              <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                {visibleSelectedTargets.length}
+              </strong>{' '}
+              个当前列表内的待确认 / AI待核字段（批量消标将完整保留各自原有批注）
+            </span>
+            <Space size={8}>
+              <Button
+                size="small"
+                disabled={batchResolving}
+                onClick={() => setSelectedKeys([])}
+              >
+                取消选择
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                loading={batchResolving}
+                icon={<CheckCircle2 size={13} strokeWidth={2} />}
+                onClick={() => void handleBatchConfirm()}
+              >
+                批量标为已确认 <span className="mono">({visibleSelectedTargets.length})</span>
+              </Button>
+            </Space>
+          </div>
+        ) : undefined
+      }
     >
       {/* Top 4 KPI Summary Cards */}
       <div className="geist-kpi-grid" style={{ marginBottom: 14 }}>
         <KpiCard
-          label="待确认字段数"
-          value={data ? pendingCount.toLocaleString() : '-'}
-          sub="人工标旗待业务/研发核对"
+          label={isSingleJobScoped ? '待确认字段（当前任务）' : '待确认字段数'}
+          value={data ? displayPendingCount.toLocaleString() : '-'}
+          sub={
+            isSingleJobScoped
+              ? `单任务统计 · 全项目共 ${projectPendingCount.toLocaleString()} 列`
+              : '人工标旗待业务/研发核对'
+          }
           dotTone="amber"
-          valueTone={pendingCount > 0 ? 'amber' : 'default'}
+          valueTone={displayPendingCount > 0 ? 'amber' : 'default'}
         />
         <KpiCard
-          label="AI待核字段数"
+          label={isSingleJobScoped ? 'AI待核字段（当前任务）' : 'AI待核字段数'}
           value={
             data ? (
-              <span style={{ color: aiDraftCount > 0 ? 'var(--status-violet-text)' : undefined }}>
-                {aiDraftCount.toLocaleString()}
+              <span style={{ color: displayAiDraftCount > 0 ? 'var(--status-violet-text)' : undefined }}>
+                {displayAiDraftCount.toLocaleString()}
               </span>
             ) : (
               '-'
             )
           }
-          sub="Excel / AI 生成待二次复核"
+          sub={
+            isSingleJobScoped
+              ? `单任务统计 · 全项目共 ${projectAiDraftCount.toLocaleString()} 列`
+              : 'Excel / AI 生成待二次复核'
+          }
           dotTone="violet"
         />
         <KpiCard
-          label="含批注字段数"
-          value={data ? remarkedCount.toLocaleString() : '-'}
-          sub="含业务口径或临时说明备注"
+          label={isSingleJobScoped ? '含批注字段（当前任务）' : '含批注字段数'}
+          value={data ? displayRemarkedCount.toLocaleString() : '-'}
+          sub={
+            isSingleJobScoped
+              ? `单任务统计 · 全项目共 ${projectRemarkedCount.toLocaleString()} 列`
+              : '含业务口径或临时说明备注'
+          }
           dotTone="neutral"
         />
         <KpiCard
-          label="涉及任务数"
-          value={data ? jobCount.toLocaleString() : '-'}
+          label={isSingleJobScoped ? '当前任务审阅记录' : '涉及任务数'}
+          value={
+            data
+              ? (isSingleJobScoped ? jobScopedItems.length : projectJobCount).toLocaleString()
+              : '-'
+          }
           sub={
             data
-              ? `全项目共 ${allItems.length.toLocaleString()} 条审阅/批注记录`
+              ? isSingleJobScoped
+                ? `全项目涉及 ${projectJobCount.toLocaleString()} 个任务 · 共 ${allItems.length.toLocaleString()} 条`
+                : `全项目共 ${allItems.length.toLocaleString()} 条审阅/批注记录`
               : '正在聚合全项目字段审阅状态...'
           }
           dotTone="blue"
-          valueTone={jobCount > 0 ? 'blue' : 'default'}
+          valueTone={(isSingleJobScoped ? jobScopedItems.length : projectJobCount) > 0 ? 'blue' : 'default'}
         />
       </div>
 
@@ -715,7 +1073,10 @@ export default function FieldReviewTrackerDrawer({
           <Segmented
             size="small"
             value={filterTab}
-            onChange={(v) => setFilterTab(v as ReviewFilterTab)}
+            onChange={(v) => {
+              setFilterTab(v as ReviewFilterTab);
+              setSelectedKeys([]);
+            }}
             options={[
               { value: 'ALL', label: `全部 (${tabCounts.all})` },
               { value: 'PENDING', label: `仅待确认 (${tabCounts.pending})` },
@@ -727,7 +1088,7 @@ export default function FieldReviewTrackerDrawer({
             allowClear
             showSearch
             size="small"
-            style={{ width: 240 }}
+            style={{ width: 256 }}
             placeholder="按映射任务筛选（全部任务）"
             optionFilterProp="label"
             value={jobFilter}
@@ -762,53 +1123,13 @@ export default function FieldReviewTrackerDrawer({
         </div>
       </div>
 
-      {/* Batch Action Strip when rows selected */}
-      {selectedKeys.length > 0 && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 10,
-            padding: '8px 12px',
-            marginBottom: 12,
-            borderRadius: 8,
-            background: 'var(--bg-subtle)',
-            border: '1px solid var(--border-default)',
-          }}
-        >
-          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-            已勾选 <strong className="mono" style={{ color: 'var(--text-primary)' }}>{selectedKeys.length}</strong> 个待确认 / AI待核字段（批量消标将完整保留各自原有批注）
-          </span>
-          <Space size={8}>
-            <Button
-              size="small"
-              disabled={batchResolving}
-              onClick={() => setSelectedKeys([])}
-            >
-              取消选择
-            </Button>
-            <Button
-              size="small"
-              type="primary"
-              loading={batchResolving}
-              icon={<CheckCircle2 size={13} strokeWidth={2} />}
-              onClick={() => void handleBatchConfirm()}
-            >
-              批量标为已确认 ({selectedKeys.length})
-            </Button>
-          </Space>
-        </div>
-      )}
-
       {/* Main List Table */}
       <Table<ProjectFieldReviewItem>
         size="small"
         rowKey={getItemKey}
         loading={loading}
         dataSource={filteredItems}
-        scroll={{ x: 1020 }}
+        scroll={{ x: 1060 }}
         locale={{
           emptyText: (
             <Empty
@@ -816,7 +1137,9 @@ export default function FieldReviewTrackerDrawer({
               description={
                 allItems.length === 0
                   ? '当前项目暂无待确认标旗或字段批注，所有映射均已确认'
-                  : '当前筛选条件下没有匹配的字段审阅记录'
+                  : isSingleJobScoped && jobScopedItems.length === 0
+                    ? '当前筛选任务下暂无待确认字段或批注，已全部确认'
+                    : '当前筛选条件下没有匹配的字段审阅记录'
               }
             />
           ),
@@ -829,7 +1152,7 @@ export default function FieldReviewTrackerDrawer({
         }}
         rowSelection={{
           selectedRowKeys: selectedKeys,
-          preserveSelectedRowKeys: true,
+          preserveSelectedRowKeys: false,
           onChange: (keys) => setSelectedKeys(keys.map(String)),
           getCheckboxProps: (record) => ({
             disabled: record.reviewStatus !== 'PENDING' && record.reviewStatus !== 'AI_DRAFT',
@@ -953,17 +1276,10 @@ export default function FieldReviewTrackerDrawer({
           {
             title: '审阅状态',
             dataIndex: 'reviewStatus',
-            width: 88,
+            width: 92,
             render: (status: FieldReviewStatus) => (
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                {status === 'AI_DRAFT' ? (
-                  <StatusPill tone="violet">
-                    <Sparkles size={10} strokeWidth={2} />
-                    AI待核
-                  </StatusPill>
-                ) : (
-                  renderStatusPill(status)
-                )}
+                {renderStatusPill(status)}
               </div>
             ),
           },
@@ -973,23 +1289,7 @@ export default function FieldReviewTrackerDrawer({
             render: (_: unknown, r: ProjectFieldReviewItem) => (
               <div style={{ minWidth: 180 }}>
                 {r.remark && r.remark.trim().length > 0 ? (
-                  <div
-                    style={{
-                      fontSize: 'var(--fs-xs)',
-                      color: 'var(--text-primary)',
-                      lineHeight: 1.5,
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    <MessageSquareText
-                      size={12}
-                      strokeWidth={1.8}
-                      color="var(--text-subtle)"
-                      style={{ marginRight: 5, verticalAlign: '-2px', flexShrink: 0 }}
-                    />
-                    {r.remark}
-                  </div>
+                  <ExpandableRemark text={r.remark} />
                 ) : (
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
                     — 暂无批注 —
@@ -1004,7 +1304,7 @@ export default function FieldReviewTrackerDrawer({
                       marginTop: 3,
                     }}
                   >
-                    更新于 {formatDateTime(r.remarkUpdatedAt)}
+                    更新于 {formatReviewTimestamp(r.remarkUpdatedAt) || '-'}
                   </div>
                 )}
               </div>
@@ -1013,23 +1313,27 @@ export default function FieldReviewTrackerDrawer({
           {
             title: '操作',
             key: 'actions',
-            width: 218,
+            width: 252,
             align: 'right',
             render: (_: unknown, r: ProjectFieldReviewItem) => {
               const rowKey = getItemKey(r);
               const isBusy = resolvingKey === rowKey || batchResolving;
               const isPending = r.reviewStatus === 'PENDING' || r.reviewStatus === 'AI_DRAFT';
               return (
-                <Space size={4}>
+                <Space size={4} wrap={false}>
                   {isPending && (
                     <Tooltip title="就地标为已确认（完整保留原有批注）">
                       <Button
                         size="small"
-                        type="primary"
-                        ghost
                         loading={resolvingKey === rowKey}
                         disabled={isBusy && resolvingKey !== rowKey}
                         icon={<Check size={12} strokeWidth={2.2} />}
+                        style={{
+                          background: '#ecfdf5',
+                          borderColor: '#a7f3d0',
+                          color: '#059669',
+                          fontWeight: 550,
+                        }}
                         onClick={() => void handleQuickConfirm(r)}
                       >
                         已确认
@@ -1039,11 +1343,13 @@ export default function FieldReviewTrackerDrawer({
                   <InlineRemarkPopover
                     item={r}
                     saving={resolvingKey === rowKey}
+                    disabled={batchResolving || (resolvingKey !== null && resolvingKey !== rowKey)}
                     onSave={handleEditRemarkSave}
                   />
                   <Tooltip title={`跳转到映射编辑器并定位至 ${r.targetTable}.${r.targetCol}`}>
                     <Button
                       size="small"
+                      disabled={batchResolving}
                       icon={<ExternalLink size={12} strokeWidth={1.8} />}
                       onClick={() => handleLocateEditor(r)}
                     >

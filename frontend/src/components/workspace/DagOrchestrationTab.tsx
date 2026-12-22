@@ -280,6 +280,58 @@ function extractSourceTargetSummary(j: MigMappingJob): {
 
 const MAX_VISIBLE_TARGET_PILLS = 3;
 
+function InteractivePillButton({
+  onClick,
+  className,
+  children,
+  style,
+  ariaLabel,
+}: {
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  className?: string;
+  children: React.ReactNode;
+  style?: React.CSSProperties;
+  ariaLabel?: string;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [focusVisible, setFocusVisible] = useState(false);
+  return (
+    <button
+      type="button"
+      className={className}
+      aria-label={ariaLabel}
+      onClick={onClick}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={(e) => {
+        if (e.currentTarget.matches(':focus-visible')) setFocusVisible(true);
+      }}
+      onBlur={() => setFocusVisible(false)}
+      style={{
+        border: 'none',
+        background: 'transparent',
+        padding: 0,
+        margin: 0,
+        cursor: 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        borderRadius: 999,
+        transition: 'filter 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease',
+        filter: hovered ? 'brightness(0.96)' : undefined,
+        boxShadow: focusVisible
+          ? '0 0 0 2px var(--accent-blue)'
+          : hovered
+            ? '0 0 0 1px var(--border-strong)'
+            : undefined,
+        outline: 'none',
+        ...style,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
 const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<Node<JobNodeData>>) {
   const {
     job,
@@ -384,55 +436,37 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
           {(job.pendingReviewFieldCount ?? 0) > 0 ? (
             <Tooltip
-              title={`该任务有 ${job.pendingReviewFieldCount} 个字段待确认${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认清单`}
+              title={`该任务有 ${job.pendingReviewFieldCount} 个字段处于「待确认 / AI待核」状态${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认 / AI待核清单`}
             >
-              <button
-                type="button"
+              <InteractivePillButton
                 className="nodrag nopan"
+                ariaLabel={`查看任务 ${job.jobName} 的 ${job.pendingReviewFieldCount} 个待确认或AI待核字段`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenFieldReviews(job.id);
-                }}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  padding: 0,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
                 }}
               >
                 <StatusPill tone="amber" mono style={{ padding: '1px 7px' }}>
                   <Flag size={10} strokeWidth={2.1} />
-                  待确认 {job.pendingReviewFieldCount} 列
+                  待确认/AI待核 {job.pendingReviewFieldCount} 列
                 </StatusPill>
-              </button>
+              </InteractivePillButton>
             </Tooltip>
           ) : (
             <Tooltip title={`该任务有 ${job.remarkedFieldCount} 条字段备注，点击查看`}>
-              <button
-                type="button"
+              <InteractivePillButton
                 className="nodrag nopan"
+                ariaLabel={`查看任务 ${job.jobName} 的 ${job.remarkedFieldCount} 条字段备注`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenFieldReviews(job.id);
                 }}
-                style={{
-                  border: '1px solid var(--border-default)',
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-muted)',
-                  borderRadius: 999,
-                  padding: '1px 7px',
-                  fontSize: 'var(--fs-2xs)',
-                  lineHeight: 1.5,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  cursor: 'pointer',
-                }}
               >
-                <MessageSquareText size={10} strokeWidth={1.9} />
-                <span className="mono">{job.remarkedFieldCount} 条备注</span>
-              </button>
+                <StatusPill tone="neutral" mono style={{ padding: '1px 7px' }}>
+                  <MessageSquareText size={10} strokeWidth={1.9} />
+                  {job.remarkedFieldCount} 条备注
+                </StatusPill>
+              </InteractivePillButton>
             </Tooltip>
           )}
         </div>
@@ -877,6 +911,8 @@ function InlineDepsEditor({
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string[]>(currentDeps);
   const [saving, setSaving] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focusVisible, setFocusVisible] = useState(false);
 
   const options = useMemo(() => {
     if (!open) return [];
@@ -966,6 +1002,12 @@ function InlineDepsEditor({
       <div
         role="button"
         tabIndex={0}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onFocus={(e) => {
+          if (e.currentTarget.matches(':focus-visible')) setFocusVisible(true);
+        }}
+        onBlur={() => setFocusVisible(false)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -978,21 +1020,52 @@ function InlineDepsEditor({
           alignItems: 'center',
           flexWrap: 'wrap',
           gap: 4,
+          maxWidth: '100%',
+          overflow: 'hidden',
           cursor: 'pointer',
-          padding: '2px 4px',
+          padding: '2px 5px',
           borderRadius: 6,
+          background: hovered || open ? 'var(--bg-hover)' : 'transparent',
+          outline: focusVisible ? '2px solid var(--accent-blue)' : 'none',
+          outlineOffset: 1,
+          transition: 'background-color 0.14s ease',
         }}
       >
         {currentDeps.length > 0 ? (
-          currentDeps.map((d) => (
-            <StatusPill key={d} tone="neutral">
-              {jobCodeToName.get(d) || d}
-            </StatusPill>
-          ))
+          currentDeps.map((d) => {
+            const depLabel = jobCodeToName.get(d) || d;
+            return (
+              <StatusPill
+                key={d}
+                tone="neutral"
+                style={{
+                  maxWidth: 126,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  display: 'inline-flex',
+                }}
+              >
+                <span
+                  title={depLabel}
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                >
+                  {depLabel}
+                </span>
+              </StatusPill>
+            );
+          })
         ) : (
-          <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>无（波次 1）</span>
+          <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>
+            无（波次 <span className="mono">1</span>）
+          </span>
         )}
-        <Link2 size={12} color="var(--text-subtle)" style={{ marginLeft: 2, flexShrink: 0 }} />
+        <Link2 size={12} color={hovered || open ? 'var(--text-secondary)' : 'var(--text-subtle)'} style={{ marginLeft: 2, flexShrink: 0 }} />
       </div>
     </Popover>
   );
@@ -2677,38 +2750,45 @@ export default function DagOrchestrationTab({
           </div>
         }
         extra={
-          <Space size={6} wrap>
-            <Tooltip title="刷新任务列表">
-              <Button
-                size="small"
-                loading={loading}
-                aria-label="刷新任务列表"
-                icon={<RefreshCw size={13} strokeWidth={1.8} />}
-                onClick={loadJobs}
-              />
-            </Tooltip>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              flexWrap: 'wrap',
+              gap: 6,
+            }}
+          >
+            <Space.Compact size="small">
+              <Tooltip title="刷新任务列表">
+                <Button
+                  size="small"
+                  loading={loading}
+                  aria-label="刷新任务列表"
+                  icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                  onClick={loadJobs}
+                />
+              </Tooltip>
+              <Tooltip title="映射任务回收站：查看当前批次下已删除的映射任务并一键恢复">
+                <Button
+                  size="small"
+                  aria-label="映射任务回收站"
+                  icon={<Trash2 size={13} strokeWidth={1.8} />}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setJobRecycleOpen(true);
+                    setSelectedDeletedJobIds([]);
+                    void loadDeletedJobs(false);
+                  }}
+                >
+                  {deletedJobs.length > 0 && (
+                    <span className="mono">{deletedJobs.length}</span>
+                  )}
+                </Button>
+              </Tooltip>
+            </Space.Compact>
 
-            <Tooltip title="查看当前批次下已删除的映射任务并一键恢复">
-              <Button
-                size="small"
-                icon={<Trash2 size={13} strokeWidth={1.8} />}
-                onClick={() => {
-                  setToolsMenuOpen(false);
-                  setJobRecycleOpen(true);
-                  setSelectedDeletedJobIds([]);
-                  void loadDeletedJobs(false);
-                }}
-              >
-                回收站
-                {deletedJobs.length > 0 && (
-                  <span className="mono" style={{ marginLeft: 4 }}>
-                    ({deletedJobs.length})
-                  </span>
-                )}
-              </Button>
-            </Tooltip>
-
-            <Tooltip title="无物理外键也能自动嗅探隐藏逻辑主外键与历史孤儿数据，支持防环一键补齐 DAG 依赖">
+            <Tooltip title="隐式外键嗅探：无物理外键也能自动嗅探隐藏逻辑主外键与历史孤儿数据，支持防环一键补齐 DAG 依赖">
               <Button
                 size="small"
                 icon={<Link2 size={13} strokeWidth={1.9} />}
@@ -2723,7 +2803,7 @@ export default function DagOrchestrationTab({
                   fontWeight: 550,
                 }}
               >
-                隐式外键嗅探
+                隐式外键
               </Button>
             </Tooltip>
 
@@ -2750,8 +2830,8 @@ export default function DagOrchestrationTab({
             <Tooltip
               title={
                 totalPendingReviewFields > 0
-                  ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 个字段标记为待确认，点击集中核对与批量消标`
-                  : '查看全项目字段映射待确认标旗与批注清单'
+                  ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 个字段处于「待确认 / AI待核」状态，点击集中核对与批量消标`
+                  : '查看全项目字段映射「待确认 / AI待核」标旗与批注清单'
               }
             >
               <Button
@@ -2770,7 +2850,7 @@ export default function DagOrchestrationTab({
                     : undefined
                 }
               >
-                待确认清单
+                待确认 / AI待核
                 {totalPendingReviewFields > 0 && (
                   <span
                     className="mono"
@@ -2788,20 +2868,6 @@ export default function DagOrchestrationTab({
                     {totalPendingReviewFields}
                   </span>
                 )}
-              </Button>
-            </Tooltip>
-
-            <Tooltip title="上传标准 Excel (.xlsx) 批量导入映射，或下载模板与外网 AI 脱敏 Prompt">
-              <Button
-                size="small"
-                icon={<FileSpreadsheet size={13} strokeWidth={1.9} />}
-                onClick={() => {
-                  setToolsMenuOpen(false);
-                  setExcelModalTab('import');
-                  setExcelModalOpen(true);
-                }}
-              >
-                Excel 导入 / AI 模板
               </Button>
             </Tooltip>
 
@@ -2838,6 +2904,16 @@ export default function DagOrchestrationTab({
                     onClick: () => {
                       setToolsMenuOpen(false);
                       setDdlOpen(true);
+                    },
+                  },
+                  {
+                    key: 'excel-import',
+                    icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                    label: 'Excel 批量导入映射',
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setExcelModalTab('import');
+                      setExcelModalOpen(true);
                     },
                   },
                   {
@@ -2885,77 +2961,96 @@ export default function DagOrchestrationTab({
                 ],
               }}
             >
-              <Button size="small" icon={<ClipboardCheck size={13} strokeWidth={1.8} />}>
-                准备工具
-                {coverageSummary && (
-                  <span
-                    className="mono"
-                    style={{
-                      marginLeft: 5,
-                      padding: '0 5px',
-                      borderRadius: 999,
-                      fontSize: 'var(--fs-xs)',
-                      background:
-                        coverageSummary.unmappedNonEmptyCount > 0
-                          ? 'var(--status-amber-soft)'
-                          : 'var(--bg-subtle)',
-                      color:
-                        coverageSummary.unmappedNonEmptyCount > 0
-                          ? 'var(--status-amber-text)'
-                          : 'var(--text-primary)',
-                    }}
-                  >
-                    {coverageSummary.mappedCount}/
-                    {Math.max(0, coverageSummary.totalSourceTables - coverageSummary.ignoredCount)}
-                  </span>
-                )}
-                <ChevronDown size={12} strokeWidth={1.8} style={{ marginLeft: 4 }} />
-              </Button>
-            </Dropdown>
-
-            <Space.Compact size="small">
-              <Button
-                size="small"
-                icon={<Plus size={14} strokeWidth={2} />}
-                onClick={handleOpenCreate}
-              >
-                新建任务
-              </Button>
-              <Tooltip title="按表名与字段相似度一键批量生成 1:1 映射任务">
-                <Button
-                  size="small"
-                  icon={<Layers size={13} strokeWidth={1.8} />}
-                  onClick={() => {
-                    setToolsMenuOpen(false);
-                    setBatchGenOpen(true);
-                  }}
-                >
-                  批量建任务
+              <Tooltip title="准备工具：覆盖盘点、结构 DDL、Excel/AI 模板、JSON 导入、批量体检与 DAG 编排">
+                <Button size="small" icon={<ClipboardCheck size={13} strokeWidth={1.8} />}>
+                  工具
+                  {coverageSummary && (
+                    <span
+                      className="mono"
+                      style={{
+                        marginLeft: 4,
+                        padding: '0 5px',
+                        borderRadius: 999,
+                        fontSize: 'var(--fs-2xs)',
+                        background:
+                          coverageSummary.unmappedNonEmptyCount > 0
+                            ? 'var(--status-amber-soft)'
+                            : 'var(--bg-subtle)',
+                        color:
+                          coverageSummary.unmappedNonEmptyCount > 0
+                            ? 'var(--status-amber-text)'
+                            : 'var(--text-primary)',
+                      }}
+                    >
+                      {coverageSummary.mappedCount}/
+                      {Math.max(0, coverageSummary.totalSourceTables - coverageSummary.ignoredCount)}
+                    </span>
+                  )}
+                  <ChevronDown size={12} strokeWidth={1.8} style={{ marginLeft: 3 }} />
                 </Button>
               </Tooltip>
-            </Space.Compact>
+            </Dropdown>
 
-            <Tooltip
-              title={
-                enabledCount === 0
-                  ? '当前没有已启用的迁移任务，请先创建或启用至少 1 个任务'
-                  : undefined
-              }
-            >
-              <span>
-                <Button
-                  size="small"
-                  type="primary"
-                  icon={<Play size={13} strokeWidth={2} />}
-                  loading={startingBatch}
-                  disabled={enabledCount === 0}
-                  onClick={handleStartFullBatch}
-                >
-                  开始全量迁移
-                </Button>
-              </span>
-            </Tooltip>
-          </Space>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap', flexShrink: 0 }}>
+              <Space.Compact size="small">
+                <Tooltip title="新建单表 / 多表合并 (JOIN/UNION) / 一表拆分映射任务">
+                  <Button
+                    size="small"
+                    icon={<Plus size={14} strokeWidth={2} />}
+                    onClick={handleOpenCreate}
+                  >
+                    新建
+                  </Button>
+                </Tooltip>
+                <Tooltip title="按表名与字段相似度一键批量生成 1:1 映射任务">
+                  <Button
+                    size="small"
+                    icon={<Layers size={13} strokeWidth={1.8} />}
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setBatchGenOpen(true);
+                    }}
+                  >
+                    批量建
+                  </Button>
+                </Tooltip>
+                <Tooltip title="上传标准 Excel (.xlsx) 批量导入映射，或下载模板与外网 AI 脱敏 Prompt">
+                  <Button
+                    size="small"
+                    icon={<FileSpreadsheet size={13} strokeWidth={1.8} />}
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setExcelModalTab('import');
+                      setExcelModalOpen(true);
+                    }}
+                  >
+                    Excel
+                  </Button>
+                </Tooltip>
+              </Space.Compact>
+
+              <Tooltip
+                title={
+                  enabledCount === 0
+                    ? '当前没有已启用的迁移任务，请先创建或启用至少 1 个任务'
+                    : undefined
+                }
+              >
+                <span>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<Play size={13} strokeWidth={2} />}
+                    loading={startingBatch}
+                    disabled={enabledCount === 0}
+                    onClick={handleStartFullBatch}
+                  >
+                    开始全量迁移
+                  </Button>
+                </span>
+              </Tooltip>
+            </div>
+          </div>
         }
       >
         {jobs.length === 0 && jobsLoaded ? (
@@ -3135,15 +3230,19 @@ export default function DagOrchestrationTab({
                             }
                       }
                     >
-                      仅看待确认 <span className="mono">({jobsWithPendingReviewCount})</span>
+                      仅看待确认 / AI待核 <span className="mono">({jobsWithPendingReviewCount})</span>
                     </Button>
                   </Tooltip>
                 )}
               </Space>
               <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
-                {selectedJobIds.length > 0
-                  ? `已勾选 ${selectedJobIds.length} 项，可在底部悬浮栏批量操作`
-                  : '点击「前置依赖任务」列可直接编辑执行顺序'}
+                {selectedJobIds.length > 0 ? (
+                  <>
+                    已勾选 <span className="mono">{selectedJobIds.length}</span> 项，可在底部悬浮栏批量操作
+                  </>
+                ) : (
+                  '点击「前置依赖任务」列可直接编辑执行顺序'
+                )}
               </span>
             </div>
 
@@ -3151,7 +3250,7 @@ export default function DagOrchestrationTab({
           size="small"
           rowKey="id"
           loading={loading}
-          scroll={{ x: 1220 }}
+          scroll={{ x: 1260 }}
           pagination={{
             current: effectivePage,
             pageSize,
@@ -3301,7 +3400,7 @@ export default function DagOrchestrationTab({
             {
               title: '迁移模式 / 策略',
               dataIndex: 'mappingType',
-              width: 148,
+              width: 182,
               render: (t: string, r: MigMappingJob) => {
                 const isTruncate = Boolean(
                   r.preCleanModeSummary && r.preCleanModeSummary.toUpperCase().includes('TRUNCATE')
@@ -3351,53 +3450,35 @@ export default function DagOrchestrationTab({
                     )}
                     {(r.pendingReviewFieldCount ?? 0) > 0 ? (
                       <Tooltip
-                        title={`该任务有 ${r.pendingReviewFieldCount} 个字段待确认${(r.remarkedFieldCount ?? 0) > 0 ? `，共 ${r.remarkedFieldCount} 条字段批注` : ''}，点击查看并就地消标`}
+                        title={`该任务有 ${r.pendingReviewFieldCount} 个字段处于「待确认 / AI待核」状态${(r.remarkedFieldCount ?? 0) > 0 ? `，共 ${r.remarkedFieldCount} 条字段批注` : ''}，点击查看并就地消标`}
                       >
-                        <button
-                          type="button"
+                        <InteractivePillButton
+                          ariaLabel={`查看任务 ${r.jobName} 的 ${r.pendingReviewFieldCount} 个待确认或AI待核字段`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleOpenReviewTracker(r.id);
-                          }}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            padding: 0,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
                           }}
                         >
                           <StatusPill tone="amber" mono>
                             <Flag size={10} strokeWidth={2.1} />
-                            待确认 {r.pendingReviewFieldCount} 列
+                            待确认/AI待核 {r.pendingReviewFieldCount} 列
                           </StatusPill>
-                        </button>
+                        </InteractivePillButton>
                       </Tooltip>
                     ) : (r.remarkedFieldCount ?? 0) > 0 ? (
                       <Tooltip title={`该任务有 ${r.remarkedFieldCount} 条字段备注，点击查看`}>
-                        <button
-                          type="button"
+                        <InteractivePillButton
+                          ariaLabel={`查看任务 ${r.jobName} 的 ${r.remarkedFieldCount} 条字段备注`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleOpenReviewTracker(r.id);
                           }}
-                          style={{
-                            border: '1px solid var(--border-default)',
-                            background: 'var(--bg-subtle)',
-                            color: 'var(--text-muted)',
-                            borderRadius: 999,
-                            padding: '1px 7px',
-                            fontSize: 'var(--fs-xs)',
-                            lineHeight: 1.5,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            cursor: 'pointer',
-                          }}
                         >
-                          <MessageSquareText size={10} strokeWidth={1.9} />
-                          <span className="mono">{r.remarkedFieldCount}</span>
-                        </button>
+                          <StatusPill tone="neutral" mono>
+                            <MessageSquareText size={10} strokeWidth={1.9} />
+                            {r.remarkedFieldCount}
+                          </StatusPill>
+                        </InteractivePillButton>
                       </Tooltip>
                     ) : null}
                   </Space>
@@ -4149,7 +4230,12 @@ export default function DagOrchestrationTab({
                 <Alert
                   type="warning"
                   showIcon
-                  message={`本次执行的 ${allPlanned.length} 个任务中共有 ${pendingTotal} 个字段标记为「待确认」，请确认是否继续启动迁移（仅提醒，不阻断执行）。`}
+                  message={
+                    <>
+                      本次执行的 <span className="mono">{allPlanned.length}</span> 个任务中共有{' '}
+                      <span className="mono">{pendingTotal}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移（仅提醒，不阻断执行）。
+                    </>
+                  }
                 />
               );
             })()}
@@ -4165,7 +4251,7 @@ export default function DagOrchestrationTab({
         title={
           <Space size={8}>
             <Flag size={16} strokeWidth={2} color="var(--status-amber)" />
-            <span>执行前待确认字段提醒</span>
+            <span>执行前待确认 / AI待核字段提醒</span>
           </Space>
         }
         footer={
@@ -4183,7 +4269,7 @@ export default function DagOrchestrationTab({
                   handleOpenReviewTracker(filterJobId);
                 }}
               >
-                查看待确认清单
+                查看待确认 / AI待核清单
               </Button>
               <Space size={8}>
                 <Button disabled={startingBatch} onClick={() => setPendingRunConfirm(null)}>
@@ -4199,7 +4285,7 @@ export default function DagOrchestrationTab({
                     void executeBatch(next.jobIds, next.singleJobId, true);
                   }}
                 >
-                  继续启动迁移
+                  仍继续执行
                 </Button>
               </Space>
             </div>
@@ -4211,12 +4297,17 @@ export default function DagOrchestrationTab({
             <Alert
               type="warning"
               showIcon
-              message={`本次执行的 ${pendingRunConfirm.execJobs.length} 个任务中共有 ${pendingRunConfirm.totalPendingFields} 个字段标记为「待确认」，请确认是否继续启动迁移`}
-              description="待确认标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以先打开待确认清单复核，或直接继续启动迁移。"
+              message={
+                <>
+                  本次执行的 <span className="mono">{pendingRunConfirm.execJobs.length}</span> 个任务中共有{' '}
+                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移
+                </>
+              }
+              description="「待确认 / AI待核」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以先打开清单复核，或直接点击「仍继续执行」。"
             />
             <div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                涉及待确认字段的任务（{pendingRunConfirm.affectedJobs.length} 个）：
+                涉及待确认 / AI待核字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个）：
               </div>
               <div
                 style={{
@@ -4232,25 +4323,18 @@ export default function DagOrchestrationTab({
                 }}
               >
                 {pendingRunConfirm.affectedJobs.map((j) => (
-                  <button
+                  <InteractivePillButton
                     key={j.id}
-                    type="button"
+                    ariaLabel={`打开任务 ${j.jobName} 的待确认 / AI待核清单`}
                     onClick={() => {
                       setPendingRunConfirm(null);
                       handleOpenReviewTracker(j.id);
-                    }}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      padding: 0,
-                      cursor: 'pointer',
-                      display: 'inline-flex',
                     }}
                   >
                     <StatusPill tone="amber" mono>
                       {j.jobName} · {j.pendingReviewFieldCount} 列
                     </StatusPill>
-                  </button>
+                  </InteractivePillButton>
                 ))}
               </div>
             </div>
@@ -4265,6 +4349,7 @@ export default function DagOrchestrationTab({
             projectId={project.id}
             projectName={project.name}
             initialJobFilter={reviewTrackerJobFilter}
+            jobs={jobs}
             onClose={() => setReviewTrackerOpen(false)}
             onChanged={() => {
               void loadJobs();

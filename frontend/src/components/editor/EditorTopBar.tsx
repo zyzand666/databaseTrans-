@@ -87,6 +87,7 @@ export interface EditorTopBarProps {
   serverLintLoading?: boolean;
   onRunServerLint?: () => void;
   onJumpToTargetCol?: (targetTable?: string, targetCol?: string) => void;
+  onLocatePendingField?: (targetIdx: number, rowIdx: number, targetCol?: string) => void;
   onAddDependsOn?: (jobCodeOrId: string) => void;
 }
 
@@ -145,6 +146,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   serverLintLoading = false,
   onRunServerLint,
   onJumpToTargetCol,
+  onLocatePendingField,
   onAddDependsOn,
 }: EditorTopBarProps) {
   const [jobSwitcherOpen, setJobSwitcherOpen] = useState(false);
@@ -601,6 +603,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
           serverLintLoading={serverLintLoading}
           onRunServerLint={onRunServerLint}
           onJumpToTargetCol={onJumpToTargetCol}
+          onLocatePendingField={onLocatePendingField}
           onAddDependsOn={onAddDependsOn}
         />
 

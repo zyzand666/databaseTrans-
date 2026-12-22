@@ -1671,10 +1671,13 @@ export interface ProjectFieldReviewResponse {
   items: ProjectFieldReviewItem[];
 }
 
+export type FieldReviewScope = 'all' | 'pending' | 'ai_draft' | 'remarked';
+
 export interface FieldReviewResolveItemReq {
   targetIdx?: number;
   targetTable?: string;
-  targetCol: string;
+  rowIdx?: number;
+  targetCol?: string;
   reviewStatus: FieldReviewStatus;
   remark?: string;
   keepExistingRemark?: boolean;

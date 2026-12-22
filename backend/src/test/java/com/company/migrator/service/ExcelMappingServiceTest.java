@@ -1498,6 +1498,167 @@ public class ExcelMappingServiceTest {
         Assertions.assertTrue(capRes.getPromptMarkdown().contains("安全截断说明"));
     }
 
+    @Test
+    void testExcelReviewStatusWarnSurrogateTruncationAndLegacyOverwritePreserve() throws Exception {
+        TestEnv env = setupLiveH2Env("REV_FIX");
+
+        // 1) [P1-BE-4] + [P2-BE-5] Invalid reviewStatus & >500-char Emoji remark produce WARN and safe truncation
+        StringBuilder emojiRemark = new StringBuilder();
+        for (int i = 0; i < 499; i++) {
+            emojiRemark.append('注');
+        }
+        emojiRemark.append("\uD83D\uDE00"); // Emoji straddling index 499..500
+        emojiRemark.append("溢出尾部");
+
+        byte[] warnWorkbook = buildCustomWorkbook(
+                new String[][]{
+                        {"JOB_WARN_REV", "审阅告警测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"JOB_WARN_REV", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "未知状态XYZ", emojiRemark.toString()},
+                        {"JOB_WARN_REV", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "", "", "ERROR", "待核对", "普通说明"}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+
+        ExcelMappingService.ExcelImportPreviewResult warnPreview = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "warn_review.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", warnWorkbook));
+        Assertions.assertEquals(1, warnPreview.getTotalJobs());
+        Assertions.assertEquals(Boolean.TRUE, warnPreview.getHasReviewStatusCol());
+        Assertions.assertEquals(Boolean.TRUE, warnPreview.getHasRemarkCol());
+
+        ExcelMappingService.ExcelPreviewJobItem warnItem = warnPreview.getJobs().get(0);
+        Assertions.assertEquals("WARNING", warnItem.getStatus());
+        boolean hasStatusWarn = false;
+        boolean hasRemarkTruncWarn = false;
+        for (ExcelMappingService.ExcelImportIssue iss : warnItem.getIssues()) {
+            if ("WARN".equals(iss.getSeverity()) && "核对状态".equals(iss.getColumn())
+                    && iss.getMessage().contains("未知状态XYZ")) {
+                hasStatusWarn = true;
+            }
+            if ("WARN".equals(iss.getSeverity()) && "业务说明".equals(iss.getColumn())
+                    && iss.getMessage().contains("超过 500 字符")) {
+                hasRemarkTruncWarn = true;
+            }
+        }
+        Assertions.assertTrue(hasStatusWarn, "Expected WARN for invalid reviewStatus; issues=" + warnItem.getIssues());
+        Assertions.assertTrue(hasRemarkTruncWarn, "Expected WARN for >500-char remark; issues=" + warnItem.getIssues());
+
+        MappingJobDsl.FieldMappingSpec parsedIdFm = warnItem.getDsl().getTargets().get(0).getFieldMappings().get(0);
+        Assertions.assertEquals("CONFIRMED", parsedIdFm.getReviewStatus());
+        Assertions.assertNotNull(parsedIdFm.getRemark());
+        Assertions.assertEquals(499, parsedIdFm.getRemark().length());
+        Assertions.assertFalse(Character.isHighSurrogate(parsedIdFm.getRemark().charAt(498)));
+        MappingJobDsl.FieldMappingSpec parsedNameFm = warnItem.getDsl().getTargets().get(0).getFieldMappings().get(1);
+        Assertions.assertEquals("PENDING", parsedNameFm.getReviewStatus());
+
+        // 2) [P2-BE-6] Legacy 13-column Excel (missing reviewStatus & remark headers) in OVERWRITE mode preserves existing review metadata
+        MappingJobDsl seedDsl = new MappingJobDsl();
+        seedDsl.getSource().setMode("SINGLE");
+        MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+        base.setAlias("t0");
+        base.setSchema("PUBLIC");
+        base.setTable("SRC_CUST");
+        seedDsl.getSource().setBaseTable(base);
+        MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+        tgt.setTargetId("tgt_1");
+        tgt.setSchema("PUBLIC");
+        tgt.setTable("TGT_CUST");
+        MappingJobDsl.FieldMappingSpec fId = directFm("ID", "t0.CUST_ID", null, null, "ERROR");
+        fId.setReviewStatus("PENDING");
+        fId.setRemark("老版本保留批注-ID");
+        fId.setRemarkUpdatedAt("2026-12-20T10:00:00+08:00");
+        MappingJobDsl.FieldMappingSpec fName = directFm("CUST_NAME", "t0.CUST_NAME", null, null, "ERROR");
+        fName.setReviewStatus("AI_DRAFT");
+        fName.setRemark("AI草稿说明-NAME");
+        fName.setRemarkUpdatedAt("2026-12-20T10:05:00+08:00");
+        tgt.setFieldMappings(Arrays.asList(fId, fName));
+        seedDsl.setTargets(Collections.singletonList(tgt));
+        MigMappingJob seeded = saveJob(env.tgtProj.getId(), "LEGACY_OW_JOB", "旧模板覆盖保留测试", seedDsl, Collections.<String>emptyList());
+
+        // Build legacy 13-column Excel (WITHOUT "核对状态" or "AI推理/业务说明" columns!)
+        byte[] legacy13ColBytes;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            writeSheet(wb, ExcelMappingService.SHEET_JOBS,
+                    new String[]{"任务编号", "任务名称", "来源模式", "主源表", "主源表别名", "全局WHERE条件", "自定义SQL", "目标表清单", "写入模式", "清空目标表", "前置依赖任务", "备注/AI说明"},
+                    new String[][]{
+                            {"LEGACY_OW_JOB", "旧模板覆盖保留测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                    });
+            writeSheet(wb, ExcelMappingService.SHEET_FIELDS,
+                    new String[]{"任务编号", "目标表名", "目标字段名", "目标字段中文名", "目标字段类型", "映射方式", "来源字段", "来源字段中文名", "公式或常量值", "字典码表编码", "清洗规则", "默认值", "超长策略"},
+                    new String[][]{
+                            {"LEGACY_OW_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR"},
+                            {"LEGACY_OW_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "TRIM", "", "ERROR"}
+                    });
+            writeSheet(wb, ExcelMappingService.SHEET_SOURCES,
+                    new String[]{"任务编号", "配置类型", "表名", "别名或顺序", "关联方式", "ON条件或分支WHERE", "UNION列对齐映射"},
+                    new String[0][]);
+            writeSheet(wb, ExcelMappingService.SHEET_RULES,
+                    new String[]{"任务编号", "规则类型", "作用对象", "主表达式/写入条件", "扩展配置"},
+                    new String[0][]);
+            writeSheet(wb, ExcelMappingService.SHEET_DICTS,
+                    new String[]{"字典编码", "字典名称", "老库源值", "新库目标值", "说明"},
+                    new String[0][]);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            wb.write(baos);
+            legacy13ColBytes = baos.toByteArray();
+        }
+
+        ExcelMappingService.ExcelImportPreviewResult legacyPreview = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "legacy_13col.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", legacy13ColBytes));
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getHasReviewStatusCol());
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getHasRemarkCol());
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getJobs().get(0).getHasReviewStatusCol());
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getJobs().get(0).getHasRemarkCol());
+
+        ExcelMappingService.ExcelImportCommitReq owReq = buildCommitReq(legacyPreview, "OVERWRITE", false, false);
+        ExcelMappingService.ExcelImportCommitResult owRes = excelMappingService.commitExcelImport(env.tgtProj.getId(), owReq);
+        Assertions.assertEquals(1, owRes.getOverwrittenCount());
+
+        MappingJobDsl afterLegacyOw = mappingJobService.parseDsl(mappingJobService.getById(seeded.getId()).getDslJson());
+        MappingJobDsl.FieldMappingSpec afterId = afterLegacyOw.getTargets().get(0).getFieldMappings().get(0);
+        MappingJobDsl.FieldMappingSpec afterName = afterLegacyOw.getTargets().get(0).getFieldMappings().get(1);
+        Assertions.assertEquals("PENDING", afterId.getReviewStatus());
+        Assertions.assertEquals("老版本保留批注-ID", afterId.getRemark());
+        Assertions.assertEquals("2026-12-20T10:00:00+08:00", afterId.getRemarkUpdatedAt());
+        Assertions.assertEquals("AI_DRAFT", afterName.getReviewStatus());
+        Assertions.assertEquals("AI草稿说明-NAME", afterName.getRemark());
+        Assertions.assertEquals(Collections.singletonList("TRIM"), afterName.getTransforms());
+
+        // 3) Modern 15-column Excel with explicit empty review columns DOES clear existing review metadata on OVERWRITE
+        byte[] modernClearBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"LEGACY_OW_JOB", "旧模板覆盖保留测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"LEGACY_OW_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "已确认", ""},
+                        {"LEGACY_OW_JOB", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "TRIM", "", "ERROR", "已确认", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+        ExcelMappingService.ExcelImportPreviewResult modernPreview = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "modern_clear.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", modernClearBytes));
+        Assertions.assertEquals(Boolean.TRUE, modernPreview.getHasReviewStatusCol());
+        Assertions.assertEquals(Boolean.TRUE, modernPreview.getHasRemarkCol());
+        ExcelMappingService.ExcelImportCommitResult modernOwRes =
+                excelMappingService.commitExcelImport(env.tgtProj.getId(), buildCommitReq(modernPreview, "OVERWRITE", false, false));
+        Assertions.assertEquals(1, modernOwRes.getOverwrittenCount());
+        MappingJobDsl afterModernOw = mappingJobService.parseDsl(mappingJobService.getById(seeded.getId()).getDslJson());
+        Assertions.assertEquals("CONFIRMED", afterModernOw.getTargets().get(0).getFieldMappings().get(0).getReviewStatus());
+        Assertions.assertNull(afterModernOw.getTargets().get(0).getFieldMappings().get(0).getRemark());
+        Assertions.assertNull(afterModernOw.getTargets().get(0).getFieldMappings().get(0).getRemarkUpdatedAt());
+    }
+
     // ---- Helpers ----
 
     private MigMappingJob saveJob(Long projectId, String code, String name, MappingJobDsl dsl, List<String> deps) throws Exception {
@@ -1568,6 +1729,8 @@ public class ExcelMappingServiceTest {
         req.setConflictStrategy(conflictStrategy);
         req.setImportDicts(importDicts);
         req.setAllowDraftOnError(allowDraftOnError);
+        req.setHasReviewStatusCol(preview.getHasReviewStatusCol());
+        req.setHasRemarkCol(preview.getHasRemarkCol());
         req.setDicts(preview.getDicts());
         List<ExcelMappingService.ExcelCommitJobItem> items = new ArrayList<ExcelMappingService.ExcelCommitJobItem>();
         for (ExcelMappingService.ExcelPreviewJobItem pj : preview.getJobs()) {
@@ -1577,6 +1740,8 @@ public class ExcelMappingServiceTest {
             ci.setDependsOn(pj.getDependsOn());
             ci.setDsl(pj.getDsl());
             ci.setHasErrors("ERROR".equalsIgnoreCase(pj.getStatus()));
+            ci.setHasReviewStatusCol(pj.getHasReviewStatusCol());
+            ci.setHasRemarkCol(pj.getHasRemarkCol());
             items.add(ci);
         }
         req.setJobs(items);

@@ -58,6 +58,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
@@ -79,7 +80,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class MappingJobService {
@@ -106,10 +109,29 @@ public class MappingJobService {
     private final UnionColumnAligner unionColumnAligner = new UnionColumnAligner();
     private final Map<Long, CachedProjectDsls> parsedProjectDslCache = new ConcurrentHashMap<Long, CachedProjectDsls>();
     private final Map<String, CachedProjectMemory> projectMemoryCache = new ConcurrentHashMap<String, CachedProjectMemory>();
+    private final ConcurrentHashMap<Long, Object> jobWriteLocks = new ConcurrentHashMap<Long, Object>();
 
     @Autowired(required = false)
     @Qualifier("controlPlaneIoExecutor")
     private ExecutorService sharedIoExecutor;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    private Object getJobWriteLock(Long jobId) {
+        if (jobId == null) {
+            return new Object();
+        }
+        return jobWriteLocks.computeIfAbsent(jobId, k -> new Object());
+    }
+
+    private <T> T executeInTx(Supplier<T> action) {
+        if (transactionManager != null) {
+            TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+            return txTemplate.execute(status -> action.get());
+        }
+        return action.get();
+    }
 
     private static class ParsedJobLite {
         final Long id;
@@ -230,6 +252,12 @@ public class MappingJobService {
                         .orderByAsc(MigMappingJob::getId));
     }
 
+    /** Full job rows including dsl_json AND enriched summary/review counts (for includeDsl=true API). */
+    public List<MigMappingJob> listFullEnrichedByProject(Long projectId) {
+        List<MigMappingJob> raw = listByProject(projectId);
+        return enrichJobSummaries(projectId, raw);
+    }
+
     /** Lightweight projection excluding heavy dsl_json CLOB/TEXT column, enriched with cached DSL & latest-run summaries. */
     public List<MigMappingJob> listSummaryByProject(Long projectId) {
         List<MigMappingJob> raw = jobMapper.selectList(
@@ -299,6 +327,12 @@ public class MappingJobService {
             if (j == null) continue;
             MappingJobSummaryDto dto = MappingJobSummaryDto.from(j);
             MappingJobDsl dsl = dslByJobId.get(j.getId());
+            if (dsl == null && !isBlank(j.getDslJson())) {
+                try {
+                    dsl = objectMapper.readValue(j.getDslJson(), MappingJobDsl.class);
+                } catch (Exception ignored) {
+                }
+            }
             if (dsl != null) {
                 populateDslSummaryFields(dto, dsl);
             }
@@ -676,23 +710,32 @@ public class MappingJobService {
         return job;
     }
 
-    @Transactional
     public MigMappingJob save(MigMappingJob req, String changeNote) {
         return save(req, changeNote, false);
     }
 
-    @Transactional
     public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave) {
         return save(req, changeNote, autoSave, false);
     }
 
-    @Transactional
     public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave, boolean forceSave) {
-        boolean strictValidate = !autoSave && !forceSave && req.getId() != null;
-        return saveInternal(req, changeNote, autoSave, strictValidate);
+        boolean strictValidate = !autoSave && !forceSave && req != null && req.getId() != null;
+        if (req != null && req.getId() != null) {
+            synchronized (getJobWriteLock(req.getId())) {
+                MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate));
+                if (saved != null && saved.getProjectId() != null) {
+                    parsedProjectDslCache.remove(saved.getProjectId());
+                }
+                return saved;
+            }
+        }
+        MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate));
+        if (saved != null && saved.getProjectId() != null) {
+            parsedProjectDslCache.remove(saved.getProjectId());
+        }
+        return saved;
     }
 
-    @Transactional
     protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave, boolean strictValidate) {
         // Fast-path for pure metadata-only updates (uiLayoutJson / enabled only):
         // zero dsl_json CLOB read/write, zero DSL parse, zero duplicate-name check, zero topo sort
@@ -748,6 +791,9 @@ public class MappingJobService {
             projectId = existing.getProjectId();
         }
         MappingJobDsl dsl = validateDsl(req.getDslJson(), strictValidate && !lightweightMetaUpdate, projectId);
+        if (!lightweightMetaUpdate) {
+            normalizeAndValidateDslFieldReviews(dsl);
+        }
 
         // If client updated dependsOnJson without passing full dslJson, keep dsl.dependsOn synchronized
         if (lightweightMetaUpdate && req.getDependsOnJson() != null) {
@@ -1282,15 +1328,22 @@ public class MappingJobService {
         return null;
     }
 
-    @Transactional
     public MigMappingJob rollbackSnapshot(Long jobId, Long snapshotId) {
-        MigMappingJob job = getById(jobId);
-        MigMappingSnapshot snap = snapshotMapper.selectById(snapshotId);
-        if (snap == null || !jobId.equals(snap.getJobId())) {
-            throw new BizException(ErrorCode.NOT_FOUND, "快照不存在: " + snapshotId);
+        synchronized (getJobWriteLock(jobId)) {
+            MigMappingJob saved = executeInTx(() -> {
+                MigMappingJob job = getById(jobId);
+                MigMappingSnapshot snap = snapshotMapper.selectById(snapshotId);
+                if (snap == null || !jobId.equals(snap.getJobId())) {
+                    throw new BizException(ErrorCode.NOT_FOUND, "快照不存在: " + snapshotId);
+                }
+                job.setDslJson(snap.getDslJson());
+                return saveInternal(job, "回滚至版本 v" + snap.getVersion(), false, false);
+            });
+            if (saved != null && saved.getProjectId() != null) {
+                parsedProjectDslCache.remove(saved.getProjectId());
+            }
+            return saved;
         }
-        job.setDslJson(snap.getDslJson());
-        return saveInternal(job, "回滚至版本 v" + snap.getVersion(), false, false);
     }
 
     public DryRunExecutor.DryRunResult dryRun(Long jobId, String overrideDslJson, int sampleSize) {
@@ -3036,6 +3089,7 @@ public class MappingJobService {
             }
 
             MappingJobDsl dsl = validateDsl(workingDslJson, false);
+            normalizeAndValidateDslFieldReviews(dsl);
             List<String> remappedDeps = new ArrayList<String>();
             Set<String> depSeen = new LinkedHashSet<String>();
             List<String> rawDeps = plan.parsed.dependsOn != null ? plan.parsed.dependsOn : dsl.getDependsOn();
@@ -3179,6 +3233,7 @@ public class MappingJobService {
             }
         }
         result.setImportedDictsCount(dictsImported);
+        parsedProjectDslCache.remove(projectId);
         return result;
     }
 
@@ -3343,12 +3398,24 @@ public class MappingJobService {
             finalName = pickUniqueJobName(orig.getJobName() + " (副本)", usedNamesLower);
         }
 
+        boolean preserveFieldReviews = req != null && Boolean.TRUE.equals(req.getPreserveFieldReviews());
         String clonedDslJson = orig.getDslJson();
         if (!isBlank(clonedDslJson)) {
             try {
                 MappingJobDsl dsl = objectMapper.readValue(clonedDslJson, MappingJobDsl.class);
                 dsl.setJobCode(finalCode);
                 dsl.setJobName(finalName);
+                if (!preserveFieldReviews && dsl.getTargets() != null) {
+                    for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                        if (ts == null || ts.getFieldMappings() == null) continue;
+                        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                            if (fm == null) continue;
+                            fm.setReviewStatus(null);
+                            fm.setRemark(null);
+                            fm.setRemarkUpdatedAt(null);
+                        }
+                    }
+                }
                 clonedDslJson = objectMapper.writeValueAsString(dsl);
             } catch (Exception ignored) {
             }
@@ -3389,10 +3456,42 @@ public class MappingJobService {
     // =========================================================================
 
     private static final int MAX_FIELD_REMARK_LEN = 500;
+    private static final int MAX_EXCEL_CELL_CHARS = 32767;
     private static final String[] FIELD_REVIEW_EXPORT_HEADERS = {
             "任务编号", "任务名称", "目标表", "目标字段", "映射方式",
             "映射规则简览", "审阅状态", "批注/疑点说明", "最近更新时间", "确认结论(评审填写)"
     };
+
+    /**
+     * UTF-16 surrogate-pair safe truncation so supplementary characters (e.g. Emoji) are never split.
+     */
+    public static String truncateSafeUtf16(String s, int maxChars) {
+        if (s == null) {
+            return null;
+        }
+        if (maxChars <= 0) {
+            return "";
+        }
+        if (s.length() <= maxChars) {
+            return s;
+        }
+        int end = maxChars;
+        if (end > 0 && Character.isHighSurrogate(s.charAt(end - 1))) {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    public static String normalizeFieldRemark(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return truncateSafeUtf16(trimmed, MAX_FIELD_REMARK_LEN);
+    }
 
     public static String normalizeFieldReviewStatus(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
@@ -3408,22 +3507,63 @@ public class MappingJobService {
         return "CONFIRMED";
     }
 
-    private static String parseExplicitFieldReviewStatus(String raw) {
+    public static String parseExplicitFieldReviewStatus(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
             return null;
         }
         String trimmed = raw.trim();
         String up = trimmed.toUpperCase(Locale.ROOT);
-        if ("CONFIRMED".equals(up) || "已确认".equals(trimmed)) {
+        if ("CONFIRMED".equals(up) || "已确认".equals(trimmed) || "确认".equals(trimmed)) {
             return "CONFIRMED";
         }
-        if ("PENDING".equals(up) || "待确认".equals(trimmed)) {
+        if ("PENDING".equals(up) || "待确认".equals(trimmed) || "待核对".equals(trimmed) || "待核".equals(trimmed)) {
             return "PENDING";
         }
-        if ("AI_DRAFT".equals(up) || "AI生成".equals(up) || "AI待核".equals(up)) {
+        if ("AI_DRAFT".equals(up) || "AI生成".equals(up) || "AI待核".equals(up) || "AI草稿".equals(up)) {
             return "AI_DRAFT";
         }
         throw new BizException(ErrorCode.INVALID_PARAM, "不支持的字段审阅状态: " + raw);
+    }
+
+    /**
+     * Normalizes & validates field-level review metadata on a DSL before persisting via save() / importJobs().
+     */
+    private static void normalizeAndValidateDslFieldReviews(MappingJobDsl dsl) {
+        if (dsl == null || dsl.getTargets() == null) {
+            return;
+        }
+        String isoNow = null;
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts == null || ts.getFieldMappings() == null) {
+                continue;
+            }
+            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                if (fm == null) {
+                    continue;
+                }
+                String parsedStatus = parseExplicitFieldReviewStatus(fm.getReviewStatus());
+                if (fm.getReviewStatus() != null) {
+                    fm.setReviewStatus(parsedStatus);
+                }
+                String normRemark = normalizeFieldRemark(fm.getRemark());
+                fm.setRemark(normRemark);
+
+                boolean needsAttention = "PENDING".equals(parsedStatus) || "AI_DRAFT".equals(parsedStatus);
+                if (needsAttention || normRemark != null) {
+                    if (isBlank(fm.getRemarkUpdatedAt())) {
+                        if (isoNow == null) {
+                            isoNow = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS)
+                                    .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                        }
+                        fm.setRemarkUpdatedAt(isoNow);
+                    } else {
+                        fm.setRemarkUpdatedAt(fm.getRemarkUpdatedAt().trim());
+                    }
+                } else {
+                    fm.setRemarkUpdatedAt(null);
+                }
+            }
+        }
     }
 
     private static String formatReviewStatusLabel(String status) {
@@ -3453,24 +3593,51 @@ public class MappingJobService {
             if (expr.isEmpty()) {
                 return "-";
             }
-            return expr.length() > 80 ? (expr.substring(0, 77) + "...") : expr;
+            return expr.length() > 80 ? (truncateSafeUtf16(expr, 77) + "...") : expr;
         }
         if ("CONST".equals(mode)) {
             String val = fm.getConstVal() != null ? fm.getConstVal() : "";
-            String preview = val.length() > 60 ? (val.substring(0, 57) + "...") : val;
+            String preview = val.length() > 60 ? (truncateSafeUtf16(val, 57) + "...") : val;
             return "常量:" + preview;
         }
         return !srcCol.isEmpty() ? srcCol : "-";
+    }
+
+    private static String normalizeFieldReviewScope(String scope) {
+        String normScope = !isBlank(scope) ? scope.trim().toLowerCase(Locale.ROOT) : "all";
+        if (!"pending".equals(normScope) && !"ai_draft".equals(normScope) && !"remarked".equals(normScope)) {
+            return "all";
+        }
+        return normScope;
+    }
+
+    private static boolean matchesFieldReviewKeyword(ProjectFieldReviewItem item, String kwLower) {
+        if (kwLower == null || kwLower.isEmpty()) {
+            return true;
+        }
+        String tgtTable = item.getTargetTable() != null ? item.getTargetTable() : "";
+        String tgtCol = item.getTargetCol() != null ? item.getTargetCol() : "";
+        return (item.getJobName() != null && item.getJobName().toLowerCase(Locale.ROOT).contains(kwLower))
+                || (item.getJobCode() != null && item.getJobCode().toLowerCase(Locale.ROOT).contains(kwLower))
+                || tgtTable.toLowerCase(Locale.ROOT).contains(kwLower)
+                || tgtCol.toLowerCase(Locale.ROOT).contains(kwLower)
+                || (tgtTable + "." + tgtCol).toLowerCase(Locale.ROOT).contains(kwLower)
+                || (item.getSourceSummary() != null && item.getSourceSummary().toLowerCase(Locale.ROOT).contains(kwLower))
+                || (item.getMode() != null && item.getMode().toLowerCase(Locale.ROOT).contains(kwLower))
+                || (item.getRemark() != null && item.getRemark().toLowerCase(Locale.ROOT).contains(kwLower));
     }
 
     /**
      * Aggregates project-wide field review flags and remarks from cached parsed DSLs (ordered by job id ASC).
      */
     public ProjectFieldReviewResponse listProjectFieldReviews(Long projectId, String scope) {
-        String normScope = !isBlank(scope) ? scope.trim().toLowerCase(Locale.ROOT) : "all";
-        if (!"pending".equals(normScope) && !"remarked".equals(normScope)) {
-            normScope = "all";
-        }
+        return listProjectFieldReviews(projectId, scope, null, null);
+    }
+
+    public ProjectFieldReviewResponse listProjectFieldReviews(Long projectId, String scope, Long jobId, String keyword) {
+        projectService.getById(projectId);
+        String normScope = normalizeFieldReviewScope(scope);
+        String kwLower = !isBlank(keyword) ? keyword.trim().toLowerCase(Locale.ROOT) : null;
         CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
         ProjectFieldReviewResponse resp = new ProjectFieldReviewResponse();
         int totalPendingCount = 0;
@@ -3480,6 +3647,9 @@ public class MappingJobService {
 
         for (ParsedJobLite pj : cached.jobs) {
             if (pj == null || pj.dsl == null || pj.dsl.getTargets() == null) {
+                continue;
+            }
+            if (jobId != null && !jobId.equals(pj.id)) {
                 continue;
             }
             String jobCode = !isBlank(pj.jobCode) ? pj.jobCode.trim()
@@ -3517,7 +3687,9 @@ public class MappingJobService {
 
                     boolean include;
                     if ("pending".equals(normScope)) {
-                        include = isPending || isAiDraft;
+                        include = isPending;
+                    } else if ("ai_draft".equals(normScope)) {
+                        include = isAiDraft;
                     } else if ("remarked".equals(normScope)) {
                         include = hasRemark;
                     } else {
@@ -3540,6 +3712,9 @@ public class MappingJobService {
                     item.setReviewStatus(normStatus);
                     item.setRemark(hasRemark ? fm.getRemark().trim() : null);
                     item.setRemarkUpdatedAt(!isBlank(fm.getRemarkUpdatedAt()) ? fm.getRemarkUpdatedAt().trim() : null);
+                    if (kwLower != null && !matchesFieldReviewKeyword(item, kwLower)) {
+                        continue;
+                    }
                     resp.getItems().add(item);
                     if (pj.id != null) {
                         matchedJobIds.add(pj.id);
@@ -3559,12 +3734,38 @@ public class MappingJobService {
      * In-place updates reviewStatus / remark for one or more field mappings of a job,
      * bumps version, records a MigMappingSnapshot, and invalidates parsedProjectDslCache.
      */
-    @Transactional
     public FieldReviewResolveResult resolveJobFieldReviews(Long jobId, List<FieldReviewResolveItemReq> items) {
+        return resolveJobFieldReviews(jobId, items, null, null);
+    }
+
+    public FieldReviewResolveResult resolveJobFieldReviews(
+            Long jobId, List<FieldReviewResolveItemReq> items, Long projectId, Integer expectedVersion) {
         if (jobId == null || items == null || items.isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "jobId 与待更新字段审阅项不能为空");
         }
+        synchronized (getJobWriteLock(jobId)) {
+            final Long[] projectIdToEvict = new Long[1];
+            FieldReviewResolveResult result = executeInTx(() ->
+                    doResolveJobFieldReviewsInTx(jobId, items, projectId, expectedVersion, projectIdToEvict));
+            if (result != null && result.getUpdatedCount() > 0 && projectIdToEvict[0] != null) {
+                parsedProjectDslCache.remove(projectIdToEvict[0]);
+            }
+            return result;
+        }
+    }
+
+    private FieldReviewResolveResult doResolveJobFieldReviewsInTx(
+            Long jobId, List<FieldReviewResolveItemReq> items, Long projectId, Integer expectedVersion,
+            Long[] projectIdToEvict) {
         MigMappingJob job = getById(jobId);
+        if (projectId != null && !projectId.equals(job.getProjectId())) {
+            throw new BizException(ErrorCode.NOT_FOUND, "映射任务不存在或不属于当前项目");
+        }
+        int currentVersion = job.getVersion() != null ? job.getVersion().intValue() : 1;
+        if (expectedVersion != null && expectedVersion.intValue() != currentVersion) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "任务已被其他操作更新，请刷新后重试");
+        }
+
         MappingJobDsl dsl = parseDsl(job.getDslJson());
         List<MappingJobDsl.TargetTableSpec> targets = dsl != null && dsl.getTargets() != null
                 ? dsl.getTargets() : Collections.<MappingJobDsl.TargetTableSpec>emptyList();
@@ -3574,43 +3775,46 @@ public class MappingJobService {
         int updatedCount = 0;
 
         for (FieldReviewResolveItemReq reqItem : items) {
-            if (reqItem == null || isBlank(reqItem.getTargetCol())) {
+            if (reqItem == null) {
+                continue;
+            }
+            // Always validate reviewStatus eagerly even if target/field does not match
+            String parsedStatus = parseExplicitFieldReviewStatus(reqItem.getReviewStatus());
+            String wantedCol = reqItem.getTargetCol() != null ? reqItem.getTargetCol().trim() : "";
+            Integer wantedRowIdx = reqItem.getRowIdx();
+            if (wantedCol.isEmpty() && (wantedRowIdx == null || wantedRowIdx.intValue() < 0)) {
                 continue;
             }
             MappingJobDsl.TargetTableSpec target = locateTargetForReview(targets, reqItem.getTargetIdx(), reqItem.getTargetTable());
             if (target == null || target.getFieldMappings() == null) {
                 continue;
             }
-            String wantedCol = reqItem.getTargetCol().trim();
-            MappingJobDsl.FieldMappingSpec matchedFm = null;
-            for (MappingJobDsl.FieldMappingSpec fm : target.getFieldMappings()) {
-                if (fm != null && !isBlank(fm.getTargetCol()) && fm.getTargetCol().trim().equalsIgnoreCase(wantedCol)) {
-                    matchedFm = fm;
-                    break;
-                }
-            }
+            MappingJobDsl.FieldMappingSpec matchedFm = locateFieldForReview(target.getFieldMappings(), wantedRowIdx, wantedCol);
             if (matchedFm == null) {
                 continue;
             }
 
-            String parsedStatus = parseExplicitFieldReviewStatus(reqItem.getReviewStatus());
-            if (parsedStatus != null) {
-                matchedFm.setReviewStatus(parsedStatus);
+            String prevStatusNorm = normalizeFieldReviewStatus(matchedFm.getReviewStatus());
+            String prevRemarkNorm = normalizeFieldRemark(matchedFm.getRemark());
+
+            String nextStatusNorm = parsedStatus != null ? parsedStatus : prevStatusNorm;
+            boolean preserveRemark = Boolean.TRUE.equals(reqItem.getKeepExistingRemark())
+                    || (reqItem.getKeepExistingRemark() == null && reqItem.getRemark() == null);
+            String nextRemarkNorm = preserveRemark ? prevRemarkNorm : normalizeFieldRemark(reqItem.getRemark());
+
+            boolean statusChanged = !prevStatusNorm.equals(nextStatusNorm);
+            boolean remarkChanged = !equalsNullSafe(prevRemarkNorm, nextRemarkNorm);
+            if (!statusChanged && !remarkChanged) {
+                continue;
             }
-            if (!Boolean.TRUE.equals(reqItem.getKeepExistingRemark())) {
-                if (reqItem.getRemark() == null) {
-                    matchedFm.setRemark(null);
-                } else {
-                    String trimmed = reqItem.getRemark().trim();
-                    if (trimmed.isEmpty()) {
-                        matchedFm.setRemark(null);
-                    } else {
-                        matchedFm.setRemark(trimmed.length() > MAX_FIELD_REMARK_LEN
-                                ? trimmed.substring(0, MAX_FIELD_REMARK_LEN) : trimmed);
-                    }
-                }
+
+            matchedFm.setReviewStatus(nextStatusNorm);
+            matchedFm.setRemark(nextRemarkNorm);
+            if ("PENDING".equals(nextStatusNorm) || "AI_DRAFT".equals(nextStatusNorm) || nextRemarkNorm != null) {
+                matchedFm.setRemarkUpdatedAt(isoNow);
+            } else {
+                matchedFm.setRemarkUpdatedAt(null);
             }
-            matchedFm.setRemarkUpdatedAt(isoNow);
             updatedCount++;
         }
 
@@ -3630,7 +3834,6 @@ public class MappingJobService {
             }
         }
 
-        int currentVersion = job.getVersion() != null ? job.getVersion().intValue() : 1;
         if (updatedCount > 0) {
             String updatedDslJson;
             try {
@@ -3656,6 +3859,7 @@ public class MappingJobService {
             pruneOldSnapshots(job.getId());
 
             if (job.getProjectId() != null) {
+                projectIdToEvict[0] = job.getProjectId();
                 parsedProjectDslCache.remove(job.getProjectId());
             }
             currentVersion = nextVer;
@@ -3668,6 +3872,34 @@ public class MappingJobService {
         result.setRemarkedFieldCount(remarkedCount);
         result.setVersion(currentVersion);
         return result;
+    }
+
+    private static MappingJobDsl.FieldMappingSpec locateFieldForReview(
+            List<MappingJobDsl.FieldMappingSpec> fms, Integer rowIdx, String wantedCol) {
+        if (fms == null || fms.isEmpty()) {
+            return null;
+        }
+        String col = wantedCol != null ? wantedCol.trim() : "";
+        if (rowIdx != null && rowIdx.intValue() >= 0 && rowIdx.intValue() < fms.size()) {
+            MappingJobDsl.FieldMappingSpec byRow = fms.get(rowIdx.intValue());
+            if (byRow != null) {
+                String rowCol = byRow.getTargetCol() != null ? byRow.getTargetCol().trim() : "";
+                if (col.isEmpty() && rowCol.isEmpty()) {
+                    return byRow;
+                }
+                if (!col.isEmpty() && rowCol.equalsIgnoreCase(col)) {
+                    return byRow;
+                }
+            }
+        }
+        if (!col.isEmpty()) {
+            for (MappingJobDsl.FieldMappingSpec fm : fms) {
+                if (fm != null && !isBlank(fm.getTargetCol()) && fm.getTargetCol().trim().equalsIgnoreCase(col)) {
+                    return fm;
+                }
+            }
+        }
+        return null;
     }
 
     private static MappingJobDsl.TargetTableSpec locateTargetForReview(
@@ -3683,13 +3915,13 @@ public class MappingJobService {
                         || (byIdx.getTable() != null && byIdx.getTable().trim().equalsIgnoreCase(wantedTbl))) {
                     return byIdx;
                 }
-                // targetIdx exists but table name differs (e.g. reordered); try matching by table name first
+                // targetIdx exists but table name differs (e.g. reordered); match by table name and NEVER fall back to byIdx
                 for (MappingJobDsl.TargetTableSpec ts : targets) {
                     if (ts != null && ts.getTable() != null && ts.getTable().trim().equalsIgnoreCase(wantedTbl)) {
                         return ts;
                     }
                 }
-                return byIdx;
+                return null;
             }
         }
         if (!wantedTbl.isEmpty()) {
@@ -3707,12 +3939,13 @@ public class MappingJobService {
      * Generates a polished .xlsx review checklist workbook for business sign-off.
      */
     public FieldReviewExportBinary exportProjectFieldReviewsExcel(Long projectId, String scope) {
+        return exportProjectFieldReviewsExcel(projectId, scope, null, null);
+    }
+
+    public FieldReviewExportBinary exportProjectFieldReviewsExcel(Long projectId, String scope, Long jobId, String keyword) {
         MigProject project = projectService.getById(projectId);
-        String normScope = !isBlank(scope) ? scope.trim().toLowerCase(Locale.ROOT) : "all";
-        if (!"pending".equals(normScope) && !"remarked".equals(normScope)) {
-            normScope = "all";
-        }
-        ProjectFieldReviewResponse data = listProjectFieldReviews(projectId, normScope);
+        String normScope = normalizeFieldReviewScope(scope);
+        ProjectFieldReviewResponse data = listProjectFieldReviews(projectId, normScope, jobId, keyword);
 
         try (XSSFWorkbook wb = new XSSFWorkbook();
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
@@ -3788,7 +4021,6 @@ public class MappingJobService {
                 ProjectFieldReviewItem it = items.get(i);
                 int rowIdx = i + 1;
                 Row row = sheet.createRow(rowIdx);
-                row.setHeightInPoints(21f);
                 boolean stripe = (rowIdx % 2 == 0);
                 String statusNorm = normalizeFieldReviewStatus(it.getReviewStatus());
                 String[] vals = new String[]{
@@ -3803,8 +4035,15 @@ public class MappingJobService {
                         it.getRemarkUpdatedAt() != null ? it.getRemarkUpdatedAt() : "",
                         ""
                 };
+                String safeSourceSummary = "";
+                String safeRemark = "";
                 for (int c = 0; c < colCount; c++) {
-                    String val = vals[c];
+                    String val = truncateSafeUtf16(vals[c] != null ? vals[c] : "", MAX_EXCEL_CELL_CHARS);
+                    if (c == 5) {
+                        safeSourceSummary = val;
+                    } else if (c == 7) {
+                        safeRemark = val;
+                    }
                     Cell cell = row.createCell(c, CellType.STRING);
                     cell.setCellValue(val);
                     if (c == 6) {
@@ -3827,6 +4066,10 @@ public class MappingJobService {
                         maxWidths[c] = w;
                     }
                 }
+                int lines = Math.max(
+                        estimateExcelWrappedLineCount(safeRemark, 44),
+                        estimateExcelWrappedLineCount(safeSourceSummary, 44));
+                row.setHeightInPoints(Math.min(180f, Math.max(22f, lines * 16f + 8f)));
             }
 
             // Generous minimum width for reviewer sign-off column
@@ -3876,7 +4119,44 @@ public class MappingJobService {
     private static boolean startsWithExcelFormulaTrigger(String s) {
         if (s == null || s.isEmpty()) return false;
         char c = s.charAt(0);
-        return c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r';
+        if (c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r' || c == '\n') {
+            return true;
+        }
+        String trimmed = s.trim();
+        if (!trimmed.isEmpty()) {
+            char tc = trimmed.charAt(0);
+            if (tc == '=' || tc == '+' || tc == '-' || tc == '@') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int estimateExcelWrappedLineCount(String text, int wrapWidth) {
+        if (text == null || text.isEmpty()) {
+            return 1;
+        }
+        int safeWrap = Math.max(10, wrapWidth);
+        int totalLines = 0;
+        int curWidth = 0;
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            char ch = text.charAt(i);
+            if (ch == '\r') {
+                if (i + 1 < len && text.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                totalLines += Math.max(1, (curWidth + safeWrap - 1) / safeWrap);
+                curWidth = 0;
+            } else if (ch == '\n') {
+                totalLines += Math.max(1, (curWidth + safeWrap - 1) / safeWrap);
+                curWidth = 0;
+            } else {
+                curWidth += (ch > 127 ? 2 : 1);
+            }
+        }
+        totalLines += Math.max(1, (curWidth + safeWrap - 1) / safeWrap);
+        return Math.max(1, totalLines);
     }
 
     private static int estimateExcelDisplayWidth(String text) {
@@ -3931,6 +4211,7 @@ public class MappingJobService {
     public static class FieldReviewResolveItemReq {
         private Integer targetIdx;
         private String targetTable;
+        private Integer rowIdx;
         private String targetCol;
         private String reviewStatus;
         private String remark;
@@ -3985,6 +4266,7 @@ public class MappingJobService {
     public static class CloneJobReq {
         private String jobCode;
         private String jobName;
+        private Boolean preserveFieldReviews;
     }
 
     @SuppressWarnings("unchecked")

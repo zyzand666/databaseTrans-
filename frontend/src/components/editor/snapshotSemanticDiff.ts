@@ -852,16 +852,37 @@ export function buildSemanticDslDiff(
   };
 }
 
-export function formatFieldShort(fm?: FieldMappingSpec): string {
+function formatFieldReviewSuffix(fm?: FieldMappingSpec, includeConfirmedStatus = false): string {
+  if (!fm) return '';
+  const parts: string[] = [];
+  const rev = normReviewStatus(fm);
+  if (rev !== 'CONFIRMED' || includeConfirmedStatus) {
+    parts.push(`[${REVIEW_STATUS_LABELS[rev] || rev}]`);
+  }
+  const rem = (fm.remark || '').trim().replace(/\s+/g, ' ');
+  if (rem) {
+    const shortRem = rem.length > 60 ? `${rem.slice(0, 58)}…` : rem;
+    parts.push(`备注:${shortRem}`);
+  }
+  return parts.length > 0 ? ` · ${parts.join(' ')}` : '';
+}
+
+export function formatFieldShort(
+  fm?: FieldMappingSpec,
+  options?: { includeConfirmedStatus?: boolean }
+): string {
   if (!fm) return '（无）';
   const mode = normMode(fm);
   const label = FIELD_MODE_LABELS[mode] || mode;
-  if (mode === 'EXPR') return `[${label}] ${fm.expr || '(空)'}`;
-  if (mode === 'CONST') return `[${label}] "${fm.constVal ?? ''}"`;
-  if (mode === 'DICT') return `[${label}] ${fm.sourceCol || '(空)'} -> ${fm.dictCode || '(未选)'}${fm.defaultVal ? ` (默认:${fm.defaultVal})` : ''}`;
+  const reviewSuffix = formatFieldReviewSuffix(fm, Boolean(options?.includeConfirmedStatus));
+  if (mode === 'EXPR') return `[${label}] ${fm.expr || '(空)'}${reviewSuffix}`;
+  if (mode === 'CONST') return `[${label}] "${fm.constVal ?? ''}"${reviewSuffix}`;
+  if (mode === 'DICT') {
+    return `[${label}] ${fm.sourceCol || '(空)'} -> ${fm.dictCode || '(未选)'}${fm.defaultVal ? ` (默认:${fm.defaultVal})` : ''}${reviewSuffix}`;
+  }
   const clean = fm.transforms && fm.transforms.length > 0 ? ` · 清洗:${fm.transforms.join(',')}` : '';
   const exceed = fm.onExceedLen === 'TRUNCATE' ? ' · 自动截断' : '';
-  return `[${label}] ${fm.sourceCol || '(空)'}${clean}${exceed}`;
+  return `[${label}] ${fm.sourceCol || '(空)'}${clean}${exceed}${reviewSuffix}`;
 }
 
 export function generateSemanticDiffMarkdown(
@@ -912,7 +933,11 @@ export function generateSemanticDiffMarkdown(
       changedFields.forEach((f) => {
         const esc = (s: string) => s.replace(/\|/g, '\\|').replace(/\n/g, ' ');
         const tag = f.status === 'added' ? '新增' : f.status === 'removed' ? '删除' : '修改';
-        lines.push(`| \`${f.targetCol}\` | ${tag} | \`${esc(formatFieldShort(f.leftSpec))}\` | \`${esc(formatFieldShort(f.rightSpec))}\` |`);
+        const includeConfirmedStatus =
+          f.status === 'modified' && f.attrChanges.some((a) => a.attr === '审阅状态');
+        const leftShort = formatFieldShort(f.leftSpec, { includeConfirmedStatus });
+        const rightShort = formatFieldShort(f.rightSpec, { includeConfirmedStatus });
+        lines.push(`| \`${f.targetCol}\` | ${tag} | \`${esc(leftShort)}\` | \`${esc(rightShort)}\` |`);
       });
       lines.push('');
     }

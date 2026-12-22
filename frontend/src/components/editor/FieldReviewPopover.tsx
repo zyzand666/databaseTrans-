@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Input, Popover, Segmented, Space } from 'antd';
-import type { PopoverProps } from 'antd';
+import { Button, Input, Popover, Segmented, Space, Tooltip } from 'antd';
+import type { PopoverProps, TooltipProps } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { CheckCircle2, Clock, Flag, MessageSquareText, Sparkles } from 'lucide-react';
 import type { FieldMappingSpec, FieldReviewStatus } from '../../types/migrator';
+import {
+  formatReviewTimestamp as formatReviewTimeDisplay,
+  nowReviewTimestamp,
+} from '../../utils/reviewTime';
 
 export interface FieldReviewPatch {
   reviewStatus?: FieldReviewStatus;
@@ -17,6 +21,9 @@ export interface FieldReviewPopoverProps {
   onChange: (patch: FieldReviewPatch) => void;
   children: React.ReactNode;
   placement?: PopoverProps['placement'];
+  tooltip?: React.ReactNode;
+  tooltipPlacement?: TooltipProps['placement'];
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const QUICK_REVIEW_PHRASES = [
@@ -33,23 +40,8 @@ export function normalizeFieldReviewStatus(status?: FieldReviewStatus | string):
   return 'CONFIRMED';
 }
 
-export function formatReviewTimestamp(date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
 export function formatDisplayReviewTime(raw?: string): string {
-  if (!raw) return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(trimmed)) {
-    return trimmed.slice(0, 16);
-  }
-  const parsed = new Date(trimmed);
-  if (!Number.isNaN(parsed.getTime())) {
-    return formatReviewTimestamp(parsed);
-  }
-  return trimmed;
+  return formatReviewTimeDisplay(raw, false);
 }
 
 const FieldReviewPopover = React.memo(function FieldReviewPopover({
@@ -58,6 +50,9 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
   onChange,
   children,
   placement = 'bottomRight',
+  tooltip,
+  tooltipPlacement,
+  onOpenChange,
 }: FieldReviewPopoverProps) {
   const origStatus = normalizeFieldReviewStatus(fm.reviewStatus);
   const origRemark = fm.remark || '';
@@ -83,8 +78,9 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
         syncDraftOnOpen();
       }
       setOpen(nextOpen);
+      onOpenChange?.(nextOpen);
     },
-    [syncDraftOnOpen]
+    [syncDraftOnOpen, onOpenChange]
   );
 
   useEffect(() => {
@@ -101,20 +97,22 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
       const prevStatus = normalizeFieldReviewStatus(fm.reviewStatus);
       const prevTrimmed = (fm.remark || '').trim();
       const changed = targetStatus !== prevStatus || trimmed !== prevTrimmed;
+      if (!changed) {
+        setOpen(false);
+        onOpenChange?.(false);
+        return;
+      }
       const shouldKeepTimestamp = Boolean(trimmed) || targetStatus !== 'CONFIRMED';
 
       onChange({
         reviewStatus: targetStatus,
         remark: trimmed || undefined,
-        remarkUpdatedAt: shouldKeepTimestamp
-          ? changed
-            ? formatReviewTimestamp()
-            : fm.remarkUpdatedAt || formatReviewTimestamp()
-          : undefined,
+        remarkUpdatedAt: shouldKeepTimestamp ? nowReviewTimestamp() : undefined,
       });
       setOpen(false);
+      onOpenChange?.(false);
     },
-    [fm.reviewStatus, fm.remark, fm.remarkUpdatedAt, onChange]
+    [fm.reviewStatus, fm.remark, onChange, onOpenChange]
   );
 
   const handleAppendPhrase = useCallback((phrase: string) => {
@@ -138,6 +136,7 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
       if (e.key === 'Escape') {
         e.stopPropagation();
         setOpen(false);
+        onOpenChange?.(false);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -146,7 +145,7 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
         commitSave(draftStatus, draftRemark);
       }
     },
-    [commitSave, draftStatus, draftRemark]
+    [commitSave, draftStatus, draftRemark, onOpenChange]
   );
 
   const showAiDraftOption = origStatus === 'AI_DRAFT' || draftStatus === 'AI_DRAFT';
@@ -305,6 +304,14 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
     </div>
   );
 
+  const triggerNode = tooltip ? (
+    <Tooltip title={tooltip} placement={tooltipPlacement} open={open ? false : undefined}>
+      {children}
+    </Tooltip>
+  ) : (
+    children
+  );
+
   return (
     <Popover
       open={open}
@@ -314,7 +321,7 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
       destroyOnHidden
       content={content}
     >
-      {children}
+      {triggerNode}
     </Popover>
   );
 });

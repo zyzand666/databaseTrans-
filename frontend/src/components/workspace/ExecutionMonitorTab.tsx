@@ -32,6 +32,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Flag,
   Pause,
   Play,
   RefreshCw,
@@ -234,6 +235,12 @@ export default function ExecutionMonitorTab({
   const [jobNameMap, setJobNameMap] = useState<Record<string, string>>({});
   const [truncateHits, setTruncateHits] = useState<TruncateTargetHit[]>([]);
   const [pendingStartJobIds, setPendingStartJobIds] = useState<string[] | undefined>(undefined);
+  const [pendingRunConfirm, setPendingRunConfirm] = useState<{
+    jobIds?: string[];
+    execJobs: MigMappingJob[];
+    affectedJobs: MigMappingJob[];
+    totalPendingFields: number;
+  } | null>(null);
   const [startingNew, setStartingNew] = useState(false);
   const [activeId, setActiveId] = useState<string | undefined>(selectedBatchId);
   const [detail, setDetail] = useState<BatchDetailPayload | null>(null);
@@ -401,6 +408,7 @@ export default function ExecutionMonitorTab({
   useEffect(() => {
     if (loadedProjectIdRef.current !== project.id) {
       loadedBatchIdRef.current = undefined;
+      setPendingRunConfirm(null);
       setJobRunFilter('ALL');
       setJobRunSort('DEFAULT');
       setJobRunKeyword('');
@@ -566,9 +574,44 @@ export default function ExecutionMonitorTab({
     }
   };
 
-  const handleStartWithJobs = async (jobIds?: string[]) => {
+  const handleStartWithJobs = async (jobIds?: string[], skipPendingReviewPrompt = false) => {
     const isPartial = Array.isArray(jobIds) && jobIds.length > 0;
     setStartingNew(true);
+
+    if (!skipPendingReviewPrompt) {
+      let latestJobs = projectJobs;
+      try {
+        latestJobs = await api.listJobs(project.id, false, true);
+        setProjectJobs(latestJobs);
+        const nameMap: Record<string, string> = {};
+        latestJobs.forEach((j) => {
+          nameMap[j.jobCode] = j.jobName;
+        });
+        setJobNameMap(nameMap);
+      } catch {
+        // Fallback to cached projectJobs so transient fetch errors never block execution
+      }
+      const idSet = isPartial ? new Set(jobIds) : null;
+      const execJobs = latestJobs.filter(
+        (j) => j.enabled === 1 && (!idSet || idSet.has(j.id))
+      );
+      const affectedJobs = execJobs.filter((j) => (j.pendingReviewFieldCount || 0) > 0);
+      const totalPendingFields = affectedJobs.reduce(
+        (acc, j) => acc + (j.pendingReviewFieldCount || 0),
+        0
+      );
+      if (totalPendingFields > 0) {
+        setPendingRunConfirm({
+          jobIds: isPartial ? jobIds : undefined,
+          execJobs,
+          affectedJobs,
+          totalPendingFields,
+        });
+        setStartingNew(false);
+        return;
+      }
+    }
+
     try {
       const hits = await api.checkTruncateTargets(project.id, isPartial ? jobIds : undefined);
       if (hits.length > 0) {
@@ -1842,6 +1885,98 @@ export default function ExecutionMonitorTab({
               )}
             </Space>
           </Spin>
+        )}
+      </Modal>
+
+      <Modal
+        open={!!pendingRunConfirm}
+        onCancel={() => !startingNew && setPendingRunConfirm(null)}
+        width="min(560px, 94vw)"
+        centered
+        title={
+          <Space size={8}>
+            <Flag size={16} strokeWidth={2} color="var(--status-amber)" />
+            <span>执行前待确认 / AI待核字段提醒</span>
+          </Space>
+        }
+        footer={
+          pendingRunConfirm && (
+            <Space size={8} style={{ justifyContent: 'flex-end', width: '100%' }}>
+              <Button disabled={startingNew} onClick={() => setPendingRunConfirm(null)}>
+                取消
+              </Button>
+              <Button
+                type="primary"
+                loading={startingNew}
+                icon={<Play size={13} strokeWidth={2} />}
+                onClick={() => {
+                  const next = pendingRunConfirm;
+                  setPendingRunConfirm(null);
+                  void handleStartWithJobs(next.jobIds, true);
+                }}
+              >
+                仍继续执行
+              </Button>
+            </Space>
+          )
+        }
+      >
+        {pendingRunConfirm && (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <Alert
+              type="warning"
+              showIcon
+              message={
+                <>
+                  本次执行的 <span className="mono">{pendingRunConfirm.execJobs.length}</span> 个任务中共有{' '}
+                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移
+                </>
+              }
+              description="「待确认 / AI待核」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以点击下方任务进入映射编辑器复核，或点击「仍继续执行」继续进入后续安全预检。"
+            />
+            <div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                涉及待确认 / AI待核字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个，点击直达映射编辑器）：
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  maxHeight: 160,
+                  overflowY: 'auto',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--bg-canvas)',
+                  border: '1px solid var(--border-default)',
+                }}
+              >
+                {pendingRunConfirm.affectedJobs.map((j) => (
+                  <Tooltip key={j.id} title={`点击前往「${j.jobName}」的字段映射编辑器复核待确认字段`}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingRunConfirm(null);
+                        navigate(`/projects/${project.id}/jobs/${j.id}/editor`);
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: 0,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        borderRadius: 999,
+                      }}
+                    >
+                      <StatusPill tone="amber" mono>
+                        {j.jobName} · {j.pendingReviewFieldCount} 列
+                      </StatusPill>
+                    </button>
+                  </Tooltip>
+                ))}
+              </div>
+            </div>
+          </Space>
         )}
       </Modal>
 
