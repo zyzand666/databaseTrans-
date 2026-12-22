@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
   Alert,
   Button,
@@ -28,7 +27,6 @@ import {
   Eraser,
   Eye,
   FolderCog,
-  FolderPlus,
   Pencil,
   PlugZap,
   Plus,
@@ -64,7 +62,6 @@ function formatNativeType(c: ColumnMeta): string {
 }
 
 export default function DatasourcesPage() {
-  const navigate = useNavigate();
   const [datasources, setDatasources] = useState<MigDatasource[]>([]);
   const [drivers, setDrivers] = useState<DriverListPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1151,7 +1148,7 @@ export default function DatasourcesPage() {
               },
               {
                 title: '操作',
-                width: 430,
+                width: 340,
                 fixed: 'right',
                 align: 'right',
                 render: (_: unknown, r: MigDatasource) => (
@@ -1183,19 +1180,6 @@ export default function DatasourcesPage() {
                         onClick={() => void handleRefreshRowCache(r)}
                       >
                         刷缓存
-                      </Button>
-                    </Tooltip>
-                    <Tooltip title="以此库为默认来源/目标快速新建迁移批次">
-                      <Button
-                        size="small"
-                        icon={<FolderPlus size={13} strokeWidth={1.8} />}
-                        onClick={() =>
-                          navigate(
-                            `/projects?createFromDs=${encodeURIComponent(r.id)}&role=${encodeURIComponent(r.role)}`
-                          )
-                        }
-                      >
-                        建批次
                       </Button>
                     </Tooltip>
                     <Tooltip title="编辑数据库连接">
