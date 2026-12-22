@@ -1,0 +1,149 @@
+package com.company.migrator.engine;
+
+import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.entity.MigDatasource;
+import com.company.migrator.spi.impl.generic.H2Dialect;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
+import com.company.migrator.spi.model.RowData;
+import com.company.migrator.spi.model.RowSchema;
+import com.company.migrator.spi.model.TargetRow;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
+
+class TargetSqlLookupTest {
+
+    @Test
+    void testTargetRowWithCtxReuseAndTargetSqlWithOrderByAndCache() throws Exception {
+        final String url = "jdbc:h2:mem:target_sql_lookup_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection keepAlive = DriverManager.getConnection(url, "sa", "")) {
+            try (Statement st = keepAlive.createStatement()) {
+                st.execute("CREATE SCHEMA TMSDB_MOVE");
+                st.execute("CREATE TABLE TMSDB_MOVE.LON_RATING_INFO ("
+                        + "CLTNO VARCHAR(32), RATING_NBR VARCHAR(32), CREDIT_LEVEL VARCHAR(16), ENDDATE VARCHAR(16))");
+                st.execute("INSERT INTO TMSDB_MOVE.LON_RATING_INFO VALUES ('C001', 'PJ250101000001', 'A',  '2025-01-01')");
+                st.execute("INSERT INTO TMSDB_MOVE.LON_RATING_INFO VALUES ('C001', 'PJ261222000009', 'AA', '2026-12-22')");
+                st.execute("INSERT INTO TMSDB_MOVE.LON_RATING_INFO VALUES ('C002', 'PJ260601000003', 'B',  '2026-06-01')");
+            }
+
+            final AtomicInteger connOpens = new AtomicInteger(0);
+            DynamicDataSourceManager dsManager = Mockito.mock(DynamicDataSourceManager.class);
+            Mockito.when(dsManager.getConnection(Mockito.any(MigDatasource.class))).thenAnswer(new Answer<Connection>() {
+                @Override
+                public Connection answer(InvocationOnMock invocation) throws Throwable {
+                    connOpens.incrementAndGet();
+                    return DriverManager.getConnection(url, "sa", "");
+                }
+            });
+
+            MigDatasource tgtDs = new MigDatasource();
+            tgtDs.setDbType("H2");
+            TargetLookupCache cache = new TargetLookupCache(dsManager, tgtDs, new H2Dialect(), "TMSDB_MOVE");
+
+            // Build DSL simulating user's exact scenario:
+            // $ctx.rating = targetRow("SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC", t0.CLTNO)
+            // Target fields: RATING_NBR, CREDIT_LEVEL from $ctx.rating + SCALAR_LEVEL from targetSql
+            MappingJobDsl dsl = new MappingJobDsl();
+            MappingJobDsl.ContextVarSpec cv = new MappingJobDsl.ContextVarSpec();
+            cv.setName("rating");
+            cv.setExpr("targetRow(\"SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)");
+            dsl.setContextVars(Collections.singletonList(cv));
+
+            MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+            tgt.setTargetId("t1");
+            tgt.setTable("NEW_APP");
+
+            MappingJobDsl.FieldMappingSpec fm1 = new MappingJobDsl.FieldMappingSpec();
+            fm1.setTargetCol("RATING_NBR");
+            fm1.setMode("EXPR");
+            fm1.setExpr("$ctx.rating != nil ? $ctx.rating.RATING_NBR : nil");
+
+            MappingJobDsl.FieldMappingSpec fm2 = new MappingJobDsl.FieldMappingSpec();
+            fm2.setTargetCol("CREDIT_LEVEL");
+            fm2.setMode("EXPR");
+            fm2.setExpr("$ctx.rating != nil ? $ctx.rating.credit_level : 'NONE'");
+
+            MappingJobDsl.FieldMappingSpec fm3 = new MappingJobDsl.FieldMappingSpec();
+            fm3.setTargetCol("DIRECT_SCALAR");
+            fm3.setMode("EXPR");
+            fm3.setExpr("targetSql(\"SELECT RATING_NBR FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)");
+
+            tgt.setFieldMappings(Arrays.asList(fm1, fm2, fm3));
+            dsl.setTargets(Collections.singletonList(tgt));
+
+            List<ColumnMeta> tgtMetas = Arrays.asList(
+                    colMeta("RATING_NBR"), colMeta("CREDIT_LEVEL"), colMeta("DIRECT_SCALAR"));
+            Map<String, List<ColumnMeta>> tgtColMap = Collections.singletonMap("t1", tgtMetas);
+
+            RowSchema schema = new RowSchema(
+                    Collections.singletonList("t0.CLTNO"),
+                    Collections.singletonList(CanonicalType.STRING));
+            TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(1L));
+            TransformEngine.PreparedTransformPlan plan = engine.preparePlan(schema, dsl, tgtColMap);
+            TransformEngine.TransformContext ctx = new TransformEngine.TransformContext(
+                    new SequenceBlockAllocator().newShardSequenceView(), null, null, cache);
+
+            // Row 1: C001 -> must pick latest 2026-12-22 row (PJ261222000009, AA)
+            RowData r1 = new RowData(1);
+            r1.set(0, "C001");
+            TransformEngine.TransformResult tr1 = engine.transformRow(r1, schema, dsl, tgtColMap, new H2Dialect().typeMapper(), ctx, plan);
+            TargetRow out1 = tr1.getRowsByTarget().get("t1").get(0);
+            Assertions.assertEquals("PJ261222000009", out1.getValues()[0]);
+            Assertions.assertEquals("AA", out1.getValues()[1]);
+            Assertions.assertEquals("PJ261222000009", out1.getValues()[2]);
+            int opensAfterRow1 = connOpens.get();
+            Assertions.assertEquals(2, opensAfterRow1); // 1 for targetRow + 1 for targetSql
+
+            // Row 2: C001 again -> 100% cache hit, zero extra DB queries!
+            RowData r2 = new RowData(1);
+            r2.set(0, "C001");
+            TransformEngine.TransformResult tr2 = engine.transformRow(r2, schema, dsl, tgtColMap, new H2Dialect().typeMapper(), ctx, plan);
+            TargetRow out2 = tr2.getRowsByTarget().get("t1").get(0);
+            Assertions.assertEquals("PJ261222000009", out2.getValues()[0]);
+            Assertions.assertEquals("AA", out2.getValues()[1]);
+            Assertions.assertEquals(opensAfterRow1, connOpens.get());
+
+            // Row 3: C999 (not found) -> null & default 'NONE', also cached
+            RowData r3 = new RowData(1);
+            r3.set(0, "C999");
+            TransformEngine.TransformResult tr3 = engine.transformRow(r3, schema, dsl, tgtColMap, new H2Dialect().typeMapper(), ctx, plan);
+            TargetRow out3 = tr3.getRowsByTarget().get("t1").get(0);
+            Assertions.assertNull(out3.getValues()[0]);
+            Assertions.assertEquals("NONE", out3.getValues()[1]);
+            Assertions.assertNull(out3.getValues()[2]);
+        }
+    }
+
+    @Test
+    void testRejectsNonReadOnlyTargetSql() {
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyTargetQuery("DELETE FROM LON_RATING_INFO WHERE CLTNO = ?"));
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyTargetQuery("SELECT 1 FROM DUAL; DROP TABLE T"));
+        Assertions.assertDoesNotThrow(() ->
+                TargetLookupCache.validateReadOnlyTargetQuery(
+                        "SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY TO_DATE(ENDDATE, 'yyyy-MM-dd') DESC"));
+    }
+
+    private static ColumnMeta colMeta(String name) {
+        ColumnMeta cm = new ColumnMeta();
+        cm.setName(name);
+        cm.setCanonicalType(CanonicalType.STRING);
+        cm.setLength(64);
+        cm.setNullable(true);
+        return cm;
+    }
+}

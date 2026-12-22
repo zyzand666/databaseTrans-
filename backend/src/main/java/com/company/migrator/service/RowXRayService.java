@@ -2168,20 +2168,24 @@ public class RowXRayService {
         return null;
     }
 
+    private static boolean exprUsesTargetLookup(String expr) {
+        return expr != null && (expr.contains("dbLookup") || expr.contains("targetSql") || expr.contains("targetRow"));
+    }
+
     private static boolean dslUsesDbLookup(MappingJobDsl dsl) {
         if (dsl == null) return false;
         if (dsl.getContextVars() != null) {
             for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
-                if (cv != null && cv.getExpr() != null && cv.getExpr().contains("dbLookup")) return true;
+                if (cv != null && exprUsesTargetLookup(cv.getExpr())) return true;
             }
         }
         if (dsl.getTargets() != null) {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                 if (ts == null) continue;
-                if (ts.getRouteCondition() != null && ts.getRouteCondition().contains("dbLookup")) return true;
+                if (exprUsesTargetLookup(ts.getRouteCondition())) return true;
                 if (ts.getFieldMappings() != null) {
                     for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                        if (fm != null && fm.getExpr() != null && fm.getExpr().contains("dbLookup")) return true;
+                        if (fm != null && exprUsesTargetLookup(fm.getExpr())) return true;
                     }
                 }
             }

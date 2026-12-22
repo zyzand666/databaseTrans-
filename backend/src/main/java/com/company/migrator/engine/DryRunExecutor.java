@@ -92,7 +92,11 @@ public class DryRunExecutor {
             Map<String, Map<String, String>> dicts,
             List<MappingJobDsl.ContextVarSpec> contextVars) {
         boolean needsDbLookup = containsFunctionCall(expr, "dbLookup")
-                || contextVarsContain(contextVars, "dbLookup");
+                || containsFunctionCall(expr, "targetSql")
+                || containsFunctionCall(expr, "targetRow")
+                || contextVarsContain(contextVars, "dbLookup")
+                || contextVarsContain(contextVars, "targetSql")
+                || contextVarsContain(contextVars, "targetRow");
         boolean needsIdLookup = containsFunctionCall(expr, "idLookup")
                 || contextVarsContain(contextVars, "idLookup");
         TargetLookupCache lookupCache = null;

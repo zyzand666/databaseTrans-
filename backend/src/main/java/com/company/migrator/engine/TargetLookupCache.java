@@ -3,23 +3,36 @@ package com.company.migrator.engine;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.spi.DbDialect;
+import java.io.IOException;
+import java.io.Reader;
+import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Types;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 线程安全的目标库维表实时反查 LRU 缓存，支撑 Aviator 表达式函数 dbLookup(table, lookupCol, keyVal, returnCol).
+ * 线程安全的目标库实时反查 LRU 缓存，支撑 Aviator 表达式函数：
+ * - dbLookup(table, lookupCol, keyVal, returnCol[, defaultVal])
+ * - targetSql(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行第 1 列标量值
+ * - targetRow(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行 Map（支持多列一次取回 + $ctx 复用）
  */
 @Slf4j
 public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private static final Object NULL_SENTINEL = new Object();
+    private static final String PARAM_NULL_MARKER = "\u0000NULL";
     private static final int MAX_CACHE_ENTRIES = 50_000;
+    private static final int QUERY_TIMEOUT_SEC = 10;
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z0-9_$.]+$");
+    private static final Pattern READONLY_SELECT_START = Pattern.compile("(?is)^(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\n]*\\n)*(SELECT|WITH)\\b");
 
     private final DynamicDataSourceManager dsManager;
     private final MigDatasource targetDs;
@@ -54,7 +67,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         if (!SAFE_IDENT.matcher(t).matches() || !SAFE_IDENT.matcher(lc).matches() || !SAFE_IDENT.matcher(rc).matches()) {
             throw new IllegalArgumentException("dbLookup 参数含非法标识符: " + t + "." + lc);
         }
-        String cacheKey = t + "|" + lc + "|" + rc + "|" + keyVal;
+        String cacheKey = "TBL|" + t + "|" + lc + "|" + rc + "|" + keyVal;
         Object cached = cache.get(cacheKey);
         if (cached != null) {
             return cached == NULL_SENTINEL ? null : cached;
@@ -76,9 +89,10 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setObject(1, keyVal);
             ps.setMaxRows(1);
+            try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    found = rs.getObject(1);
+                    found = readCellSafely(rs, 1);
                 }
             }
         } catch (Exception e) {
@@ -88,5 +102,141 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         cache.put(cacheKey, found != null ? found : NULL_SENTINEL);
         return found;
+    }
+
+    @Override
+    public Object queryScalar(String sql, Object[] params) {
+        Map<String, Object> row = queryRow(sql, params);
+        if (row == null || row.isEmpty()) {
+            return null;
+        }
+        return row.values().iterator().next();
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> queryRow(String sql, Object[] params) {
+        if (sql == null || sql.trim().isEmpty()) {
+            return null;
+        }
+        String trimmedSql = sql.trim();
+        validateReadOnlyTargetQuery(trimmedSql);
+
+        String cacheKey = buildSqlCacheKey(trimmedSql, params);
+        Object cached = cache.get(cacheKey);
+        if (cached != null) {
+            return cached == NULL_SENTINEL ? null : (Map<String, Object>) cached;
+        }
+
+        Map<String, Object> foundRow = null;
+        try (Connection conn = dsManager.getConnection(targetDs)) {
+            if (defaultSchema != null && !defaultSchema.trim().isEmpty()) {
+                SourceSqlBuilder.applySessionSchema(conn,
+                        targetDs != null ? targetDs.getDbType() : null, defaultSchema);
+            }
+            try (PreparedStatement ps = conn.prepareStatement(trimmedSql)) {
+                try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
+                try { ps.setMaxRows(1); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(1); } catch (Throwable ignored) {}
+                if (params != null) {
+                    for (int i = 0; i < params.length; i++) {
+                        Object p = params[i];
+                        if (p == null) {
+                            ps.setNull(i + 1, Types.VARCHAR);
+                        } else {
+                            ps.setObject(i + 1, p);
+                        }
+                    }
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        ResultSetMetaData rsmd = rs.getMetaData();
+                        int colCount = rsmd.getColumnCount();
+                        Map<String, Object> rowMap = new LinkedHashMap<String, Object>(colCount * 3);
+                        // First pass: preserve exact column order so row.values().iterator().next() is always column 1
+                        String[] labels = new String[colCount];
+                        Object[] values = new Object[colCount];
+                        for (int i = 1; i <= colCount; i++) {
+                            String label = rsmd.getColumnLabel(i);
+                            if (label == null || label.trim().isEmpty()) {
+                                label = rsmd.getColumnName(i);
+                            }
+                            if (label == null || label.trim().isEmpty()) {
+                                label = "COL_" + i;
+                            }
+                            labels[i - 1] = label.trim();
+                            values[i - 1] = readCellSafely(rs, i);
+                            rowMap.put(labels[i - 1], values[i - 1]);
+                        }
+                        // Second pass: add UPPER and lower case aliases for cross-dialect convenience
+                        for (int i = 0; i < colCount; i++) {
+                            String up = labels[i].toUpperCase(Locale.ROOT);
+                            String low = labels[i].toLowerCase(Locale.ROOT);
+                            if (!rowMap.containsKey(up)) {
+                                rowMap.put(up, values[i]);
+                            }
+                            if (!rowMap.containsKey(low)) {
+                                rowMap.put(low, values[i]);
+                            }
+                        }
+                        foundRow = Collections.unmodifiableMap(rowMap);
+                    }
+                }
+            }
+        } catch (IllegalArgumentException iae) {
+            throw iae;
+        } catch (Exception e) {
+            log.warn("targetRow/targetSql 查询失败 [sql={}]: {}", trimmedSql, e.getMessage());
+            return null;
+        }
+
+        cache.put(cacheKey, foundRow != null ? foundRow : NULL_SENTINEL);
+        return foundRow;
+    }
+
+    static void validateReadOnlyTargetQuery(String sql) {
+        SourceSqlBuilder.validateReadOnlyFragment(sql, "targetSql/targetRow");
+        if (!READONLY_SELECT_START.matcher(sql).find()) {
+            throw new IllegalArgumentException("targetSql/targetRow 仅允许执行只读 SELECT / WITH 查询语句");
+        }
+    }
+
+    private static String buildSqlCacheKey(String sql, Object[] params) {
+        StringBuilder sb = new StringBuilder(sql.length() + 48);
+        sb.append("SQL|").append(sql).append('|');
+        if (params != null && params.length > 0) {
+            sb.append(params.length);
+            for (Object p : params) {
+                sb.append('\u0001');
+                if (p == null) {
+                    sb.append(PARAM_NULL_MARKER);
+                } else {
+                    sb.append(p.getClass().getSimpleName()).append(':').append(p);
+                }
+            }
+        } else {
+            sb.append('0');
+        }
+        return sb.toString();
+    }
+
+    private static Object readCellSafely(ResultSet rs, int index) throws SQLException {
+        Object val = rs.getObject(index);
+        if (val instanceof Clob) {
+            Clob clob = (Clob) val;
+            try (Reader r = clob.getCharacterStream()) {
+                if (r == null) return null;
+                StringBuilder sb = new StringBuilder();
+                char[] buf = new char[2048];
+                int n;
+                while ((n = r.read(buf)) >= 0) {
+                    sb.append(buf, 0, n);
+                }
+                return sb.toString();
+            } catch (IOException ioEx) {
+                throw new SQLException("读取目标库 CLOB 字段失败: " + ioEx.getMessage(), ioEx);
+            }
+        }
+        return val;
     }
 }

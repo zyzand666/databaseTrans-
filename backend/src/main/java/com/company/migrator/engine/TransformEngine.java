@@ -286,6 +286,50 @@ public class TransformEngine {
                 return defVal != null ? AviatorRuntimeJavaType.valueOf(defVal) : AviatorNil.NIL;
             }
         });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "targetSql"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length == 0) {
+                    return AviatorNil.NIL;
+                }
+                TargetLookupProvider provider = (TargetLookupProvider) env.get("__targetLookup");
+                if (provider == null) {
+                    return AviatorNil.NIL;
+                }
+                String sql = FunctionUtils.getStringValue(args[0], env);
+                if (sql == null || sql.trim().isEmpty()) {
+                    return AviatorNil.NIL;
+                }
+                Object[] params = new Object[Math.max(0, args.length - 1)];
+                for (int i = 1; i < args.length; i++) {
+                    params[i - 1] = args[i].getValue(env);
+                }
+                Object res = provider.queryScalar(sql, params);
+                return wrapAviatorValue(res);
+            }
+        });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "targetRow"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length == 0) {
+                    return AviatorNil.NIL;
+                }
+                TargetLookupProvider provider = (TargetLookupProvider) env.get("__targetLookup");
+                if (provider == null) {
+                    return AviatorNil.NIL;
+                }
+                String sql = FunctionUtils.getStringValue(args[0], env);
+                if (sql == null || sql.trim().isEmpty()) {
+                    return AviatorNil.NIL;
+                }
+                Object[] params = new Object[Math.max(0, args.length - 1)];
+                for (int i = 1; i < args.length; i++) {
+                    params[i - 1] = args[i].getValue(env);
+                }
+                Map<String, Object> row = provider.queryRow(sql, params);
+                return row != null ? AviatorRuntimeJavaType.valueOf(row) : AviatorNil.NIL;
+            }
+        });
         aviator.addFunction(new AbstractFunction() {
             @Override public String getName() { return "trim"; }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
@@ -2602,6 +2646,18 @@ public class TransformEngine {
 
     public interface TargetLookupProvider {
         Object lookup(String table, String lookupCol, Object keyVal, String returnCol);
+
+        default Object queryScalar(String sql, Object[] params) {
+            Map<String, Object> row = queryRow(sql, params);
+            if (row == null || row.isEmpty()) {
+                return null;
+            }
+            return row.values().iterator().next();
+        }
+
+        default Map<String, Object> queryRow(String sql, Object[] params) {
+            return null;
+        }
     }
 
     public static class TransformContext {
