@@ -1,11 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Input, Modal, Space, Table, Typography, message } from 'antd';
+import { Button, Input, Modal, Space, Table, Tooltip, message } from 'antd';
 import { Plus, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { DictGroupVo, MigDictItem } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
-
-const { Text } = Typography;
 
 export interface QuickDictSeedItem {
   sourceVal: string;
@@ -138,8 +136,15 @@ export default function QuickDictCreateModal({
         <Space direction="vertical" style={{ width: '100%' }} size={10}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <div>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
-                字典名称 <Text type="danger">*</Text>
+              <div
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  lineHeight: '20px',
+                  color: 'var(--text-secondary)',
+                  marginBottom: 4,
+                }}
+              >
+                字典名称 <span style={{ color: 'var(--status-red)' }}>*</span>
               </div>
               <Input
                 size="small"
@@ -149,28 +154,45 @@ export default function QuickDictCreateModal({
               />
             </div>
             <div>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
-                字典编码（选填，留空自动生成）
-              </div>
+              <Tooltip title="选填，留空将根据字典名称自动生成编码">
+                <div
+                  style={{
+                    fontSize: 'var(--fs-xs)',
+                    lineHeight: '20px',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                    width: 'fit-content',
+                  }}
+                >
+                  字典编码
+                </div>
+              </Tooltip>
               <Input
                 size="small"
                 className="mono"
                 value={dictCode}
                 onChange={(e) => setDictCode(e.target.value)}
-                placeholder="如 DICT_CUST_STATUS"
+                placeholder="选填，留空自动生成（如 DICT_CUST_STATUS）"
               />
             </div>
           </div>
 
           <div>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
-              备注说明（选填）
+            <div
+              style={{
+                fontSize: 'var(--fs-xs)',
+                lineHeight: '20px',
+                color: 'var(--text-secondary)',
+                marginBottom: 4,
+              }}
+            >
+              备注说明
             </div>
             <Input
               size="small"
               value={remark}
               onChange={(e) => setRemark(e.target.value)}
-              placeholder="记录该字典适用字段或业务含义"
+              placeholder="选填，记录该字典适用字段或业务含义"
             />
           </div>
         </Space>

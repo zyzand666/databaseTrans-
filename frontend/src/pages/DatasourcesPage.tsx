@@ -49,9 +49,9 @@ import { PageHeader, StatusPill } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
 import {
   buildJdbcUrlFromTemplate,
-  parseJdbcUrl,
-  syncJdbcUrlFromFields,
-  type JdbcSyncTriggerField,
+  computeDatasourceFormSyncPatch,
+  defaultDbFor,
+  isValidPort,
 } from '../utils/jdbcUrlSync';
 
 function formatNativeType(c: ColumnMeta): string {
@@ -234,13 +234,16 @@ export default function DatasourcesPage() {
     const defaultDialect =
       drivers?.dialects.find((d) => d.dbType === 'ORACLE') || drivers?.dialects[0];
     const dbType = defaultDialect?.dbType || 'ORACLE';
-    const initialDb = dbType === 'ORACLE' ? 'orcl' : dbType === 'DM8' ? 'SYSDBA' : 'postgres';
+    const initialPort = isValidPort(defaultDialect?.defaultPort)
+      ? defaultDialect!.defaultPort
+      : undefined;
+    const initialDb = defaultDbFor(dbType);
     const initialUrl =
       buildJdbcUrlFromTemplate(
         dbType,
         {
           host: '127.0.0.1',
-          port: defaultDialect?.defaultPort || 1521,
+          port: initialPort,
           databaseName: initialDb,
           defaultSchema: dbType === 'DM8' ? initialDb : '',
         },
@@ -250,7 +253,7 @@ export default function DatasourcesPage() {
       role: 'SOURCE',
       dbType,
       host: '127.0.0.1',
-      port: defaultDialect?.defaultPort || 1521,
+      port: initialPort,
       databaseName: initialDb,
       defaultSchema: dbType === 'DM8' ? initialDb : '',
       driverClass: defaultDialect?.defaultDriverClass || '',
@@ -262,7 +265,7 @@ export default function DatasourcesPage() {
       sshPassphrase: '',
       sshPassword: '',
       sshRemoteHost: '127.0.0.1',
-      sshRemotePort: defaultDialect?.defaultPort || 5432,
+      sshRemotePort: initialPort || 5432,
     });
     setModalOpen(true);
   };
@@ -270,6 +273,7 @@ export default function DatasourcesPage() {
   const openEdit = (record: MigDatasource) => {
     setEditing(record);
     testedStateRef.current = null;
+    form.resetFields();
     let sshObj: Record<string, unknown> = {};
     if (record.extParamsJson) {
       try {
@@ -288,8 +292,10 @@ export default function DatasourcesPage() {
       typeof sshObj.sshPassphrase === 'string' && sshObj.sshPassphrase.length > 0
         ? sshObj.sshPassphrase
         : '';
+    const safePort = isValidPort(record.port) ? record.port : undefined;
     form.setFieldsValue({
       ...record,
+      port: safePort,
       password: '******',
       sshEnabled: !!sshObj.sshEnabled,
       sshHost: (sshObj.sshHost as string) || '',
@@ -300,7 +306,7 @@ export default function DatasourcesPage() {
       sshPassphrase: existingSshPassphrase,
       sshPassword: existingSshPassword,
       sshRemoteHost: (sshObj.sshRemoteHost as string) || '127.0.0.1',
-      sshRemotePort: (sshObj.sshRemotePort as number) || record.port || 5432,
+      sshRemotePort: (sshObj.sshRemotePort as number) || safePort || 5432,
     });
     setModalOpen(true);
   };
@@ -344,88 +350,19 @@ export default function DatasourcesPage() {
     const dialects = drivers?.dialects || [];
     if (dialects.length === 0) return;
 
-    // Reverse sync: JDBC URL edited or pasted -> auto-fill dbType / driverClass / host / port / databaseName / defaultSchema
-    if ('jdbcUrl' in changedValues) {
-      const rawUrl = String(changedValues.jdbcUrl ?? '');
-      const parsed = parseJdbcUrl(rawUrl, dialects);
-      if (!parsed) return;
-
-      const patch: Record<string, unknown> = {};
-      if (parsed.dbType && parsed.dbType !== allValues.dbType) {
-        const prevDesc = dialects.find((d) => d.dbType === allValues.dbType);
-        const nextDesc = dialects.find((d) => d.dbType === parsed.dbType);
-        if (nextDesc) {
-          patch.dbType = nextDesc.dbType;
-          const curDriver = String(allValues.driverClass || '').trim();
-          if (!curDriver || (prevDesc && curDriver === prevDesc.defaultDriverClass)) {
-            patch.driverClass = nextDesc.defaultDriverClass;
-          }
-        }
-      }
-      if (parsed.host !== undefined && parsed.host !== allValues.host) {
-        patch.host = parsed.host;
-      }
-      if (parsed.port !== undefined && parsed.port !== allValues.port) {
-        patch.port = parsed.port;
-      }
-      if (parsed.databaseName !== undefined && parsed.databaseName !== allValues.databaseName) {
-        patch.databaseName = parsed.databaseName;
-      }
-      if (parsed.defaultSchema !== undefined && parsed.defaultSchema !== allValues.defaultSchema) {
-        patch.defaultSchema = parsed.defaultSchema;
-      }
-
-      if (Object.keys(patch).length > 0) {
-        syncingUrlRef.current = true;
-        try {
-          form.setFieldsValue(patch);
-        } finally {
-          syncingUrlRef.current = false;
-        }
-      }
-      return;
-    }
-
-    // Forward sync: dbType / host / port / databaseName / defaultSchema changed -> real-time assemble or patch JDBC URL
-    const triggerKeys: JdbcSyncTriggerField[] = [
-      'dbType',
-      'host',
-      'port',
-      'databaseName',
-      'defaultSchema',
-    ];
-    const triggerField = triggerKeys.find((k) => k in changedValues);
-    if (!triggerField) return;
-
-    const dbType = String(allValues.dbType || '');
-    const desc = dialects.find((d) => d.dbType === dbType);
-    if (!desc) return;
-
-    const patch: Record<string, unknown> = {};
-    let effectivePort = allValues.port as number | undefined | null;
-
-    if (triggerField === 'dbType') {
-      effectivePort = desc.defaultPort;
-      patch.port = desc.defaultPort;
-      patch.driverClass = desc.defaultDriverClass;
-    }
-
-    const nextUrl = syncJdbcUrlFromFields({
-      currentUrl: String(allValues.jdbcUrl || ''),
-      fields: {
-        dbType,
+    const patch = computeDatasourceFormSyncPatch({
+      changedValues,
+      allValues: {
+        dbType: allValues.dbType as string | undefined,
         host: allValues.host as string | undefined,
-        port: effectivePort,
+        port: allValues.port as number | null | undefined,
         databaseName: allValues.databaseName as string | undefined,
         defaultSchema: allValues.defaultSchema as string | undefined,
+        driverClass: allValues.driverClass as string | undefined,
+        jdbcUrl: allValues.jdbcUrl as string | undefined,
       },
-      changedField: triggerField,
       dialects,
     });
-
-    if (nextUrl && nextUrl !== String(allValues.jdbcUrl || '')) {
-      patch.jdbcUrl = nextUrl;
-    }
 
     if (Object.keys(patch).length > 0) {
       syncingUrlRef.current = true;
@@ -997,7 +934,7 @@ export default function DatasourcesPage() {
           <Table
             rowKey="id"
             loading={loading}
-            scroll={{ x: 1340 }}
+            scroll={{ x: 1372 }}
             dataSource={filteredDatasources}
             pagination={{
               defaultPageSize: 10,
@@ -1177,7 +1114,7 @@ export default function DatasourcesPage() {
               },
               {
                 title: '操作',
-                width: 340,
+                width: 372,
                 fixed: 'right',
                 align: 'right',
                 render: (_: unknown, r: MigDatasource) => (
@@ -1329,6 +1266,7 @@ export default function DatasourcesPage() {
                     className="mono"
                     min={1}
                     max={65535}
+                    precision={0}
                     style={{ width: '100%' }}
                   />
                 </Form.Item>
@@ -1450,7 +1388,7 @@ export default function DatasourcesPage() {
                   </Col>
                   <Col span={6}>
                     <Form.Item name="sshPort" label="SSH 端口">
-                      <InputNumber className="mono" min={1} max={65535} style={{ width: '100%' }} />
+                      <InputNumber className="mono" min={1} max={65535} precision={0} style={{ width: '100%' }} />
                     </Form.Item>
                   </Col>
                   <Col span={8}>
@@ -1515,7 +1453,7 @@ export default function DatasourcesPage() {
                   </Col>
                   <Col span={12}>
                     <Form.Item name="sshRemotePort" label="远端数据库端口" style={{ marginBottom: 0 }}>
-                      <InputNumber className="mono" min={1} max={65535} style={{ width: '100%' }} />
+                      <InputNumber className="mono" min={1} max={65535} precision={0} style={{ width: '100%' }} />
                     </Form.Item>
                   </Col>
                 </Row>

@@ -806,7 +806,7 @@ export interface MigDdlHistory {
   executedAt?: string;
 }
 
-export type BrandBadgeTone = 'zinc' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
+export type BrandBadgeTone = 'indigo' | 'zinc' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
 
 export interface SystemBranding {
   projectName: string;

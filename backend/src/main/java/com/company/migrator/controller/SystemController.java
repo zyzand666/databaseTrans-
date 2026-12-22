@@ -129,8 +129,21 @@ public class SystemController {
 
     @PostMapping("/api/demo/init")
     public Result<DemoSandboxService.DemoInitResult> initDemo() {
-        cachedCounts = null;
-        return Result.ok(demoSandboxService.initDemoSandbox());
+        invalidateCountsCache();
+        try {
+            return Result.ok(demoSandboxService.initDemoSandbox());
+        } finally {
+            invalidateCountsCache();
+        }
+    }
+
+    /**
+     * 写操作（数据源/项目增删改克隆恢复清理等）完成后立即失效 KPI 计数缓存，避免前端出现 15 秒统计滞后。
+     */
+    public void invalidateCountsCache() {
+        synchronized (countsLock) {
+            cachedCounts = null;
+        }
     }
 
     @GetMapping("/api/system/info")

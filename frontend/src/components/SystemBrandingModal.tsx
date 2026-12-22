@@ -4,18 +4,29 @@ import { Check, RotateCcw } from 'lucide-react';
 import { api } from '../api/client';
 import type { BrandBadgeTone, SystemBranding } from '../types/migrator';
 
-export const BRAND_TONE_OPTIONS: Array<{ value: BrandBadgeTone; label: string; color: string }> = [
-  { value: 'zinc', label: '深灰（默认）', color: '#18181b' },
-  { value: 'blue', label: '蓝', color: '#2563eb' },
-  { value: 'green', label: '绿', color: '#10b981' },
-  { value: 'amber', label: '琥珀', color: '#f59e0b' },
-  { value: 'red', label: '红', color: '#ef4444' },
-  { value: 'purple', label: '紫', color: '#7c3aed' },
+export const BRAND_TONE_OPTIONS: Array<{
+  value: BrandBadgeTone;
+  label: string;
+  color: string;
+  shadow: string;
+}> = [
+  { value: 'indigo', label: '靛蓝（推荐默认）', color: '#4f46e5', shadow: '0 2px 6px rgba(79, 70, 229, 0.28)' },
+  { value: 'zinc', label: '深灰', color: '#18181b', shadow: '0 2px 6px rgba(15, 23, 42, 0.22)' },
+  { value: 'blue', label: '蓝', color: '#2563eb', shadow: '0 2px 6px rgba(37, 99, 235, 0.24)' },
+  { value: 'green', label: '绿', color: '#10b981', shadow: '0 2px 6px rgba(16, 185, 129, 0.24)' },
+  { value: 'amber', label: '琥珀', color: '#f59e0b', shadow: '0 2px 6px rgba(245, 158, 11, 0.24)' },
+  { value: 'red', label: '红', color: '#ef4444', shadow: '0 2px 6px rgba(239, 68, 68, 0.24)' },
+  { value: 'purple', label: '紫', color: '#7c3aed', shadow: '0 2px 6px rgba(124, 58, 237, 0.24)' },
 ];
 
 export function resolveBrandToneColor(tone?: string): string {
   const found = BRAND_TONE_OPTIONS.find((item) => item.value === tone);
-  return found ? found.color : '#18181b';
+  return found ? found.color : '#4f46e5';
+}
+
+export function resolveBrandToneShadow(tone?: string): string {
+  const found = BRAND_TONE_OPTIONS.find((item) => item.value === tone);
+  return found ? found.shadow : '0 2px 6px rgba(79, 70, 229, 0.28)';
 }
 
 export function resolveLogoMarkFontSize(mark: string): number {
@@ -47,14 +58,14 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
 
   const watchedProjectName = Form.useWatch('projectName', form) ?? '';
   const watchedLogoMark = Form.useWatch('logoMark', form) ?? '';
-  const watchedBadgeTone = (Form.useWatch('badgeTone', form) || 'zinc') as BrandBadgeTone;
+  const watchedBadgeTone = (Form.useWatch('badgeTone', form) || 'indigo') as BrandBadgeTone;
 
   useEffect(() => {
     if (open) {
       form.setFieldsValue({
         projectName: branding.projectName || '',
         logoMark: branding.logoMark || '',
-        badgeTone: branding.badgeTone || 'zinc',
+        badgeTone: branding.badgeTone || 'indigo',
       });
     }
   }, [open, branding, form]);
@@ -63,6 +74,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
   const previewSub = '异构数据库可视化迁移平台';
   const previewMark = watchedLogoMark.trim() || 'DM';
   const previewColor = resolveBrandToneColor(watchedBadgeTone);
+  const previewShadow = resolveBrandToneShadow(watchedBadgeTone);
 
   const handleSave = async () => {
     try {
@@ -72,7 +84,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
         projectName: values.projectName?.trim() || '',
         subtitle: '',
         logoMark: values.logoMark?.trim() || '',
-        badgeTone: values.badgeTone || 'zinc',
+        badgeTone: values.badgeTone || 'indigo',
       });
       message.success('项目显示名称已更新并持久化保存');
       onSaved(updated);
@@ -171,6 +183,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
             className="geist-logo-mark"
             style={{
               background: previewColor,
+              boxShadow: previewShadow,
               fontSize: resolveLogoMarkFontSize(previewMark),
             }}
           >
@@ -229,7 +242,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
 }
 
 function BrandTonePicker({
-  value = 'zinc',
+  value = 'indigo',
   onChange,
 }: {
   value?: BrandBadgeTone;

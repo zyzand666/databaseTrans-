@@ -31,13 +31,13 @@ public class SystemBrandingService {
     public static final String DEFAULT_PROJECT_NAME = "DB Migrator";
     public static final String DEFAULT_SUBTITLE = "异构数据库可视化迁移平台";
     public static final String DEFAULT_LOGO_MARK = "DM";
-    public static final String DEFAULT_BADGE_TONE = "zinc";
+    public static final String DEFAULT_BADGE_TONE = "indigo";
 
     private static final int MAX_PROJECT_NAME_LEN = 40;
     private static final int MAX_SUBTITLE_LEN = 60;
     private static final int MAX_LOGO_MARK_LEN = 3;
     private static final Set<String> ALLOWED_TONES = new HashSet<String>(
-            Arrays.asList("zinc", "blue", "green", "amber", "red", "purple"));
+            Arrays.asList("indigo", "zinc", "blue", "green", "amber", "red", "purple"));
 
     private final WorkDirManager workDirManager;
     private final ObjectMapper objectMapper;
@@ -55,7 +55,7 @@ public class SystemBrandingService {
             @Value("${migrator.branding.project-name:}") String startupProjectName,
             @Value("${migrator.branding.subtitle:}") String startupSubtitle,
             @Value("${migrator.branding.logo-mark:}") String startupLogoMark,
-            @Value("${migrator.branding.badge-tone:zinc}") String startupBadgeTone) {
+            @Value("${migrator.branding.badge-tone:indigo}") String startupBadgeTone) {
         this.workDirManager = workDirManager;
         this.objectMapper = objectMapper;
         this.startupProjectName = cleanText(startupProjectName, MAX_PROJECT_NAME_LEN);

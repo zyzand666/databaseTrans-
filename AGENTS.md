@@ -45,7 +45,7 @@ description: DB Migrator 项目前端设计开发规范（Linear / Catalyst · C
   - ReactFlow DAG 画布保持浅色点阵背景（`BackgroundVariant.Dots`，`#d4d4d8`）、Geist 1px 边框节点卡片（`.dag-node-card`）与平滑动画依赖线。
   - 日志输出与 SQL 预览使用 `.terminal-box`（`#09090b` 炭黑底 + 等宽字体）；分片矩阵使用 `.shard-matrix` 与 `.shard-cell`。
 - **全屏映射编辑器**：保持顶部浅色磨砂工具栏（`.editor-topbar`）与策略配置条（`.editor-strategy-bar`），禁止恢复为厚重深色顶栏。
-- **弹窗与表单对齐规范**：所有 `Modal` / `Drawer` / 卡片内的多列表单必须统一使用 AntD 24 栅格 `<Row gutter={16}>` + `<Col>`（禁止在 `<Space>` 中硬编码像素宽度），保持上下行栅格对齐；所有多列 `Form.Item` 标签保持单行精炼（补充说明放入 `tooltip` 或 `placeholder`，禁止长括号文字导致标签换行错位）；所有同级 `Input` / `Input.Password` / `InputNumber` / `Select` 保持像素级等高（默认 `34px`，`small` 为 `28px`）。
+- **弹窗与表单对齐规范**：所有 `Modal` / `Drawer` / 卡片内的多列表单必须统一使用 AntD 24 栅格 `<Row gutter={16}>` + `<Col>`（禁止在 `<Space>` 中硬编码像素宽度），保持上下行栅格对齐；所有多列 `Form.Item` 标签保持单行精炼（补充说明放入 `tooltip` 或 `placeholder`，禁止长括号文字导致标签换行错位）；所有同级 `Input` / `Input.Password` / `InputNumber` / `Select` 按当前字号档位保持像素级等高（标准 `standard` 为 `36px` / `small` `30px`，默认大号 `comfort` 为 `38px` / `small` `32px`，超大 `large` 为 `42px` / `small` `36px`）。
 
 ---
 

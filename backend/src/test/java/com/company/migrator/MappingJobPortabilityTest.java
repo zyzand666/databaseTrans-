@@ -55,7 +55,7 @@ public class MappingJobPortabilityTest {
         p.setSourceSchema(srcSchema);
         p.setTargetDsId(2L);
         p.setTargetSchema(tgtSchema);
-        return projectService.create(p);
+        return projectService.create(p, false);
     }
 
     private MigMappingJob createJob(Long projectId, String code, String name, String srcSchema,

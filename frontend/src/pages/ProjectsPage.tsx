@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   Alert,
   AutoComplete,
@@ -25,6 +25,8 @@ import {
 } from 'antd';
 import type { MenuProps } from 'antd';
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowRight,
   Check,
   Copy,
@@ -94,12 +96,12 @@ interface DsSelectOption {
   dbType: string;
   role: NormalizedDsRole;
   roleMismatch?: boolean;
+  deleted?: boolean;
   disabled?: boolean;
 }
 
 export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
   const [projects, setProjects] = useState<MigProject[]>([]);
   const [projectTotal, setProjectTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -314,6 +316,18 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           roleMismatch: true,
           disabled: true,
         });
+      } else if (metaLoaded) {
+        const deletedLabel = `已删除数据源 (#${preservedId})`;
+        opts.unshift({
+          value: preservedId,
+          label: deletedLabel,
+          searchText: `${deletedLabel} 已删除`.toLowerCase(),
+          name: deletedLabel,
+          dbType: '',
+          role: side === 'source' ? 'SOURCE' : 'TARGET',
+          deleted: true,
+          disabled: true,
+        });
       }
     }
     return opts;
@@ -322,31 +336,89 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const modalSourceDsOptions = useMemo(
     () => buildDsOptions('source', editing?.sourceDsId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sourceDatasources, dsMap, editing?.sourceDsId]
+    [sourceDatasources, dsMap, metaLoaded, editing?.sourceDsId]
   );
 
   const modalTargetDsOptions = useMemo(
     () => buildDsOptions('target', editing?.targetDsId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [targetDatasources, dsMap, editing?.targetDsId]
+    [targetDatasources, dsMap, metaLoaded, editing?.targetDsId]
   );
 
   const cloneSourceDsOptions = useMemo(
     () => buildDsOptions('source', cloneSource?.sourceDsId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sourceDatasources, dsMap, cloneSource?.sourceDsId]
+    [sourceDatasources, dsMap, metaLoaded, cloneSource?.sourceDsId]
   );
 
   const cloneTargetDsOptions = useMemo(
     () => buildDsOptions('target', cloneSource?.targetDsId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [targetDatasources, dsMap, cloneSource?.targetDsId]
+    [targetDatasources, dsMap, metaLoaded, cloneSource?.targetDsId]
   );
+
+  const checkDsCompat = (
+    dsId: string | undefined,
+    side: 'source' | 'target'
+  ): { status: 'empty' | 'ok' | 'deleted' | 'mismatch'; ds?: MigDatasource; role?: NormalizedDsRole } => {
+    if (!dsId) return { status: 'empty' };
+    const ds = dsMap.get(dsId);
+    if (!ds) {
+      return metaLoaded ? { status: 'deleted' } : { status: 'ok' };
+    }
+    const role = normalizeDsRole(ds.role);
+    const allowed =
+      side === 'source' ? role === 'SOURCE' || role === 'BOTH' : role === 'TARGET' || role === 'BOTH';
+    return allowed ? { status: 'ok', ds, role } : { status: 'mismatch', ds, role };
+  };
+
+  const describeDsCompatIssue = (dsId: string | undefined, side: 'source' | 'target'): string | null => {
+    const res = checkDsCompat(dsId, side);
+    const sideLabel = side === 'source' ? '来源库' : '目标库';
+    if (res.status === 'deleted') {
+      return `${sideLabel}（#${dsId}）已被删除`;
+    }
+    if (res.status === 'mismatch' && res.ds && res.role) {
+      return `${sideLabel}「${res.ds.name}」用途已变更为「${DS_ROLE_META[res.role].label}」`;
+    }
+    return null;
+  };
+
+  const formatPreviewDsName = (dsId?: string) => {
+    if (!dsId) return '';
+    const ds = dsMap.get(dsId);
+    if (ds) return ds.name;
+    return metaLoaded ? `已删除数据源 (#${dsId})` : dsId;
+  };
+
+  const activeEditSourceDsId = editing ? watchedSourceDsId ?? editing.sourceDsId : watchedSourceDsId;
+  const activeEditTargetDsId = editing ? watchedTargetDsId ?? editing.targetDsId : watchedTargetDsId;
+  const editSrcCompat = checkDsCompat(activeEditSourceDsId, 'source');
+  const editTgtCompat = checkDsCompat(activeEditTargetDsId, 'target');
+  const editCompatIssues = editing
+    ? [
+        describeDsCompatIssue(activeEditSourceDsId, 'source'),
+        describeDsCompatIssue(activeEditTargetDsId, 'target'),
+      ].filter((x): x is string => Boolean(x))
+    : [];
+
+  const activeCloneSourceDsId = cloneSource ? watchedCloneSourceDsId ?? cloneSource.sourceDsId : watchedCloneSourceDsId;
+  const activeCloneTargetDsId = cloneSource ? watchedCloneTargetDsId ?? cloneSource.targetDsId : watchedCloneTargetDsId;
+  const cloneSrcCompat = checkDsCompat(activeCloneSourceDsId, 'source');
+  const cloneTgtCompat = checkDsCompat(activeCloneTargetDsId, 'target');
+  const cloneCompatIssues = cloneSource
+    ? [
+        describeDsCompatIssue(activeCloneSourceDsId, 'source'),
+        describeDsCompatIssue(activeCloneTargetDsId, 'target'),
+      ].filter((x): x is string => Boolean(x))
+    : [];
 
   const renderDsOption = (oriOption: { data?: unknown }) => {
     const data = oriOption.data as DsSelectOption | undefined;
     if (!data) return null;
     const meta = DS_ROLE_META[data.role];
+    const pillTone: PillTone = data.deleted || data.roleMismatch ? 'red' : meta.tone;
+    const pillText = data.deleted ? '已删除' : data.roleMismatch ? `已为${meta.label}` : meta.label;
     return (
       <div
         style={{
@@ -366,57 +438,44 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             flex: 1,
           }}
         >
-          {data.name}{' '}
-          <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-            ({data.dbType})
-          </span>
+          {data.name}
+          {data.dbType && (
+            <>
+              {' '}
+              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                ({data.dbType})
+              </span>
+            </>
+          )}
         </span>
-        <StatusPill tone={data.roleMismatch ? 'red' : meta.tone} style={{ flexShrink: 0 }}>
-          {data.roleMismatch ? `已为${meta.label}` : meta.label}
+        <StatusPill tone={pillTone} style={{ flexShrink: 0 }}>
+          {pillText}
         </StatusPill>
+      </div>
+    );
+  };
+
+  const renderDsNotFound = (side: 'source' | 'target') => {
+    const hasEligible = side === 'source' ? sourceDatasources.length > 0 : targetDatasources.length > 0;
+    const sideLabel = side === 'source' ? '来源库' : '目标库';
+    return (
+      <div
+        style={{
+          padding: '8px 4px',
+          fontSize: 'var(--fs-xs)',
+          color: 'var(--text-muted)',
+          textAlign: 'center',
+        }}
+      >
+        {hasEligible
+          ? `未找到匹配的${sideLabel}`
+          : `暂无「${sideLabel}」或「通用库」，请先在数据库连接管理中配置`}
       </div>
     );
   };
 
   const filterDsOption = (input: string, option?: DsSelectOption) =>
     String(option?.searchText || '').includes(input.trim().toLowerCase());
-
-  useEffect(() => {
-    const createFromDs = searchParams.get('createFromDs');
-    if (!createFromDs || !metaLoaded) return;
-    const ds = dsMap.get(createFromDs);
-    const roleParam = (searchParams.get('role') || ds?.role || 'SOURCE').toUpperCase();
-
-    srcSchemaSeqRef.current += 1;
-    tgtSchemaSeqRef.current += 1;
-    setEditing(null);
-    form.resetFields();
-    setSrcSchemas([]);
-    setTgtSchemas([]);
-    setSrcSchemaLoading(false);
-    setTgtSchemaLoading(false);
-
-    if (roleParam === 'TARGET') {
-      form.setFieldsValue({
-        targetDsId: createFromDs,
-        targetSchema: ds?.defaultSchema || undefined,
-      });
-      void loadSchemasFor(createFromDs, 'target', Boolean(ds?.defaultSchema), true);
-    } else {
-      form.setFieldsValue({
-        sourceDsId: createFromDs,
-        sourceSchema: ds?.defaultSchema || undefined,
-      });
-      void loadSchemasFor(createFromDs, 'source', Boolean(ds?.defaultSchema), true);
-    }
-
-    setModalOpen(true);
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete('createFromDs');
-    nextParams.delete('role');
-    setSearchParams(nextParams, { replace: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams, metaLoaded, dsMap]);
 
   const loadSchemasFor = async (
     dsId: string,
@@ -469,10 +528,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   };
 
   const openCreate = () => {
+    form.resetFields();
     srcSchemaSeqRef.current += 1;
     tgtSchemaSeqRef.current += 1;
     setEditing(null);
-    form.resetFields();
     setSrcSchemas([]);
     setTgtSchemas([]);
     setSrcSchemaLoading(false);
@@ -481,6 +540,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   };
 
   const openEdit = (p: MigProject) => {
+    form.resetFields();
     srcSchemaSeqRef.current += 1;
     tgtSchemaSeqRef.current += 1;
     setEditing(p);
@@ -489,8 +549,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     setSrcSchemaLoading(false);
     setTgtSchemaLoading(false);
     form.setFieldsValue(p);
-    if (p.sourceDsId) loadSchemasFor(p.sourceDsId, 'source', true, true);
-    if (p.targetDsId) loadSchemasFor(p.targetDsId, 'target', true, true);
+    if (p.sourceDsId && (!metaLoaded || dsMap.has(p.sourceDsId))) {
+      void loadSchemasFor(p.sourceDsId, 'source', true, true);
+    }
+    if (p.targetDsId && (!metaLoaded || dsMap.has(p.targetDsId))) {
+      void loadSchemasFor(p.targetDsId, 'target', true, true);
+    }
     setModalOpen(true);
   };
 
@@ -643,6 +707,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   };
 
   const openClone = (p: MigProject) => {
+    cloneForm.resetFields();
     cloneSrcSeqRef.current += 1;
     cloneTgtSeqRef.current += 1;
     setCloneSource(p);
@@ -660,8 +725,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       targetSchema: p.targetSchema,
       includeDisabled: true,
     });
-    if (p.sourceDsId) void loadCloneSchemasFor(p.sourceDsId, 'source', true, true);
-    if (p.targetDsId) void loadCloneSchemasFor(p.targetDsId, 'target', true, true);
+    if (p.sourceDsId && (!metaLoaded || dsMap.has(p.sourceDsId))) {
+      void loadCloneSchemasFor(p.sourceDsId, 'source', true, true);
+    }
+    if (p.targetDsId && (!metaLoaded || dsMap.has(p.targetDsId))) {
+      void loadCloneSchemasFor(p.targetDsId, 'target', true, true);
+    }
   };
 
   const handleCloneSubmit = async (enterWorkspaceAfter = false) => {
@@ -1409,6 +1478,15 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         width={640}
       >
         <Form form={form} layout="vertical">
+          {editing && editCompatIssues.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              icon={<AlertTriangle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
+              style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+              message={`当前批次原关联的${editCompatIssues.join('；')}。若仅修改名称、备注或 Schema 可保留原配置；如需更换数据源或克隆新批次，须选择合规的「来源库/目标库」或「通用库」。`}
+            />
+          )}
           <div className="form-section-group">
             <div className="form-section-title">批次基本信息</div>
             <Form.Item
@@ -1451,22 +1529,13 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   <Select
                     showSearch
                     placeholder="请选择要迁出数据的老库"
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
                     onChange={(id) => loadSchemasFor(id, 'source', false, true)}
                     options={modalSourceDsOptions}
                     filterOption={filterDsOption}
                     optionRender={renderDsOption}
-                    notFoundContent={
-                      <div
-                        style={{
-                          padding: '8px 4px',
-                          fontSize: 'var(--fs-xs)',
-                          color: 'var(--text-muted)',
-                          textAlign: 'center',
-                        }}
-                      >
-                        暂无「来源库」或「通用库」，请先在数据库连接管理中配置
-                      </div>
-                    }
+                    notFoundContent={renderDsNotFound('source')}
                   />
                 </Form.Item>
               </Col>
@@ -1515,22 +1584,13 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   <Select
                     showSearch
                     placeholder="请选择要写入数据的新库"
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
                     onChange={(id) => loadSchemasFor(id, 'target', false, true)}
                     options={modalTargetDsOptions}
                     filterOption={filterDsOption}
                     optionRender={renderDsOption}
-                    notFoundContent={
-                      <div
-                        style={{
-                          padding: '8px 4px',
-                          fontSize: 'var(--fs-xs)',
-                          color: 'var(--text-muted)',
-                          textAlign: 'center',
-                        }}
-                      >
-                        暂无「目标库」或「通用库」，请先在数据库连接管理中配置
-                      </div>
-                    }
+                    notFoundContent={renderDsNotFound('target')}
                   />
                 </Form.Item>
               </Col>
@@ -1582,15 +1642,21 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 }}
               >
                 <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>迁移链路预览</span>
-                <StatusPill tone="neutral" mono>
+                <StatusPill
+                  tone={editSrcCompat.status === 'deleted' || editSrcCompat.status === 'mismatch' ? 'red' : 'neutral'}
+                  mono
+                >
                   {watchedSourceDsId
-                    ? `${dsMap.get(watchedSourceDsId)?.name || watchedSourceDsId} · ${watchedSourceSchema || '未选 Schema'}`
+                    ? `${formatPreviewDsName(watchedSourceDsId)} · ${watchedSourceSchema || '未选 Schema'}`
                     : '待选来源库'}
                 </StatusPill>
                 <ArrowRight size={13} color="var(--text-subtle)" />
-                <StatusPill tone="green" mono>
+                <StatusPill
+                  tone={editTgtCompat.status === 'deleted' || editTgtCompat.status === 'mismatch' ? 'red' : 'green'}
+                  mono
+                >
                   {watchedTargetDsId
-                    ? `${dsMap.get(watchedTargetDsId)?.name || watchedTargetDsId} · ${watchedTargetSchema || '未选 Schema'}`
+                    ? `${formatPreviewDsName(watchedTargetDsId)} · ${watchedTargetSchema || '未选 Schema'}`
                     : '待选目标库'}
                 </StatusPill>
               </div>
@@ -1648,6 +1714,15 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             }
           />
         )}
+        {cloneSource && cloneCompatIssues.length > 0 && (
+          <Alert
+            type="error"
+            showIcon
+            icon={<AlertCircle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
+            style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+            message={`原批次关联的${cloneCompatIssues.join('；')}。克隆新批次必须选择合规的来源库与目标库，请重新选择后再提交。`}
+          />
+        )}
         <Form form={cloneForm} layout="vertical">
           <div className="form-section-group">
             <div className="form-section-title">新批次基本信息</div>
@@ -1696,26 +1771,37 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   name="sourceDsId"
                   label="来源库（可选替换）"
                   tooltip="默认沿用原批次来源库，也可切换为其他「来源库」或「通用库」"
+                  rules={[
+                    { required: true, message: '请选择合规的来源库' },
+                    {
+                      validator: (_, value?: string) => {
+                        if (!value) return Promise.resolve();
+                        const ds = dsMap.get(value);
+                        if (!ds) {
+                          if (!metaLoaded) return Promise.resolve();
+                          return Promise.reject(new Error('当前来源库已被删除，请重新选择有效的「来源库」或「通用库」'));
+                        }
+                        const role = normalizeDsRole(ds.role);
+                        if (role !== 'SOURCE' && role !== 'BOTH') {
+                          return Promise.reject(
+                            new Error(`「${ds.name}」用途为「${DS_ROLE_META[role].label}」，不可作为来源库，请更换为「来源库」或「通用库」`)
+                          );
+                        }
+                        return Promise.resolve();
+                      },
+                    },
+                  ]}
                 >
                   <Select
                     showSearch
                     placeholder="沿用原来源库"
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
                     onChange={(id) => void loadCloneSchemasFor(id, 'source', false, true)}
                     options={cloneSourceDsOptions}
                     filterOption={filterDsOption}
                     optionRender={renderDsOption}
-                    notFoundContent={
-                      <div
-                        style={{
-                          padding: '8px 4px',
-                          fontSize: 'var(--fs-xs)',
-                          color: 'var(--text-muted)',
-                          textAlign: 'center',
-                        }}
-                      >
-                        暂无「来源库」或「通用库」，请先在数据库连接管理中配置
-                      </div>
-                    }
+                    notFoundContent={renderDsNotFound('source')}
                   />
                 </Form.Item>
               </Col>
@@ -1757,27 +1843,38 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   name="targetDsId"
                   label="目标库（可选替换）"
                   tooltip="默认沿用原批次目标库，也可切换为其他「目标库」或「通用库」"
+                  rules={[
+                    { required: true, message: '请选择合规的目标库' },
+                    {
+                      validator: (_, value?: string) => {
+                        if (!value) return Promise.resolve();
+                        const ds = dsMap.get(value);
+                        if (!ds) {
+                          if (!metaLoaded) return Promise.resolve();
+                          return Promise.reject(new Error('当前目标库已被删除，请重新选择有效的「目标库」或「通用库」'));
+                        }
+                        const role = normalizeDsRole(ds.role);
+                        if (role !== 'TARGET' && role !== 'BOTH') {
+                          return Promise.reject(
+                            new Error(`「${ds.name}」用途为「${DS_ROLE_META[role].label}」，不可作为目标库，请更换为「目标库」或「通用库」`)
+                          );
+                        }
+                        return Promise.resolve();
+                      },
+                    },
+                  ]}
                   style={{ marginBottom: 0 }}
                 >
                   <Select
                     showSearch
                     placeholder="沿用原目标库"
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
                     onChange={(id) => void loadCloneSchemasFor(id, 'target', false, true)}
                     options={cloneTargetDsOptions}
                     filterOption={filterDsOption}
                     optionRender={renderDsOption}
-                    notFoundContent={
-                      <div
-                        style={{
-                          padding: '8px 4px',
-                          fontSize: 'var(--fs-xs)',
-                          color: 'var(--text-muted)',
-                          textAlign: 'center',
-                        }}
-                      >
-                        暂无「目标库」或「通用库」，请先在数据库连接管理中配置
-                      </div>
-                    }
+                    notFoundContent={renderDsNotFound('target')}
                   />
                 </Form.Item>
               </Col>
@@ -1828,15 +1925,21 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 }}
               >
                 <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>目标链路预览</span>
-                <StatusPill tone="neutral" mono>
+                <StatusPill
+                  tone={cloneSrcCompat.status === 'deleted' || cloneSrcCompat.status === 'mismatch' ? 'red' : 'neutral'}
+                  mono
+                >
                   {watchedCloneSourceDsId
-                    ? `${dsMap.get(watchedCloneSourceDsId)?.name || watchedCloneSourceDsId} · ${watchedCloneSourceSchema || '沿用原 Schema'}`
+                    ? `${formatPreviewDsName(watchedCloneSourceDsId)} · ${watchedCloneSourceSchema || '沿用原 Schema'}`
                     : '沿用原来源库'}
                 </StatusPill>
                 <ArrowRight size={13} color="var(--text-subtle)" />
-                <StatusPill tone="green" mono>
+                <StatusPill
+                  tone={cloneTgtCompat.status === 'deleted' || cloneTgtCompat.status === 'mismatch' ? 'red' : 'green'}
+                  mono
+                >
                   {watchedCloneTargetDsId
-                    ? `${dsMap.get(watchedCloneTargetDsId)?.name || watchedCloneTargetDsId} · ${watchedCloneTargetSchema || '沿用原 Schema'}`
+                    ? `${formatPreviewDsName(watchedCloneTargetDsId)} · ${watchedCloneTargetSchema || '沿用原 Schema'}`
                     : '沿用原目标库'}
                 </StatusPill>
               </div>

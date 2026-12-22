@@ -21,6 +21,7 @@ import { StatusPill } from './components/ui/GeistUI';
 import { FontScaleSwitcher } from './theme/FontScaleContext';
 import SystemBrandingModal, {
   resolveBrandToneColor,
+  resolveBrandToneShadow,
   resolveLogoMarkFontSize,
 } from './components/SystemBrandingModal';
 
@@ -85,7 +86,7 @@ const DEFAULT_BRANDING: SystemBranding = {
   projectName: '',
   subtitle: '',
   logoMark: '',
-  badgeTone: 'zinc',
+  badgeTone: 'indigo',
   displayProjectName: 'DB Migrator',
   displaySubtitle: '异构数据库可视化迁移平台',
   displayLogoMark: 'DM',
@@ -102,7 +103,7 @@ function loadCachedBranding(): SystemBranding {
       projectName: parsed.projectName || '',
       subtitle: parsed.subtitle || '',
       logoMark: parsed.logoMark || '',
-      badgeTone: parsed.badgeTone || 'zinc',
+      badgeTone: parsed.badgeTone || 'indigo',
       displayProjectName: parsed.displayProjectName || parsed.projectName || DEFAULT_BRANDING.displayProjectName,
       displaySubtitle: parsed.displaySubtitle || parsed.subtitle || DEFAULT_BRANDING.displaySubtitle,
       displayLogoMark: parsed.displayLogoMark || parsed.logoMark || DEFAULT_BRANDING.displayLogoMark,
@@ -135,7 +136,7 @@ function applyBrandingUpdate(next?: SystemBranding | null) {
     projectName: next.projectName || '',
     subtitle: next.subtitle || '',
     logoMark: next.logoMark || '',
-    badgeTone: next.badgeTone || 'zinc',
+    badgeTone: next.badgeTone || 'indigo',
     displayProjectName: next.displayProjectName || next.projectName || DEFAULT_BRANDING.displayProjectName,
     displaySubtitle: next.displaySubtitle || next.subtitle || DEFAULT_BRANDING.displaySubtitle,
     displayLogoMark: next.displayLogoMark || next.logoMark || DEFAULT_BRANDING.displayLogoMark,
@@ -223,6 +224,7 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
 }) {
   const branding = useSystemBranding();
   const badgeColor = resolveBrandToneColor(branding.badgeTone);
+  const badgeShadow = resolveBrandToneShadow(branding.badgeTone);
   const markFontSize = resolveLogoMarkFontSize(branding.displayLogoMark);
 
   const handleLogoActivate = collapsed ? onOpenEdit : onNavigateOverview;
@@ -247,7 +249,7 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
     >
       <span
         className="geist-logo-mark"
-        style={{ background: badgeColor, fontSize: markFontSize }}
+        style={{ background: badgeColor, boxShadow: badgeShadow, fontSize: markFontSize }}
       >
         {branding.displayLogoMark}
       </span>

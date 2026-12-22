@@ -629,7 +629,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                   }
                 }}
                 options={[
-                  { value: 'BYPASS', label: '直接使用已有库表（推荐）' },
+                  { value: 'BYPASS', label: '直接使用已有库表' },
                   {
                     value: 'ORACLE_IMPDP_LOCAL',
                     disabled: isNonOracle,

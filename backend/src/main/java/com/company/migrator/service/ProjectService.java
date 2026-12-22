@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.controller.SystemController;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigDictGroup;
 import com.company.migrator.entity.MigDictItem;
@@ -36,6 +37,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -44,9 +46,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Slf4j
 @Service
@@ -69,11 +74,13 @@ public class ProjectService {
     private final SqlSessionFactory sqlSessionFactory;
     private final HotSwappableControlDataSource controlDs;
     private final ObjectMapper objectMapper;
+    private final ObjectProvider<SystemController> systemControllerProvider;
 
     public ProjectService(MigProjectMapper projectMapper, MigMappingJobMapper jobMapper,
                           MigDatasourceMapper datasourceMapper, DictService dictService,
                           SqlSessionFactory sqlSessionFactory, HotSwappableControlDataSource controlDs,
-                          ObjectMapper objectMapper) {
+                          ObjectMapper objectMapper,
+                          ObjectProvider<SystemController> systemControllerProvider) {
         this.projectMapper = projectMapper;
         this.jobMapper = jobMapper;
         this.datasourceMapper = datasourceMapper;
@@ -81,6 +88,7 @@ public class ProjectService {
         this.sqlSessionFactory = sqlSessionFactory;
         this.controlDs = controlDs;
         this.objectMapper = objectMapper;
+        this.systemControllerProvider = systemControllerProvider;
     }
 
     public List<MigProject> listAll() {
@@ -166,7 +174,7 @@ public class ProjectService {
     }
 
     public MigProject create(MigProject req) {
-        return create(req, false);
+        return create(req, true);
     }
 
     public MigProject create(MigProject req, boolean verifyDatasources) {
@@ -195,11 +203,12 @@ public class ProjectService {
         req.setCreatedAt(LocalDateTime.now());
         req.setUpdatedAt(LocalDateTime.now());
         projectMapper.insert(req);
+        invalidateSystemCountsCache();
         return req;
     }
 
     public MigProject update(Long id, MigProject req) {
-        return update(id, req, false);
+        return update(id, req, true);
     }
 
     public MigProject update(Long id, MigProject req, boolean verifyDatasources) {
@@ -253,6 +262,7 @@ public class ProjectService {
                     tgtChanged ? oldTargetSchema : null,
                     tgtChanged ? newTargetSchema : null);
         }
+        invalidateSystemCountsCache();
         return existing;
     }
 
@@ -294,18 +304,79 @@ public class ProjectService {
         if (role == null || role.trim().isEmpty()) {
             return "BOTH";
         }
-        return role.trim().toUpperCase();
+        return role.trim().toUpperCase(Locale.ROOT);
     }
 
     private static void validateDatasourceRole(MigDatasource ds, boolean forSource) {
         String role = normalizeDatasourceRole(ds.getRole());
-        if (forSource && "TARGET".equals(role)) {
+        if (forSource) {
+            if ("SOURCE".equals(role) || "BOTH".equals(role)) {
+                return;
+            }
+            if ("TARGET".equals(role)) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        String.format("数据源「%s」仅配置为「目标库」，不能作为来源库（仅允许选择来源库或通用库）", ds.getName()));
+            }
             throw new BizException(ErrorCode.INVALID_PARAM,
-                    String.format("数据源「%s」的用途为「目标库」，不能作为来源库（仅允许选择来源库或通用库）", ds.getName()));
+                    String.format("数据源「%s」的数据源用途配置无效（%s），不能作为来源库（仅允许选择来源库或通用库）", ds.getName(), role));
+        } else {
+            if ("TARGET".equals(role) || "BOTH".equals(role)) {
+                return;
+            }
+            if ("SOURCE".equals(role)) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        String.format("数据源「%s」仅配置为「来源库」，不能作为目标库（仅允许选择目标库或通用库）", ds.getName()));
+            }
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    String.format("数据源「%s」的数据源用途配置无效（%s），不能作为目标库（仅允许选择目标库或通用库）", ds.getName(), role));
         }
-        if (!forSource && "SOURCE".equals(role)) {
-            throw new BizException(ErrorCode.INVALID_PARAM,
-                    String.format("数据源「%s」的用途为「来源库」，不能作为目标库（仅允许选择目标库或通用库）", ds.getName()));
+    }
+
+    private void validateRestoreDatasources(MigProject deleted) {
+        Long sourceDsId = deleted.getSourceDsId();
+        if (sourceDsId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "无法恢复迁移批次：源数据源不能为空");
+        }
+        MigDatasource sourceDs = datasourceMapper.selectById(sourceDsId);
+        if (sourceDs == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "无法恢复迁移批次：源数据源不存在或已被删除: " + sourceDsId);
+        }
+        try {
+            validateDatasourceRole(sourceDs, true);
+        } catch (BizException ex) {
+            throw new BizException(ex.getCode(), "无法恢复迁移批次：" + ex.getMessage(), ex);
+        }
+        Long targetDsId = deleted.getTargetDsId();
+        if (targetDsId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "无法恢复迁移批次：目标数据源不能为空");
+        }
+        MigDatasource targetDs = datasourceMapper.selectById(targetDsId);
+        if (targetDs == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "无法恢复迁移批次：目标数据源不存在或已被删除: " + targetDsId);
+        }
+        try {
+            validateDatasourceRole(targetDs, false);
+        } catch (BizException ex) {
+            throw new BizException(ex.getCode(), "无法恢复迁移批次：" + ex.getMessage(), ex);
+        }
+    }
+
+    private void invalidateSystemCountsCache() {
+        if (systemControllerProvider == null) {
+            return;
+        }
+        final SystemController sc = systemControllerProvider.getIfAvailable();
+        if (sc == null) {
+            return;
+        }
+        sc.invalidateCountsCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    sc.invalidateCountsCache();
+                }
+            });
         }
     }
 
@@ -503,6 +574,7 @@ public class ProjectService {
         existing.setUpdatedAt(LocalDateTime.now());
         projectMapper.updateById(existing);
         projectMapper.deleteById(id);
+        invalidateSystemCountsCache();
     }
 
     /**
@@ -527,6 +599,7 @@ public class ProjectService {
             DataSourceUtils.releaseConnection(conn, controlDs);
         }
         dictService.evictDictCache();
+        invalidateSystemCountsCache();
         PurgeProjectResult res = new PurgeProjectResult();
         res.setProjectId(id);
         res.setProjectCode(stripArchivedSuffix(deleted.getProjectCode(), id));
@@ -563,6 +636,7 @@ public class ProjectService {
             DataSourceUtils.releaseConnection(conn, controlDs);
         }
         dictService.evictDictCache();
+        invalidateSystemCountsCache();
         res.setPurgedCount(purgedIds.size());
         res.setPurgedIds(purgedIds);
         return res;
@@ -661,6 +735,7 @@ public class ProjectService {
         if (deleted == null) {
             throw new BizException(ErrorCode.NOT_FOUND, "回收站中未找到该迁移批次: " + id);
         }
+        validateRestoreDatasources(deleted);
         String baseCode = stripArchivedSuffix(deleted.getProjectCode(), id);
         if (baseCode.isEmpty()) {
             baseCode = "PRJ_" + id;
@@ -675,6 +750,7 @@ public class ProjectService {
         if (updated <= 0) {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次恢复失败，可能已被恢复或不存在");
         }
+        invalidateSystemCountsCache();
         return getById(id);
     }
 
@@ -960,6 +1036,9 @@ public class ProjectService {
             if (!dictGroupsToInsert.isEmpty()) {
                 dictService.evictDictCache();
             }
+            if (!jobsToInsert.isEmpty()) {
+                invalidateSystemCountsCache();
+            }
         }
         return jobsToInsert.size();
     }
@@ -986,7 +1065,7 @@ public class ProjectService {
         Long effectiveTargetDsId = req.getTargetDsId() != null ? req.getTargetDsId() : srcProject.getTargetDsId();
         validateRequiredEndpointFields(
                 effectiveSourceDsId, effectiveTargetDsId,
-                srcProject.getSourceDsId(), srcProject.getTargetDsId(),
+                null, null,
                 newSrcSchema, newTgtSchema,
                 true);
 
@@ -1179,6 +1258,7 @@ public class ProjectService {
                 dictService.evictDictCache();
             }
         }
+        invalidateSystemCountsCache();
         return cloned;
     }
 

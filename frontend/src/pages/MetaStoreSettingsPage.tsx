@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  DialectDescriptor,
   MetaStoreDdlVo,
   MetaStoreStatus,
   MetaStoreSwitchReq,
@@ -49,6 +50,12 @@ import type {
 import { PageHeader, StatusPill } from '../components/ui/GeistUI';
 import MetaBackupPanel from '../components/settings/MetaBackupPanel';
 import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  isValidPort,
+  parseJdbcUrl,
+  syncJdbcUrlFromFields,
+  type JdbcSyncTriggerField,
+} from '../utils/jdbcUrlSync';
 
 type MetaTabId = 'overview' | 'backup' | 'switch' | 'tables' | 'ddl';
 type TableDomainGroup = '全部' | '核心配置' | '执行流水' | '质量与审计';
@@ -95,6 +102,17 @@ const DB_TYPE_TEMPLATES: Record<
 };
 
 const SUPPORTED_DDL_DB_TYPES = new Set([...Object.keys(DB_TYPE_TEMPLATES), 'H2']);
+
+const META_STORE_DIALECTS: DialectDescriptor[] = Object.entries(DB_TYPE_TEMPLATES).map(
+  ([dbType, tpl]) => ({
+    dbType,
+    displayName: dbType,
+    defaultPort: tpl.port,
+    defaultDriverClass: tpl.driver,
+    jdbcUrlTemplate: tpl.url.replace(/\{db\}/g, '{database}'),
+    builtInDriver: true,
+  })
+);
 
 function classifyTableDomain(tableName: string): Exclude<TableDomainGroup, '全部'> {
   const upper = (tableName || '').toUpperCase();
@@ -147,14 +165,14 @@ function computeTemplateUrl(
   const tpl = DB_TYPE_TEMPLATES[dbType];
   if (!tpl) return null;
   const host = (hostVal || '').trim() || '127.0.0.1';
-  const port = portVal || tpl.port;
+  const port = isValidPort(portVal) ? portVal : tpl.port;
   const db = (dbVal || '').trim() || tpl.defaultDb;
   const schema = (schemaVal || '').trim() || tpl.defaultSchema || db;
   return tpl.url
-    .replace('{host}', host)
-    .replace('{port}', String(port))
-    .replace('{db}', db)
-    .replace('{schema}', schema);
+    .replace('{host}', () => host)
+    .replace('{port}', () => String(port))
+    .replace('{db}', () => db)
+    .replace('{schema}', () => encodeURIComponent(schema));
 }
 
 export default function MetaStoreSettingsPage() {
@@ -209,6 +227,7 @@ export default function MetaStoreSettingsPage() {
   const watchedExtParamsJson = Form.useWatch('extParamsJson', form) as string | undefined;
   const lastAutoUrlRef = useRef<string>('');
   const formDirtyRef = useRef<boolean>(false);
+  const syncingUrlRef = useRef<boolean>(false);
 
   const markDirty = (dirty: boolean) => {
     formDirtyRef.current = dirty;
@@ -376,36 +395,130 @@ export default function MetaStoreSettingsPage() {
     const schema = tpl.defaultSchema;
     const db = tpl.defaultDb;
     const nextUrl = computeTemplateUrl(dbType, host, tpl.port, db, schema);
-    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
-    const shouldUpdateUrl = !currentUrl || currentUrl === lastAutoUrlRef.current;
+    const curDriver = String(form.getFieldValue('driverClass') || '').trim();
+    const isBuiltInDriver =
+      !curDriver ||
+      Object.values(DB_TYPE_TEMPLATES).some((t) => t.driver && t.driver === curDriver);
     const patch: Record<string, unknown> = {
       port: tpl.port,
-      driverClass: tpl.driver,
       databaseName: db,
       schema,
     };
-    if (shouldUpdateUrl && nextUrl) {
+    if (isBuiltInDriver) {
+      patch.driverClass = tpl.driver;
+    }
+    if (nextUrl) {
       patch.jdbcUrl = nextUrl;
       lastAutoUrlRef.current = nextUrl;
     }
-    form.setFieldsValue(patch);
+    syncingUrlRef.current = true;
+    try {
+      form.setFieldsValue(patch);
+    } finally {
+      syncingUrlRef.current = false;
+    }
   };
 
-  const maybeRebuildUrl = () => {
-    const currentUrl = String(form.getFieldValue('jdbcUrl') || '').trim();
-    if (currentUrl && currentUrl !== lastAutoUrlRef.current) {
+  const handleMetaFormValuesChange = (
+    changedValues: Record<string, unknown>,
+    allValues: Record<string, unknown>
+  ) => {
+    if (syncingUrlRef.current) return;
+    markDirty(true);
+    const breakKeys = ['host', 'port', 'databaseName', 'jdbcUrl', 'username'];
+    const touchedIdentity = breakKeys.some((k) => k in changedValues);
+    if (touchedIdentity && (copyFromDsId || watchedExtParamsJson)) {
+      clearInheritedConnection(false);
+    }
+
+    // Reverse sync when JDBC URL is edited or pasted
+    if ('jdbcUrl' in changedValues) {
+      const rawUrl = String(changedValues.jdbcUrl ?? '');
+      const parsed = parseJdbcUrl(rawUrl, META_STORE_DIALECTS);
+      if (!parsed) return;
+
+      const patch: Record<string, unknown> = {};
+      const prevDbType = String(allValues.dbType || '');
+      let dbTypeChanged = false;
+      let nextTpl = DB_TYPE_TEMPLATES[prevDbType];
+
+      if (parsed.dbType && DB_TYPE_TEMPLATES[parsed.dbType] && parsed.dbType !== prevDbType) {
+        dbTypeChanged = true;
+        nextTpl = DB_TYPE_TEMPLATES[parsed.dbType];
+        patch.dbType = parsed.dbType;
+        const curDriver = String(allValues.driverClass || '').trim();
+        const isBuiltInDriver =
+          !curDriver ||
+          Object.values(DB_TYPE_TEMPLATES).some((t) => t.driver && t.driver === curDriver);
+        if (isBuiltInDriver) {
+          patch.driverClass = nextTpl.driver;
+        }
+      }
+      if (parsed.host !== undefined && parsed.host !== allValues.host) {
+        patch.host = parsed.host;
+      }
+      if (parsed.port !== undefined) {
+        if (parsed.port !== allValues.port) patch.port = parsed.port;
+      } else if (dbTypeChanged && nextTpl) {
+        patch.port = nextTpl.port;
+      }
+      if (parsed.databaseName !== undefined && parsed.databaseName !== allValues.databaseName) {
+        patch.databaseName = parsed.databaseName;
+      }
+      const effectiveDbType = (patch.dbType as string) || prevDbType;
+      const usesUrlSchema =
+        effectiveDbType === 'DM8' ||
+        effectiveDbType === 'OPENGAUSS' ||
+        effectiveDbType === 'POSTGRESQL';
+      if (parsed.defaultSchema !== undefined) {
+        if (parsed.defaultSchema !== allValues.schema) patch.schema = parsed.defaultSchema;
+      } else if ((dbTypeChanged || usesUrlSchema) && allValues.schema) {
+        patch.schema = '';
+      }
+
+      if (Object.keys(patch).length > 0) {
+        syncingUrlRef.current = true;
+        try {
+          form.setFieldsValue(patch);
+        } finally {
+          syncingUrlRef.current = false;
+        }
+      }
       return;
     }
-    const nextUrl = computeTemplateUrl(
-      form.getFieldValue('dbType'),
-      form.getFieldValue('host'),
-      form.getFieldValue('port'),
-      form.getFieldValue('databaseName'),
-      form.getFieldValue('schema')
-    );
-    if (nextUrl) {
+
+    // Forward incremental sync (preserves custom query params & multi-host)
+    let triggerField: JdbcSyncTriggerField | undefined;
+    if ('host' in changedValues) triggerField = 'host';
+    else if ('port' in changedValues) triggerField = 'port';
+    else if ('databaseName' in changedValues) triggerField = 'databaseName';
+    else if ('schema' in changedValues) triggerField = 'defaultSchema';
+    if (!triggerField) return;
+
+    const dbType = String(allValues.dbType || '');
+    if (!DB_TYPE_TEMPLATES[dbType]) return;
+
+    const nextUrl = syncJdbcUrlFromFields({
+      currentUrl: String(allValues.jdbcUrl || ''),
+      fields: {
+        dbType,
+        host: allValues.host as string | undefined,
+        port: allValues.port as number | null | undefined,
+        databaseName: allValues.databaseName as string | undefined,
+        defaultSchema: allValues.schema as string | undefined,
+      },
+      changedField: triggerField,
+      dialects: META_STORE_DIALECTS,
+    });
+
+    if (nextUrl && nextUrl !== String(allValues.jdbcUrl || '')) {
       lastAutoUrlRef.current = nextUrl;
-      form.setFieldValue('jdbcUrl', nextUrl);
+      syncingUrlRef.current = true;
+      try {
+        form.setFieldValue('jdbcUrl', nextUrl);
+      } finally {
+        syncingUrlRef.current = false;
+      }
     }
   };
 
@@ -1272,14 +1385,7 @@ export default function MetaStoreSettingsPage() {
                       <Form
                         form={form}
                         layout="vertical"
-                        onValuesChange={(changedValues) => {
-                          markDirty(true);
-                          const breakKeys = ['host', 'port', 'databaseName', 'jdbcUrl', 'username'];
-                          const touchedIdentity = breakKeys.some((k) => k in changedValues);
-                          if (touchedIdentity && (copyFromDsId || watchedExtParamsJson)) {
-                            clearInheritedConnection(false);
-                          }
-                        }}
+                        onValuesChange={handleMetaFormValuesChange}
                       >
                         <div className="form-section-group">
                           <div className="form-section-title">目标数据库与网络参数</div>
@@ -1300,7 +1406,7 @@ export default function MetaStoreSettingsPage() {
                             </Col>
                             <Col xs={24} sm={10}>
                               <Form.Item name="host" label="主机地址">
-                                <Input className="mono" placeholder="127.0.0.1" onBlur={maybeRebuildUrl} />
+                                <Input className="mono" placeholder="127.0.0.1" />
                               </Form.Item>
                             </Col>
                             <Col xs={24} sm={6}>
@@ -1309,8 +1415,8 @@ export default function MetaStoreSettingsPage() {
                                   className="mono"
                                   min={1}
                                   max={65535}
+                                  precision={0}
                                   style={{ width: '100%' }}
-                                  onBlur={maybeRebuildUrl}
                                 />
                               </Form.Item>
                             </Col>
@@ -1319,12 +1425,12 @@ export default function MetaStoreSettingsPage() {
                           <Row gutter={16}>
                             <Col xs={24} sm={12}>
                               <Form.Item name="databaseName" label="库名 / Service">
-                                <Input className="mono" placeholder="DAMENG / ora_test" onBlur={maybeRebuildUrl} />
+                                <Input className="mono" placeholder="DAMENG / ora_test" />
                               </Form.Item>
                             </Col>
                             <Col xs={24} sm={12}>
                               <Form.Item name="schema" label="保存 Schema">
-                                <Input className="mono" placeholder="如 MIG_TEST / mig_test" onBlur={maybeRebuildUrl} />
+                                <Input className="mono" placeholder="如 MIG_TEST / mig_test" />
                               </Form.Item>
                             </Col>
                           </Row>
@@ -1345,7 +1451,7 @@ export default function MetaStoreSettingsPage() {
                                 </Button>
                               </div>
                             }
-                            tooltip="手动修改 JDBC URL 后，修改上方主机/端口/库名不会自动覆盖您的自定义连接串；如需按模板重生成请点击「按上方参数生成 URL」"
+                            tooltip="与上方参数双向实时同步（保留自定义扩展参数）；直接粘贴或修改 URL 也会自动回填上方参数；如需按默认模板重生成请点击「按上方参数生成 URL」"
                             rules={[{ required: true, whitespace: true, message: '请输入 JDBC URL' }]}
                           >
                             <Input className="mono" placeholder="jdbc:dm://127.0.0.1:5236?schema=MIG_TEST" />

@@ -7527,23 +7527,46 @@ export default function MappingEditorPage() {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    gap: 8,
+                    width: '100%',
+                    minWidth: 0,
                     cursor: 'pointer',
                     userSelect: 'none',
                   }}
                 >
-                  <Space size={6}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      minWidth: 0,
+                      flex: 1,
+                      overflow: 'hidden',
+                    }}
+                  >
                     {showSourceAdvanced ? (
-                      <ChevronDown size={14} strokeWidth={2} color="var(--text-subtle)" />
+                      <ChevronDown size={14} strokeWidth={2} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
                     ) : (
-                      <ChevronRight size={14} strokeWidth={2} color="var(--text-subtle)" />
+                      <ChevronRight size={14} strokeWidth={2} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
                     )}
-                    <span>更多选填设置</span>
-                    <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-muted)' }}>
+                    <span style={{ flexShrink: 0 }}>更多选填设置</span>
+                    <span
+                      title="数据过滤 / 依赖 / 高级变量"
+                      style={{
+                        fontSize: 'var(--fs-xs)',
+                        fontWeight: 400,
+                        color: 'var(--text-muted)',
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       （数据过滤 / 依赖 / 高级变量）
                     </span>
-                  </Space>
+                  </div>
                   {sourceAdvancedCount > 0 && (
-                    <StatusPill tone="blue" mono>
+                    <StatusPill tone="blue" mono style={{ flexShrink: 0 }}>
                       已配 {sourceAdvancedCount} 项
                     </StatusPill>
                   )}

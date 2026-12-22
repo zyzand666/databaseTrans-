@@ -501,15 +501,15 @@ public class McpToolService {
                         "WRITE_CONFIG",
                         "安全配置写",
                         McpToolDefinition.ACCESS_CONTROLLED_WRITE,
-                        "创建新迁移项目，或修改已有项目的名称/数据源/Schema/备注，以及批量标记或取消标记老库「无需迁移（忽略）」表清单（ignoredTables / unignoreTables，可随时恢复，自动拒绝忽略已存在启用任务的表）。传 projectId 为修改，不传为新建。严禁删除项目。",
+                        "创建新迁移项目，或修改已有项目的名称/数据源/Schema/备注，以及批量标记或取消标记老库「无需迁移（忽略）」表清单（ignoredTables / unignoreTables，可随时恢复，自动拒绝忽略已存在启用任务的表）。数据源用途约束：sourceDsId 须为 SOURCE 或 BOTH 用途，targetDsId 须为 TARGET 或 BOTH 用途。传 projectId 为修改，不传为新建。严禁删除项目。",
                         "仅允许新增与修改项目及忽略标记，严禁删除",
                         McpSchemaBuilder.object()
                                 .stringProp("projectId", "可选；传入则更新已有项目（或仅维护忽略表清单），省略则新建项目", false)
                                 .stringProp("name", "项目名称（新建必填，项目名全局唯一）", false)
                                 .stringProp("projectCode", "项目编码（可选，新建留空自动生成）", false)
-                                .stringProp("sourceDsId", "来源数据源 ID（新建必填，可先用 mig_query_platform 查询）", false)
+                                .stringProp("sourceDsId", "来源数据源 ID（新建必填，须为 SOURCE 或 BOTH 用途，可先用 mig_query_platform 查询）", false)
                                 .stringProp("sourceSchema", "来源 Schema（新建必填）", false)
-                                .stringProp("targetDsId", "目标数据源 ID（新建必填）", false)
+                                .stringProp("targetDsId", "目标数据源 ID（新建必填，须为 TARGET 或 BOTH 用途，可先用 mig_query_platform 查询）", false)
                                 .stringProp("targetSchema", "目标 Schema（新建必填）", false)
                                 .stringProp("remark", "项目备注说明（可选）", false)
                                 .stringArrayProp("ignoredTables", "标记为「无需迁移（忽略）」的老库表名列表（须传 projectId，可单次批量标记）", false)
@@ -3877,13 +3877,23 @@ public class McpToolService {
     private Map<String, Object> buildDatasourceIdRecoveryHint() {
         List<Map<String, Object>> ds = new ArrayList<Map<String, Object>>();
         for (MigDatasource d : datasourceService.listAll()) {
-            ds.add(McpSchemaBuilder.example("id", String.valueOf(d.getId()), "name", d.getName(), "dbType", d.getDbType(), "defaultSchema", d.getDefaultSchema()));
+            ds.add(McpSchemaBuilder.example(
+                    "id", String.valueOf(d.getId()),
+                    "name", d.getName(),
+                    "role", d.getRole() != null ? d.getRole() : "BOTH",
+                    "dbType", d.getDbType(),
+                    "defaultSchema", d.getDefaultSchema()));
         }
         return McpSchemaBuilder.example("availableDatasources", ds);
     }
 
     private Map<String, Object> buildAutoRecoveryHint(String toolName, Map<String, Object> args, String msg) {
-        if (msg != null && (msg.contains("数据源不存在") || msg.contains("datasource"))) {
+        if (msg != null && (msg.contains("数据源不存在")
+                || msg.contains("datasource")
+                || msg.contains("仅配置为")
+                || msg.contains("不能作为来源库")
+                || msg.contains("不能作为目标库")
+                || msg.contains("数据源用途"))) {
             return buildDatasourceIdRecoveryHint();
         }
         if ("mig_create_mapping_job".equals(toolName) || "mig_update_mapping_job".equals(toolName)) {

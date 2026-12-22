@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.migrator.common.AesGcmCryptoUtil;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.controller.SystemController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.datasource.SshTunnelConfig;
 import com.company.migrator.entity.MigDatasource;
@@ -12,10 +13,17 @@ import com.company.migrator.mapper.MigDatasourceMapper;
 import com.company.migrator.mapper.MigProjectMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class DatasourceService {
@@ -31,15 +39,18 @@ public class DatasourceService {
     private final DynamicDataSourceManager dsManager;
     private final AesGcmCryptoUtil cryptoUtil;
     private final ObjectMapper objectMapper;
+    private final ObjectProvider<SystemController> systemControllerProvider;
 
     public DatasourceService(MigDatasourceMapper mapper, MigProjectMapper projectMapper,
                              DynamicDataSourceManager dsManager, AesGcmCryptoUtil cryptoUtil,
-                             ObjectMapper objectMapper) {
+                             ObjectMapper objectMapper,
+                             ObjectProvider<SystemController> systemControllerProvider) {
         this.mapper = mapper;
         this.projectMapper = projectMapper;
         this.dsManager = dsManager;
         this.cryptoUtil = cryptoUtil;
         this.objectMapper = objectMapper;
+        this.systemControllerProvider = systemControllerProvider;
     }
 
     public List<MigDatasource> listAll() {
@@ -70,12 +81,15 @@ public class DatasourceService {
         entity.setCreatedAt(LocalDateTime.now());
         entity.setUpdatedAt(LocalDateTime.now());
         mapper.insert(entity);
+        invalidateSystemCountsCache();
         maskDatasourceForResponse(entity);
         return entity;
     }
 
     public MigDatasource update(Long id, DatasourceUpsertReq req) {
         MigDatasource existing = getEntityRaw(id);
+        String normalizedRole = normalizeAndValidateRole(req.getRole());
+        validateRoleChangeAgainstProjects(id, normalizedRole);
         String oldExt = existing.getExtParamsJson();
         String oldJdbcUrl = existing.getJdbcUrl();
         copyFields(req, existing, oldExt, oldJdbcUrl);
@@ -104,6 +118,7 @@ public class DatasourceService {
         }
         mapper.deleteById(id);
         dsManager.evict(id);
+        invalidateSystemCountsCache();
     }
 
     public DynamicDataSourceManager.TestConnectionResult test(DatasourceUpsertReq req) {
@@ -132,10 +147,86 @@ public class DatasourceService {
         return res;
     }
 
+    public static String normalizeAndValidateRole(String rawRole) {
+        if (rawRole == null || rawRole.trim().isEmpty()) {
+            return "BOTH";
+        }
+        String normalized = rawRole.trim().toUpperCase(Locale.ROOT);
+        if (!"SOURCE".equals(normalized) && !"TARGET".equals(normalized) && !"BOTH".equals(normalized)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "数据源用途仅支持 SOURCE、TARGET 或 BOTH");
+        }
+        return normalized;
+    }
+
+    private void validateRoleChangeAgainstProjects(Long datasourceId, String newRole) {
+        if ("BOTH".equals(newRole)) {
+            return;
+        }
+        if ("TARGET".equals(newRole)) {
+            List<MigProject> sourceRefs = projectMapper.selectList(
+                    new LambdaQueryWrapper<MigProject>()
+                            .select(MigProject::getId, MigProject::getName, MigProject::getProjectCode)
+                            .eq(MigProject::getSourceDsId, datasourceId));
+            if (sourceRefs != null && !sourceRefs.isEmpty()) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "无法将数据源用途改为「目标库(TARGET)」：当前正被以下项目作为来源库引用："
+                                + formatProjectRefs(sourceRefs));
+            }
+        } else if ("SOURCE".equals(newRole)) {
+            List<MigProject> targetRefs = projectMapper.selectList(
+                    new LambdaQueryWrapper<MigProject>()
+                            .select(MigProject::getId, MigProject::getName, MigProject::getProjectCode)
+                            .eq(MigProject::getTargetDsId, datasourceId));
+            if (targetRefs != null && !targetRefs.isEmpty()) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "无法将数据源用途改为「来源库(SOURCE)」：当前正被以下项目作为目标库引用："
+                                + formatProjectRefs(targetRefs));
+            }
+        }
+    }
+
+    private static String formatProjectRefs(List<MigProject> projects) {
+        StringBuilder sb = new StringBuilder();
+        int limit = Math.min(projects.size(), 5);
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            MigProject p = projects.get(i);
+            String label = (p.getName() != null && !p.getName().trim().isEmpty())
+                    ? p.getName().trim()
+                    : (p.getProjectCode() != null ? p.getProjectCode() : ("ID=" + p.getId()));
+            sb.append("「").append(label).append("」");
+        }
+        if (projects.size() > limit) {
+            sb.append(" 等共 ").append(projects.size()).append(" 个项目");
+        }
+        return sb.toString();
+    }
+
+    private void invalidateSystemCountsCache() {
+        if (systemControllerProvider == null) {
+            return;
+        }
+        final SystemController sc = systemControllerProvider.getIfAvailable();
+        if (sc == null) {
+            return;
+        }
+        sc.invalidateCountsCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    sc.invalidateCountsCache();
+                }
+            });
+        }
+    }
+
     private void copyFields(DatasourceUpsertReq req, MigDatasource e,
                             String existingExtParamsJson, String existingJdbcUrl) {
         e.setName(req.getName());
-        e.setRole(req.getRole() != null ? req.getRole() : "BOTH");
+        e.setRole(normalizeAndValidateRole(req.getRole()));
         e.setDbType(req.getDbType() != null ? req.getDbType().toUpperCase() : "GENERIC");
         e.setHost(req.getHost());
         e.setPort(req.getPort());
@@ -242,12 +333,103 @@ public class DatasourceService {
     }
 
     /**
-     * 若前端编辑回传的 JDBC URL 与既有 URL 脱敏结果一致，则保留原真实 JDBC URL，防止掩码覆盖内联凭据。
+     * 若前端编辑回传的 JDBC URL 与既有 URL 脱敏结果一致，则保留原真实 JDBC URL；
+     * 若前端修改了 host/port/schema 但保留了被脱敏的 password/passwd/pwd=******、user:******@ 或 Oracle user/******@ 片段，
+     * 则按参数段将脱敏占位符还原为既有 URL 中对应的原真实密码，防止掩码字面量覆盖真实凭据。
      */
     public static String resolveJdbcUrlForSave(String incomingUrl, String existingUrl) {
-        if (incomingUrl != null && existingUrl != null && !existingUrl.isEmpty()
-                && incomingUrl.equals(maskJdbcUrl(existingUrl))) {
+        if (incomingUrl == null || incomingUrl.isEmpty() || existingUrl == null || existingUrl.isEmpty()) {
+            return incomingUrl;
+        }
+        if (incomingUrl.equals(maskJdbcUrl(existingUrl))) {
             return existingUrl;
+        }
+        if (!incomingUrl.contains("******")) {
+            return incomingUrl;
+        }
+        String resolved = incomingUrl;
+
+        // 1. 按参数段还原 password=/passwd=/pwd=******
+        Map<String, String> existingParamPwds = new LinkedHashMap<String, String>();
+        Matcher existingParamMatcher = JDBC_PARAM_PWD_PATTERN.matcher(existingUrl);
+        while (existingParamMatcher.find()) {
+            String key = extractParamKey(existingParamMatcher.group(1));
+            String val = existingParamMatcher.group(2);
+            if (val != null && !val.isEmpty() && !"******".equals(val)) {
+                existingParamPwds.put(key, val);
+            }
+        }
+        if (!existingParamPwds.isEmpty()) {
+            String singleFallback = existingParamPwds.size() == 1
+                    ? existingParamPwds.values().iterator().next() : null;
+            Matcher inParamMatcher = JDBC_PARAM_PWD_PATTERN.matcher(resolved);
+            StringBuffer sb = new StringBuffer();
+            boolean changed = false;
+            while (inParamMatcher.find()) {
+                String prefix = inParamMatcher.group(1);
+                String val = inParamMatcher.group(2);
+                if ("******".equals(val)) {
+                    String key = extractParamKey(prefix);
+                    String realPwd = existingParamPwds.get(key);
+                    if (realPwd == null) {
+                        realPwd = singleFallback;
+                    }
+                    if (realPwd != null) {
+                        inParamMatcher.appendReplacement(sb, Matcher.quoteReplacement(prefix + realPwd));
+                        changed = true;
+                        continue;
+                    }
+                }
+                inParamMatcher.appendReplacement(sb, Matcher.quoteReplacement(inParamMatcher.group(0)));
+            }
+            if (changed) {
+                inParamMatcher.appendTail(sb);
+                resolved = sb.toString();
+            }
+        }
+
+        // 2. 还原 URI userinfo (://user:******@)
+        resolved = restoreMaskedSegment(resolved, existingUrl, JDBC_USERINFO_PWD_PATTERN);
+
+        // 3. 还原 Oracle user/******@
+        resolved = restoreMaskedSegment(resolved, existingUrl, JDBC_ORACLE_USER_PWD_PATTERN);
+
+        return resolved;
+    }
+
+    private static String extractParamKey(String prefix) {
+        int start = 0;
+        if (prefix.length() > 0 && (prefix.charAt(0) == '?' || prefix.charAt(0) == '&' || prefix.charAt(0) == ';')) {
+            start = 1;
+        }
+        int end = prefix.endsWith("=") ? prefix.length() - 1 : prefix.length();
+        return prefix.substring(start, end).toLowerCase(Locale.ROOT);
+    }
+
+    private static String restoreMaskedSegment(String incomingUrl, String existingUrl, Pattern pattern) {
+        Matcher existingMatcher = pattern.matcher(existingUrl);
+        if (!existingMatcher.find()) {
+            return incomingUrl;
+        }
+        String realPwd = existingMatcher.group(2);
+        if (realPwd == null || realPwd.isEmpty() || "******".equals(realPwd)) {
+            return incomingUrl;
+        }
+        Matcher inMatcher = pattern.matcher(incomingUrl);
+        StringBuffer sb = new StringBuffer();
+        boolean changed = false;
+        while (inMatcher.find()) {
+            if ("******".equals(inMatcher.group(2))) {
+                String replacement = inMatcher.group(1) + realPwd + inMatcher.group(3);
+                inMatcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+                changed = true;
+            } else {
+                inMatcher.appendReplacement(sb, Matcher.quoteReplacement(inMatcher.group(0)));
+            }
+        }
+        if (changed) {
+            inMatcher.appendTail(sb);
+            return sb.toString();
         }
         return incomingUrl;
     }
