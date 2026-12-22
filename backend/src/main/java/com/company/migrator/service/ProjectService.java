@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigDictGroup;
 import com.company.migrator.entity.MigDictItem;
 import com.company.migrator.entity.MigMappingJob;
@@ -177,6 +178,7 @@ public class ProjectService {
         req.setName(name);
         validateRequiredEndpointFields(
                 req.getSourceDsId(), req.getTargetDsId(),
+                null, null,
                 req.getSourceSchema(), req.getTargetSchema(),
                 verifyDatasources);
         if (req.getProjectCode() == null || req.getProjectCode().trim().isEmpty()) {
@@ -221,6 +223,7 @@ public class ProjectService {
         String name = normalizeAndCheckName(req.getName(), id);
         validateRequiredEndpointFields(
                 effectiveSourceDsId, effectiveTargetDsId,
+                existing.getSourceDsId(), existing.getTargetDsId(),
                 newSourceSchema, newTargetSchema,
                 verifyDatasources);
 
@@ -254,6 +257,7 @@ public class ProjectService {
     }
 
     private void validateRequiredEndpointFields(Long sourceDsId, Long targetDsId,
+                                                Long previousSourceDsId, Long previousTargetDsId,
                                                 String sourceSchema, String targetSchema,
                                                 boolean verifyDatasources) {
         if (sourceDsId == null) {
@@ -269,12 +273,39 @@ public class ProjectService {
             throw new BizException(ErrorCode.INVALID_PARAM, "目标 Schema 不能为空");
         }
         if (verifyDatasources) {
-            if (datasourceMapper.selectById(sourceDsId) == null) {
+            MigDatasource sourceDs = datasourceMapper.selectById(sourceDsId);
+            if (sourceDs == null) {
                 throw new BizException(ErrorCode.INVALID_PARAM, "源数据源不存在或已删除: " + sourceDsId);
             }
-            if (datasourceMapper.selectById(targetDsId) == null) {
+            if (!sourceDsId.equals(previousSourceDsId)) {
+                validateDatasourceRole(sourceDs, true);
+            }
+            MigDatasource targetDs = datasourceMapper.selectById(targetDsId);
+            if (targetDs == null) {
                 throw new BizException(ErrorCode.INVALID_PARAM, "目标数据源不存在或已删除: " + targetDsId);
             }
+            if (!targetDsId.equals(previousTargetDsId)) {
+                validateDatasourceRole(targetDs, false);
+            }
+        }
+    }
+
+    private static String normalizeDatasourceRole(String role) {
+        if (role == null || role.trim().isEmpty()) {
+            return "BOTH";
+        }
+        return role.trim().toUpperCase();
+    }
+
+    private static void validateDatasourceRole(MigDatasource ds, boolean forSource) {
+        String role = normalizeDatasourceRole(ds.getRole());
+        if (forSource && "TARGET".equals(role)) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    String.format("数据源「%s」的用途为「目标库」，不能作为来源库（仅允许选择来源库或通用库）", ds.getName()));
+        }
+        if (!forSource && "SOURCE".equals(role)) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    String.format("数据源「%s」的用途为「来源库」，不能作为目标库（仅允许选择目标库或通用库）", ds.getName()));
         }
     }
 
@@ -951,14 +982,21 @@ public class ProjectService {
         String oldTgtSchema = trimToNull(srcProject.getTargetSchema());
         String newSrcSchema = req.getSourceSchema() != null ? trimToNull(req.getSourceSchema()) : oldSrcSchema;
         String newTgtSchema = req.getTargetSchema() != null ? trimToNull(req.getTargetSchema()) : oldTgtSchema;
+        Long effectiveSourceDsId = req.getSourceDsId() != null ? req.getSourceDsId() : srcProject.getSourceDsId();
+        Long effectiveTargetDsId = req.getTargetDsId() != null ? req.getTargetDsId() : srcProject.getTargetDsId();
+        validateRequiredEndpointFields(
+                effectiveSourceDsId, effectiveTargetDsId,
+                srcProject.getSourceDsId(), srcProject.getTargetDsId(),
+                newSrcSchema, newTgtSchema,
+                true);
 
         LocalDateTime now = LocalDateTime.now();
         MigProject cloned = new MigProject();
         cloned.setId(IdWorker.getId());
         cloned.setProjectCode(newCode);
         cloned.setName(newName);
-        cloned.setSourceDsId(req.getSourceDsId() != null ? req.getSourceDsId() : srcProject.getSourceDsId());
-        cloned.setTargetDsId(req.getTargetDsId() != null ? req.getTargetDsId() : srcProject.getTargetDsId());
+        cloned.setSourceDsId(effectiveSourceDsId);
+        cloned.setTargetDsId(effectiveTargetDsId);
         cloned.setSourceSchema(newSrcSchema);
         cloned.setTargetSchema(newTgtSchema);
         cloned.setStatus("READY");

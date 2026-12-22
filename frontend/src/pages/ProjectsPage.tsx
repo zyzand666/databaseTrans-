@@ -70,6 +70,33 @@ const PROJECT_STATUS_META: Record<string, { label: string; tone: PillTone; pulse
   ERROR: { label: '异常', tone: 'red' },
 };
 
+type NormalizedDsRole = 'SOURCE' | 'TARGET' | 'BOTH';
+
+const DS_ROLE_META: Record<NormalizedDsRole, { label: string; tone: PillTone }> = {
+  SOURCE: { label: '来源库', tone: 'amber' },
+  TARGET: { label: '目标库', tone: 'green' },
+  BOTH: { label: '通用库', tone: 'violet' },
+};
+
+function normalizeDsRole(role?: string): NormalizedDsRole {
+  const upper = (role || 'BOTH').trim().toUpperCase();
+  if (upper === 'SOURCE' || upper === 'TARGET' || upper === 'BOTH') {
+    return upper;
+  }
+  return 'BOTH';
+}
+
+interface DsSelectOption {
+  value: string;
+  label: string;
+  searchText: string;
+  name: string;
+  dbType: string;
+  role: NormalizedDsRole;
+  roleMismatch?: boolean;
+  disabled?: boolean;
+}
+
 export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -227,6 +254,132 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   }, [page, pageSize, keyword, statusFilter]);
 
   const dsMap = useMemo(() => new Map(datasources.map((d) => [d.id, d])), [datasources]);
+
+  const sourceDatasources = useMemo(
+    () =>
+      datasources
+        .filter((d) => {
+          const r = normalizeDsRole(d.role);
+          return r === 'SOURCE' || r === 'BOTH';
+        })
+        .sort((a, b) => {
+          const ra = normalizeDsRole(a.role) === 'SOURCE' ? 0 : 1;
+          const rb = normalizeDsRole(b.role) === 'SOURCE' ? 0 : 1;
+          return ra - rb;
+        }),
+    [datasources]
+  );
+
+  const targetDatasources = useMemo(
+    () =>
+      datasources
+        .filter((d) => {
+          const r = normalizeDsRole(d.role);
+          return r === 'TARGET' || r === 'BOTH';
+        })
+        .sort((a, b) => {
+          const ra = normalizeDsRole(a.role) === 'TARGET' ? 0 : 1;
+          const rb = normalizeDsRole(b.role) === 'TARGET' ? 0 : 1;
+          return ra - rb;
+        }),
+    [datasources]
+  );
+
+  const buildDsOptions = (side: 'source' | 'target', preservedId?: string): DsSelectOption[] => {
+    const eligible = side === 'source' ? sourceDatasources : targetDatasources;
+    const opts: DsSelectOption[] = eligible.map((d) => {
+      const role = normalizeDsRole(d.role);
+      const meta = DS_ROLE_META[role];
+      return {
+        value: d.id,
+        label: `${d.name} (${d.dbType})`,
+        searchText: `${d.name} ${d.dbType} ${meta.label}`.toLowerCase(),
+        name: d.name,
+        dbType: d.dbType,
+        role,
+      };
+    });
+    if (preservedId && !eligible.some((d) => d.id === preservedId)) {
+      const cur = dsMap.get(preservedId);
+      if (cur) {
+        const role = normalizeDsRole(cur.role);
+        const meta = DS_ROLE_META[role];
+        opts.unshift({
+          value: cur.id,
+          label: `${cur.name} (${cur.dbType})`,
+          searchText: `${cur.name} ${cur.dbType} ${meta.label}`.toLowerCase(),
+          name: cur.name,
+          dbType: cur.dbType,
+          role,
+          roleMismatch: true,
+          disabled: true,
+        });
+      }
+    }
+    return opts;
+  };
+
+  const modalSourceDsOptions = useMemo(
+    () => buildDsOptions('source', editing?.sourceDsId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sourceDatasources, dsMap, editing?.sourceDsId]
+  );
+
+  const modalTargetDsOptions = useMemo(
+    () => buildDsOptions('target', editing?.targetDsId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [targetDatasources, dsMap, editing?.targetDsId]
+  );
+
+  const cloneSourceDsOptions = useMemo(
+    () => buildDsOptions('source', cloneSource?.sourceDsId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sourceDatasources, dsMap, cloneSource?.sourceDsId]
+  );
+
+  const cloneTargetDsOptions = useMemo(
+    () => buildDsOptions('target', cloneSource?.targetDsId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [targetDatasources, dsMap, cloneSource?.targetDsId]
+  );
+
+  const renderDsOption = (oriOption: { data?: unknown }) => {
+    const data = oriOption.data as DsSelectOption | undefined;
+    if (!data) return null;
+    const meta = DS_ROLE_META[data.role];
+    return (
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          minWidth: 0,
+        }}
+      >
+        <span
+          style={{
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            minWidth: 0,
+            flex: 1,
+          }}
+        >
+          {data.name}{' '}
+          <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+            ({data.dbType})
+          </span>
+        </span>
+        <StatusPill tone={data.roleMismatch ? 'red' : meta.tone} style={{ flexShrink: 0 }}>
+          {data.roleMismatch ? `已为${meta.label}` : meta.label}
+        </StatusPill>
+      </div>
+    );
+  };
+
+  const filterDsOption = (input: string, option?: DsSelectOption) =>
+    String(option?.searchText || '').includes(input.trim().toLowerCase());
 
   useEffect(() => {
     const createFromDs = searchParams.get('createFromDs');
@@ -1283,15 +1436,28 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               <Form.Item
                 name="sourceDsId"
                 label="来源库（老库）"
+                tooltip="仅筛选数据库连接管理中用途为「来源库」或「通用库」的连接"
                 rules={[{ required: true, message: '请选择来源库' }]}
               >
                 <Select
+                  showSearch
                   placeholder="请选择要迁出数据的老库"
                   onChange={(id) => loadSchemasFor(id, 'source', false, true)}
-                  options={datasources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${d.dbType})`,
-                  }))}
+                  options={modalSourceDsOptions}
+                  filterOption={filterDsOption}
+                  optionRender={renderDsOption}
+                  notFoundContent={
+                    <div
+                      style={{
+                        padding: '8px 4px',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        textAlign: 'center',
+                      }}
+                    >
+                      暂无「来源库」或「通用库」，请先在数据库连接管理中配置
+                    </div>
+                  }
                 />
               </Form.Item>
             </Col>
@@ -1333,15 +1499,28 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               <Form.Item
                 name="targetDsId"
                 label="目标库（新库）"
+                tooltip="仅筛选数据库连接管理中用途为「目标库」或「通用库」的连接"
                 rules={[{ required: true, message: '请选择目标库' }]}
               >
                 <Select
+                  showSearch
                   placeholder="请选择要写入数据的新库"
                   onChange={(id) => loadSchemasFor(id, 'target', false, true)}
-                  options={datasources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${d.dbType})`,
-                  }))}
+                  options={modalTargetDsOptions}
+                  filterOption={filterDsOption}
+                  optionRender={renderDsOption}
+                  notFoundContent={
+                    <div
+                      style={{
+                        padding: '8px 4px',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        textAlign: 'center',
+                      }}
+                    >
+                      暂无「目标库」或「通用库」，请先在数据库连接管理中配置
+                    </div>
+                  }
                 />
               </Form.Item>
             </Col>
@@ -1503,15 +1682,27 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               <Form.Item
                 name="sourceDsId"
                 label="来源库（可选替换）"
-                tooltip="默认沿用原批次来源库，也可切换为新环境数据源"
+                tooltip="默认沿用原批次来源库，也可切换为其他「来源库」或「通用库」"
               >
                 <Select
+                  showSearch
                   placeholder="沿用原来源库"
                   onChange={(id) => void loadCloneSchemasFor(id, 'source', false, true)}
-                  options={datasources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${d.dbType})`,
-                  }))}
+                  options={cloneSourceDsOptions}
+                  filterOption={filterDsOption}
+                  optionRender={renderDsOption}
+                  notFoundContent={
+                    <div
+                      style={{
+                        padding: '8px 4px',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        textAlign: 'center',
+                      }}
+                    >
+                      暂无「来源库」或「通用库」，请先在数据库连接管理中配置
+                    </div>
+                  }
                 />
               </Form.Item>
             </Col>
@@ -1552,15 +1743,27 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               <Form.Item
                 name="targetDsId"
                 label="目标库（可选替换）"
-                tooltip="默认沿用原批次目标库，也可切换为新环境数据源"
+                tooltip="默认沿用原批次目标库，也可切换为其他「目标库」或「通用库」"
               >
                 <Select
+                  showSearch
                   placeholder="沿用原目标库"
                   onChange={(id) => void loadCloneSchemasFor(id, 'target', false, true)}
-                  options={datasources.map((d) => ({
-                    value: d.id,
-                    label: `${d.name} (${d.dbType})`,
-                  }))}
+                  options={cloneTargetDsOptions}
+                  filterOption={filterDsOption}
+                  optionRender={renderDsOption}
+                  notFoundContent={
+                    <div
+                      style={{
+                        padding: '8px 4px',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        textAlign: 'center',
+                      }}
+                    >
+                      暂无「目标库」或「通用库」，请先在数据库连接管理中配置
+                    </div>
+                  }
                 />
               </Form.Item>
             </Col>

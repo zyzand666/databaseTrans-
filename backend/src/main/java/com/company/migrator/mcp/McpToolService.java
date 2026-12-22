@@ -2266,7 +2266,7 @@ public class McpToolService {
             req.setTargetDsId(targetDsId);
             req.setTargetSchema(targetSchema);
             req.setRemark(remark);
-            MigProject created = projectService.create(req);
+            MigProject created = projectService.create(req, true);
             Map<String, Object> out = toProjectSummary(created, indexDatasources());
             out.put("operation", "CREATED");
             return out;
@@ -2291,7 +2291,7 @@ public class McpToolService {
                 req.setGlobalConfigJson(current.getGlobalConfigJson());
                 datasourceService.getEntityRaw(req.getSourceDsId());
                 datasourceService.getEntityRaw(req.getTargetDsId());
-                current = projectService.update(projectId, req);
+                current = projectService.update(projectId, req, true);
             }
 
             int ignoredChanged = 0;
