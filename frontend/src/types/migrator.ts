@@ -896,6 +896,135 @@ export interface MetaStoreDdlVo {
   sql: string;
 }
 
+export interface MetaBackupConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  maxRetainCount: number;
+  backupOnChange: boolean;
+  changeDebounceSeconds: number;
+  backupDir: string;
+  updatedAt?: string;
+}
+
+export interface MetaBackupSummary {
+  datasourceCount: number;
+  projectCount: number;
+  dictGroupCount: number;
+  dictItemCount: number;
+  mappingJobCount: number;
+  snapshotCount: number;
+  watermarkCount: number;
+  batchCount: number;
+  jobRunCount: number;
+  totalRows: number;
+}
+
+export interface MetaBackupRecord {
+  backupId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  createdAt?: string;
+  trigger: 'SCHEDULED' | 'MANUAL' | 'CHANGE' | 'STARTUP' | 'PRE_RESTORE' | 'IMPORTED' | string;
+  reason?: string;
+  sourceDbType?: string;
+  sourceSchema?: string;
+  secretKeyFingerprint?: string;
+  contentSha256?: string;
+  summary: MetaBackupSummary;
+}
+
+export interface MetaBackupOverview {
+  config: MetaBackupConfig;
+  effectiveBackupDir: string;
+  secretKeyFingerprint?: string;
+  backupCount: number;
+  totalSizeBytes: number;
+  lastRunTime?: string;
+  lastRunStatus?: string;
+  lastRunMessage?: string;
+  lastBackupId?: string;
+  coreTables: Array<{ tableName: string; label: string }>;
+  backups: MetaBackupRecord[];
+}
+
+export interface MetaBackupTriggerResult {
+  created: boolean;
+  skipped: boolean;
+  backupId?: string;
+  fileName?: string;
+  fileSizeBytes: number;
+  contentSha256?: string;
+  prunedCount: number;
+  message: string;
+  summary?: MetaBackupSummary;
+  record?: MetaBackupRecord;
+}
+
+export interface MetaBackupJobItem {
+  id: string;
+  projectId: string;
+  jobCode: string;
+  name: string;
+  sourceMode?: string;
+  version: number;
+  snapshotCount: number;
+  updatedAt?: string;
+  deleted: boolean;
+}
+
+export interface MetaBackupProjectItem {
+  id: string;
+  projectCode: string;
+  name: string;
+  sourceSchema?: string;
+  targetSchema?: string;
+  sourceDsName?: string;
+  targetDsName?: string;
+  jobCount: number;
+  dictGroupCount: number;
+  batchCount: number;
+  deleted: boolean;
+  jobs: MetaBackupJobItem[];
+}
+
+export interface MetaBackupDetail {
+  record: MetaBackupRecord;
+  currentSecretKeyFingerprint?: string;
+  secretKeyMatched: boolean;
+  globalDictGroupCount: number;
+  datasources: Array<{
+    id: string;
+    name: string;
+    role: string;
+    dbType: string;
+    defaultSchema?: string;
+    deleted: boolean;
+  }>;
+  projects: MetaBackupProjectItem[];
+}
+
+export interface MetaBackupRestoreReq {
+  mode: 'FULL' | 'SELECTIVE';
+  projectIds?: string[];
+  jobIds?: string[];
+  includeDatasources?: boolean;
+  includeDicts?: boolean;
+  includeSnapshots?: boolean;
+  includeBatches?: boolean;
+  reviveDeleted?: boolean;
+  createPreRestoreBackup?: boolean;
+}
+
+export interface MetaBackupRestoreResult {
+  backupId: string;
+  mode: string;
+  preRestoreBackupId?: string;
+  secretKeyMatched: boolean;
+  totalRestoredRows: number;
+  message: string;
+  tableCounts: Record<string, number>;
+}
+
 export interface TableJobRef {
   jobId: string;
   jobCode: string;

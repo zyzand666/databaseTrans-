@@ -12,8 +12,12 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -25,6 +29,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.PreDestroy;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -35,9 +41,14 @@ public class AuditLogService {
     private static final DateTimeFormatter FMT_SPACE_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter FMT_ISO_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
     private static final DateTimeFormatter FMT_DATE_ONLY = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+    private static final Set<String> BACKUP_TRIGGER_MODULES = Collections.unmodifiableSet(
+            new HashSet<String>(Arrays.asList("JOB", "PROJECT", "DATASOURCE", "DICT", "BATCH", "WATERMARK", "META_STORE")));
 
     private final MigAuditLogMapper auditLogMapper;
     private final ExecutorService asyncWriter;
+
+    @Autowired(required = false)
+    private ObjectProvider<MetaBackupService> metaBackupServiceProvider;
 
     public AuditLogService(MigAuditLogMapper auditLogMapper) {
         this.auditLogMapper = auditLogMapper;
@@ -83,6 +94,19 @@ public class AuditLogService {
                               Long projectId, String detailText) {
         record(ClientIpUtil.getCurrentClientIp(), module, action, resourceName, projectId,
                 detailText, "SUCCESS", null);
+        if (module != null && BACKUP_TRIGGER_MODULES.contains(module.trim().toUpperCase(Locale.ROOT))
+                && metaBackupServiceProvider != null) {
+            try {
+                MetaBackupService backupSvc = metaBackupServiceProvider.getIfAvailable();
+                if (backupSvc != null) {
+                    String reason = module.trim().toUpperCase(Locale.ROOT)
+                            + "/" + (action != null ? action.trim().toUpperCase(Locale.ROOT) : "CHANGE")
+                            + (StringUtils.hasText(resourceName) ? (" · " + resourceName.trim()) : "");
+                    backupSvc.notifyConfigChanged(reason);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public void recordFailure(String module, String action, String resourceName,

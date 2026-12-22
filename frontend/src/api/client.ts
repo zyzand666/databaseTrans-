@@ -38,6 +38,13 @@ import type {
   MappingJobDsl,
   McpOverviewPayload,
   McpPolicyView,
+  MetaBackupConfig,
+  MetaBackupDetail,
+  MetaBackupOverview,
+  MetaBackupRecord,
+  MetaBackupRestoreReq,
+  MetaBackupRestoreResult,
+  MetaBackupTriggerResult,
   MetaStoreDdlVo,
   MetaStoreStatus,
   MetaStoreSwitchReq,
@@ -819,6 +826,36 @@ export const api = {
     unwrap<MetaStoreDdlVo>(
       http.get('/system/meta-store/ddl', { params: { dbType, ...(schema ? { schema } : {}) } })
     ),
+  getMetaBackups: () => unwrap<MetaBackupOverview>(http.get('/system/meta-store/backups')),
+  updateMetaBackupConfig: (payload: MetaBackupConfig) =>
+    unwrap<MetaBackupConfig>(http.put('/system/meta-store/backups/config', payload)),
+  triggerMetaBackup: (reason?: string, force = true) =>
+    unwrap<MetaBackupTriggerResult>(
+      http.post('/system/meta-store/backups/trigger', null, {
+        params: { ...(reason ? { reason } : {}), force },
+        timeout: HEAVY_TIMEOUT.timeout,
+      })
+    ),
+  inspectMetaBackup: (backupId: string) =>
+    unwrap<MetaBackupDetail>(http.get(`/system/meta-store/backups/${encodeURIComponent(backupId)}`)),
+  uploadMetaBackup: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return unwrap<MetaBackupRecord>(
+      http.post('/system/meta-store/backups/upload', fd, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: HEAVY_TIMEOUT.timeout,
+      })
+    );
+  },
+  restoreMetaBackup: (backupId: string, payload: MetaBackupRestoreReq) =>
+    unwrap<MetaBackupRestoreResult>(
+      http.post(`/system/meta-store/backups/${encodeURIComponent(backupId)}/restore`, payload, HEAVY_TIMEOUT)
+    ),
+  deleteMetaBackup: (backupId: string) =>
+    unwrap<void>(http.delete(`/system/meta-store/backups/${encodeURIComponent(backupId)}`)),
+  getMetaBackupDownloadUrl: (backupId: string, format: 'json' | 'gz' = 'json') =>
+    `/api/system/meta-store/backups/${encodeURIComponent(backupId)}/download?format=${format}`,
 
   // AI / MCP Access Hub
   getMcpOverview: () => unwrap<McpOverviewPayload>(http.get('/mcp/overview')),

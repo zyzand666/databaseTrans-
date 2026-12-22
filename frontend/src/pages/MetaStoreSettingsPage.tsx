@@ -20,6 +20,7 @@ import {
 import {
   Activity,
   AlertTriangle,
+  Archive,
   ArrowRight,
   ArrowRightLeft,
   Check,
@@ -46,9 +47,10 @@ import type {
   MigDatasource,
 } from '../types/migrator';
 import { PageHeader, StatusPill } from '../components/ui/GeistUI';
+import MetaBackupPanel from '../components/settings/MetaBackupPanel';
 import { copyTextToClipboard } from '../utils/clipboard';
 
-type MetaTabId = 'overview' | 'switch' | 'tables' | 'ddl';
+type MetaTabId = 'overview' | 'backup' | 'switch' | 'tables' | 'ddl';
 type TableDomainGroup = '全部' | '核心配置' | '执行流水' | '质量与审计';
 
 const DB_TYPE_TEMPLATES: Record<
@@ -184,6 +186,14 @@ export default function MetaStoreSettingsPage() {
   const [ddlData, setDdlData] = useState<MetaStoreDdlVo | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
   const ddlInitializedRef = useRef(false);
+  const [backupBadge, setBackupBadge] = useState<{ count: number; maxRetain: number } | null>(null);
+
+  useEffect(() => {
+    api
+      .getMetaBackups()
+      .then((res) => setBackupBadge({ count: res.backupCount, maxRetain: res.config?.maxRetainCount || 100 }))
+      .catch(() => {});
+  }, []);
 
   const watchedExtParamsJson = Form.useWatch('extParamsJson', form) as string | undefined;
   const lastAutoUrlRef = useRef<string>('');
@@ -623,6 +633,16 @@ export default function MetaStoreSettingsPage() {
       ),
     },
     {
+      id: 'backup',
+      label: '自动备份与恢复',
+      icon: <Archive size={15} strokeWidth={1.8} />,
+      badge: (
+        <StatusPill tone="green" mono>
+          {backupBadge ? `${backupBadge.count}/${backupBadge.maxRetain}` : '防删库'}
+        </StatusPill>
+      ),
+    },
+    {
       id: 'switch',
       label: '切换 / 迁移存储库',
       icon: <ArrowRightLeft size={15} strokeWidth={1.8} />,
@@ -827,6 +847,12 @@ export default function MetaStoreSettingsPage() {
                     </div>
                   </div>
                   <Space size={8} wrap>
+                    <Button
+                      icon={<Archive size={14} strokeWidth={1.8} />}
+                      onClick={() => setActiveTab('backup')}
+                    >
+                      自动备份与恢复
+                    </Button>
                     <Button
                       icon={<FileCode2 size={14} strokeWidth={1.8} />}
                       onClick={() => openDdlSection()}
@@ -1666,6 +1692,14 @@ export default function MetaStoreSettingsPage() {
                 ]}
               />
             </section>
+          )}
+
+          {/* 2. AUTO-BACKUP & RESTORE TAB */}
+          {activeTab === 'backup' && (
+            <MetaBackupPanel
+              onRestored={() => void loadAll(false)}
+              onCountChange={(count, maxRetain) => setBackupBadge({ count, maxRetain })}
+            />
           )}
 
           {/* 4. INLINE DBA DDL SQL WORKBENCH TAB */}
