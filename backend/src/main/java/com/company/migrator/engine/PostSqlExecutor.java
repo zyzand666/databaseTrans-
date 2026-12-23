@@ -1,6 +1,7 @@
 package com.company.migrator.engine;
 
 import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.entity.MigDatasource;
@@ -241,9 +242,18 @@ public class PostSqlExecutor {
                 continue;
             }
             if (FORBIDDEN_INNER_KEYWORDS.contains(tk.upper)) {
-                res.setValid(false);
-                res.setError("检测到受限关键字「" + tk.upper + "」，后置清洗 SQL 禁止包含 DDL / 权限 / 事务控制 / 存储过程调用");
-                return res;
+                boolean qualifiedColumn = i > 0
+                        && tokens.get(i - 1).symbol
+                        && ".".equals(tokens.get(i - 1).text);
+                boolean truncateFuncCall = "TRUNCATE".equals(tk.upper)
+                        && i + 1 < tokens.size()
+                        && tokens.get(i + 1).symbol
+                        && "(".equals(tokens.get(i + 1).text);
+                if (!qualifiedColumn && !truncateFuncCall) {
+                    res.setValid(false);
+                    res.setError("检测到受限关键字「" + tk.upper + "」，后置清洗 SQL 禁止包含 DDL / 权限 / 事务控制 / 存储过程调用");
+                    return res;
+                }
             }
             if ("INTO".equals(tk.upper) && i + 1 < tokens.size() && !tokens.get(i + 1).quoted) {
                 String nextUp = tokens.get(i + 1).upper;
@@ -283,13 +293,17 @@ public class PostSqlExecutor {
         if (rawSql == null) {
             return "";
         }
-        String schemaVal = sanitizePlaceholderValue(targetSchema);
-        String tableVal = sanitizePlaceholderValue(targetTable);
-        String batchVal = sanitizePlaceholderValue(batchNo);
+        String schemaVal = validateIdentifierPlaceholder(targetSchema, "${targetSchema}");
+        String tableVal = validateIdentifierPlaceholder(targetTable, "${targetTable}");
+        String batchVal = sanitizeBatchNoPlaceholder(batchNo);
 
         String rendered = rawSql;
         if (schemaVal.isEmpty()) {
-            rendered = rendered.replace("${targetSchema}.", "");
+            rendered = rendered
+                    .replace("\"${targetSchema}\".", "")
+                    .replace("`${targetSchema}`.", "")
+                    .replace("[${targetSchema}].", "")
+                    .replace("${targetSchema}.", "");
         }
         rendered = rendered.replace("${targetSchema}", schemaVal);
         rendered = rendered.replace("${targetTable}", tableVal);
@@ -306,7 +320,14 @@ public class PostSqlExecutor {
         if (!res.isValid()) {
             return res;
         }
-        String rendered = renderPlaceholders(sql, defaultSchema, targetTable, "PREVIEW_BATCH");
+        String rendered;
+        try {
+            rendered = renderPlaceholders(sql, defaultSchema, targetTable, "PREVIEW_BATCH");
+        } catch (BizException ex) {
+            res.setValid(false);
+            res.setError(ex.getMessage());
+            return res;
+        }
         res.setRenderedSql(rendered);
 
         // Re-validate after placeholder substitution as a defense-in-depth safeguard
@@ -316,6 +337,7 @@ public class PostSqlExecutor {
             res.setError(afterRender.getError());
             return res;
         }
+        mergeWarnings(res.getWarnings(), afterRender.getWarnings());
 
         if (ds == null) {
             return res;
@@ -406,7 +428,15 @@ public class PostSqlExecutor {
         }
 
         String manualBatchNo = "MANUAL_" + System.currentTimeMillis();
-        String rendered = renderPlaceholders(sql, defaultSchema, targetTable, manualBatchNo);
+        String rendered;
+        try {
+            rendered = renderPlaceholders(sql, defaultSchema, targetTable, manualBatchNo);
+        } catch (BizException ex) {
+            out.setSuccess(false);
+            out.setError(ex.getMessage());
+            out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
+            return out;
+        }
         out.setRenderedSql(rendered);
 
         PostSqlValidateResult afterRender = validateStatic(rendered);
@@ -416,11 +446,12 @@ public class PostSqlExecutor {
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
+        mergeWarnings(out.getWarnings(), afterRender.getWarnings());
 
         String dbType = resolveDbType(ds, dialect);
         try (Connection conn = dsManager.getConnection(ds)) {
             return executeOnConnection(conn, dbType, defaultSchema, rendered,
-                    check.getStatementType(), check.getWarnings(), timeoutSec, null, null, null);
+                    check.getStatementType(), out.getWarnings(), timeoutSec, null, null, null);
         } catch (Exception ex) {
             out.setSuccess(false);
             out.setError(ex.getMessage() != null ? ex.getMessage() : ex.toString());
@@ -452,7 +483,15 @@ public class PostSqlExecutor {
             return out;
         }
 
-        String rendered = renderPlaceholders(rawSql, targetSchema, targetTable, batchNo);
+        String rendered;
+        try {
+            rendered = renderPlaceholders(rawSql, targetSchema, targetTable, batchNo);
+        } catch (BizException ex) {
+            out.setSuccess(false);
+            out.setError(ex.getMessage());
+            out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
+            return out;
+        }
         out.setRenderedSql(rendered);
 
         PostSqlValidateResult afterRender = validateStatic(rendered);
@@ -462,10 +501,11 @@ public class PostSqlExecutor {
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
+        mergeWarnings(out.getWarnings(), afterRender.getWarnings());
 
         int timeoutSec = (spec != null && spec.getTimeoutSec() > 0) ? spec.getTimeoutSec() : DEFAULT_TIMEOUT_SEC;
         return executeOnConnection(conn, dbType, targetSchema, rendered,
-                check.getStatementType(), check.getWarnings(), timeoutSec,
+                check.getStatementType(), out.getWarnings(), timeoutSec,
                 cancelled, onStmtStart, onStmtEnd);
     }
 
@@ -516,19 +556,36 @@ public class PostSqlExecutor {
                         }
                         throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
                     }
-                    boolean hasRs = st.execute(renderedSql);
-                    long affected = 0L;
-                    if (hasRs) {
-                        try (ResultSet rs = st.getResultSet()) {
-                            // close quietly
+                    boolean currentIsRs = st.execute(renderedSql);
+                    long totalRsRows = 0L;
+                    long totalUpdateCount = 0L;
+                    int resultLoopGuard = 0;
+                    while (resultLoopGuard++ < 100) {
+                        if (currentIsRs) {
+                            try (ResultSet rs = st.getResultSet()) {
+                                if (rs != null) {
+                                    while (rs.next()) {
+                                        if (cancelled != null && cancelled.get()) {
+                                            throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
+                                        }
+                                        totalRsRows++;
+                                    }
+                                }
+                            }
+                        } else {
+                            long uc = readRawUpdateCount(st);
+                            if (uc < 0L) {
+                                break;
+                            }
+                            totalUpdateCount += uc;
                         }
-                        int uc = st.getUpdateCount();
-                        if (uc > 0) {
-                            affected = uc;
+                        try {
+                            currentIsRs = st.getMoreResults();
+                        } catch (SQLException moreEx) {
+                            break;
                         }
-                    } else {
-                        affected = readUpdateCountSafely(st);
                     }
+                    long affected = totalUpdateCount > 0L ? totalUpdateCount : totalRsRows;
 
                     if (cancelled != null && cancelled.get()) {
                         throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
@@ -588,13 +645,11 @@ public class PostSqlExecutor {
         return trimmed.substring(0, SQL_PREVIEW_MAX_LEN) + "...";
     }
 
-    private static long readUpdateCountSafely(Statement st) throws SQLException {
+    private static long readRawUpdateCount(Statement st) throws SQLException {
         try {
-            long large = st.getLargeUpdateCount();
-            return large >= 0L ? large : 0L;
+            return st.getLargeUpdateCount();
         } catch (UnsupportedOperationException | AbstractMethodError ignored) {
-            int cnt = st.getUpdateCount();
-            return cnt >= 0 ? cnt : 0L;
+            return st.getUpdateCount();
         }
     }
 
@@ -608,12 +663,13 @@ public class PostSqlExecutor {
         return "";
     }
 
-    private static String buildExplainSql(String dbType, String stmtType, String renderedSql) {
+    static String buildExplainSql(String dbType, String stmtType, String renderedSql) {
         String dt = dbType != null ? dbType.toUpperCase(Locale.ROOT) : "";
-        if (dt.contains("ORACLE") || "DM8".equals(dt) || "DM".equals(dt) || dt.contains("DAMENG")) {
+        if (dt.contains("ORACLE")) {
             return "EXPLAIN PLAN FOR " + renderedSql;
         }
-        if (dt.contains("POSTGRES") || dt.contains("OPENGAUSS") || dt.contains("GAUSS") || "H2".equals(dt)) {
+        if ("DM8".equals(dt) || "DM".equals(dt) || dt.contains("DAMENG")
+                || dt.contains("POSTGRES") || dt.contains("OPENGAUSS") || dt.contains("GAUSS") || "H2".equals(dt)) {
             return "EXPLAIN " + renderedSql;
         }
         if (dt.contains("MYSQL") || dt.contains("MARIA")) {
@@ -737,11 +793,62 @@ public class PostSqlExecutor {
         return "";
     }
 
-    private static String sanitizePlaceholderValue(String raw) {
+    private static void mergeWarnings(List<String> target, List<String> additions) {
+        if (target == null || additions == null || additions.isEmpty()) {
+            return;
+        }
+        for (String w : additions) {
+            if (w != null && !w.isEmpty() && !target.contains(w)) {
+                target.add(w);
+            }
+        }
+    }
+
+    private static String validateIdentifierPlaceholder(String raw, String placeholderName) {
         if (raw == null) {
             return "";
         }
-        return raw.trim().replace(";", "").replace("'", "");
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/")) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "安全拦截：占位符 " + placeholderName + " 包含非法注释符号");
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isWhitespace(ch) || Character.isISOControl(ch)
+                    || ch == ';' || ch == '\'' || ch == '"' || ch == '`'
+                    || ch == '[' || ch == ']' || ch == '\\' || ch == '/' || ch == '*') {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "安全拦截：占位符 " + placeholderName + " 包含非法字符「" + ch + "」");
+            }
+            boolean allowed = Character.isLetterOrDigit(ch) || ch == '_' || ch == '$' || ch == '#';
+            if (!allowed) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "安全拦截：占位符 " + placeholderName + " 包含非法标识符字符「" + ch + "」");
+            }
+        }
+        return trimmed;
+    }
+
+    private static String sanitizeBatchNoPlaceholder(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.') {
+                sb.append(ch);
+            }
+        }
+        return sb.toString().replace("--", "_");
     }
 
     /**
@@ -771,10 +878,23 @@ public class PostSqlExecutor {
             }
             if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
                 i += 2;
-                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
+                boolean closed = false;
+                while (i + 1 < len) {
+                    if (sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                        throw new BizException(ErrorCode.INVALID_PARAM,
+                                "安全拦截：禁止在 SQL 中使用嵌套块注释 /* ... /* ... */");
+                    }
+                    if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                        closed = true;
+                        i += 2;
+                        break;
+                    }
                     i++;
                 }
-                i = Math.min(len, i + 2);
+                if (!closed) {
+                    throw new BizException(ErrorCode.INVALID_PARAM,
+                            "安全拦截：SQL 包含未闭合的块注释 /* ... */");
+                }
                 continue;
             }
             if (c == '\'' || c == '"' || c == '`') {

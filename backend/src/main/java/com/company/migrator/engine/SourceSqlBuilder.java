@@ -852,11 +852,15 @@ public class SourceSqlBuilder {
         int i = 0;
         while (i < len) {
             char c = sql.charAt(i);
-            // Reject Oracle alternative quote syntax q'[...]' / Q'{...}' to prevent parser differentials
-            if ((c == 'q' || c == 'Q') && i + 1 < len && sql.charAt(i + 1) == '\''
-                    && (i == 0 || !isSqlIdentPart(sql.charAt(i - 1)))) {
-                throw new BizException(ErrorCode.DSL_INVALID,
-                        fieldName + " does not allow Oracle alternative quote syntax (q'...')");
+            // Reject Oracle alternative quote syntax q'[...]' / Q'{...}' / nq'[...]' / NQ'{...}' to prevent parser differentials
+            if ((c == 'q' || c == 'Q') && i + 1 < len && sql.charAt(i + 1) == '\'') {
+                boolean standaloneQ = (i == 0 || !isSqlIdentPart(sql.charAt(i - 1)));
+                boolean prefixedNq = (i >= 1 && (sql.charAt(i - 1) == 'n' || sql.charAt(i - 1) == 'N')
+                        && (i == 1 || !isSqlIdentPart(sql.charAt(i - 2))));
+                if (standaloneQ || prefixedNq) {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            fieldName + " does not allow Oracle alternative quote syntax (q'...' / nq'...')");
+                }
             }
             // Parse double-quoted and backtick-quoted identifiers properly so single quotes inside "a'" never hide DML
             if (c == '"' || c == '`') {
@@ -945,13 +949,20 @@ public class SourceSqlBuilder {
                 continue;
             }
             if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-                if (i + 2 < len && sql.charAt(i + 2) == '!') {
-                    throw new BizException(ErrorCode.DSL_INVALID,
-                            fieldName + " does not allow MySQL conditional comments (/*! ... */)");
+                if (i + 2 < len) {
+                    char c2 = sql.charAt(i + 2);
+                    if (c2 == '!' || ((c2 == 'M' || c2 == 'm') && i + 3 < len && sql.charAt(i + 3) == '!')) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                fieldName + " does not allow MySQL/MariaDB conditional comments (/*! or /*M! ... */)");
+                    }
                 }
                 i += 2;
                 boolean closed = false;
                 while (i + 1 < len) {
+                    if (sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                        throw new BizException(ErrorCode.INVALID_PARAM,
+                                "安全拦截：禁止在 SQL 中使用嵌套块注释 /* ... /* ... */");
+                    }
                     if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
                         closed = true;
                         i += 2;

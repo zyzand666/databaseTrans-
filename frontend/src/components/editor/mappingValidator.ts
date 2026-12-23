@@ -1,6 +1,7 @@
 import type { ColumnMeta, DictGroupVo, MappingJobDsl, TableSummary } from '../../types/migrator';
 import type { ExprSourceColumn } from './expressionCompletions';
 import { utf8ByteLength } from './inlineSampleEval';
+import { analyzePostSqlStatic } from './postSqlValidator';
 
 export type ValidationSeverity = 'error' | 'warning';
 
@@ -42,9 +43,6 @@ export interface ValidateMappingInput {
 const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_SQL_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC)\b/i;
 const SELECT_OR_WITH_RE = /^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*(SELECT|WITH)\b/i;
-const POST_SQL_FORBIDDEN_START_RE = /^\s*(DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|CALL|EXEC|EXECUTE|BEGIN|SHUTDOWN|COMMIT|ROLLBACK)\b/i;
-const POST_SQL_FORBIDDEN_DDL_RE = /\b(DROP\s+(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|SEQUENCE|TRIGGER|PROCEDURE|FUNCTION)|TRUNCATE\s+TABLE|CALL\s+\w|EXEC(?:UTE)?\s+\w)\b/i;
-const POST_SQL_ALLOWED_START_RE = /^\s*(UPDATE|DELETE|MERGE|INSERT|WITH|ANALYZE)\b/i;
 
 const KNOWN_SIMPLE_TRANSFORMS = new Set([
   'TRIM',
@@ -166,6 +164,23 @@ function stripQuotedStrings(s: string): string {
     }
   }
   return out;
+}
+
+function extractCtxVarRefs(expr: string): string[] {
+  const scrubbed = stripQuotedStrings(expr || '');
+  const re = /(?:^|[^A-Za-z0-9_$])\$ctx\.([A-Za-z_][A-Za-z0-9_]*)/g;
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scrubbed)) !== null) {
+    const varName = m[1];
+    const low = varName.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      refs.push(varName);
+    }
+  }
+  return refs;
 }
 
 function quickCheckAviatorSyntax(expr: string, mode: 'condition' | 'expr'): string | null {
@@ -504,8 +519,17 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
   // =========================================================
   // 2. Source Advanced (ContextVars & ID Mapping Output)
   // =========================================================
+  const contextVars = dsl.contextVars || [];
+  const ctxVarIndexByLower = new Map<string, { idx: number; name: string }>();
+  contextVars.forEach((cv, idx) => {
+    const nm = (cv.name || '').trim();
+    if (nm && IDENTIFIER_RE.test(nm) && !ctxVarIndexByLower.has(nm.toLowerCase())) {
+      ctxVarIndexByLower.set(nm.toLowerCase(), { idx, name: nm });
+    }
+  });
+
   const seenCtxVars = new Set<string>();
-  (dsl.contextVars || []).forEach((cv, idx) => {
+  contextVars.forEach((cv, idx) => {
     const name = (cv.name || '').trim();
     const label = `公共临时变量 #${idx + 1}`;
     if (!name || !IDENTIFIER_RE.test(name)) {
@@ -538,6 +562,41 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           index: idx,
         });
       }
+      const ctxRefs = extractCtxVarRefs(cv.expr);
+      for (const refName of ctxRefs) {
+        const refLower = refName.toLowerCase();
+        if (name && refLower === name.toLowerCase()) {
+          push(
+            'error',
+            'CTX_VAR_SELF_REF',
+            label,
+            `变量「$ctx.${name}」禁止自引用`,
+            `计算公式中引用了自身 $ctx.${refName}，运行时会导致循环或空值引用，请修改公式。`,
+            { area: 'source_advanced', field: 'contextVars', index: idx }
+          );
+        } else {
+          const decl = ctxVarIndexByLower.get(refLower);
+          if (!decl) {
+            push(
+              'error',
+              'CTX_VAR_UNDECLARED_REF',
+              label,
+              `变量「$ctx.${name || idx + 1}」引用了未声明的临时变量「$ctx.${refName}」`,
+              `请先在「公共临时变量」中声明 ${refName}，或检查变量名拼写是否正确。`,
+              { area: 'source_advanced', field: 'contextVars', index: idx }
+            );
+          } else if (decl.idx > idx) {
+            push(
+              'error',
+              'CTX_VAR_ORDER_REF',
+              label,
+              `变量「$ctx.${name || idx + 1}」引用了后续声明的临时变量「$ctx.${refName}」`,
+              `公共临时变量按从上到下顺序求值，$ctx.${decl.name} 位于第 ${decl.idx + 1} 项，请将其移至第 ${idx + 1} 项之前。`,
+              { area: 'source_advanced', field: 'contextVars', index: idx }
+            );
+          }
+        }
+      }
     }
   });
 
@@ -562,6 +621,23 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           area: 'source_advanced',
           field: 'idMappingOutput',
         });
+      }
+      for (const [fieldTitle, exprText] of [
+        ['老主键', idOut.oldKeyExpr],
+        ['新主键', idOut.newKeyExpr],
+      ] as const) {
+        for (const refName of extractCtxVarRefs(exprText)) {
+          if (!ctxVarIndexByLower.has(refName.toLowerCase())) {
+            push(
+              'error',
+              'CTX_VAR_UNDECLARED_REF',
+              '新旧主键对照',
+              `「${fieldTitle}」引用了未声明的临时变量「$ctx.${refName}」`,
+              `请先在左侧「公共临时变量」中声明 ${refName}，或检查变量名拼写。`,
+              { area: 'source_advanced', field: 'idMappingOutput' }
+            );
+          }
+        }
       }
     }
   }
@@ -644,6 +720,18 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           field: 'routeCondition',
         });
       }
+      for (const refName of extractCtxVarRefs(rc)) {
+        if (!ctxVarIndexByLower.has(refName.toLowerCase())) {
+          push(
+            'error',
+            'CTX_VAR_UNDECLARED_REF',
+            tScope,
+            `条件写入引用了未声明的临时变量「$ctx.${refName}」`,
+            `请先在左侧「公共临时变量」中声明 ${refName}，或检查变量名拼写。`,
+            { area: 'target', targetIdx: tIdx, field: 'routeCondition' }
+          );
+        }
+      }
     }
 
     // Row explode check
@@ -683,8 +771,8 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
     postSqls.forEach((ps, psIdx) => {
       if (ps.enabled === false) return;
       const psLabel = ps.name?.trim() ? `步骤「${ps.name.trim()}」` : `第 ${psIdx + 1} 条清洗 SQL`;
-      const rawSql = (ps.sql || '').trim();
-      if (!rawSql) {
+      const analysis = analyzePostSqlStatic(ps.sql, ps.timeoutSec);
+      if (analysis.isEmpty) {
         push(
           'error',
           'POST_SQL_EMPTY',
@@ -693,77 +781,31 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           '请在「进阶规则 -> 迁后清洗 SQL」中填写有效的清洗 DML 语句，或关闭/删除该步骤。',
           { area: 'target', targetIdx: tIdx, field: 'postSqls' }
         );
-        return;
       }
-      const scrubbed = stripSqlCommentsAndLiterals(rawSql).trim();
-      const withoutTrailingSemi = scrubbed.replace(/;\s*$/, '').trim();
-      if (!withoutTrailingSemi) {
+      for (const errMsg of analysis.errors) {
+        const code = errMsg.includes('超时时间')
+          ? 'POST_SQL_TIMEOUT_INVALID'
+          : errMsg.includes('分号')
+            ? 'POST_SQL_MULTI_STMT'
+            : errMsg.includes('受限') || errMsg.includes('不允许') || errMsg.includes('禁止执行')
+              ? 'POST_SQL_FORBIDDEN'
+              : 'POST_SQL_UNSUPPORTED_TYPE';
         push(
           'error',
-          'POST_SQL_EMPTY',
+          code,
           tScope,
-          `迁后清洗 ${psLabel} 仅包含注释，缺少有效 SQL 语句`,
-          '请填写有效的 UPDATE / DELETE / MERGE / INSERT / ANALYZE 语句。',
+          `迁后清洗 ${psLabel} 静态校验不通过`,
+          errMsg,
           { area: 'target', targetIdx: tIdx, field: 'postSqls' }
         );
-        return;
       }
-      if (withoutTrailingSemi.includes(';')) {
-        push(
-          'error',
-          'POST_SQL_MULTI_STMT',
-          tScope,
-          `迁后清洗 ${psLabel} 禁止包含分号分隔的多条 SQL`,
-          '每个步骤仅允许配置单条 SQL（末尾允许单个分号），如需执行多条清洗请拆分为多个步骤。',
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
-        );
-        return;
-      }
-      if (POST_SQL_FORBIDDEN_START_RE.test(withoutTrailingSemi) || POST_SQL_FORBIDDEN_DDL_RE.test(withoutTrailingSemi)) {
-        push(
-          'error',
-          'POST_SQL_FORBIDDEN',
-          tScope,
-          `迁后清洗 ${psLabel} 包含禁止的 DDL 或存储过程关键字`,
-          '为保障目标库安全，禁止执行 DROP / TRUNCATE / ALTER / CREATE / GRANT / CALL / EXEC 等高危或存储过程语句。',
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
-        );
-        return;
-      }
-      if (!POST_SQL_ALLOWED_START_RE.test(withoutTrailingSemi)) {
-        push(
-          'error',
-          'POST_SQL_UNSUPPORTED_TYPE',
-          tScope,
-          `迁后清洗 ${psLabel} 语句类型不受支持`,
-          '仅允许单条 UPDATE / DELETE / MERGE / INSERT / WITH / ANALYZE 语句，不支持纯 SELECT 查询或 DDL。',
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
-        );
-        return;
-      }
-      const firstWord = (withoutTrailingSemi.match(/^([A-Za-z_]+)/)?.[1] || '').toUpperCase();
-      if (firstWord === 'WITH' && !/\b(UPDATE|DELETE|MERGE|INSERT)\b/i.test(withoutTrailingSemi)) {
-        push(
-          'error',
-          'POST_SQL_UNSUPPORTED_TYPE',
-          tScope,
-          `迁后清洗 ${psLabel} 的 WITH 语句缺少写操作`,
-          'WITH 公共表表达式必须配合 UPDATE / DELETE / MERGE / INSERT 使用，不支持纯 SELECT 查询。',
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
-        );
-        return;
-      }
-      const isUpdateOrDelete =
-        firstWord === 'UPDATE' ||
-        firstWord === 'DELETE' ||
-        (firstWord === 'WITH' && /\b(UPDATE|DELETE)\b/i.test(withoutTrailingSemi));
-      if (isUpdateOrDelete && !/\bWHERE\b/i.test(withoutTrailingSemi)) {
+      for (const warnMsg of analysis.warnings) {
         push(
           'warning',
           'POST_SQL_NO_WHERE',
           tScope,
           `迁后清洗 ${psLabel} 未包含 WHERE 条件（可能影响整表）`,
-          '检测到无 WHERE 子句的 UPDATE / DELETE 语句，执行时将作用于整张目标表，请确认是否符合预期。',
+          warnMsg,
           { area: 'target', targetIdx: tIdx, field: 'postSqls' }
         );
       }
@@ -934,6 +976,18 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
               rowIdx: rIdx,
               colField: 'source',
             });
+          }
+          for (const refName of extractCtxVarRefs(exprStr)) {
+            if (!ctxVarIndexByLower.has(refName.toLowerCase())) {
+              push(
+                'error',
+                'CTX_VAR_UNDECLARED_REF',
+                rowScope,
+                `目标列「${tcRaw || rowNum}」公式引用了未声明的临时变量「$ctx.${refName}」`,
+                `请先在左侧「公共临时变量」中声明 ${refName}，或检查变量名拼写。`,
+                { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
+              );
+            }
           }
           if (explodeAliasWordRe && explodeAliasWordRe.test(exprStr)) {
             explodeAliasUsed = true;

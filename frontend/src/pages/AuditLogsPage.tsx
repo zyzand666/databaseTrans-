@@ -92,9 +92,11 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'EXPORT_EXCEL', label: '导出 Excel', tone: 'neutral', modules: ['JOB'] },
   { code: 'IMPORT_EXCEL', label: '导入 Excel', tone: 'blue', modules: ['JOB'] },
   { code: 'IMPORT_TEMPLATE', label: '导入迁移模板', tone: 'blue', modules: ['PROJECT'] },
-  // 审阅 / 盘点 / 血缘 / 缓存
+  // 审阅 / 盘点 / 血缘 / 缓存 / 迁后清洗
   { code: 'FIELD_REVIEW', label: '字段审阅', tone: 'blue', modules: ['JOB'] },
   { code: 'EXPORT_FIELD_REVIEWS', label: '导出审阅清单', tone: 'neutral', modules: ['JOB'] },
+  { code: 'POST_SQL_VALIDATE', label: '后置SQL预检', tone: 'blue', modules: ['JOB'] },
+  { code: 'POST_SQL_EXECUTE', label: '后置SQL试跑', tone: 'violet', modules: ['JOB'] },
   { code: 'MARK_IGNORE_TABLES', label: '标记无需迁移表', tone: 'amber', modules: ['PROJECT'] },
   { code: 'UNMARK_IGNORE_TABLES', label: '恢复待迁表', tone: 'green', modules: ['PROJECT'] },
   { code: 'APPLY_IMPLICIT_FK_DEPS', label: '应用隐式外键依赖', tone: 'violet', modules: ['PROJECT'] },
@@ -802,7 +804,7 @@ export default function AuditLogsPage() {
             {
               title: '动作',
               dataIndex: 'action',
-              width: 152,
+              width: 156,
               ellipsis: true,
               render: (v: string) => {
                 const label = getActionLabel(v);

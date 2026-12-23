@@ -1437,10 +1437,26 @@ export interface SqlTableRef {
 }
 
 export type SqlCursorContext =
-  | { kind: 'alias_column'; prefix: string; query: string; fromOffset: number }
+  | { kind: 'alias_column'; prefix: string; explicitSchema?: string; query: string; fromOffset: number }
   | { kind: 'table'; schemaPrefix?: string; query: string; fromOffset: number; afterSpace?: boolean }
   | { kind: 'column'; query: string; fromOffset: number; afterTrigger?: boolean }
   | { kind: 'general'; query: string; fromOffset: number };
+
+/**
+ * Extend replacement end offset across any identifier tail immediately after cursor
+ * so mid-word completion (`biz_|order`) replaces the full token instead of leaving duplicates (`biz_orderorder`).
+ */
+export function computeWordEndTo(
+  doc: { length: number; sliceString: (from: number, to?: number) => string },
+  pos: number,
+  maxEnd?: number
+): number {
+  const limit = maxEnd !== undefined ? Math.min(doc.length, maxEnd) : doc.length;
+  if (pos >= limit) return pos;
+  const ahead = doc.sliceString(pos, Math.min(limit, pos + 128));
+  const tail = ahead.match(/^[A-Za-z0-9_]+/);
+  return tail ? Math.min(limit, pos + tail[0].length) : pos;
+}
 
 const SQL_NON_ALIAS_KEYWORDS = new Set([
   'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS',
@@ -1573,11 +1589,17 @@ function tokenizeSqlSimple(cleanedSql: string): SqlSimpleToken[] {
       i++;
       continue;
     }
-    // Skip template placeholders like ${targetTable}
+    // Recognize ${targetTable} / ${targetSchema} placeholders as identifier tokens so aliases like `UPDATE ${targetTable} t` are extracted
     if (ch === '$' && cleanedSql[i + 1] === '{') {
       const end = cleanedSql.indexOf('}', i + 2);
       if (end > i) {
-        tokens.push({ kind: 'punct', text: cleanedSql.slice(i, end + 1), upper: '', quoted: false });
+        const rawPlaceholder = cleanedSql.slice(i, end + 1);
+        const upperPlaceholder = rawPlaceholder.toUpperCase();
+        if (upperPlaceholder === '${TARGETTABLE}' || upperPlaceholder === '${TARGETSCHEMA}') {
+          tokens.push({ kind: 'ident', text: rawPlaceholder, upper: upperPlaceholder, quoted: false });
+        } else {
+          tokens.push({ kind: 'punct', text: rawPlaceholder, upper: '', quoted: false });
+        }
         i = end + 1;
         continue;
       }
@@ -1670,12 +1692,17 @@ export function extractSqlTableRefs(sql: string): SqlTableRef[] {
     const tok = tokens[i];
     if (tok.kind === 'ident' && !tok.quoted) {
       const up = tok.upper;
-      if (up === 'FROM' || up === 'JOIN' || up === 'UPDATE' || up === 'INTO' || up === 'USING' || up === 'ANALYZE') {
+      if (up === 'FROM' || up === 'JOIN' || up === 'UPDATE' || up === 'DELETE' || up === 'INTO' || up === 'USING' || up === 'ANALYZE') {
         let nextIdx = i + 1;
         if (up === 'ANALYZE' && nextIdx < tokens.length && tokens[nextIdx].kind === 'ident' && tokens[nextIdx].upper === 'TABLE') {
           nextIdx++;
         }
-        // Skip DELETE FROM double handling (FROM will handle it) and UPDATE SET inside MERGE
+        // Skip DELETE FROM so FROM handles it (including multi-table), while supporting Oracle/DM8 `DELETE table_name WHERE ...`
+        if (up === 'DELETE' && nextIdx < tokens.length && tokens[nextIdx].kind === 'ident' && !tokens[nextIdx].quoted && tokens[nextIdx].upper === 'FROM') {
+          i = nextIdx;
+          continue;
+        }
+        // Skip UPDATE SET inside MERGE
         if (up === 'UPDATE' && nextIdx < tokens.length && tokens[nextIdx].kind === 'ident' && tokens[nextIdx].upper === 'SET') {
           i = nextIdx;
           continue;
@@ -1712,18 +1739,24 @@ export function detectSqlCursorContext(
 
   const allowDml = Boolean(options?.allowDml);
   const tableKwRegex = allowDml
-    ? /\b(?:FROM|(?:(?:LEFT|RIGHT|INNER|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN|UPDATE|INTO|USING|ANALYZE(?:\s+TABLE)?)\s+$/i
+    ? /\b(?:FROM|(?:(?:LEFT|RIGHT|INNER|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN|UPDATE|DELETE(?:\s+FROM)?|INTO|USING|ANALYZE(?:\s+TABLE)?)\s+$/i
     : /\b(?:FROM|(?:(?:LEFT|RIGHT|INNER|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN)\s+$/i;
 
-  // 1. Dot-qualified context: prefix.partial (alias.col, table.col, or schema.table)
+  // 1. Dot-qualified context: [schema.]prefix.partial (schema.table.col, alias.col, table.col, or schema.table)
   const dotMatch = sqlBeforeCursor.match(
-    /(?:^|[\s(,=<>!+\-*/])(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.([A-Za-z0-9_$\u4e00-\u9fa5]*)$/
+    /(?:^|[\s(,=<>!+\-*/])(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.([A-Za-z0-9_$\u4e00-\u9fa5]*)$/
   );
   if (dotMatch) {
-    const prefix = dotMatch[1] || dotMatch[2] || dotMatch[3];
-    const query = dotMatch[4] || '';
+    const explicitSchema = dotMatch[1] || dotMatch[2] || dotMatch[3] || undefined;
+    const prefix = dotMatch[4] || dotMatch[5] || dotMatch[6];
+    const query = dotMatch[7] || '';
     const fromOffset = sqlBeforeCursor.length - query.length;
     const prefixLower = prefix.toLowerCase();
+
+    // Two-segment qualified table column access: e.g. modern.biz_order.col
+    if (explicitSchema) {
+      return { kind: 'alias_column', prefix, explicitSchema, query, fromOffset };
+    }
 
     // Text immediately before the prefix token
     const matchedStr = dotMatch[0];
@@ -1804,7 +1837,7 @@ export function detectSqlCursorContext(
 type TargetColLoader = (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
 
 interface TargetColCacheStore {
-  entries: Map<string, { cols: ExprSourceColumn[]; ts: number }>;
+  entries: Map<string, { cols: ExprSourceColumn[]; expiresAt: number }>;
   inFlight: Map<string, Promise<ExprSourceColumn[]>>;
 }
 
@@ -1839,7 +1872,7 @@ function getCachedTargetColumnsSync(
   const key = makeTargetColKey(tableName, effSchema);
   const hit = store.entries.get(key);
   if (!hit) return undefined;
-  if (Date.now() - hit.ts > TARGET_COL_CACHE_TTL_MS) {
+  if (Date.now() > hit.expiresAt) {
     store.entries.delete(key);
     return undefined;
   }
@@ -1862,23 +1895,25 @@ async function loadTargetColumnsCached(
   const existing = store.inFlight.get(key);
   if (existing) return existing;
 
+  const putEntry = (cols: ExprSourceColumn[], ttlMs: number) => {
+    if (store.entries.size >= TARGET_COL_CACHE_MAX) {
+      const firstKey = store.entries.keys().next().value;
+      if (firstKey !== undefined) store.entries.delete(firstKey);
+    }
+    store.entries.set(key, { cols, expiresAt: Date.now() + ttlMs });
+  };
+
   const promise = Promise.resolve()
     .then(() => loader(tableName, effSchema))
     .then((cols) => {
       const list = Array.isArray(cols) ? cols : [];
-      if (store.entries.size >= TARGET_COL_CACHE_MAX) {
-        const firstKey = store.entries.keys().next().value;
-        if (firstKey !== undefined) store.entries.delete(firstKey);
-      }
-      store.entries.set(key, { cols: list, ts: Date.now() });
+      // Avoid caching transient empty fallback responses for a full 60s
+      putEntry(list, list.length > 0 ? TARGET_COL_CACHE_TTL_MS : TARGET_COL_ERROR_TTL_MS);
       return list;
     })
     .catch(() => {
-      // Short negative cache to avoid hammering backend on every keystroke
-      store.entries.set(key, {
-        cols: [],
-        ts: Date.now() - TARGET_COL_CACHE_TTL_MS + TARGET_COL_ERROR_TTL_MS,
-      });
+      // Short negative cache (5s) so transient network glitches do not lock out completions for 60s
+      putEntry([], TARGET_COL_ERROR_TTL_MS);
       return [];
     })
     .finally(() => {
@@ -2352,6 +2387,7 @@ async function completeTargetSqlArg(
     const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
     return {
       from,
+      to: computeWordEndTo(context.state.doc, context.pos, capture.contentEnd),
       options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
       filter: false,
     };
@@ -2379,20 +2415,28 @@ async function completeTargetSqlArg(
     return results;
   };
 
-  // 2. Alias/table dot column context: r. | LON_RATING_INFO.
+  // 2. Alias/table dot column context: r. | LON_RATING_INFO. | schema.table.
   if (sqlCtx.kind === 'alias_column') {
     const prefixLower = sqlCtx.prefix.toLowerCase();
-    let matchingRefs = tableRefs.filter(
-      (r) =>
+    const explicitSchemaLower = sqlCtx.explicitSchema?.toLowerCase();
+    let matchingRefs = tableRefs.filter((r) => {
+      if (explicitSchemaLower) {
+        const schemaMatches = !r.schema || r.schema.toLowerCase() === explicitSchemaLower;
+        return schemaMatches && r.tableName.toLowerCase() === prefixLower;
+      }
+      return (
         (r.alias && r.alias.toLowerCase() === prefixLower) ||
         r.tableName.toLowerCase() === prefixLower
-    );
+      );
+    });
     if (matchingRefs.length === 0) {
-      // Prefix might be a known target table not yet in FROM
-      const direct = resolveCanonicalTargetTable(sqlCtx.prefix, undefined, data);
+      // Prefix might be a known target table (or explicit schema.table) not yet in FROM
+      const direct = resolveCanonicalTargetTable(sqlCtx.prefix, sqlCtx.explicitSchema, data);
       if (direct) {
         matchingRefs = [{ tableName: direct.tableName, schema: direct.schema }];
       }
+    } else if (sqlCtx.explicitSchema) {
+      matchingRefs = matchingRefs.map((r) => ({ ...r, schema: r.schema || sqlCtx.explicitSchema }));
     }
     const loaded = await loadRefsColumns(matchingRefs);
     if (context.aborted) return null;
@@ -2419,6 +2463,7 @@ async function completeTargetSqlArg(
     const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
     return {
       from,
+      to: computeWordEndTo(context.state.doc, context.pos, capture.contentEnd),
       options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
       filter: false,
     };
@@ -2497,6 +2542,7 @@ async function completeTargetSqlArg(
   const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
   return {
     from,
+    to: computeWordEndTo(context.state.doc, context.pos, capture.contentEnd),
     options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
     filter: false,
   };
@@ -2545,6 +2591,7 @@ async function completeDbLookupColumnArg(
   const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
   return {
     from,
+    to: computeWordEndTo(context.state.doc, context.pos, capture.contentEnd),
     options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
     filter: false,
   };
@@ -2694,6 +2741,7 @@ async function completeCtxVarProperty(
   const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
   return {
     from,
+    to: computeWordEndTo(context.state.doc, context.pos),
     options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
     filter: false,
   };
@@ -2739,7 +2787,9 @@ export function createAviatorCompletionSource(
         if (options.length > 1) {
           options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0
+          ? { from, to: computeWordEndTo(context.state.doc, context.pos, strScan.contentEnd), options, filter: false }
+          : null;
       }
 
       // 1c. seqNext('...' / "...") 1st argument & dbLookup('...' / "...") 1st argument -> targetTables
@@ -2755,7 +2805,9 @@ export function createAviatorCompletionSource(
         if (options.length > 1) {
           options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0
+          ? { from, to: computeWordEndTo(context.state.doc, context.pos, strScan.contentEnd), options, filter: false }
+          : null;
       }
 
       // 1d. dbLookup('目标表', '匹配列名', 老表字段, '返回列名'[, '默认值']) -> 2nd & 4th args: target table columns
@@ -2786,7 +2838,9 @@ export function createAviatorCompletionSource(
         if (options.length > 1) {
           options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0
+          ? { from, to: computeWordEndTo(context.state.doc, context.pos, strScan.contentEnd), options, filter: false }
+          : null;
       }
 
       // Inside any other generic string literal -> do not pop Aviator completions
@@ -2811,6 +2865,7 @@ export function createAviatorCompletionSource(
       const from = context.pos - memberQ.length;
       const options: Completion[] = [];
 
+      const to = computeWordEndTo(context.state.doc, context.pos);
       if (owner === '$ctx') {
         for (const cv of data.contextVars || []) {
           const cvName = cv.name?.trim();
@@ -2830,7 +2885,7 @@ export function createAviatorCompletionSource(
             ),
           });
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0 ? { from, to, options, filter: false } : null;
       }
 
       if (owner === 'string' || owner === 'math' || owner === 'seq') {
@@ -2847,7 +2902,7 @@ export function createAviatorCompletionSource(
             }
           }
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0 ? { from, to, options, filter: false } : null;
       }
 
       // Match table alias in cached column index (e.g. t0. or j1.)
@@ -2865,7 +2920,7 @@ export function createAviatorCompletionSource(
             }
           }
         }
-        return options.length > 0 ? { from, options, filter: false } : null;
+        return options.length > 0 ? { from, to, options, filter: false } : null;
       }
       return null;
     }
@@ -3091,6 +3146,7 @@ export function createAviatorCompletionSource(
 
     return {
       from,
+      to: computeWordEndTo(context.state.doc, context.pos),
       options: limited,
       filter: false,
     };
@@ -3106,7 +3162,7 @@ export function findUnknownVariables(
   data: ExpressionCompletionContextData
 ): string[] {
   if (!variables || variables.length === 0) return [];
-  if (data.sourceColumns.length === 0) return [];
+  const hasSourceCols = data.sourceColumns.length > 0;
 
   const known = new Set<string>();
   BUILTIN_IDENTIFIERS.forEach((b) => known.add(b.toLowerCase()));
@@ -3135,10 +3191,37 @@ export function findUnknownVariables(
   const unknown: string[] = [];
   for (const v of variables) {
     const low = v.toLowerCase();
+    const isCtxVar = low.startsWith('$ctx.');
+    if (!hasSourceCols && !isCtxVar) continue;
     if (known.has(low)) continue;
     if (declaredCtxPrefixes.some((p) => low.startsWith(p))) continue;
     if (low.startsWith('string.') || low.startsWith('math.') || low.startsWith('seq.')) continue;
     unknown.push(v);
   }
   return unknown;
+}
+
+/**
+ * Format accurate warning text separating undeclared `$ctx.*` context variables from unknown source columns.
+ */
+export function formatUnknownVariablesWarning(unknown: string[]): string {
+  if (!unknown || unknown.length === 0) return '';
+  const unknownCtx: string[] = [];
+  const unknownFields: string[] = [];
+  for (const item of unknown) {
+    if (/^\$ctx(?:\.|$)/i.test(item)) {
+      unknownCtx.push(item);
+    } else {
+      unknownFields.push(item);
+    }
+  }
+  const fmt = (list: string[]) => `${list.slice(0, 3).join('、')}${list.length > 3 ? ' 等' : ''}`;
+  const parts: string[] = [];
+  if (unknownCtx.length > 0) {
+    parts.push(`未声明的公共临时变量：${fmt(unknownCtx)}`);
+  }
+  if (unknownFields.length > 0) {
+    parts.push(`未在当前源表找到字段或别名：${fmt(unknownFields)}`);
+  }
+  return parts.join('；');
 }

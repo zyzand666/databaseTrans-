@@ -730,16 +730,17 @@ public class MappingJobService {
 
     public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave, boolean forceSave) {
         boolean strictValidate = !autoSave && !forceSave && req != null && req.getId() != null;
+        boolean validatePostSqls = !autoSave && !forceSave;
         if (req != null && req.getId() != null) {
             synchronized (getJobWriteLock(req.getId())) {
-                MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate));
+                MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate, validatePostSqls));
                 if (saved != null && saved.getProjectId() != null) {
                     parsedProjectDslCache.remove(saved.getProjectId());
                 }
                 return saved;
             }
         }
-        MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate));
+        MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate, validatePostSqls));
         if (saved != null && saved.getProjectId() != null) {
             parsedProjectDslCache.remove(saved.getProjectId());
         }
@@ -747,6 +748,11 @@ public class MappingJobService {
     }
 
     protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave, boolean strictValidate) {
+        return saveInternal(req, changeNote, autoSave, strictValidate, strictValidate || !autoSave);
+    }
+
+    protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave,
+                                         boolean strictValidate, boolean validatePostSqls) {
         // Fast-path for pure metadata-only updates (uiLayoutJson / enabled only):
         // zero dsl_json CLOB read/write, zero DSL parse, zero duplicate-name check, zero topo sort
         if (req.getId() != null && isBlank(req.getDslJson())) {
@@ -802,6 +808,9 @@ public class MappingJobService {
         }
         MappingJobDsl dsl = validateDsl(req.getDslJson(), strictValidate && !lightweightMetaUpdate, projectId);
         if (!lightweightMetaUpdate) {
+            if (validatePostSqls && !strictValidate) {
+                validatePostSqlsStatic(dsl);
+            }
             normalizeAndValidateDslFieldReviews(dsl);
         }
 
@@ -2145,19 +2154,42 @@ public class MappingJobService {
             }
 
             // Validate enabled Post-SQLs strictly (single safe DML/ANALYZE statement only)
-            if (t.getPostSqls() != null) {
-                for (int pIdx = 0; pIdx < t.getPostSqls().size(); pIdx++) {
-                    MappingJobDsl.PostSqlSpec ps = t.getPostSqls().get(pIdx);
-                    if (ps == null || !ps.isEnabled()) {
-                        continue;
-                    }
-                    String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
-                    PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
-                    if (!pvr.isValid()) {
-                        throw new BizException(ErrorCode.DSL_INVALID,
-                                "目标表「" + tLabel + "」后置清洗 SQL「" + stepLabel + "」校验未通过：" + pvr.getError());
-                    }
-                }
+            validateTargetPostSqlsStatic(t, tLabel);
+        }
+    }
+
+    /**
+     * Static safety check for all enabled target-table Post-SQLs (used by both strict DSL validation and POST /api/jobs).
+     */
+    public static void validatePostSqlsStatic(MappingJobDsl dsl) {
+        if (dsl == null || dsl.getTargets() == null) {
+            return;
+        }
+        for (int tIdx = 0; tIdx < dsl.getTargets().size(); tIdx++) {
+            MappingJobDsl.TargetTableSpec t = dsl.getTargets().get(tIdx);
+            if (t == null) {
+                continue;
+            }
+            String tLabel = !isBlank(t.getTable()) ? t.getTable().trim()
+                    : (!isBlank(t.getTargetId()) ? t.getTargetId().trim() : ("目标表 #" + (tIdx + 1)));
+            validateTargetPostSqlsStatic(t, tLabel);
+        }
+    }
+
+    private static void validateTargetPostSqlsStatic(MappingJobDsl.TargetTableSpec t, String tLabel) {
+        if (t == null || t.getPostSqls() == null) {
+            return;
+        }
+        for (int pIdx = 0; pIdx < t.getPostSqls().size(); pIdx++) {
+            MappingJobDsl.PostSqlSpec ps = t.getPostSqls().get(pIdx);
+            if (ps == null || !ps.isEnabled()) {
+                continue;
+            }
+            String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
+            PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
+            if (!pvr.isValid()) {
+                throw new BizException(ErrorCode.DSL_INVALID,
+                        "目标表「" + tLabel + "」后置清洗 SQL「" + stepLabel + "」校验未通过：" + pvr.getError());
             }
         }
     }

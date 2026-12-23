@@ -41,6 +41,11 @@ import type {
 } from '../../types/migrator';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { StatusPill } from '../ui/GeistUI';
+import {
+  POST_SQL_MAX_TIMEOUT_SEC,
+  POST_SQL_MIN_TIMEOUT_SEC,
+  analyzePostSqlStatic,
+} from './postSqlValidator';
 
 const SqlCodeEditor = lazy(() => import('./SqlCodeEditor'));
 
@@ -53,93 +58,6 @@ export interface PostSqlSectionProps {
   postSqls: PostSqlSpec[];
   onChange: (next: PostSqlSpec[]) => void;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
-}
-
-interface StaticRiskResult {
-  errors: string[];
-  warnings: string[];
-  statementType?: string;
-}
-
-const ALLOWED_START_KEYWORDS = new Set(['UPDATE', 'DELETE', 'MERGE', 'INSERT', 'WITH', 'ANALYZE']);
-const FORBIDDEN_START_KEYWORDS = new Set([
-  'DROP',
-  'TRUNCATE',
-  'ALTER',
-  'CREATE',
-  'GRANT',
-  'REVOKE',
-  'CALL',
-  'EXEC',
-  'EXECUTE',
-  'BEGIN',
-  'DECLARE',
-  'SHUTDOWN',
-  'COMMIT',
-  'ROLLBACK',
-  'SELECT',
-]);
-
-/**
- * Strip SQL single-line comments, block comments, single-quoted strings and double-quoted identifiers
- * so client-side static risk detection won't be fooled by semicolons or keywords inside literals.
- */
-function stripCommentsAndLiterals(raw: string): string {
-  return (raw || '')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\r\n]*/g, ' ')
-    .replace(/'(?:''|[^'])*'/g, "''")
-    .replace(/"(?:""|[^"])*"/g, '""');
-}
-
-function analyzePostSqlRisk(rawSql: string): StaticRiskResult {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const trimmed = (rawSql || '').trim();
-  if (!trimmed) {
-    return { errors, warnings };
-  }
-
-  const cleaned = stripCommentsAndLiterals(trimmed).trim();
-  const withoutTrailingSemi = cleaned.replace(/;\s*$/, '').trim();
-  if (!withoutTrailingSemi) {
-    return { errors, warnings };
-  }
-
-  if (withoutTrailingSemi.includes(';')) {
-    errors.push('检测到分号分隔的多条 SQL 语句：每个步骤仅允许配置单条清洗 SQL（请拆分为多个步骤）。');
-  }
-
-  const firstWordMatch = withoutTrailingSemi.match(/^([A-Za-z_]+)/);
-  const firstWord = firstWordMatch ? firstWordMatch[1].toUpperCase() : '';
-  let statementType: string | undefined = firstWord || undefined;
-
-  if (firstWord && FORBIDDEN_START_KEYWORDS.has(firstWord)) {
-    if (firstWord === 'SELECT') {
-      errors.push('禁止配置纯 SELECT 查询语句，仅允许 UPDATE / DELETE / MERGE / INSERT / WITH+DML / ANALYZE。');
-    } else if (firstWord === 'CALL' || firstWord === 'EXEC' || firstWord === 'EXECUTE' || firstWord === 'BEGIN') {
-      errors.push(`暂不支持存储过程或匿名块（${firstWord}），请使用单条标准 DML 清洗语句。`);
-    } else {
-      errors.push(`禁止执行高危 DDL / 控制语句（${firstWord}），仅允许单条 DML 或 ANALYZE。`);
-    }
-  } else if (firstWord && !ALLOWED_START_KEYWORDS.has(firstWord)) {
-    errors.push(`不支持以「${firstWord}」开头的语句，仅允许 UPDATE / DELETE / MERGE / INSERT / WITH / ANALYZE。`);
-  }
-
-  if (firstWord === 'WITH') {
-    const dmlMatch = withoutTrailingSemi.match(/\b(UPDATE|DELETE|INSERT|MERGE)\b/i);
-    if (dmlMatch) {
-      statementType = `WITH ${dmlMatch[1].toUpperCase()}`;
-    }
-  }
-
-  if ((firstWord === 'UPDATE' || firstWord === 'DELETE') && !/\bWHERE\b/i.test(withoutTrailingSemi)) {
-    warnings.push(
-      `检测到无 WHERE 条件的 ${firstWord} 语句，执行时将影响整张目标表，请确认是否符合预期。`
-    );
-  }
-
-  return { errors, warnings, statementType };
 }
 
 function createPostSqlId(): string {
@@ -338,8 +256,13 @@ export default function PostSqlSection({
   };
 
   const handleExecuteOnce = async (item: PostSqlSpec) => {
-    if (!item.sql?.trim()) {
+    const check = analyzePostSqlStatic(item.sql, item.timeoutSec);
+    if (check.isEmpty) {
       message.warning('请先填写清洗 SQL 再试跑');
+      return;
+    }
+    if (check.errors.length > 0) {
+      message.error(check.errors[0]);
       return;
     }
     setRunningMap((prev) => ({ ...prev, [item.id]: true }));
@@ -457,7 +380,7 @@ export default function PostSqlSection({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {postSqls.map((item, idx) => {
             const isCollapsed = Boolean(collapsedMap[item.id]);
-            const risk = analyzePostSqlRisk(item.sql);
+            const risk = analyzePostSqlStatic(item.sql, item.timeoutSec);
             const feedback = feedbackMap[item.id];
             const isFeedbackStale = Boolean(feedback && feedback.sqlSnapshot !== item.sql);
             const validating = Boolean(validatingMap[item.id]);
@@ -466,11 +389,8 @@ export default function PostSqlSection({
             return (
               <div
                 key={item.id}
-                className="form-section-group"
+                className={`post-sql-step-card${item.enabled === false ? ' is-disabled' : ''}`}
                 style={{
-                  marginBottom: 0,
-                  padding: '10px 12px',
-                  opacity: item.enabled === false ? 0.72 : 1,
                   borderColor:
                     risk.errors.length > 0 && item.enabled !== false
                       ? 'var(--status-red-border)'
@@ -533,14 +453,19 @@ export default function PostSqlSection({
                         {risk.statementType}
                       </StatusPill>
                     )}
-                    {isCollapsed && risk.errors.length > 0 && (
+                    {isCollapsed && item.enabled === false && (
+                      <StatusPill tone="neutral" style={{ flexShrink: 0 }}>
+                        已停用
+                      </StatusPill>
+                    )}
+                    {isCollapsed && item.enabled !== false && risk.errors.length > 0 && (
                       <StatusPill tone="red" style={{ flexShrink: 0 }}>
                         存在语法/安全错误
                       </StatusPill>
                     )}
-                    {isCollapsed && risk.errors.length === 0 && risk.warnings.length > 0 && (
+                    {isCollapsed && item.enabled !== false && risk.errors.length === 0 && risk.warnings.length > 0 && (
                       <StatusPill tone="amber" style={{ flexShrink: 0 }}>
-                        无 WHERE 风险
+                        {risk.warnings.some((w) => w.includes('WHERE')) ? '无 WHERE 风险' : '含风险提示'}
                       </StatusPill>
                     )}
                   </div>
@@ -667,7 +592,8 @@ export default function PostSqlSection({
                             padding: '0 8px',
                             background: 'var(--bg-surface)',
                             border: '1px solid var(--border-input, var(--border-default))',
-                            borderRadius: 6,
+                            borderRadius: 7,
+                            boxShadow: 'var(--shadow-input)',
                           }}
                         >
                           <Switch
@@ -687,14 +613,20 @@ export default function PostSqlSection({
                         <InputNumber
                           size="small"
                           className="mono"
-                          min={5}
-                          max={7200}
+                          min={POST_SQL_MIN_TIMEOUT_SEC}
+                          max={POST_SQL_MAX_TIMEOUT_SEC}
+                          precision={0}
                           step={30}
                           style={{ width: '100%' }}
                           value={item.timeoutSec ?? 300}
                           onChange={(val) =>
                             handlePatchItem(item.id, {
-                              timeoutSec: typeof val === 'number' && val > 0 ? val : 300,
+                              timeoutSec:
+                                typeof val === 'number' &&
+                                Number.isFinite(val) &&
+                                val >= POST_SQL_MIN_TIMEOUT_SEC
+                                  ? Math.min(POST_SQL_MAX_TIMEOUT_SEC, Math.round(val))
+                                  : 300,
                             })
                           }
                           addonAfter="s"
@@ -806,7 +738,7 @@ export default function PostSqlSection({
                           <Button
                             size="small"
                             loading={validating}
-                            disabled={!item.sql?.trim() || running}
+                            disabled={risk.isEmpty || running}
                             icon={<ShieldCheck size={13} strokeWidth={1.9} />}
                             onClick={() => void handleValidate(item)}
                           >
@@ -824,13 +756,13 @@ export default function PostSqlSection({
                           okText="确认试跑"
                           cancelText="取消"
                           okButtonProps={{ danger: true }}
-                          disabled={!item.sql?.trim() || risk.errors.length > 0 || validating || running}
+                          disabled={risk.isEmpty || risk.errors.length > 0 || validating || running}
                           onConfirm={() => void handleExecuteOnce(item)}
                         >
                           <Button
                             size="small"
                             loading={running}
-                            disabled={!item.sql?.trim() || risk.errors.length > 0 || validating}
+                            disabled={risk.isEmpty || risk.errors.length > 0 || validating}
                             icon={<Play size={12} strokeWidth={2} />}
                           >
                             立即单独试跑
@@ -946,21 +878,29 @@ export default function PostSqlSection({
                           />
                         </div>
 
-                        {(feedback.errorText ||
-                          feedback.validateResult?.error ||
-                          feedback.runResult?.error) && (
-                          <div style={{ color: 'var(--status-red-text)', lineHeight: 1.5 }}>
-                            {feedback.errorText ||
-                              feedback.validateResult?.error ||
-                              feedback.runResult?.error}
-                          </div>
-                        )}
-
-                        {feedback.validateResult?.explainError && (
-                          <div style={{ color: 'var(--status-amber-text)', lineHeight: 1.5 }}>
-                            执行计划探测提示：{feedback.validateResult.explainError}
-                          </div>
-                        )}
+                        {(() => {
+                          const errText =
+                            feedback.errorText ||
+                            feedback.validateResult?.error ||
+                            feedback.runResult?.error ||
+                            '';
+                          const explainErr = (feedback.validateResult?.explainError || '').trim();
+                          const showExplainHint = Boolean(explainErr && !errText.includes(explainErr));
+                          return (
+                            <>
+                              {errText && (
+                                <div style={{ color: 'var(--status-red-text)', lineHeight: 1.5 }}>
+                                  {errText}
+                                </div>
+                              )}
+                              {showExplainHint && (
+                                <div style={{ color: 'var(--status-amber-text)', lineHeight: 1.5 }}>
+                                  执行计划探测提示：{explainErr}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
 
                         {((feedback.validateResult?.warnings &&
                           feedback.validateResult.warnings.length > 0) ||

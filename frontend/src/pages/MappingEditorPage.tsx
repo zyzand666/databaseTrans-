@@ -934,6 +934,7 @@ export default function MappingEditorPage() {
   const targetColsMapRef = useRef<Record<string, ColumnMeta[]>>({});
   const targetTableColsCacheRef = useRef<Map<string, ColumnMeta[]>>(new Map());
   const targetTableColsInFlightRef = useRef<Map<string, Promise<ColumnMeta[]>>>(new Map());
+  const [metaRefreshVersion, setMetaRefreshVersion] = useState(0);
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
   const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
   const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(
@@ -965,6 +966,7 @@ export default function MappingEditorPage() {
   const flashTimerRef = useRef<number | null>(null);
   const scrollRetryTimersRef = useRef<number[]>([]);
   const sectionFlashTimerRef = useRef<number | null>(null);
+  const sectionScrollTimerRef = useRef<number | null>(null);
 
   // Field mapping virtualized grid search & filter
   const [fieldSearch, setFieldSearch] = useState('');
@@ -1477,6 +1479,7 @@ export default function MappingEditorPage() {
     if (forceRefresh) {
       targetTableColsCacheRef.current.clear();
       targetTableColsInFlightRef.current.clear();
+      setMetaRefreshVersion((v) => v + 1);
     }
     const seq = ++loadSeqRef.current;
     setMetaLoading(true);
@@ -1543,6 +1546,7 @@ export default function MappingEditorPage() {
     if (!projectId || !jobId) return;
     targetTableColsCacheRef.current.clear();
     targetTableColsInFlightRef.current.clear();
+    setMetaRefreshVersion((v) => v + 1);
     pendingAutoMatchAfterSwitchRef.current = false;
     deepLinkConsumedRef.current = false;
     setLoading(true);
@@ -3084,14 +3088,42 @@ export default function MappingEditorPage() {
     [validationSummary, activeTargetIdx]
   );
 
-  const flashSectionById = (sectionId: string) => {
+  const flashSectionById = (
+    sectionId: string,
+    options?: { scrollTargetId?: string; block?: ScrollLogicalPosition; waitForTargetMs?: number }
+  ) => {
     setFlashingSection(sectionId);
     if (sectionFlashTimerRef.current) window.clearTimeout(sectionFlashTimerRef.current);
     sectionFlashTimerRef.current = window.setTimeout(() => setFlashingSection(null), 2000);
-    window.setTimeout(() => {
-      const el = document.getElementById(sectionId);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 90);
+    if (sectionScrollTimerRef.current) {
+      window.clearTimeout(sectionScrollTimerRef.current);
+      sectionScrollTimerRef.current = null;
+    }
+
+    const targetId = options?.scrollTargetId || sectionId;
+    const block: ScrollLogicalPosition = options?.block || 'center';
+    const maxWait = options?.waitForTargetMs ?? (options?.scrollTargetId ? 1500 : 300);
+    const deadline = Date.now() + maxWait;
+
+    const tryScroll = () => {
+      const targetEl = document.getElementById(targetId);
+      if (targetEl) {
+        window.requestAnimationFrame(() => {
+          targetEl.scrollIntoView({ behavior: 'smooth', block });
+        });
+        sectionScrollTimerRef.current = null;
+        return;
+      }
+      if (Date.now() < deadline) {
+        sectionScrollTimerRef.current = window.setTimeout(tryScroll, 50);
+      } else {
+        const fallbackEl = document.getElementById(sectionId);
+        fallbackEl?.scrollIntoView({ behavior: 'smooth', block });
+        sectionScrollTimerRef.current = null;
+      }
+    };
+
+    sectionScrollTimerRef.current = window.setTimeout(tryScroll, 50);
   };
 
   const scrollAndFlashFieldRow = (targetIdx: number, rowIdx: number) => {
@@ -3163,7 +3195,10 @@ export default function MappingEditorPage() {
         flashSectionById('editor-target-explode');
       } else if (loc.field === 'postSqls') {
         setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
-        flashSectionById('editor-target-post-sql-wrap');
+        flashSectionById('editor-target-post-sql-wrap', {
+          scrollTargetId: 'editor-target-post-sql',
+          block: 'start',
+        });
       } else {
         flashSectionById('editor-target-strategy-bar');
       }
@@ -3507,6 +3542,7 @@ export default function MappingEditorPage() {
 
   const loadTargetTableColumns = useCallback(
     async (tableName: string, schema?: string): Promise<ColumnMeta[]> => {
+      void metaRefreshVersion;
       const curProj = projectRef.current;
       const cleanTable = (tableName || '').trim().replace(/^["'`]|["'`]$/g, '');
       if (!curProj?.targetDsId || !cleanTable) return [];
@@ -3542,7 +3578,6 @@ export default function MappingEditorPage() {
           targetTableColsCacheRef.current.set(cacheKey, cols);
           return cols;
         })
-        .catch(() => [])
         .finally(() => {
           targetTableColsInFlightRef.current.delete(cacheKey);
         });
@@ -3550,7 +3585,7 @@ export default function MappingEditorPage() {
       targetTableColsInFlightRef.current.set(cacheKey, req);
       return req;
     },
-    []
+    [metaRefreshVersion, project?.id, project?.targetDsId, project?.targetSchema]
   );
 
   const sourceExprContextData: ExpressionCompletionContextData = useMemo(
@@ -4434,6 +4469,7 @@ export default function MappingEditorPage() {
       if (localDraftTimerRef.current) window.clearTimeout(localDraftTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
       if (sectionFlashTimerRef.current) window.clearTimeout(sectionFlashTimerRef.current);
+      if (sectionScrollTimerRef.current) window.clearTimeout(sectionScrollTimerRef.current);
       if (newlyMatchedTimerRef.current) window.clearTimeout(newlyMatchedTimerRef.current);
 
       if (jobRef.current && lastSavedPayloadRef.current) {
@@ -5110,6 +5146,7 @@ export default function MappingEditorPage() {
     if (!project || !dsl) return;
     targetTableColsCacheRef.current.clear();
     targetTableColsInFlightRef.current.clear();
+    setMetaRefreshVersion((v) => v + 1);
     setMetaRefreshing(true);
     try {
       await Promise.all([
@@ -8022,6 +8059,11 @@ export default function MappingEditorPage() {
                         <div className="form-section-title" style={{ marginBottom: 0 }}>
                           公共临时变量
                         </div>
+                        {dsl.contextVars.length > 0 && (
+                          <StatusPill tone="neutral" mono>
+                            {dsl.contextVars.length}
+                          </StatusPill>
+                        )}
                         <ContextVarGuideModalTrigger
                           primaryTargetTable={dsl.targets[0]?.table}
                           targetSchema={project?.targetSchema}
@@ -8062,7 +8104,8 @@ export default function MappingEditorPage() {
                         未配置（1:1 保留老主键时无需填写；拆表共享新 ID 或复用公式时可点上方「怎么用？」一键套用）
                       </div>
                     ) : (
-                      dsl.contextVars.map((cv, idx) => {
+                      <div className="ctx-var-list">
+                        {dsl.contextVars.map((cv, idx) => {
                         const trimmedName = (cv.name || '').trim();
                         let nameError: string | null = null;
                         if (!trimmedName) {
@@ -8093,112 +8136,121 @@ export default function MappingEditorPage() {
                           }
                         }
 
-                        const rowMsgSeverity = rowErrors.length > 0 ? 'error' : rowWarnings.length > 0 ? 'warning' : null;
-                        const rowMsgText =
-                          rowErrors.length > 0 ? rowErrors.join('；') : rowWarnings.length > 0 ? rowWarnings.join('；') : '';
-
                         return (
-                          <div key={idx} className="ctx-var-row-item">
-                            <Row gutter={6} align="top">
-                              <Col span={8}>
-                                <Input
-                                  size="small"
-                                  className="mono"
-                                  prefix="$ctx."
-                                  status={nameError ? 'error' : undefined}
-                                  value={cv.name}
-                                  onChange={(e) =>
+                          <div key={idx} className={`ctx-var-row-item${rowErrors.length > 0 ? ' has-error' : ''}`}>
+                            <div className="ctx-var-card-head">
+                              <Input
+                                size="small"
+                                className="mono ctx-var-name-input"
+                                prefix="$ctx."
+                                placeholder="变量名，如 newId"
+                                status={nameError ? 'error' : undefined}
+                                value={cv.name}
+                                onChange={(e) =>
+                                  updateDsl(
+                                    (d) => {
+                                      d.contextVars[idx].name = e.target.value;
+                                      return d;
+                                    },
+                                    { groupKey: `ctxName_${idx}` }
+                                  )
+                                }
+                              />
+                              <div className="ctx-var-card-actions">
+                                <span className="ctx-var-index-badge mono" title={`公共临时变量 #${idx + 1}`}>
+                                  #{idx + 1}
+                                </span>
+                                <Tooltip title="删除变量">
+                                  <Button
+                                    size="small"
+                                    danger
+                                    type="text"
+                                    className="ctx-var-delete-btn"
+                                    aria-label={`删除变量 ${cv.name || idx + 1}`}
+                                    icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                    onClick={() => {
+                                      updateDsl((d) => {
+                                        d.contextVars.splice(idx, 1);
+                                        return d;
+                                      });
+                                      setExprValidations((prev) => {
+                                        const next: Record<string, ExprValidationEntry> = {};
+                                        Object.entries(prev).forEach(([k, v]) => {
+                                          if (!k.startsWith('ctx:')) {
+                                            next[k] = v;
+                                          } else {
+                                            const cIdx = Number(k.slice(4));
+                                            if (cIdx < idx) {
+                                              next[k] = v;
+                                            } else if (cIdx > idx) {
+                                              next[`ctx:${cIdx - 1}`] = {
+                                                ...v,
+                                                scopeLabel: `公共临时变量 #${cIdx}`,
+                                                location: { area: 'source_advanced', field: 'contextVars', index: cIdx - 1 },
+                                              };
+                                            }
+                                          }
+                                        });
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                </Tooltip>
+                              </div>
+                            </div>
+                            <div className="ctx-var-card-expr">
+                              <Suspense fallback={<Input size="small" disabled placeholder="加载表达式编辑器..." />}>
+                                <ExpressionEditor
+                                  value={cv.expr}
+                                  contextData={ctxVarExprContextDataList[idx] || sourceExprContextData}
+                                  sampleRows={exprSampleRowsMemo}
+                                  projectId={project?.id}
+                                  allowClear
+                                  showInlineMessage={false}
+                                  placeholder="计算公式，如 seqNext('目标表名') 或 targetRow('SELECT ...')"
+                                  onValidationChange={(rep) =>
+                                    handleReportExprValidation(
+                                      `ctx:${idx}`,
+                                      {
+                                        scopeLabel: `公共临时变量 #${idx + 1}`,
+                                        title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
+                                        location: { area: 'source_advanced', field: 'contextVars', index: idx },
+                                      },
+                                      rep
+                                    )
+                                  }
+                                  onChange={(val) =>
                                     updateDsl(
                                       (d) => {
-                                        d.contextVars[idx].name = e.target.value;
+                                        d.contextVars[idx].expr = val;
                                         return d;
                                       },
-                                      { groupKey: `ctxName_${idx}` }
+                                      { groupKey: `ctxExpr_${idx}` }
                                     )
                                   }
                                 />
-                              </Col>
-                              <Col span={14}>
-                                <Suspense fallback={<Input size="small" disabled placeholder="加载表达式编辑器..." />}>
-                                  <ExpressionEditor
-                                    value={cv.expr}
-                                    contextData={ctxVarExprContextDataList[idx] || sourceExprContextData}
-                                    sampleRows={exprSampleRowsMemo}
-                                    projectId={project?.id}
-                                    allowClear
-                                    showInlineMessage={false}
-                                    placeholder="如 seqNext('目标表名')，输入自动提示"
-                                    onValidationChange={(rep) =>
-                                      handleReportExprValidation(
-                                        `ctx:${idx}`,
-                                        {
-                                          scopeLabel: `公共临时变量 #${idx + 1}`,
-                                          title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
-                                          location: { area: 'source_advanced', field: 'contextVars', index: idx },
-                                        },
-                                        rep
-                                      )
-                                    }
-                                    onChange={(val) =>
-                                      updateDsl(
-                                        (d) => {
-                                          d.contextVars[idx].expr = val;
-                                          return d;
-                                        },
-                                        { groupKey: `ctxExpr_${idx}` }
-                                      )
-                                    }
-                                  />
-                                </Suspense>
-                              </Col>
-                              <Col span={2} style={{ display: 'flex', justifyContent: 'center' }}>
-                                <Button
-                                  size="small"
-                                  danger
-                                  type="text"
-                                  icon={<Trash2 size={13} strokeWidth={1.8} />}
-                                  onClick={() => {
-                                    updateDsl((d) => {
-                                      d.contextVars.splice(idx, 1);
-                                      return d;
-                                    });
-                                    setExprValidations((prev) => {
-                                      const next: Record<string, ExprValidationEntry> = {};
-                                      Object.entries(prev).forEach(([k, v]) => {
-                                        if (!k.startsWith('ctx:')) {
-                                          next[k] = v;
-                                        } else {
-                                          const cIdx = Number(k.slice(4));
-                                          if (cIdx < idx) {
-                                            next[k] = v;
-                                          } else if (cIdx > idx) {
-                                            next[`ctx:${cIdx - 1}`] = {
-                                              ...v,
-                                              scopeLabel: `公共临时变量 #${cIdx}`,
-                                              location: { area: 'source_advanced', field: 'contextVars', index: cIdx - 1 },
-                                            };
-                                          }
-                                        }
-                                      });
-                                      return next;
-                                    });
-                                  }}
-                                />
-                              </Col>
-                            </Row>
-                            {rowMsgSeverity && (
-                              <div className={`ctx-var-row-msg is-${rowMsgSeverity}`}>
-                                {rowMsgSeverity === 'error' ? (
-                                  <AlertCircle size={12} strokeWidth={2} />
-                                ) : (
-                                  <AlertTriangle size={12} strokeWidth={2} />
+                              </Suspense>
+                            </div>
+                            {(rowErrors.length > 0 || rowWarnings.length > 0) && (
+                              <div className="ctx-var-card-msgs">
+                                {rowErrors.length > 0 && (
+                                  <div className="ctx-var-row-msg is-error">
+                                    <AlertCircle size={12} strokeWidth={2} />
+                                    <span>{rowErrors.join('；')}</span>
+                                  </div>
                                 )}
-                                <span>{rowMsgText}</span>
+                                {rowWarnings.length > 0 && (
+                                  <div className="ctx-var-row-msg is-warning">
+                                    <AlertTriangle size={12} strokeWidth={2} />
+                                    <span>{rowWarnings.join('；')}</span>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
                         );
-                      })
+                      })}
+                      </div>
                     )}
                   </div>
 
@@ -8992,7 +9044,10 @@ export default function MappingEditorPage() {
                                           ...prev,
                                           [curTargetAdvKey]: true,
                                         }));
-                                        flashSectionById('editor-target-post-sql-wrap');
+                                        flashSectionById('editor-target-post-sql-wrap', {
+                                          scrollTargetId: 'editor-target-post-sql',
+                                          block: 'start',
+                                        });
                                       }}
                                     >
                                       <Sparkles size={11} strokeWidth={1.9} />
@@ -9045,6 +9100,8 @@ export default function MappingEditorPage() {
                                   contextVars={dsl.contextVars}
                                   dicts={dictOptionsForExpr}
                                   targetTables={targetTableOptionsForExpr}
+                                  targetSchema={project?.targetSchema}
+                                  loadTargetTableColumns={loadTargetTableColumns}
                                   idDomains={idMappingDomains}
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(
@@ -9390,10 +9447,13 @@ export default function MappingEditorPage() {
                                       postSqls={currentTarget.postSqls || []}
                                       loadTargetTableColumns={loadTargetTableColumns}
                                       onChange={(nextPostSqls) =>
-                                        updateDsl((d) => {
-                                          d.targets[activeTargetIdx].postSqls = nextPostSqls;
-                                          return d;
-                                        })
+                                        updateDsl(
+                                          (d) => {
+                                            d.targets[activeTargetIdx].postSqls = nextPostSqls;
+                                            return d;
+                                          },
+                                          { groupKey: `postSql_${activeTargetIdx}` }
+                                        )
                                       }
                                     />
                                   </Suspense>

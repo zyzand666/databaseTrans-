@@ -1,7 +1,9 @@
 package com.company.migrator.mcp;
 
+import com.company.migrator.common.BizException;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
+import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SourceSqlBuilder;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigProject;
@@ -393,6 +395,52 @@ public class McpSemanticAnalyzer {
         List<String> truncates = detectTruncateTargets(dsl);
         if (!truncates.isEmpty()) {
             addWarn(warnings, "高危提醒：配置中包含 preCleanMode=TRUNCATE 的目标表 " + truncates + "，执行迁移时将清空目标表数据");
+        }
+
+        // 5. 静态校验所有目标表上启用的后置清洗 SQL（错误阻断 + 无 WHERE 告警）
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec tgt : dsl.getTargets()) {
+                if (tgt == null || tgt.getPostSqls() == null || tgt.getPostSqls().isEmpty()) {
+                    continue;
+                }
+                String tSchema = !isBlank(tgt.getSchema()) ? tgt.getSchema().trim() : safeStr(project.getTargetSchema());
+                String tTable = !isBlank(tgt.getTable()) ? tgt.getTable().trim() : safeStr(tgt.getTargetId());
+                for (int pIdx = 0; pIdx < tgt.getPostSqls().size(); pIdx++) {
+                    MappingJobDsl.PostSqlSpec ps = tgt.getPostSqls().get(pIdx);
+                    if (ps == null || !ps.isEnabled()) {
+                        continue;
+                    }
+                    String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
+                    PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
+                    if (!pvr.isValid()) {
+                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                                + "」语法错误/安全校验未通过：" + pvr.getError());
+                        continue;
+                    }
+                    List<String> mergedWarnings = new ArrayList<String>(pvr.getWarnings());
+                    try {
+                        String rendered = PostSqlExecutor.renderPlaceholders(ps.getSql(), tSchema, tTable, "LINT_BATCH");
+                        PostSqlExecutor.PostSqlValidateResult afterRender = PostSqlExecutor.validateStatic(rendered);
+                        if (!afterRender.isValid()) {
+                            addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                                    + "」语法错误/占位符渲染后校验未通过：" + afterRender.getError());
+                            continue;
+                        }
+                        for (String w : afterRender.getWarnings()) {
+                            if (w != null && !w.isEmpty() && !mergedWarnings.contains(w)) {
+                                mergedWarnings.add(w);
+                            }
+                        }
+                    } catch (BizException ex) {
+                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                                + "」语法错误/占位符校验未通过：" + ex.getMessage());
+                        continue;
+                    }
+                    for (String w : mergedWarnings) {
+                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel + "」告警：" + w);
+                    }
+                }
+            }
         }
 
         int totalWarningCount = warnings.size();

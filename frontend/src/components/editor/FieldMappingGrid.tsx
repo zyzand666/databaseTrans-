@@ -1535,6 +1535,7 @@ const FieldMappingGrid = React.memo(
   // - Enter activates the focused cell
   const handleGridKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.defaultPrevented || document.querySelector('.cm-tooltip-autocomplete')) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest('.ant-modal-root, .ant-popover')) return;
 

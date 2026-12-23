@@ -28,11 +28,20 @@ import { aviatorHighlightExtensions } from './aviatorHighlight';
 import {
   createAviatorCompletionSource,
   findUnknownVariables,
+  formatUnknownVariablesWarning,
   type ExpressionCompletionContextData,
 } from './expressionCompletions';
 import { lookupRowValue, utf8ByteLength } from './inlineSampleEval';
 
 const externalSyncAnnotation = Annotation.define<boolean>();
+
+function startCompletionSafely(view: EditorView): boolean {
+  const head = view.state.selection.main.head;
+  view.dispatch({
+    effects: EditorView.scrollIntoView(head),
+  });
+  return startCompletion(view);
+}
 
 interface CachedValidation {
   valid: boolean;
@@ -230,15 +239,15 @@ function MultilineAviatorCm({
       },
       {
         key: 'Ctrl-Space',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
       {
         key: 'Alt-/',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
       {
         key: 'Mod-i',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
     ]);
 
@@ -281,7 +290,7 @@ function MultilineAviatorCm({
                   v.state.doc.toString().trim().length === 0 &&
                   completionStatus(v.state) === null
                 ) {
-                  startCompletion(v);
+                  startCompletionSafely(v);
                 }
               }, 50);
             } else if (!update.view.hasFocus && emptySuggestTimerRef.current !== null) {
@@ -463,7 +472,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     if (unknown.length > 0) {
       return {
         status: 'warning',
-        message: `未在当前源表找到字段或别名：${unknown.slice(0, 3).join('、')}${unknown.length > 3 ? ' 等' : ''}`,
+        message: formatUnknownVariablesWarning(unknown),
         variables: res.variables || [],
       };
     }
@@ -535,15 +544,15 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       },
       {
         key: 'Ctrl-Space',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
       {
         key: 'Alt-/',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
       {
         key: 'Mod-i',
-        run: startCompletion,
+        run: startCompletionSafely,
       },
     ]);
 
@@ -589,7 +598,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                     v.state.doc.toString().trim().length === 0 &&
                     completionStatus(v.state) === null
                   ) {
-                    startCompletion(v);
+                    startCompletionSafely(v);
                   }
                 }, 40);
               }
@@ -620,6 +629,18 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       parent: hostRef.current,
     });
     viewRef.current = view;
+
+    const handleCaptureScroll = (ev: Event) => {
+      if (completionStatus(view.state) === null) return;
+      const target = ev.target as Node | null;
+      if (target && target instanceof Element) {
+        if (target.closest('.cm-tooltip')) return;
+        if (view.dom.contains(target)) return;
+      }
+      closeCompletion(view);
+    };
+    window.addEventListener('scroll', handleCaptureScroll, true);
+
     if (autoFocus && !defaultModalOpen) {
       window.setTimeout(() => {
         if (viewRef.current) {
@@ -631,6 +652,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     }
 
     return () => {
+      window.removeEventListener('scroll', handleCaptureScroll, true);
       if (emptySuggestTimerRef.current !== null) {
         window.clearTimeout(emptySuggestTimerRef.current);
         emptySuggestTimerRef.current = null;
@@ -768,7 +790,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     window.setTimeout(() => {
       if (viewRef.current) {
         viewRef.current.focus();
-        startCompletion(viewRef.current);
+        startCompletionSafely(viewRef.current);
       }
     }, 0);
   };
@@ -791,7 +813,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     window.setTimeout(() => {
       if (modalCmViewRef.current) {
         modalCmViewRef.current.focus();
-        startCompletion(modalCmViewRef.current);
+        startCompletionSafely(modalCmViewRef.current);
       }
     }, 0);
   };

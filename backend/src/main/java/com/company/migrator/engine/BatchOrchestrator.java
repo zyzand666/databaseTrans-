@@ -53,6 +53,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -876,7 +877,8 @@ public class BatchOrchestrator {
                             jr.setDirtyRows(0L);
                             jr.setAvgTps(0.0);
                             jr.setSeqSyncStatus("SKIPPED");
-                            boolean postSqlOk = executePostSqlsForJobRun(batch, project, targetDs, tgtDialect, jr, dsl, 0L, handle);
+                            boolean postSqlOk = executePostSqlsForJobRun(
+                                    batch, project, targetDs, tgtDialect, jr, dsl, 0L, Collections.<String, Long>emptyMap(), handle);
                             if (handle.cancelled.get()) {
                                 jr.setStatus("CANCELLED");
                             } else {
@@ -967,11 +969,25 @@ public class BatchOrchestrator {
             final AtomicLong jobRead = new AtomicLong(0);
             final AtomicLong jobWrite = new AtomicLong(0);
             final AtomicLong jobDirty = new AtomicLong(0);
+            final ConcurrentHashMap<String, AtomicLong> writtenByTarget = new ConcurrentHashMap<String, AtomicLong>();
+            if (dsl.getTargets() != null) {
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    if (ts == null || ts.getTable() == null || ts.getTable().trim().isEmpty()) {
+                        continue;
+                    }
+                    String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
+                            ? ts.getSchema().trim() : project.getTargetSchema();
+                    writtenByTarget.putIfAbsent(targetWriteKey(tSchema, ts.getTable()), new AtomicLong(0L));
+                }
+            }
+            final DbDialect trackingTgtDialect = wrapDialectForTargetWriteTracking(tgtDialect, writtenByTarget);
 
             // Pre-accumulate previously completed shards (for RESUME) into BOTH job & batch counters
+            boolean hasResumedCompletedShards = false;
             List<MigExecShard> pendingShards = new ArrayList<MigExecShard>();
             for (MigExecShard sh : shards) {
                 if ("SUCCESS".equals(sh.getStatus())) {
+                    hasResumedCompletedShards = true;
                     finishedShards.incrementAndGet();
                     long sRead = sh.getReadRows() != null ? sh.getReadRows() : 0L;
                     long sWrite = sh.getWriteRows() != null ? sh.getWriteRows() : 0L;
@@ -1071,7 +1087,7 @@ public class BatchOrchestrator {
                                 pipeOpts.setEnableClientNotNullPrecheck(properties.isEnableClientNotNullPrecheck());
                                 pipeOpts.setMetrics(shardMetrics);
                                 ShardPipelineWorker.ShardMetrics m = worker.runShard(
-                                        sConn, tConn, srcDialect, tgtDialect, compiledSource, spec, dsl,
+                                        sConn, tConn, srcDialect, trackingTgtDialect, compiledSource, spec, dsl,
                                         project.getTargetSchema(), targetColMetas, transformEngine, tCtx, dirtySink,
                                         readerExecutor, handle.cancelled, handle.paused, fetchSize,
                                         properties.getDefaultQueueCapacity(),
@@ -1215,8 +1231,15 @@ public class BatchOrchestrator {
 
                 // 4a. Execute target-table Post-SQLs in order AFTER shards & sequence sync, BEFORE advancing watermark
                 if (!handle.cancelled.get()) {
+                    Map<String, Long> targetWriteSnapshot = new HashMap<String, Long>();
+                    for (Map.Entry<String, AtomicLong> entry : writtenByTarget.entrySet()) {
+                        long val = entry.getValue() != null ? entry.getValue().get() : 0L;
+                        if (!hasResumedCompletedShards || val > 0L) {
+                            targetWriteSnapshot.put(entry.getKey(), Long.valueOf(val));
+                        }
+                    }
                     boolean postSqlOk = executePostSqlsForJobRun(
-                            batch, project, targetDs, tgtDialect, jr, dsl, finalJobWrite, handle);
+                            batch, project, targetDs, tgtDialect, jr, dsl, finalJobWrite, targetWriteSnapshot, handle);
                     if (!postSqlOk) {
                         allShardsOk = false;
                     }
@@ -1953,7 +1976,8 @@ public class BatchOrchestrator {
      */
     private boolean executePostSqlsForJobRun(
             MigExecBatch batch, MigProject project, MigDatasource targetDs, DbDialect tgtDialect,
-            MigExecJobRun jr, MappingJobDsl dsl, long finalJobWrite, RunningBatchHandle handle) {
+            MigExecJobRun jr, MappingJobDsl dsl, long finalJobWrite,
+            Map<String, Long> targetWriteCounts, RunningBatchHandle handle) {
         if (dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
             return true;
         }
@@ -1987,10 +2011,14 @@ public class BatchOrchestrator {
         String fatalErrorMsg = null;
 
         boolean needDbConnection = false;
+        PostSqlTaskRef firstRunnableRef = null;
         for (PostSqlTaskRef ref : enabledSteps) {
-            if (ref.spec.isRunWhenZeroRows() || finalJobWrite > 0L) {
+            long targetWritten = resolveTargetWrittenRows(ref, targetWriteCounts, finalJobWrite);
+            if (ref.spec.isRunWhenZeroRows() || targetWritten > 0L) {
                 needDbConnection = true;
-                break;
+                if (firstRunnableRef == null) {
+                    firstRunnableRef = ref;
+                }
             }
         }
 
@@ -1998,14 +2026,14 @@ public class BatchOrchestrator {
                 ? tgtDialect.dbType() : targetDs.getDbType();
 
         Connection tgtConn = null;
+        PostSqlTaskRef currentStepRef = firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(0);
         try {
             if (needDbConnection) {
                 tgtConn = borrowConnectionWithRetry(targetDs, handle);
             }
             for (PostSqlTaskRef ref : enabledSteps) {
                 MappingJobDsl.PostSqlSpec spec = ref.spec;
-                String renderedPreview = PostSqlExecutor.truncateSqlPreview(
-                        PostSqlExecutor.renderPlaceholders(spec.getSql(), ref.targetSchema, ref.targetTable, batch.getBatchNo()));
+                String renderedPreview = buildSafePostSqlPreview(spec.getSql(), ref.targetSchema, ref.targetTable, batch.getBatchNo());
 
                 if (handle.cancelled.get()) {
                     PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
@@ -2022,7 +2050,8 @@ public class BatchOrchestrator {
                     break;
                 }
 
-                if (!spec.isRunWhenZeroRows() && finalJobWrite <= 0L) {
+                long targetWritten = resolveTargetWrittenRows(ref, targetWriteCounts, finalJobWrite);
+                if (!spec.isRunWhenZeroRows() && targetWritten <= 0L) {
                     PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
                     item.setId(spec.getId());
                     item.setName(ref.stepName);
@@ -2032,12 +2061,13 @@ public class BatchOrchestrator {
                     item.setStatus("SKIPPED");
                     item.setAffectedRows(0L);
                     item.setElapsedMs(0L);
-                    item.setMessage("本次写入 0 行且未开启 0 行仍执行，已跳过");
+                    item.setMessage("目标表本次写入 0 行且未开启 0 行仍执行，已跳过");
                     item.setSqlPreview(renderedPreview);
                     reportItems.add(item);
                     continue;
                 }
 
+                currentStepRef = ref;
                 PostSqlExecutor.PostSqlRunResult runRes = postSqlExecutor.executeInBatch(
                         tgtConn, dbType, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
                         handle.cancelled, handle::registerActiveStatement, handle::unregisterActiveStatement);
@@ -2086,18 +2116,22 @@ public class BatchOrchestrator {
         } catch (Exception ex) {
             String err = ex.getMessage() != null ? ex.getMessage() : ex.toString();
             PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
-            PostSqlTaskRef firstRef = enabledSteps.get(0);
-            item.setId(firstRef.spec.getId());
-            item.setName(firstRef.stepName);
-            item.setTargetTable(firstRef.targetTable);
+            PostSqlTaskRef failedRef = currentStepRef != null ? currentStepRef
+                    : (firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(0));
+            item.setId(failedRef.spec.getId());
+            item.setName(failedRef.stepName);
+            item.setTargetTable(failedRef.targetTable);
             item.setStatus("FAILED");
             item.setAffectedRows(0L);
             item.setElapsedMs(0L);
             item.setMessage("获取目标库连接执行后置清洗 SQL 失败: " + err);
+            item.setSqlPreview(buildSafePostSqlPreview(
+                    failedRef.spec.getSql(), failedRef.targetSchema, failedRef.targetTable, batch.getBatchNo()));
             reportItems.add(item);
             anyFailed = true;
-            fatalErrorMsg = "后置清洗 SQL「" + firstRef.stepName + "」执行失败: " + err;
-            log.error("Post-SQL connection/setup failed job={}: {}", jr.getJobCode(), err, ex);
+            fatalErrorMsg = "后置清洗 SQL「" + failedRef.stepName + "」执行失败: " + err;
+            log.error("Post-SQL connection/setup failed job={}, step={}: {}",
+                    jr.getJobCode(), failedRef.stepName, err, ex);
         } finally {
             if (tgtConn != null) {
                 try {
@@ -2127,6 +2161,89 @@ public class BatchOrchestrator {
             jr.setErrorMsg(fatalErrorMsg);
         }
         return !anyFailed && !handle.cancelled.get();
+    }
+
+    static String targetWriteKey(String schema, String table) {
+        String sc = schema != null ? schema.trim().toLowerCase(Locale.ROOT) : "";
+        String tb = table != null ? table.trim().toLowerCase(Locale.ROOT) : "";
+        return sc + "." + tb;
+    }
+
+    static long resolveTargetWrittenRows(
+            String targetSchema, String targetTable, Map<String, Long> targetWriteCounts, long fallbackJobWrite) {
+        if (targetWriteCounts != null) {
+            Long exact = targetWriteCounts.get(targetWriteKey(targetSchema, targetTable));
+            if (exact != null) {
+                return exact.longValue();
+            }
+            Long bare = targetWriteCounts.get(targetWriteKey("", targetTable));
+            if (bare != null) {
+                return bare.longValue();
+            }
+        }
+        return fallbackJobWrite;
+    }
+
+    private static long resolveTargetWrittenRows(
+            PostSqlTaskRef ref, Map<String, Long> targetWriteCounts, long fallbackJobWrite) {
+        if (ref == null) {
+            return fallbackJobWrite;
+        }
+        return resolveTargetWrittenRows(ref.targetSchema, ref.targetTable, targetWriteCounts, fallbackJobWrite);
+    }
+
+    private static String buildSafePostSqlPreview(String rawSql, String targetSchema, String targetTable, String batchNo) {
+        try {
+            return PostSqlExecutor.truncateSqlPreview(
+                    PostSqlExecutor.renderPlaceholders(rawSql, targetSchema, targetTable, batchNo));
+        } catch (Exception ignored) {
+            return PostSqlExecutor.truncateSqlPreview(rawSql);
+        }
+    }
+
+    private static DbDialect wrapDialectForTargetWriteTracking(
+            final DbDialect delegate,
+            final ConcurrentHashMap<String, AtomicLong> writtenByTarget) {
+        if (delegate == null || writtenByTarget == null) {
+            return delegate;
+        }
+        final com.company.migrator.spi.BulkWriter origWriter = delegate.bulkWriter();
+        final com.company.migrator.spi.BulkWriter trackingWriter = new com.company.migrator.spi.BulkWriter() {
+            @Override
+            public com.company.migrator.spi.TableWriteSession openSession(
+                    Connection conn, com.company.migrator.spi.model.TargetWriteSpec spec) throws java.sql.SQLException {
+                final com.company.migrator.spi.TableWriteSession origSession = origWriter.openSession(conn, spec);
+                final String key = spec != null ? targetWriteKey(spec.getSchema(), spec.getTable()) : ".";
+                final AtomicLong counter = writtenByTarget.computeIfAbsent(key, k -> new AtomicLong(0L));
+                return new com.company.migrator.spi.TableWriteSession() {
+                    @Override
+                    public com.company.migrator.spi.model.WriteBatchResult writeBatch(
+                            List<com.company.migrator.spi.model.TargetRow> rows,
+                            com.company.migrator.spi.DirtyRowHandler dirtyHandler) throws java.sql.SQLException {
+                        com.company.migrator.spi.model.WriteBatchResult res = origSession.writeBatch(rows, dirtyHandler);
+                        if (res != null && res.getWrittenCount() > 0) {
+                            counter.addAndGet(res.getWrittenCount());
+                        }
+                        return res;
+                    }
+
+                    @Override
+                    public void close() throws java.sql.SQLException {
+                        origSession.close();
+                    }
+                };
+            }
+        };
+        return new DbDialect() {
+            @Override public String dbType() { return delegate.dbType(); }
+            @Override public com.company.migrator.spi.model.DialectDescriptor descriptor() { return delegate.descriptor(); }
+            @Override public com.company.migrator.spi.MetadataInspector metadataInspector() { return delegate.metadataInspector(); }
+            @Override public com.company.migrator.spi.TypeMapper typeMapper() { return delegate.typeMapper(); }
+            @Override public com.company.migrator.spi.SqlQuoter sqlQuoter() { return delegate.sqlQuoter(); }
+            @Override public com.company.migrator.spi.SplitStrategy splitStrategy() { return delegate.splitStrategy(); }
+            @Override public com.company.migrator.spi.BulkWriter bulkWriter() { return trackingWriter; }
+            @Override public com.company.migrator.spi.LifecycleHook lifecycleHook() { return delegate.lifecycleHook(); }
+        };
     }
 
     private static final class PostSqlTaskRef {

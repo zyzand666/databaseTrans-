@@ -1716,7 +1716,7 @@ button.shard-cell {
 
 .editor-advanced-drawer {
   flex-shrink: 0;
-  max-height: min(54vh, 460px);
+  max-height: min(68vh, 600px);
   overflow-y: auto;
   padding: 10px 12px;
   background: var(--bg-canvas);
@@ -2703,6 +2703,29 @@ button.shard-cell {
   font-size: var(--fs-xs);
 }
 
+.ant-input-number-group-wrapper .ant-input-number-group-addon {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-input);
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: var(--fs-xs);
+}
+
+.ant-input-number-group-wrapper .ant-input-number-group-addon:first-child {
+  border-inline-end: none;
+}
+
+.ant-input-number-group-wrapper .ant-input-number-group-addon:last-child {
+  border-inline-start: none;
+}
+
+.ant-input-number-group-wrapper-sm .ant-input-number-group-addon {
+  height: var(--ctrl-h-sm);
+  line-height: calc(var(--ctrl-h-sm) - 3px);
+  padding: 0 9px;
+  font-size: var(--fs-xs);
+}
+
 .ant-form .ant-select,
 .ant-form .ant-input-number,
 .ant-form .ant-picker {
@@ -3038,7 +3061,7 @@ button.shard-cell {
   background: var(--bg-subtle);
   border: 1px solid #c5cedd;
   border-right: none;
-  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  border-radius: 7px 0 0 7px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -3051,14 +3074,14 @@ button.shard-cell {
   min-height: var(--ctrl-h-sm);
   background: var(--bg-surface);
   border: 1px solid #c5cedd;
-  border-radius: var(--radius-sm);
+  border-radius: 7px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
   cursor: text;
 }
 
 .expr-editor-box.has-addon {
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-radius: 0 7px 7px 0;
 }
 
 .expr-editor-box:hover {
@@ -3210,20 +3233,96 @@ button.shard-cell {
   color: var(--status-amber-text);
 }
 
-/* Context Variables Row Full-Width Validation Message */
-.ctx-var-row-item {
-  margin-bottom: 8px;
+/* Context Variables Compact Two-Line Card Layout (Narrow Left Pane) */
+.ctx-var-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.ctx-var-row-item:last-child {
-  margin-bottom: 0;
+.ctx-var-row-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 8px;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.15s ease;
+  min-width: 0;
+}
+
+.ctx-var-row-item:hover {
+  border-color: var(--border-strong);
+}
+
+.ctx-var-row-item.has-error {
+  border-color: var(--status-red-border);
+}
+
+.ctx-var-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ctx-var-name-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ctx-var-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ctx-var-index-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ctrl-h-sm);
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.ctx-var-delete-btn.ant-btn {
+  width: var(--ctrl-h-sm) !important;
+  height: var(--ctrl-h-sm) !important;
+  min-width: var(--ctrl-h-sm) !important;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ctx-var-card-expr {
+  margin-top: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ctx-var-card-msgs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
 }
 
 .ctx-var-row-msg {
   display: flex;
   align-items: flex-start;
   gap: 5px;
-  margin-top: 4px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
   font-size: calc(var(--fs-xs) - 0.5px);
@@ -3246,6 +3345,43 @@ button.shard-cell {
   color: var(--status-amber-text);
   background: var(--status-amber-soft);
   border: 1px solid var(--status-amber-border);
+}
+
+/* Post-SQL Monitor Clickable Pill Button */
+.postsql-pill-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+
+.postsql-pill-btn:hover {
+  filter: brightness(0.95);
+  transform: translateY(-0.5px);
+}
+
+.postsql-pill-btn:hover .geist-pill {
+  border-color: currentColor;
+}
+
+.postsql-pill-btn:active {
+  transform: translateY(0);
+}
+
+.postsql-pill-chevron {
+  opacity: 0.72;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+
+.postsql-pill-btn:hover .postsql-pill-chevron {
+  opacity: 1;
+  transform: translateX(1.5px);
 }
 
 /* Post-SQL Section Anchor & Card Refinements */
@@ -3379,62 +3515,62 @@ button.shard-cell {
   flex-shrink: 0;
 }
 
-.cm-completionIcon-property {
+.cm-tooltip-autocomplete .cm-completionIcon-property {
   background: var(--status-green-soft);
   color: var(--status-green-text);
   border: 1px solid var(--status-green-border);
 }
-.cm-completionIcon-property::after {
-  content: 'C';
+.cm-tooltip-autocomplete .cm-completionIcon-property::after {
+  content: 'C' !important;
 }
 
-.cm-completionIcon-function {
+.cm-tooltip-autocomplete .cm-completionIcon-function {
   background: var(--accent-blue-soft);
   color: var(--accent-blue-text);
   border: 1px solid var(--accent-blue-border);
 }
-.cm-completionIcon-function::after {
-  content: 'ƒ';
+.cm-tooltip-autocomplete .cm-completionIcon-function::after {
+  content: 'ƒ' !important;
 }
 
-.cm-completionIcon-variable {
+.cm-tooltip-autocomplete .cm-completionIcon-variable {
   background: var(--status-amber-soft);
   color: var(--status-amber-text);
   border: 1px solid var(--status-amber-border);
 }
-.cm-completionIcon-variable::after {
-  content: 'V';
+.cm-tooltip-autocomplete .cm-completionIcon-variable::after {
+  content: 'V' !important;
 }
 
-.cm-completionIcon-namespace,
-.cm-completionIcon-class {
+.cm-tooltip-autocomplete .cm-completionIcon-namespace,
+.cm-tooltip-autocomplete .cm-completionIcon-class {
   background: var(--status-violet-soft);
   color: var(--status-violet-text);
   border: 1px solid var(--status-violet-border);
 }
-.cm-completionIcon-namespace::after,
-.cm-completionIcon-class::after {
-  content: 'T';
+.cm-tooltip-autocomplete .cm-completionIcon-namespace::after,
+.cm-tooltip-autocomplete .cm-completionIcon-class::after {
+  content: 'T' !important;
 }
 
-.cm-completionIcon-enum,
-.cm-completionIcon-constant {
+.cm-tooltip-autocomplete .cm-completionIcon-enum,
+.cm-tooltip-autocomplete .cm-completionIcon-constant {
   background: var(--accent-blue-soft);
   color: var(--accent-blue-text);
   border: 1px solid var(--accent-blue-border);
 }
-.cm-completionIcon-enum::after,
-.cm-completionIcon-constant::after {
-  content: 'D';
+.cm-tooltip-autocomplete .cm-completionIcon-enum::after,
+.cm-tooltip-autocomplete .cm-completionIcon-constant::after {
+  content: 'D' !important;
 }
 
-.cm-completionIcon-keyword {
+.cm-tooltip-autocomplete .cm-completionIcon-keyword {
   background: var(--bg-subtle);
   color: var(--text-secondary);
   border: 1px solid var(--border-default);
 }
-.cm-completionIcon-keyword::after {
-  content: 'K';
+.cm-tooltip-autocomplete .cm-completionIcon-keyword::after {
+  content: 'K' !important;
 }
 
 /* Right-side completion documentation card */

@@ -28,6 +28,7 @@ import {
   syntaxHighlighting,
 } from '@codemirror/language';
 import {
+  acceptCompletion,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
@@ -51,6 +52,7 @@ import {
   renderDualOption,
 } from '../ui/MetaSelectOptions';
 import {
+  computeWordEndTo,
   detectSqlCursorContext,
   extractSqlTableRefs,
   type SqlTableRef,
@@ -241,31 +243,6 @@ function buildDarkSqlTheme(minHeight: number, maxHeight?: number) {
         color: '#52525b',
         fontStyle: 'normal',
       },
-      '.cm-tooltip.cm-tooltip-autocomplete': {
-        backgroundColor: '#18181b',
-        border: '1px solid #3f3f46',
-        borderRadius: '8px',
-        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.45)',
-        overflow: 'hidden',
-      },
-      '.cm-tooltip-autocomplete > ul': {
-        fontFamily: 'var(--font-mono)',
-        fontSize: '12px',
-        maxHeight: '220px',
-      },
-      '.cm-tooltip-autocomplete > ul > li': {
-        padding: '4px 10px',
-        color: '#e4e4e7',
-      },
-      '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-        backgroundColor: '#27272a',
-        color: '#ffffff',
-      },
-      '.cm-completionDetail': {
-        color: '#a1a1aa',
-        marginLeft: '10px',
-        fontStyle: 'normal',
-      },
     },
     { dark: true }
   );
@@ -328,7 +305,7 @@ export interface SqlTableColumnOption {
 type SqlColumnLoader = (tableName: string, schema?: string) => Promise<SqlTableColumnOption[]>;
 
 interface SqlColCacheStore {
-  entries: Map<string, { cols: SqlTableColumnOption[]; ts: number }>;
+  entries: Map<string, { cols: SqlTableColumnOption[]; expiresAt: number }>;
   inFlight: Map<string, Promise<SqlTableColumnOption[]>>;
 }
 
@@ -357,28 +334,32 @@ async function loadSqlTableColumnsCached(
   const key = `${(effSchema || '').trim().toLowerCase()}::${tableName.trim().toLowerCase()}`;
   const store = getSqlColStore(loader);
   const hit = store.entries.get(key);
-  if (hit && Date.now() - hit.ts <= SQL_COL_CACHE_TTL_MS) {
-    return hit.cols;
+  if (hit) {
+    if (Date.now() <= hit.expiresAt) {
+      return hit.cols;
+    }
+    store.entries.delete(key);
   }
   const existing = store.inFlight.get(key);
   if (existing) return existing;
+
+  const putEntry = (cols: SqlTableColumnOption[], ttlMs: number) => {
+    if (store.entries.size >= SQL_COL_CACHE_MAX) {
+      const firstKey = store.entries.keys().next().value;
+      if (firstKey !== undefined) store.entries.delete(firstKey);
+    }
+    store.entries.set(key, { cols, expiresAt: Date.now() + ttlMs });
+  };
 
   const p = Promise.resolve()
     .then(() => loader(tableName, effSchema))
     .then((cols) => {
       const list = Array.isArray(cols) ? cols : [];
-      if (store.entries.size >= SQL_COL_CACHE_MAX) {
-        const firstKey = store.entries.keys().next().value;
-        if (firstKey !== undefined) store.entries.delete(firstKey);
-      }
-      store.entries.set(key, { cols: list, ts: Date.now() });
+      putEntry(list, list.length > 0 ? SQL_COL_CACHE_TTL_MS : SQL_COL_ERROR_TTL_MS);
       return list;
     })
     .catch(() => {
-      store.entries.set(key, {
-        cols: [],
-        ts: Date.now() - SQL_COL_CACHE_TTL_MS + SQL_COL_ERROR_TTL_MS,
-      });
+      putEntry([], SQL_COL_ERROR_TTL_MS);
       return [];
     })
     .finally(() => {
@@ -405,8 +386,18 @@ function formatSqlColDetail(col: SqlTableColumnOption, tableLabel?: string): str
   if (typeText) parts.push(typeText);
   if (col.primaryKey) parts.push('PK');
   if (col.comment) parts.push(col.comment);
-  else if (tableLabel) parts.push(tableLabel);
+  if (tableLabel) parts.push(tableLabel);
   return parts.join(' · ') || '列';
+}
+
+const DML_PLACEHOLDER_OPTIONS: Array<{ token: string; name: string; detail: string }> = [
+  { token: '${targetTable}', name: 'targetTable', detail: '当前目标表名占位符' },
+  { token: '${targetSchema}', name: 'targetSchema', detail: '目标 Schema 名占位符' },
+  { token: '${batchNo}', name: 'batchNo', detail: '当前批次号占位符' },
+];
+
+function isTargetTablePlaceholderRef(ref: SqlTableRef): boolean {
+  return /^\$\{targetTable\}$/i.test(ref.tableName.trim());
 }
 
 function resolveCanonicalSqlTable(
@@ -498,7 +489,15 @@ function InnerSqlCodeMirror({
       const { tables: tbls, defaultSchema: defSchema, loadTableColumns: loader } = metaRef.current;
       if (!loader || refs.length === 0) return [];
       const resolved = refs
-        .map((ref) => ({ ref, canonical: resolveCanonicalSqlTable(ref.tableName, ref.schema, tbls, defSchema) }))
+        .filter((ref) => !isTargetTablePlaceholderRef(ref))
+        .map((ref) => {
+          const normSchema =
+            ref.schema && /^\$\{targetSchema\}$/i.test(ref.schema.trim()) ? undefined : ref.schema;
+          return {
+            ref,
+            canonical: resolveCanonicalSqlTable(ref.tableName, normSchema, tbls, defSchema),
+          };
+        })
         .filter((x): x is { ref: SqlTableRef; canonical: { tableName: string; schema?: string } } => x.canonical !== null);
       if (resolved.length === 0) return [];
       return Promise.all(
@@ -520,7 +519,45 @@ function InnerSqlCodeMirror({
       const tableRoleLabel = curMode === 'dml' ? '目标库表' : '老库表';
       const fullSql = ctx.state.doc.toString();
       const sqlBefore = ctx.state.doc.sliceString(0, ctx.pos);
+
+      // 0. Post-SQL ${...} placeholder completion (DML mode)
+      if (curMode === 'dml') {
+        const phMatch = ctx.matchBefore(/\$\{[A-Za-z0-9_]*$/);
+        if (phMatch) {
+          const q = phMatch.text.slice(2);
+          const ahead = ctx.state.doc.sliceString(ctx.pos, Math.min(ctx.state.doc.length, ctx.pos + 64));
+          const tailMatch = ahead.match(/^[A-Za-z0-9_]*\}?/);
+          const replaceTo = ctx.pos + (tailMatch ? tailMatch[0].length : 0);
+          const scoredPh: Array<{ comp: Completion; score: number }> = [];
+          for (const ph of DML_PLACEHOLDER_OPTIONS) {
+            const sc = sqlMatchScore(q, ph.name, ph.detail);
+            if (sc === null) continue;
+            scoredPh.push({
+              score: sc + 150,
+              comp: {
+                label: ph.token,
+                type: 'variable',
+                detail: ph.detail,
+                apply: ph.token,
+              },
+            });
+          }
+          if (scoredPh.length > 0) {
+            scoredPh.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+            return {
+              from: phMatch.from,
+              to: replaceTo,
+              options: scoredPh.map((s) => s.comp),
+              filter: false,
+            };
+          }
+        }
+      }
+
       const tableRefs = extractSqlTableRefs(fullSql);
+      const referencesPlaceholderTarget =
+        tableRefs.some(isTargetTablePlaceholderRef) || /\$\{targetTable\}/i.test(fullSql);
+      const wordEndTo = computeWordEndTo(ctx.state.doc, ctx.pos);
 
       // 1. '@' / '＠' quick trigger (searches tables, dynamically loaded columns, static columns, functions, keywords)
       const atWord = ctx.matchBefore(/[@＠][A-Za-z0-9_$\u4e00-\u9fa5]*/);
@@ -550,20 +587,23 @@ function InnerSqlCodeMirror({
             });
           }
         }
-        for (const col of curSourceCols) {
-          const k = `col::${col.name.toLowerCase()}`;
-          if (seen.has(k)) continue;
-          const sc = sqlMatchScore(q, col.name, col.comment);
-          if (sc === null) continue;
-          seen.add(k);
-          scored.push({
-            score: sc + 90 + (col.primaryKey ? 5 : 0),
-            comp: {
-              label: col.name,
-              type: 'property',
-              detail: formatSqlColDetail(col),
-            },
-          });
+        if (curMode !== 'dml' || loaded.length === 0 || referencesPlaceholderTarget) {
+          const curTargetLabel = curMode === 'dml' ? '当前目标表' : undefined;
+          for (const col of curSourceCols) {
+            const k = `col::${col.name.toLowerCase()}`;
+            if (seen.has(k)) continue;
+            const sc = sqlMatchScore(q, col.name, col.comment);
+            if (sc === null) continue;
+            seen.add(k);
+            scored.push({
+              score: sc + 90 + (col.primaryKey ? 5 : 0),
+              comp: {
+                label: col.name,
+                type: 'property',
+                detail: formatSqlColDetail(col, curTargetLabel),
+              },
+            });
+          }
         }
         for (const tbl of curTables) {
           const sc = sqlMatchScore(q, tbl.tableName, tbl.comment);
@@ -586,6 +626,7 @@ function InnerSqlCodeMirror({
         scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
         return {
           from: atWord.from,
+          to: wordEndTo,
           options: scored.slice(0, 60).map((s) => s.comp),
           filter: false,
         };
@@ -602,7 +643,7 @@ function InnerSqlCodeMirror({
       const from = sqlCtx.fromOffset;
       const query = sqlCtx.query;
 
-      // 2a. Table name context: UPDATE / DELETE FROM / MERGE INTO / INSERT INTO / FROM / JOIN / USING / ANALYZE / SCHEMA.
+      // 2a. Table name context: UPDATE / DELETE [FROM] / MERGE INTO / INSERT INTO / FROM / JOIN / USING / ANALYZE / SCHEMA.
       if (sqlCtx.kind === 'table') {
         if (!query && !ctx.explicit && !sqlCtx.afterSpace && !sqlCtx.schemaPrefix) {
           return null;
@@ -624,25 +665,46 @@ function InnerSqlCodeMirror({
         scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
         return {
           from,
+          to: wordEndTo,
           options: scored.slice(0, 60).map((s) => s.comp),
           filter: false,
         };
       }
 
-      // 2b. Alias or table dot column context: alias. | table.
+      // 2b. Alias or table dot column context: alias. | table. | schema.table.
       if (sqlCtx.kind === 'alias_column') {
         const prefixLower = sqlCtx.prefix.toLowerCase();
-        let matchingRefs = tableRefs.filter(
-          (r) =>
+        const explicitSchemaLower = sqlCtx.explicitSchema?.toLowerCase();
+        let matchingRefs = tableRefs.filter((r) => {
+          if (explicitSchemaLower) {
+            const schemaMatches =
+              !r.schema ||
+              /^\$\{targetSchema\}$/i.test(r.schema.trim()) ||
+              r.schema.toLowerCase() === explicitSchemaLower;
+            return schemaMatches && r.tableName.toLowerCase() === prefixLower;
+          }
+          return (
             (r.alias && r.alias.toLowerCase() === prefixLower) ||
             r.tableName.toLowerCase() === prefixLower
-        );
-        if (matchingRefs.length === 0) {
-          const direct = resolveCanonicalSqlTable(sqlCtx.prefix, undefined, curTables, curDefSchema);
+          );
+        });
+        const matchedPlaceholderRef = matchingRefs.find(isTargetTablePlaceholderRef);
+        const physicalMatchingRefs = matchingRefs.filter((r) => !isTargetTablePlaceholderRef(r));
+
+        if (physicalMatchingRefs.length === 0 && !matchedPlaceholderRef) {
+          const direct = resolveCanonicalSqlTable(
+            sqlCtx.prefix,
+            sqlCtx.explicitSchema,
+            curTables,
+            curDefSchema
+          );
           if (direct) {
             matchingRefs = [{ tableName: direct.tableName, schema: direct.schema }];
           }
+        } else if (sqlCtx.explicitSchema) {
+          matchingRefs = matchingRefs.map((r) => ({ ...r, schema: r.schema || sqlCtx.explicitSchema }));
         }
+
         const loaded = await loadRefsCols(matchingRefs);
         if (ctx.aborted) return null;
 
@@ -666,8 +728,15 @@ function InnerSqlCodeMirror({
             });
           }
         }
-        // Fallback to static sourceColumns when alias points to template table (e.g. UPDATE ${targetTable} t SET t.)
-        if (scored.length === 0 && curSourceCols.length > 0) {
+        // Only fall back to current target table columns when alias resolves to ${targetTable}
+        // (or no physical table was resolved AND SQL references ${targetTable}); never pollute other tables like `biz_order o`.
+        const canFallbackCurrentTarget =
+          Boolean(matchedPlaceholderRef) ||
+          (matchingRefs.length === 0 && referencesPlaceholderTarget);
+        if (scored.length === 0 && curSourceCols.length > 0 && canFallbackCurrentTarget) {
+          const fallbackLabel = matchedPlaceholderRef?.alias
+            ? `当前目标表 (${matchedPlaceholderRef.alias})`
+            : '当前目标表';
           for (const col of curSourceCols) {
             const sc = sqlMatchScore(query, col.name, col.comment);
             if (sc === null) continue;
@@ -676,7 +745,7 @@ function InnerSqlCodeMirror({
               comp: {
                 label: col.name,
                 type: 'property',
-                detail: formatSqlColDetail(col),
+                detail: formatSqlColDetail(col, fallbackLabel),
               },
             });
           }
@@ -685,6 +754,7 @@ function InnerSqlCodeMirror({
         scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
         return {
           from,
+          to: wordEndTo,
           options: scored.slice(0, 60).map((s) => s.comp),
           filter: false,
         };
@@ -709,7 +779,8 @@ function InnerSqlCodeMirror({
       // Table aliases (e.g. t -> t.)
       for (const ref of tableRefs) {
         if (!ref.alias) continue;
-        const sc = sqlMatchScore(query, ref.alias, ref.tableName);
+        const displayTable = isTargetTablePlaceholderRef(ref) ? '当前目标表' : ref.tableName;
+        const sc = sqlMatchScore(query, ref.alias, displayTable);
         if (sc === null) continue;
         const aliasText = ref.alias;
         scored.push({
@@ -717,7 +788,7 @@ function InnerSqlCodeMirror({
           comp: {
             label: aliasText,
             type: 'namespace',
-            detail: `${ref.tableName} 别名（输入 . 选列）`,
+            detail: `${displayTable} 别名（输入 . 选列）`,
             apply: (view, completion, f, tPos) => {
               const insert = `${aliasText}.`;
               view.dispatch({
@@ -753,23 +824,34 @@ function InnerSqlCodeMirror({
         }
       }
 
-      // Static sourceColumns (also serves targetColumns in DML mode when using ${targetTable} placeholder)
-      const loadedColNames = new Set(
-        loaded.flatMap((l) => l.cols.map((c) => c.name.toLowerCase()))
-      );
-      for (const col of curSourceCols) {
-        const low = col.name.toLowerCase();
-        if (loadedColNames.has(low)) continue;
-        const sc = sqlMatchScore(query, col.name, col.comment);
-        if (sc === null) continue;
-        scored.push({
-          score: sc + (isColCtx ? 105 : 60) + (col.primaryKey ? 5 : 0),
-          comp: {
-            label: col.name,
-            type: 'property',
-            detail: formatSqlColDetail(col),
-          },
-        });
+      // Static sourceColumns (in DML mode, only append when no physical table was loaded or SQL references ${targetTable})
+      const shouldAppendCurrentCols =
+        curMode !== 'dml' || loaded.length === 0 || referencesPlaceholderTarget;
+      if (shouldAppendCurrentCols) {
+        const loadedColNames = new Set(
+          loaded.flatMap((l) => l.cols.map((c) => c.name.toLowerCase()))
+        );
+        const placeholderRef = tableRefs.find(isTargetTablePlaceholderRef);
+        const curTargetLabel =
+          curMode === 'dml'
+            ? placeholderRef?.alias
+              ? `当前目标表 (${placeholderRef.alias})`
+              : '当前目标表'
+            : undefined;
+        for (const col of curSourceCols) {
+          const low = col.name.toLowerCase();
+          if (loadedColNames.has(low)) continue;
+          const sc = sqlMatchScore(query, col.name, col.comment);
+          if (sc === null) continue;
+          scored.push({
+            score: sc + (isColCtx ? 105 : 60) + (col.primaryKey ? 5 : 0),
+            comp: {
+              label: col.name,
+              type: 'property',
+              detail: formatSqlColDetail(col, curTargetLabel),
+            },
+          });
+        }
       }
 
       // Tables (lower priority than columns in column/general context, still searchable)
@@ -801,6 +883,7 @@ function InnerSqlCodeMirror({
       scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
       return {
         from,
+        to: wordEndTo,
         options: scored.slice(0, 60).map((s) => s.comp),
         filter: false,
       };
@@ -834,6 +917,10 @@ function InnerSqlCodeMirror({
           icons: true,
         }),
         keymap.of([
+          {
+            key: 'Tab',
+            run: (view) => (completionStatus(view.state) === 'active' ? acceptCompletion(view) : false),
+          },
           { key: 'Ctrl-Space', run: startCompletion },
           { key: 'Alt-/', run: startCompletion },
           { key: 'Mod-i', run: startCompletion },
@@ -855,7 +942,22 @@ function InnerSqlCodeMirror({
     viewRef.current = view;
     if (viewRefOut) viewRefOut.current = view;
 
+    const handleCaptureScroll = (ev: Event) => {
+      if (completionStatus(view.state) === null) return;
+      const target = ev.target as Node | null;
+      if (target && target instanceof Element) {
+        if (target.closest('.cm-tooltip')) return;
+        if (view.dom.contains(target)) {
+          const rect = view.dom.getBoundingClientRect();
+          if (rect.bottom > 0 && rect.top < window.innerHeight) return;
+        }
+      }
+      closeCompletion(view);
+    };
+    window.addEventListener('scroll', handleCaptureScroll, true);
+
     return () => {
+      window.removeEventListener('scroll', handleCaptureScroll, true);
       if (viewRefOut && viewRefOut.current === view) {
         viewRefOut.current = null;
       }

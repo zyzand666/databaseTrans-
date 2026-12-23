@@ -54,6 +54,7 @@ import type {
   TruncateTargetHit,
 } from '../../types/migrator';
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import TruncateConfirmModal from './TruncateConfirmModal';
 
 interface Props {
@@ -1517,21 +1518,40 @@ export default function ExecutionMonitorTab({
                         if (!jr.postSqlStatus && postSqlItems.length === 0) return null;
                         const meta = getPostSqlStatusMeta(jr.postSqlStatus);
                         const okCount = postSqlItems.filter((it) => it.status === 'SUCCESS').length;
+                        const warnCount = postSqlItems.filter((it) => it.status === 'WARN_FAILED').length;
+                        const failCount = postSqlItems.filter((it) => it.status === 'FAILED').length;
+                        const skipCount = postSqlItems.filter((it) => it.status === 'SKIPPED').length;
                         const totalCount = postSqlItems.length;
                         const totalAffected = postSqlItems.reduce(
                           (acc, it) => acc + (Number(it.affectedRows) || 0),
                           0
                         );
-                        const summaryText =
-                          totalCount > 0
-                            ? (jr.postSqlStatus || '').toUpperCase() === 'SKIPPED'
-                              ? `后置清洗: 已跳过 (${totalCount})`
-                              : `后置清洗: ${okCount}/${totalCount} · ${totalAffected.toLocaleString()}行`
-                            : `后置清洗: ${meta.label}`;
+                        let summaryText: string;
+                        if (totalCount > 0) {
+                          if ((jr.postSqlStatus || '').toUpperCase() === 'SKIPPED' || skipCount === totalCount) {
+                            summaryText = `后置清洗: 已跳过 ${totalCount}`;
+                          } else if (okCount === totalCount) {
+                            summaryText = `后置清洗: 成功 ${okCount}/${totalCount} · ${totalAffected.toLocaleString()}行`;
+                          } else {
+                            const parts: string[] = [];
+                            if (okCount > 0) parts.push(`成功 ${okCount}`);
+                            if (warnCount > 0) parts.push(`含警告 ${warnCount}`);
+                            if (failCount > 0) parts.push(`失败 ${failCount}`);
+                            if (skipCount > 0) parts.push(`已跳过 ${skipCount}`);
+                            const breakdown = parts.length > 0 ? parts.join(' / ') : `${okCount}/${totalCount}`;
+                            summaryText =
+                              okCount > 0 || totalAffected > 0
+                                ? `后置清洗: ${breakdown} · ${totalAffected.toLocaleString()}行`
+                                : `后置清洗: ${breakdown}`;
+                          }
+                        } else {
+                          summaryText = `后置清洗: ${meta.label}`;
+                        }
                         return (
                           <Tooltip title="点击查看每条迁后清洗 SQL（Post-SQL）的执行明细与 SQL 预览">
                             <button
                               type="button"
+                              className="postsql-pill-btn"
                               onClick={() =>
                                 setInspectPostSql({
                                   jobDisplayName,
@@ -1540,20 +1560,11 @@ export default function ExecutionMonitorTab({
                                   items: postSqlItems,
                                 })
                               }
-                              style={{
-                                border: 'none',
-                                background: 'transparent',
-                                padding: 0,
-                                margin: 0,
-                                cursor: 'pointer',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                flexShrink: 0,
-                              }}
                             >
                               <StatusPill tone={meta.tone} mono>
                                 <Sparkles size={10} strokeWidth={2} />
-                                {summaryText}
+                                <span>{summaryText}</span>
+                                <ChevronRight size={11} strokeWidth={2.2} className="postsql-pill-chevron" />
                               </StatusPill>
                             </button>
                           </Tooltip>
@@ -1982,21 +1993,48 @@ export default function ExecutionMonitorTab({
         }
         title={
           inspectPostSql ? (
-            <Space size={8} wrap>
-              <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" />
-              <span>迁后清洗 SQL 执行明细</span>
-              <span style={{ fontWeight: 500, color: 'var(--text-secondary)' }}>
-                {inspectPostSql.jobDisplayName}
-              </span>
-              <span className="code-inline">{inspectPostSql.jobCode}</span>
-              {inspectPostSql.status && (
-                <StatusPill tone={getPostSqlStatusMeta(inspectPostSql.status).tone}>
-                  {getPostSqlStatusMeta(inspectPostSql.status).label}
-                </StatusPill>
-              )}
-            </Space>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, paddingRight: 24 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" style={{ flexShrink: 0 }} />
+                <span>目标表后置清洗执行明细</span>
+                {inspectPostSql.status && (
+                  <StatusPill tone={getPostSqlStatusMeta(inspectPostSql.status).tone}>
+                    {getPostSqlStatusMeta(inspectPostSql.status).label}
+                  </StatusPill>
+                )}
+              </div>
+              <div
+                title={`${inspectPostSql.jobDisplayName} (${inspectPostSql.jobCode})`}
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  fontWeight: 400,
+                  color: 'var(--text-muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                >
+                  {inspectPostSql.jobDisplayName}
+                </span>
+                <span className="code-inline" style={{ flexShrink: 0 }}>
+                  {inspectPostSql.jobCode}
+                </span>
+              </div>
+            </div>
           ) : (
-            '迁后清洗 SQL 执行明细'
+            '目标表后置清洗执行明细'
           )
         }
       >
@@ -2009,55 +2047,82 @@ export default function ExecutionMonitorTab({
               />
             ) : (
               <>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    padding: '8px 12px',
-                    borderRadius: 8,
-                    background: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-default)',
-                    fontSize: 'var(--fs-xs)',
-                    color: 'var(--text-muted)',
-                  }}
-                >
-                  <Space size={14} wrap className="mono">
-                    <span>
-                      总步骤:{' '}
-                      <b style={{ color: 'var(--text-primary)' }}>
-                        {inspectPostSql.items.length}
-                      </b>
-                    </span>
-                    <span>
-                      成功:{' '}
-                      <b style={{ color: 'var(--status-green-text)' }}>
-                        {inspectPostSql.items.filter((i) => i.status === 'SUCCESS').length}
-                      </b>
-                    </span>
-                    <span>
-                      累计影响行数:{' '}
-                      <b style={{ color: 'var(--text-primary)' }}>
-                        {inspectPostSql.items
-                          .reduce((acc, it) => acc + (Number(it.affectedRows) || 0), 0)
-                          .toLocaleString()}
-                      </b>
-                    </span>
-                    <span>
-                      总耗时:{' '}
-                      <b style={{ color: 'var(--text-primary)' }}>
-                        {formatPostSqlElapsed(
-                          inspectPostSql.items.reduce(
-                            (acc, it) => acc + (Number(it.elapsedMs) || 0),
-                            0
-                          )
+                {(() => {
+                  const okCount = inspectPostSql.items.filter((i) => i.status === 'SUCCESS').length;
+                  const warnCount = inspectPostSql.items.filter((i) => i.status === 'WARN_FAILED').length;
+                  const failCount = inspectPostSql.items.filter((i) => i.status === 'FAILED').length;
+                  const skipCount = inspectPostSql.items.filter((i) => i.status === 'SKIPPED').length;
+                  const totalAffected = inspectPostSql.items.reduce(
+                    (acc, it) => acc + (Number(it.affectedRows) || 0),
+                    0
+                  );
+                  const totalElapsed = inspectPostSql.items.reduce(
+                    (acc, it) => acc + (Number(it.elapsedMs) || 0),
+                    0
+                  );
+                  return (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: 'var(--bg-canvas)',
+                        border: '1px solid var(--border-default)',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <Space size={14} wrap className="mono">
+                        <span>
+                          总步骤:{' '}
+                          <b style={{ color: 'var(--text-primary)' }}>
+                            {inspectPostSql.items.length}
+                          </b>
+                        </span>
+                        {okCount > 0 && (
+                          <span>
+                            成功:{' '}
+                            <b style={{ color: 'var(--status-green-text)' }}>{okCount}</b>
+                          </span>
                         )}
-                      </b>
-                    </span>
-                  </Space>
-                </div>
+                        {warnCount > 0 && (
+                          <span>
+                            含警告:{' '}
+                            <b style={{ color: 'var(--status-amber-text)' }}>{warnCount}</b>
+                          </span>
+                        )}
+                        {failCount > 0 && (
+                          <span>
+                            失败:{' '}
+                            <b style={{ color: 'var(--status-red-text)' }}>{failCount}</b>
+                          </span>
+                        )}
+                        {skipCount > 0 && (
+                          <span>
+                            已跳过:{' '}
+                            <b style={{ color: 'var(--text-secondary)' }}>{skipCount}</b>
+                          </span>
+                        )}
+                        <span>
+                          累计影响行数:{' '}
+                          <b style={{ color: 'var(--text-primary)' }}>
+                            {totalAffected.toLocaleString()}
+                          </b>
+                        </span>
+                        <span>
+                          总耗时:{' '}
+                          <b style={{ color: 'var(--text-primary)' }}>
+                            {formatPostSqlElapsed(totalElapsed)}
+                          </b>
+                        </span>
+                      </Space>
+                    </div>
+                  );
+                })()}
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '62vh', overflowY: 'auto' }}>
                   {inspectPostSql.items.map((item, idx) => {
@@ -2144,18 +2209,53 @@ export default function ExecutionMonitorTab({
                         )}
 
                         {item.sqlPreview && (
-                          <pre
-                            className="terminal-box"
-                            style={{
-                              margin: 0,
-                              padding: '7px 10px',
-                              maxHeight: 150,
-                              overflow: 'auto',
-                              fontSize: 11.5,
-                            }}
-                          >
-                            {item.sqlPreview}
-                          </pre>
+                          <div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                marginBottom: 4,
+                              }}
+                            >
+                              <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                执行 SQL 预览
+                              </span>
+                              <Button
+                                size="small"
+                                type="text"
+                                icon={<Copy size={12} strokeWidth={1.9} />}
+                                onClick={async () => {
+                                  const ok = await copyTextToClipboard(item.sqlPreview || '');
+                                  if (ok) {
+                                    message.success('已复制 SQL');
+                                  } else {
+                                    message.error('复制失败，请手动选中复制');
+                                  }
+                                }}
+                                style={{
+                                  height: 22,
+                                  padding: '0 6px',
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                复制 SQL
+                              </Button>
+                            </div>
+                            <pre
+                              className="terminal-box"
+                              style={{
+                                margin: 0,
+                                padding: '7px 10px',
+                                maxHeight: 150,
+                                overflow: 'auto',
+                                fontSize: 11.5,
+                              }}
+                            >
+                              {item.sqlPreview}
+                            </pre>
+                          </div>
                         )}
                       </div>
                     );

@@ -46,6 +46,8 @@ public class AuditLogService {
     private static final DateTimeFormatter FMT_DATE_ONLY = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final Set<String> BACKUP_TRIGGER_MODULES = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList("JOB", "PROJECT", "DATASOURCE", "DICT", "BATCH", "WATERMARK", "META_STORE")));
+    private static final Set<String> BACKUP_SKIP_ACTIONS = Collections.unmodifiableSet(
+            new HashSet<String>(Arrays.asList("POST_SQL_VALIDATE")));
 
     private final MigAuditLogMapper auditLogMapper;
     private final ExecutorService asyncWriter;
@@ -97,7 +99,9 @@ public class AuditLogService {
                               Long projectId, String detailText) {
         record(ClientIpUtil.getCurrentClientIp(), module, action, resourceName, projectId,
                 detailText, "SUCCESS", null);
+        String normalizedAction = action != null ? action.trim().toUpperCase(Locale.ROOT) : "";
         if (module != null && BACKUP_TRIGGER_MODULES.contains(module.trim().toUpperCase(Locale.ROOT))
+                && !BACKUP_SKIP_ACTIONS.contains(normalizedAction)
                 && metaBackupServiceProvider != null) {
             try {
                 MetaBackupService backupSvc = metaBackupServiceProvider.getIfAvailable();

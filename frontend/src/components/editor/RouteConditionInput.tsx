@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Popconfirm, Popover, Tooltip, Typography } from 'antd';
 import { BookOpen, CornerDownLeft, RotateCcw, Undo2 } from 'lucide-react';
+import type { ColumnMeta } from '../../types/migrator';
 import ExpressionEditor, {
   type ExpressionEditorHandle,
   type ExpressionValidationReport,
@@ -17,7 +18,7 @@ const { Text } = Typography;
 
 export type RouteConditionSourceCol = ExprSourceColumn;
 
-interface RouteConditionInputProps {
+export interface RouteConditionInputProps {
   value?: string;
   onChange: (next: string) => void;
   sourceColumns: RouteConditionSourceCol[];
@@ -25,6 +26,8 @@ interface RouteConditionInputProps {
   contextVars?: ExprContextVar[];
   dicts?: ExprDictOption[];
   targetTables?: ExprTableOption[];
+  targetSchema?: string;
+  loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
   idDomains?: string[];
   onValidationChange?: (res: ExpressionValidationReport | null) => void;
 }
@@ -90,6 +93,8 @@ export default function RouteConditionInput({
   contextVars,
   dicts,
   targetTables,
+  targetSchema,
+  loadTargetTableColumns,
   idDomains,
   onValidationChange,
 }: RouteConditionInputProps) {
@@ -117,9 +122,11 @@ export default function RouteConditionInput({
       contextVars,
       dicts,
       targetTables,
+      targetSchema,
+      loadTargetTableColumns,
       idDomains,
     }),
-    [sourceMode, sourceColumns, contextVars, dicts, targetTables, idDomains]
+    [sourceMode, sourceColumns, contextVars, dicts, targetTables, targetSchema, loadTargetTableColumns, idDomains]
   );
 
   const examples: ConditionExample[] = useMemo(
