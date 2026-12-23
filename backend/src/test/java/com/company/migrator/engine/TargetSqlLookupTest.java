@@ -10,6 +10,7 @@ import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.RowData;
 import com.company.migrator.spi.model.RowSchema;
 import com.company.migrator.spi.model.TargetRow;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -145,6 +146,164 @@ class TargetSqlLookupTest {
                         "SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY TO_DATE(ENDDATE, 'yyyy-MM-dd') DESC"));
         Assertions.assertThrows(Exception.class, () ->
                 TargetLookupCache.validateReadOnlyQuery("UPDATE OLD_SYS_PARAM SET VAL = '1'", "sourceSql/sourceRow"));
+        // CR (\r) line-comment terminator must NOT hide trailing statements or DML
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyQuery("SELECT 1 -- hi\r; SELECT 2", true));
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyQuery("SELECT 1 -- hi\rDELETE FROM OLD_SYS_PARAM", true));
+        Assertions.assertThrows(Exception.class, () ->
+                SourceSqlBuilder.validateReadOnlyFragment("1=1 -- hi\r; SELECT 2", "whereClause"));
+        Assertions.assertThrows(Exception.class, () ->
+                SourceSqlBuilder.validateReadOnlyFragment("1=1 -- hi\rDELETE FROM T", "whereClause"));
+        // Leading CR line-comment before read-only SELECT is allowed, before DELETE is blocked
+        Assertions.assertDoesNotThrow(() ->
+                TargetLookupCache.validateReadOnlyQuery("-- header\rSELECT 1 FROM DUAL", true));
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyQuery("-- header\rDELETE FROM T", true));
+        // PostgreSQL FOR NO KEY UPDATE locking clause must be rejected
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyQuery("SELECT ID FROM T FOR NO KEY UPDATE", false));
+        Assertions.assertThrows(Exception.class, () ->
+                SourceSqlBuilder.validateReadOnlyFragment("SELECT ID FROM T FOR NO KEY UPDATE", "CUSTOM_SQL"));
+    }
+
+    @Test
+    void testValidateLookupCallsAndExpressionEscapeBypassAndConcatenation() {
+        TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(3L));
+
+        // 1. Aviator LF / CR / unicode-CR / unicode-LF unescape bypasses MUST be caught statically
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT 1 -- hi\\n; DELETE FROM T')").isEmpty());
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT 1 -- hi\\r; DELETE FROM T')").isEmpty());
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT 1 -- hi\\u000d; DELETE FROM T')").isEmpty());
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "targetRow('SELECT 1 -- hi\\u000aDELETE FROM T')").isEmpty());
+
+        // 2. Dynamic '+' concatenation, variable first arg, and #{...} interpolation MUST be blocked
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT X FROM ' + t0.TBL)").isEmpty());
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "targetRow(t0.SQL_COL)").isEmpty());
+        Assertions.assertFalse(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT #{t0.COL} FROM T')").isEmpty());
+
+        // 3. Valid static read-only SQL (including escaped single quotes & Aviator ## comments) MUST pass
+        Assertions.assertTrue(TransformEngine.validateLookupCallsInExpr(
+                "sourceSql('SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE PARAM_CODE = \\'ORG_PREFIX\\'')").isEmpty());
+        Assertions.assertTrue(TransformEngine.validateLookupCallsInExpr(
+                "## sourceSql('DELETE FROM T')\n'safe_literal'").isEmpty());
+
+        // 4. TransformEngine.validateExpression must reject DML, '+' concatenation, and escape bypasses
+        TransformEngine.ExprValidationResult dmlRes = engine.validateExpression(
+                "sourceSql('DELETE FROM OLD_SYS_PARAM WHERE ID = ?', t0.ID)", "expr");
+        Assertions.assertFalse(dmlRes.isValid());
+        TransformEngine.ExprValidationResult concatRes = engine.validateExpression(
+                "targetSql('SELECT 1 FROM ' + t0.TBL)", "expr");
+        Assertions.assertFalse(concatRes.isValid());
+        TransformEngine.ExprValidationResult crBypassRes = engine.validateExpression(
+                "sourceSql('SELECT 1 -- hi\\u000d; SELECT 2')", "expr");
+        Assertions.assertFalse(crBypassRes.isValid());
+        TransformEngine.ExprValidationResult validRes = engine.validateExpression(
+                "sourceSql('SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE CODE = ?', t0.CODE)", "expr");
+        Assertions.assertTrue(validRes.isValid());
+
+        // 5. evalExpressionSandbox must reject unsafe lookup calls before execution
+        List<TransformEngine.ExprEvalItem> blocked = engine.evalExpressionSandbox(
+                "sourceSql('SELECT 1 -- hi\\r; DELETE FROM T')",
+                "expr",
+                Collections.singletonList(Collections.<String, Object>singletonMap("t0.ID", "1")),
+                null);
+        Assertions.assertEquals(1, blocked.size());
+        Assertions.assertFalse(blocked.get(0).isOk());
+        Assertions.assertNotNull(blocked.get(0).getError());
+
+        // 6. preparePlan must reject unsafe lookup SQL in effective mappings (while still skipping empty-targetCol placeholders)
+        MappingJobDsl badDsl = new MappingJobDsl();
+        MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+        tgt.setTargetId("t1");
+        tgt.setTable("NEW_TBL");
+        MappingJobDsl.FieldMappingSpec badFm = new MappingJobDsl.FieldMappingSpec();
+        badFm.setTargetCol("COL_A");
+        badFm.setMode("EXPR");
+        badFm.setExpr("targetSql('DELETE FROM NEW_TBL')");
+        tgt.setFieldMappings(Collections.singletonList(badFm));
+        badDsl.setTargets(Collections.singletonList(tgt));
+        RowSchema schema = new RowSchema(Collections.singletonList("t0.ID"), Collections.singletonList(CanonicalType.STRING));
+        Assertions.assertThrows(IllegalArgumentException.class, () ->
+                engine.preparePlan(schema, badDsl, Collections.<String, List<ColumnMeta>>emptyMap()));
+    }
+
+    @Test
+    void testQueryRowCaseInsensitiveWithoutDuplicateKeysAndSandboxMissingTableError() throws Exception {
+        final String url = "jdbc:h2:mem:lookup_ci_and_err_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection keepAlive = DriverManager.getConnection(url, "sa", "")) {
+            try (Statement st = keepAlive.createStatement()) {
+                st.execute("CREATE SCHEMA TEST_SC");
+                st.execute("CREATE TABLE TEST_SC.SAMPLE_STATS (CODE VARCHAR(32), CNT INT)");
+                st.execute("INSERT INTO TEST_SC.SAMPLE_STATS VALUES ('A', 2)");
+            }
+
+            final AtomicInteger connOpens = new AtomicInteger(0);
+            DynamicDataSourceManager dsManager = Mockito.mock(DynamicDataSourceManager.class);
+            Mockito.when(dsManager.getConnection(Mockito.any(MigDatasource.class))).thenAnswer(new Answer<Connection>() {
+                @Override
+                public Connection answer(InvocationOnMock invocation) throws Throwable {
+                    connOpens.incrementAndGet();
+                    return DriverManager.getConnection(url, "sa", "");
+                }
+            });
+
+            MigDatasource ds = new MigDatasource();
+            ds.setDbType("H2");
+            TargetLookupCache sourceCache = new TargetLookupCache(dsManager, ds, new H2Dialect(), "TEST_SC", "sourceSql/sourceRow");
+
+            // 1. queryRow returns case-insensitive map with NO duplicate keys in keySet/entrySet/JSON
+            Map<String, Object> row = sourceCache.queryRow(
+                    "SELECT CODE, CNT FROM TEST_SC.SAMPLE_STATS WHERE CODE = ?", new Object[]{"A"});
+            Assertions.assertNotNull(row);
+            Assertions.assertEquals(2, row.size());
+            Assertions.assertEquals(2, row.keySet().size());
+            Assertions.assertEquals(2, row.entrySet().size());
+            Assertions.assertEquals("A", row.get("CODE"));
+            Assertions.assertEquals("A", row.get("code"));
+            Assertions.assertEquals("A", row.get("Code"));
+            Assertions.assertTrue(row.containsKey("cnt"));
+            Assertions.assertTrue(row.containsKey("CNT"));
+            Assertions.assertEquals(2, ((Number) row.get("cnt")).intValue());
+            String json = new ObjectMapper().writeValueAsString(row);
+            Assertions.assertEquals("{\"CODE\":\"A\",\"CNT\":2}", json);
+
+            // 2. Sandbox evaluation with nonexistent table must return ok=false with clear error message
+            //    and deterministic SQL error caching must prevent repeated DB opens across sample rows
+            connOpens.set(0);
+            TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(4L));
+            List<Map<String, Object>> twoRows = Arrays.asList(
+                    Collections.<String, Object>singletonMap("t0.ID", "1"),
+                    Collections.<String, Object>singletonMap("t0.ID", "2")
+            );
+            List<TransformEngine.ExprEvalItem> sandboxItems = engine.evalExpressionSandbox(
+                    "sourceSql('SELECT X FROM NO_SUCH_TABLE WHERE ID = ?', t0.ID)",
+                    "expr",
+                    twoRows,
+                    null,
+                    null,
+                    null,
+                    sourceCache,
+                    null);
+            Assertions.assertEquals(2, sandboxItems.size());
+            Assertions.assertFalse(sandboxItems.get(0).isOk());
+            Assertions.assertNotNull(sandboxItems.get(0).getError());
+            Assertions.assertTrue(sandboxItems.get(0).getError().contains("sourceSql/sourceRow"));
+            Assertions.assertFalse(sandboxItems.get(1).isOk());
+            Assertions.assertNotNull(sandboxItems.get(1).getError());
+            Assertions.assertEquals(1, connOpens.get(), "Deterministic SQL error must be cached to prevent query storm");
+
+            // 3. Batch mode (failFast=false) keeps graceful null fallback and also hits cached error with 0 extra DB opens
+            Assertions.assertNull(sourceCache.queryScalar("SELECT X FROM NO_SUCH_TABLE WHERE ID = ?", new Object[]{"3"}));
+            Assertions.assertEquals(1, connOpens.get());
+        }
     }
 
     @Test

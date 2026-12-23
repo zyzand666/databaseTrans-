@@ -919,6 +919,26 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
     [dicts]
   );
 
+  const pendingEmptyTargetInfo = useMemo(() => {
+    let count = 0;
+    let firstTargetIdx = -1;
+    let firstRowIdx = -1;
+    effectiveTargetIndices.forEach((tIdx) => {
+      const tgt = dsl.targets[tIdx];
+      if (!tgt) return;
+      (tgt.fieldMappings || []).forEach((fm, rowIdx) => {
+        if (!fm.targetCol?.trim()) {
+          count += 1;
+          if (firstTargetIdx < 0) {
+            firstTargetIdx = tIdx;
+            firstRowIdx = rowIdx;
+          }
+        }
+      });
+    });
+    return { count, firstTargetIdx, firstRowIdx };
+  }, [effectiveTargetIndices, dsl.targets]);
+
   const pendingReviewCount = useMemo(() => {
     let count = 0;
     effectiveTargetIndices.forEach((tIdx) => {
@@ -1026,6 +1046,32 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
         </Space>
 
         <Space size={6} wrap>
+          {pendingEmptyTargetInfo.count > 0 && (
+            <Tooltip title="连线视图仅展示已指定目标列的字段；点击切回表格视图并定位到空目标列待评估行">
+              <button
+                type="button"
+                onClick={() =>
+                  onJumpToTableRow(
+                    pendingEmptyTargetInfo.firstTargetIdx,
+                    pendingEmptyTargetInfo.firstRowIdx
+                  )
+                }
+                style={{
+                  padding: 0,
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                }}
+              >
+                <StatusPill tone="amber" dot>
+                  <span>
+                    另有 <span className="mono">{pendingEmptyTargetInfo.count}</span> 条空目标列待评估（切表格处理）
+                  </span>
+                </StatusPill>
+              </button>
+            </Tooltip>
+          )}
           <Tooltip title="从左侧源字段右侧圆点拖拽到右侧目标字段即可快速连线；或单击源字段「连线」再点目标字段">
             <StatusPill tone={pendingSourcePick ? 'blue' : 'neutral'}>
               <Link2 size={11} strokeWidth={2} />

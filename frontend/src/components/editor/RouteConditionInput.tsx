@@ -32,6 +32,8 @@ export interface RouteConditionInputProps {
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
   loadSourceTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
   idDomains?: string[];
+  projectId?: string;
+  sampleRows?: Record<string, unknown>[];
   onValidationChange?: (res: ExpressionValidationReport | null) => void;
 }
 
@@ -102,6 +104,8 @@ export default function RouteConditionInput({
   loadTargetTableColumns,
   loadSourceTableColumns,
   idDomains,
+  projectId,
+  sampleRows,
   onValidationChange,
 }: RouteConditionInputProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -391,6 +395,8 @@ export default function RouteConditionInput({
         onChange={handleEditorChange}
         onValidationChange={onValidationChange}
         contextData={editorContextData}
+        projectId={projectId}
+        sampleRows={sampleRows}
         allowClear
         showInlineMessage
         placeholder={`留空或 true 全部写入；输入列名、@ 或点右侧 fx 提示，如 ${sampleCols.statusCol} == '1'`}

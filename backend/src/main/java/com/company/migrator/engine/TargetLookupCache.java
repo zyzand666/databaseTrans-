@@ -1,5 +1,6 @@
 package com.company.migrator.engine;
 
+import com.company.migrator.common.BizException;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.spi.DbDialect;
@@ -14,11 +15,15 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.util.AbstractMap;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 
@@ -37,13 +42,94 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private static final int MAX_CACHE_ENTRIES = 50_000;
     private static final int QUERY_TIMEOUT_SEC = 10;
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z0-9_$.]+$");
-    private static final Pattern READONLY_SELECT_START = Pattern.compile("(?is)^(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\n]*\\n)*(SELECT|WITH)\\b");
+    private static final Pattern READONLY_SELECT_START = Pattern.compile("(?is)^(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\r\\n]*(?:\\r\\n|\\r|\\n))*(SELECT|WITH)\\b");
+    private static final String SQL_ERROR_CACHE_PREFIX = "ERR_SQL|";
+
+    private static final class CachedQueryError {
+        final String message;
+
+        CachedQueryError(String message) {
+            this.message = message;
+        }
+    }
+
+    /**
+     * Immutable case-insensitive row map whose entrySet()/keySet()/values() preserve ONLY the original
+     * SELECT column labels in exact projection order (eliminating duplicate upper/lower JSON keys while
+     * still allowing cross-dialect case-insensitive lookup via get()/containsKey()).
+     */
+    static final class CaseInsensitiveRowMap extends AbstractMap<String, Object> {
+        private final Map<String, Object> canonical;
+        private final Map<String, String> lowerToCanonical;
+
+        CaseInsensitiveRowMap(LinkedHashMap<String, Object> orderedEntries) {
+            this.canonical = Collections.unmodifiableMap(orderedEntries);
+            Map<String, String> index = new HashMap<String, String>(orderedEntries.size() * 2);
+            for (String key : orderedEntries.keySet()) {
+                if (key != null) {
+                    String lower = key.toLowerCase(Locale.ROOT);
+                    if (!index.containsKey(lower)) {
+                        index.put(lower, key);
+                    }
+                }
+            }
+            this.lowerToCanonical = index;
+        }
+
+        @Override
+        public Object get(Object key) {
+            if (!(key instanceof String)) {
+                return null;
+            }
+            String k = (String) key;
+            if (canonical.containsKey(k)) {
+                return canonical.get(k);
+            }
+            String mapped = lowerToCanonical.get(k.toLowerCase(Locale.ROOT));
+            return mapped != null ? canonical.get(mapped) : null;
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            if (!(key instanceof String)) {
+                return false;
+            }
+            String k = (String) key;
+            return canonical.containsKey(k) || lowerToCanonical.containsKey(k.toLowerCase(Locale.ROOT));
+        }
+
+        @Override
+        public int size() {
+            return canonical.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return canonical.isEmpty();
+        }
+
+        @Override
+        public Set<String> keySet() {
+            return canonical.keySet();
+        }
+
+        @Override
+        public Collection<Object> values() {
+            return canonical.values();
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            return canonical.entrySet();
+        }
+    }
 
     private final DynamicDataSourceManager dsManager;
     private final MigDatasource targetDs;
     private final DbDialect targetDialect;
     private final String defaultSchema;
     private final String queryLabel;
+    private final boolean failFastOnQueryError;
     private final Map<String, Object> cache = Collections.synchronizedMap(
             new LinkedHashMap<String, Object>(1024, 0.75f, true) {
                 @Override
@@ -56,7 +142,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                              MigDatasource targetDs,
                              DbDialect targetDialect,
                              String defaultSchema) {
-        this(dsManager, targetDs, targetDialect, defaultSchema, "targetSql/targetRow");
+        this(dsManager, targetDs, targetDialect, defaultSchema, "targetSql/targetRow", false);
     }
 
     public TargetLookupCache(DynamicDataSourceManager dsManager,
@@ -64,12 +150,26 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                              DbDialect targetDialect,
                              String defaultSchema,
                              String queryLabel) {
+        this(dsManager, targetDs, targetDialect, defaultSchema, queryLabel, false);
+    }
+
+    public TargetLookupCache(DynamicDataSourceManager dsManager,
+                             MigDatasource targetDs,
+                             DbDialect targetDialect,
+                             String defaultSchema,
+                             String queryLabel,
+                             boolean failFastOnQueryError) {
         this.dsManager = dsManager;
         this.targetDs = targetDs;
         this.targetDialect = targetDialect;
         this.defaultSchema = defaultSchema;
         this.queryLabel = (queryLabel != null && !queryLabel.trim().isEmpty())
                 ? queryLabel.trim() : "targetSql/targetRow";
+        this.failFastOnQueryError = failFastOnQueryError;
+    }
+
+    public boolean isFailFastOnQueryError() {
+        return failFastOnQueryError;
     }
 
     @Override
@@ -108,11 +208,15 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    found = readCellSafely(rs, 1);
+                    found = readCellSafely(rs, 1, Types.OTHER, queryLabel);
                 }
             }
         } catch (Exception e) {
-            log.warn("dbLookup 查询失败 [sql={}, key={}]: {}", sql, keyVal, e.getMessage());
+            String detail = formatSqlErrorMessage(e);
+            log.warn("dbLookup 查询失败 [sql={}, key={}]: {}", sql, keyVal, detail);
+            if (failFastOnQueryError) {
+                throw new IllegalStateException("dbLookup 查询失败: " + detail, e);
+            }
             return null;
         }
 
@@ -122,7 +226,12 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
     @Override
     public Object queryScalar(String sql, Object[] params) {
-        Map<String, Object> row = queryRow(sql, params);
+        return queryScalar(sql, params, false);
+    }
+
+    @Override
+    public Object queryScalar(String sql, Object[] params, boolean failFast) {
+        Map<String, Object> row = queryRow(sql, params, failFast);
         if (row == null || row.isEmpty()) {
             return null;
         }
@@ -130,13 +239,28 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public Map<String, Object> queryRow(String sql, Object[] params) {
+        return queryRow(sql, params, false);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> queryRow(String sql, Object[] params, boolean failFast) {
         if (sql == null || sql.trim().isEmpty()) {
             return null;
         }
         String trimmedSql = sql.trim();
         validateReadOnlyQuery(trimmedSql, queryLabel);
+        boolean effectiveFailFast = this.failFastOnQueryError || failFast;
+
+        String sqlErrCacheKey = SQL_ERROR_CACHE_PREFIX + trimmedSql;
+        Object cachedSqlErr = cache.get(sqlErrCacheKey);
+        if (cachedSqlErr instanceof CachedQueryError) {
+            if (effectiveFailFast) {
+                throw new IllegalStateException(queryLabel + " 查询失败: " + ((CachedQueryError) cachedSqlErr).message);
+            }
+            return null;
+        }
 
         String cacheKey = buildSqlCacheKey(trimmedSql, params);
         Object cached = cache.get(cacheKey);
@@ -189,10 +313,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                         if (rs.next()) {
                             ResultSetMetaData rsmd = rs.getMetaData();
                             int colCount = rsmd.getColumnCount();
-                            Map<String, Object> rowMap = new LinkedHashMap<String, Object>(colCount * 3);
-                            // First pass: preserve exact column order so row.values().iterator().next() is always column 1
-                            String[] labels = new String[colCount];
-                            Object[] values = new Object[colCount];
+                            LinkedHashMap<String, Object> orderedEntries = new LinkedHashMap<String, Object>(colCount * 2);
                             for (int i = 1; i <= colCount; i++) {
                                 String label = rsmd.getColumnLabel(i);
                                 if (label == null || label.trim().isEmpty()) {
@@ -201,22 +322,11 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                                 if (label == null || label.trim().isEmpty()) {
                                     label = "COL_" + i;
                                 }
-                                labels[i - 1] = label.trim();
-                                values[i - 1] = readCellSafely(rs, i, rsmd.getColumnType(i));
-                                rowMap.put(labels[i - 1], values[i - 1]);
+                                String cleanLabel = label.trim();
+                                Object val = readCellSafely(rs, i, rsmd.getColumnType(i), queryLabel);
+                                orderedEntries.put(cleanLabel, val);
                             }
-                            // Second pass: add UPPER and lower case aliases for cross-dialect convenience
-                            for (int i = 0; i < colCount; i++) {
-                                String up = labels[i].toUpperCase(Locale.ROOT);
-                                String low = labels[i].toLowerCase(Locale.ROOT);
-                                if (!rowMap.containsKey(up)) {
-                                    rowMap.put(up, values[i]);
-                                }
-                                if (!rowMap.containsKey(low)) {
-                                    rowMap.put(low, values[i]);
-                                }
-                            }
-                            foundRow = Collections.unmodifiableMap(rowMap);
+                            foundRow = new CaseInsensitiveRowMap(orderedEntries);
                         }
                     }
                 }
@@ -236,13 +346,71 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
         } catch (IllegalArgumentException iae) {
             throw iae;
+        } catch (BizException be) {
+            throw be;
         } catch (Exception e) {
-            log.warn("{} 查询失败 [sql={}]: {}", queryLabel, trimmedSql, e.getMessage());
+            String detail = formatSqlErrorMessage(e);
+            log.warn("{} 查询失败 [sql={}]: {}", queryLabel, trimmedSql, detail);
+            if (isDeterministicQueryError(e)) {
+                cache.put(sqlErrCacheKey, new CachedQueryError(detail));
+            }
+            if (effectiveFailFast) {
+                throw new IllegalStateException(queryLabel + " 查询失败: " + detail, e);
+            }
             return null;
         }
 
         cache.put(cacheKey, foundRow != null ? foundRow : NULL_SENTINEL);
         return foundRow;
+    }
+
+    private static String formatSqlErrorMessage(Throwable e) {
+        if (e == null) {
+            return "未知数据库查询异常";
+        }
+        Throwable target = e;
+        Throwable cur = e;
+        while (cur != null) {
+            if (cur instanceof SQLException) {
+                target = cur;
+                break;
+            }
+            cur = cur.getCause();
+        }
+        String msg = target.getMessage();
+        if (msg == null || msg.trim().isEmpty()) {
+            return target.getClass().getSimpleName();
+        }
+        String clean = msg.replace('\r', ' ').replace('\n', ' ').trim();
+        return clean.length() > 240 ? clean.substring(0, 240) + "..." : clean;
+    }
+
+    private static boolean isDeterministicQueryError(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            if (cur instanceof SQLException) {
+                String sqlState = ((SQLException) cur).getSQLState();
+                if (sqlState != null && sqlState.startsWith("42")) {
+                    return true;
+                }
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase(Locale.ROOT);
+                if (low.contains("ora-00942") || low.contains("ora-00904")
+                        || low.contains("ora-00933") || low.contains("ora-00936")
+                        || low.contains("ora-00900") || low.contains("ora-00907")
+                        || low.contains("not found") || low.contains("does not exist")
+                        || low.contains("doesn't exist") || low.contains("unknown column")
+                        || low.contains("syntax error") || low.contains("invalid identifier")
+                        || low.contains("表或视图不存在") || low.contains("语法错误")
+                        || low.contains("无效的标识符") || low.contains("对象不存在")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private static String safeGetSchema(Connection conn) {
@@ -264,8 +432,15 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         validateReadOnlyQuery(sql, "targetSql/targetRow");
     }
 
-    static void validateReadOnlyQuery(String sql, String label) {
+    public static void validateReadOnlyQuery(String sql, boolean isSource) {
+        validateReadOnlyQuery(sql, isSource ? "sourceSql/sourceRow" : "targetSql/targetRow");
+    }
+
+    public static void validateReadOnlyQuery(String sql, String label) {
         String tag = (label != null && !label.trim().isEmpty()) ? label.trim() : "targetSql/targetRow";
+        if (sql == null || sql.trim().isEmpty()) {
+            throw new IllegalArgumentException(tag + " SQL 语句不能为空");
+        }
         SourceSqlBuilder.validateReadOnlyFragment(sql, tag);
         if (!READONLY_SELECT_START.matcher(sql).find()) {
             throw new IllegalArgumentException(tag + " 仅允许执行只读 SELECT / WITH 查询语句");
@@ -293,11 +468,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return sb.toString();
     }
 
-    private static Object readCellSafely(ResultSet rs, int index) throws SQLException {
-        return readCellSafely(rs, index, Types.OTHER);
-    }
-
-    private static Object readCellSafely(ResultSet rs, int index, int jdbcType) throws SQLException {
+    private static Object readCellSafely(ResultSet rs, int index, int jdbcType, String queryLabel) throws SQLException {
         if (jdbcType == Types.TIMESTAMP || jdbcType == Types.TIMESTAMP_WITH_TIMEZONE) {
             Timestamp ts = rs.getTimestamp(index);
             return ts;
@@ -322,7 +493,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                 }
                 return sb.toString();
             } catch (IOException ioEx) {
-                throw new SQLException("读取目标库 CLOB 字段失败: " + ioEx.getMessage(), ioEx);
+                throw new SQLException("读取 " + queryLabel + " CLOB 字段失败: " + ioEx.getMessage(), ioEx);
             }
         }
         if (val instanceof Blob) {

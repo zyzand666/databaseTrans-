@@ -728,23 +728,39 @@ export function buildSemanticDslDiff(
         lf?.targetCol?.trim() ||
         (isPendingKey && Number.isFinite(pendingIdx) ? `(待评估 #${pendingIdx + 1})` : ck);
 
-      const findFieldIdxInDraft = (target: TargetTableSpec, matchSpec?: FieldMappingSpec): number => {
+      const pendingFingerprint = (spec: FieldMappingSpec): string =>
+        [
+          (spec.sourceCol || '').trim(),
+          (spec.mode || 'DIRECT').trim().toUpperCase(),
+          (spec.expr || '').trim(),
+          spec.constVal ?? '',
+          (spec.remark || '').trim(),
+        ].join('|');
+
+      const findFieldIdxInDraft = (
+        target: TargetTableSpec,
+        matchSpec?: FieldMappingSpec,
+        allowIndexFallback = true
+      ): number => {
         if (!isPendingKey) {
           return target.fieldMappings.findIndex(
             (x) => (x.targetCol || '').trim().toLowerCase() === colName.toLowerCase()
           );
         }
-        if (pendingIdx >= 0 && pendingIdx < target.fieldMappings.length && !(target.fieldMappings[pendingIdx]?.targetCol || '').trim()) {
-          return pendingIdx;
-        }
         if (matchSpec) {
-          return target.fieldMappings.findIndex(
-            (x) =>
-              !(x.targetCol || '').trim() &&
-              (x.sourceCol || '') === (matchSpec.sourceCol || '') &&
-              (x.expr || '') === (matchSpec.expr || '') &&
-              (x.remark || '') === (matchSpec.remark || '')
+          const targetFp = pendingFingerprint(matchSpec);
+          const fpIdx = target.fieldMappings.findIndex(
+            (x) => !(x.targetCol || '').trim() && pendingFingerprint(x) === targetFp
           );
+          if (fpIdx >= 0) return fpIdx;
+        }
+        if (
+          allowIndexFallback &&
+          pendingIdx >= 0 &&
+          pendingIdx < target.fieldMappings.length &&
+          !(target.fieldMappings[pendingIdx]?.targetCol || '').trim()
+        ) {
+          return pendingIdx;
         }
         return -1;
       };
@@ -763,7 +779,7 @@ export function buildSemanticDslDiff(
           applyLeftToDraft: (draft) => {
             const target = findTargetInDraft(draft);
             if (!target) return draft;
-            const existIdx = findFieldIdxInDraft(target, lf);
+            const existIdx = findFieldIdxInDraft(target, lf, false);
             if (existIdx >= 0) target.fieldMappings[existIdx] = deepClone(lf);
             else target.fieldMappings.push(deepClone(lf));
             return draft;

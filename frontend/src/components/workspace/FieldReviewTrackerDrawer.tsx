@@ -44,6 +44,7 @@ import { copyTextToClipboard } from '../../utils/clipboard';
 import { sanitizeDownloadFileName } from '../../utils/jobPortability';
 import { formatReviewTimestamp } from '../../utils/reviewTime';
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
+import { PENDING_TARGET_COL_DEFAULT_REMARK } from '../editor/FieldReviewPopover';
 
 export interface FieldReviewTrackerDrawerProps {
   open: boolean;
@@ -58,6 +59,7 @@ export interface FieldReviewTrackerDrawerProps {
 type ReviewFilterTab = 'ALL' | 'PENDING' | 'AI_DRAFT' | 'REMARKED';
 
 const QUICK_REMARK_PHRASES = [
+  PENDING_TARGET_COL_DEFAULT_REMARK,
   '待业务确认口径',
   '待核对字典码值',
   '疑似废弃字段',
@@ -78,8 +80,21 @@ const REVIEW_STATUS_LABEL: Record<FieldReviewStatus, string> = {
   CONFIRMED: '已确认',
 };
 
+function formatTargetColDisplay(item: Pick<ProjectFieldReviewItem, 'targetCol' | 'rowIdx'>): string {
+  const trimmed = (item.targetCol || '').trim();
+  return trimmed || `(待评估 #${item.rowIdx + 1})`;
+}
+
+function formatFullTargetTitle(
+  item: Pick<ProjectFieldReviewItem, 'targetTable' | 'targetCol' | 'rowIdx'>
+): string {
+  const colDisplay = formatTargetColDisplay(item);
+  const table = (item.targetTable || '').trim();
+  return table ? `${table}.${colDisplay}` : colDisplay;
+}
+
 function getItemKey(item: ProjectFieldReviewItem): string {
-  return `${item.jobId}::${item.targetIdx}::${item.rowIdx}::${item.targetCol}`;
+  return `${item.jobId}::${item.targetIdx}::${item.rowIdx}::${item.targetCol || ''}`;
 }
 
 function escapeMarkdownCell(val: string | undefined | null): string {
@@ -319,7 +334,7 @@ function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineR
         },
       ];
 
-  const fullTargetTitle = `${item.targetTable}.${item.targetCol}`;
+  const fullTargetTitle = formatFullTargetTitle(item);
   const formattedShortTime = item.remarkUpdatedAt ? formatReviewTimestamp(item.remarkUpdatedAt, false) : '';
   const formattedFullTime = item.remarkUpdatedAt ? formatReviewTimestamp(item.remarkUpdatedAt, true) : '';
 
@@ -644,7 +659,8 @@ export default function FieldReviewTrackerDrawer({
         (it.jobCode || '').toLowerCase().includes(kw) ||
         (it.targetTable || '').toLowerCase().includes(kw) ||
         (it.targetCol || '').toLowerCase().includes(kw) ||
-        `${it.targetTable}.${it.targetCol}`.toLowerCase().includes(kw) ||
+        formatTargetColDisplay(it).toLowerCase().includes(kw) ||
+        formatFullTargetTitle(it).toLowerCase().includes(kw) ||
         (it.sourceSummary || '').toLowerCase().includes(kw) ||
         (it.mode || '').toLowerCase().includes(kw) ||
         (it.remark || '').toLowerCase().includes(kw)
@@ -680,7 +696,8 @@ export default function FieldReviewTrackerDrawer({
     const params = new URLSearchParams();
     params.set('targetIdx', String(item.targetIdx));
     if (item.targetTable) params.set('targetTable', item.targetTable);
-    if (item.targetCol) params.set('targetCol', item.targetCol);
+    if (item.targetCol?.trim()) params.set('targetCol', item.targetCol.trim());
+    params.set('rowIdx', String(item.rowIdx));
     onClose();
     navigate(`/projects/${projectId}/jobs/${item.jobId}/editor?${params.toString()}`);
   };
@@ -698,7 +715,7 @@ export default function FieldReviewTrackerDrawer({
         keepExistingRemark: true,
       };
       await api.resolveJobFieldReviews(item.jobId, [req], projectId);
-      message.success(`已将 ${item.targetTable}.${item.targetCol} 标为已确认`);
+      message.success(`已将 ${formatFullTargetTitle(item)} 标为已确认`);
       await loadReviews(true);
       onChanged?.();
     } catch (e: unknown) {
@@ -726,7 +743,7 @@ export default function FieldReviewTrackerDrawer({
         keepExistingRemark: false,
       };
       await api.resolveJobFieldReviews(item.jobId, [req], projectId);
-      message.success(`已更新 ${item.targetTable}.${item.targetCol} 审阅批注`);
+      message.success(`已更新 ${formatFullTargetTitle(item)} 审阅批注`);
       await loadReviews(true);
       onChanged?.();
     } catch (e: unknown) {
@@ -852,7 +869,7 @@ export default function FieldReviewTrackerDrawer({
       const modeLabel = MODE_BADGE[it.mode]?.label || it.mode || '-';
       const statusLabel = REVIEW_STATUS_LABEL[it.reviewStatus] || it.reviewStatus || '已确认';
       lines.push(
-        `| ${escapeMarkdownCell(`${it.jobName} (${it.jobCode})`)} | \`${escapeMarkdownCell(`${it.targetTable}.${it.targetCol}`)}\` | ${escapeMarkdownCell(modeLabel)} | \`${escapeMarkdownCell(it.sourceSummary)}\` | ${statusLabel} | ${escapeMarkdownCell(it.remark)} | ${formatReviewTimestamp(it.remarkUpdatedAt) || '-'} |`
+        `| ${escapeMarkdownCell(`${it.jobName} (${it.jobCode})`)} | \`${escapeMarkdownCell(formatFullTargetTitle(it))}\` | ${escapeMarkdownCell(modeLabel)} | \`${escapeMarkdownCell(it.sourceSummary)}\` | ${statusLabel} | ${escapeMarkdownCell(it.remark)} | ${formatReviewTimestamp(it.remarkUpdatedAt) || '-'} |`
       );
     }
 
@@ -1209,36 +1226,41 @@ export default function FieldReviewTrackerDrawer({
             title: '目标表 . 目标列',
             key: 'target',
             width: 172,
-            render: (_: unknown, r: ProjectFieldReviewItem) => (
-              <div style={{ minWidth: 0 }} title={`${r.targetTable}.${r.targetCol}`}>
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: 'var(--fs-xs)',
-                    color: 'var(--text-muted)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    maxWidth: 160,
-                  }}
-                >
-                  {r.targetTable}
+            render: (_: unknown, r: ProjectFieldReviewItem) => {
+              const isPendingTarget = !(r.targetCol || '').trim();
+              const fullTitle = formatFullTargetTitle(r);
+              const colDisplay = formatTargetColDisplay(r);
+              return (
+                <div style={{ minWidth: 0 }} title={fullTitle}>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 'var(--fs-xs)',
+                      color: 'var(--text-muted)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: 160,
+                    }}
+                  >
+                    {r.targetTable}
+                  </div>
+                  <div
+                    className="mono"
+                    style={{
+                      fontWeight: 600,
+                      color: isPendingTarget ? 'var(--status-amber-text)' : 'var(--text-primary)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: 160,
+                    }}
+                  >
+                    {colDisplay}
+                  </div>
                 </div>
-                <div
-                  className="mono"
-                  style={{
-                    fontWeight: 600,
-                    color: 'var(--text-primary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    maxWidth: 160,
-                  }}
-                >
-                  {r.targetCol}
-                </div>
-              </div>
-            ),
+              );
+            },
           },
           {
             title: '映射方式 / 简览',
@@ -1346,7 +1368,7 @@ export default function FieldReviewTrackerDrawer({
                     disabled={batchResolving || (resolvingKey !== null && resolvingKey !== rowKey)}
                     onSave={handleEditRemarkSave}
                   />
-                  <Tooltip title={`跳转到映射编辑器并定位至 ${r.targetTable}.${r.targetCol}`}>
+                  <Tooltip title={`跳转到映射编辑器并定位至 ${formatFullTargetTitle(r)}`}>
                     <Button
                       size="small"
                       disabled={batchResolving}

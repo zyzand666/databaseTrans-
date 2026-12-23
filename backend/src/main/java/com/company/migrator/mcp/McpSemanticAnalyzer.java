@@ -5,6 +5,7 @@ import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SourceSqlBuilder;
+import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigProject;
 import com.company.migrator.service.DatasourceService;
@@ -294,9 +295,40 @@ public class McpSemanticAnalyzer {
                             declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
                 }
 
+                boolean hasValidTargetCol = false;
+                if (tgt.getFieldMappings() != null) {
+                    for (int fIdx = 0; fIdx < tgt.getFieldMappings().size(); fIdx++) {
+                        MappingJobDsl.FieldMappingSpec fm = tgt.getFieldMappings().get(fIdx);
+                        if (fm == null) continue;
+                        if (!MappingJobDsl.hasTargetCol(fm)) {
+                            if (!isBlank(fm.getExpr())) {
+                                checkLookupCallsInExpr(tTable + ".placeholder#" + (fIdx + 1), fm.getExpr(), warnings);
+                            }
+                            continue;
+                        }
+                        hasValidTargetCol = true;
+                    }
+                }
+                if (!hasValidTargetCol) {
+                    addWarn(warnings, "目标表 [" + tTable + "] 缺失有效字段映射（TARGET_NO_VALID_MAPPINGS）：至少需要配置 1 条已指定目标列的有效字段映射");
+                }
+
                 if (tm == null || tm.getColumns() == null || tm.getColumns().isEmpty()) {
                     missingTargetTables.add(tTable);
                     addWarn(warnings, "目标表 [" + tTable + "] 在目标库中不存在（或无可用列），请先用 previewDdl 生成建表 SQL 或核对表名");
+                    if (tgt.getFieldMappings() != null) {
+                        for (MappingJobDsl.FieldMappingSpec fm : tgt.getFieldMappings()) {
+                            if (!MappingJobDsl.hasTargetCol(fm)) continue;
+                            String tColRaw = fm.getTargetCol().trim();
+                            String fMode = !isBlank(fm.getMode()) ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+                            if ("EXPR".equals(fMode) && !isBlank(fm.getExpr())) {
+                                checkExprReferences(tTable + "." + tColRaw, fm.getExpr(),
+                                        declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                            } else if (!isBlank(fm.getExpr())) {
+                                checkLookupCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), warnings);
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -369,6 +401,8 @@ public class McpSemanticAnalyzer {
                         if ("EXPR".equals(fMode) && !isBlank(fm.getExpr())) {
                             checkExprReferences(tTable + "." + tColRaw, fm.getExpr(),
                                     declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                        } else if (!isBlank(fm.getExpr())) {
+                            checkLookupCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), warnings);
                         }
                     }
                 }
@@ -731,6 +765,7 @@ public class McpSemanticAnalyzer {
             List<String> warnings
     ) {
         if (isBlank(expr)) return;
+        checkLookupCallsInExpr(location, expr, warnings);
         Matcher ctxM = CTX_REF_PATTERN.matcher(expr);
         while (ctxM.find()) {
             String varName = ctxM.group(1);
@@ -753,6 +788,18 @@ public class McpSemanticAnalyzer {
             }
             if (dsl.getDependsOn() == null || dsl.getDependsOn().isEmpty()) {
                 addWarn(warnings, "[" + location + "] 使用了 idLookup('" + dom + "', ...) 但任务未配置 dependsOn 前置父任务，执行时可能查不到新旧主键映射");
+            }
+        }
+    }
+
+    private void checkLookupCallsInExpr(String location, String expr, List<String> warnings) {
+        if (isBlank(expr)) return;
+        List<String> lookupErrs = TransformEngine.validateLookupCallsInExpr(expr);
+        if (lookupErrs != null) {
+            for (String err : lookupErrs) {
+                if (!isBlank(err)) {
+                    addWarn(warnings, "[" + location + "] 语法错误/安全校验未通过：" + err);
+                }
             }
         }
     }

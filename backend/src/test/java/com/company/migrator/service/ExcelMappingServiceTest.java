@@ -1690,6 +1690,125 @@ public class ExcelMappingServiceTest {
         Assertions.assertNull(afterModernOw.getTargets().get(0).getFieldMappings().get(0).getRemarkUpdatedAt());
     }
 
+    @Test
+    void testLookupEscapeBypassPlaceholderGateConsistencyAndLegacyPlaceholderOverwrite() throws Exception {
+        TestEnv env = setupLiveH2Env("PH_SEC");
+
+        // 1) [P1-2] Aviator \n escape inside comment + dynamic '+' concatenation must be blocked in BOTH preview & commit
+        // 2) [P1-3] Blank-targetCol placeholder row containing write SQL must be ERROR in BOTH preview & commit (100% gate parity)
+        byte[] secBytes = buildCustomWorkbook(
+                new String[][]{
+                        {"ESC_BYPASS_JOB", "反转义注释绕过测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"DYN_CONCAT_JOB", "动态拼接反查拦截", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"PH_WRITE_SQL_JOB", "占位行含写SQL门禁一致", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"ESC_BYPASS_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"ESC_BYPASS_JOB", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "sourceSql('SELECT 1 -- hi\\n; DELETE FROM TGT_CUST')", "", "", "", "ERROR", "", ""},
+                        {"DYN_CONCAT_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"DYN_CONCAT_JOB", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "sourceSql('SELECT CUST_NAME FROM SRC_CUST WHERE CUST_ID = ' + t0.CUST_ID)", "", "", "", "ERROR", "", ""},
+                        {"PH_WRITE_SQL_JOB", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"PH_WRITE_SQL_JOB", "TGT_CUST", "", "", "", "EXPR", "", "", "targetSql('DELETE FROM TGT_CUST WHERE ID = ?', t0.CUST_ID)", "", "", "", "ERROR", "待核对", "占位行夹带写SQL"}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+
+        MockMultipartFile secFile = new MockMultipartFile("file", "ph_sec.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", secBytes);
+        ExcelMappingService.ExcelImportPreviewResult secPre =
+                excelMappingService.previewExcelImport(env.srcProj.getId(), secFile);
+        Assertions.assertEquals(3, secPre.getTotalJobs());
+        Assertions.assertEquals(3, secPre.getErrorJobs(),
+                "Escape bypass, dynamic concat, and placeholder write SQL must ALL be ERROR in preview; jobs=" + secPre.getJobs());
+        for (ExcelMappingService.ExcelPreviewJobItem ji : secPre.getJobs()) {
+            Assertions.assertEquals("ERROR", ji.getStatus(), "Expected ERROR status for " + ji.getJobCode() + ", issues=" + ji.getIssues());
+        }
+
+        // Commit even with allowDraftOnError=true -> ALL 3 must be hard-blocked!
+        ExcelMappingService.ExcelImportCommitResult secCommit =
+                excelMappingService.commitExcelImport(env.srcProj.getId(), buildCommitReq(secPre, "RENAME", false, true));
+        Assertions.assertEquals(0, secCommit.getCreatedCount());
+        Assertions.assertEquals(0, secCommit.getDraftCount());
+        Assertions.assertEquals(3, secCommit.getFailedCount());
+
+        // 3) [P2-BE-7b] Legacy 13-column Excel OVERWRITE preserves existing placeholder row remark & reviewStatus
+        MappingJobDsl seedDsl = new MappingJobDsl();
+        seedDsl.getSource().setMode("SINGLE");
+        MappingJobDsl.TableRef base = new MappingJobDsl.TableRef();
+        base.setAlias("t0");
+        base.setSchema("PUBLIC");
+        base.setTable("SRC_CUST");
+        seedDsl.getSource().setBaseTable(base);
+        MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+        tgt.setTargetId("tgt_1");
+        tgt.setSchema("PUBLIC");
+        tgt.setTable("TGT_CUST");
+        MappingJobDsl.FieldMappingSpec fId = directFm("ID", "t0.CUST_ID", null, null, "ERROR");
+        MappingJobDsl.FieldMappingSpec fName = directFm("CUST_NAME", "t0.CUST_NAME", null, null, "ERROR");
+        MappingJobDsl.FieldMappingSpec phOld = new MappingJobDsl.FieldMappingSpec();
+        phOld.setTargetCol("");
+        phOld.setMode("DIRECT");
+        phOld.setSourceCol("t0.OLD_MEMO");
+        phOld.setReviewStatus("PENDING");
+        phOld.setRemark("存量占位行批注-老模板覆盖须保留");
+        phOld.setRemarkUpdatedAt("2026-12-21T09:30:00+08:00");
+        tgt.setFieldMappings(Arrays.asList(fId, fName, phOld));
+        seedDsl.setTargets(Collections.singletonList(tgt));
+        MigMappingJob seeded = saveJob(env.tgtProj.getId(), "LEGACY_PH_OW", "旧模板占位行覆盖保留测试", seedDsl, Collections.<String>emptyList());
+
+        byte[] legacy13ColBytes;
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            writeSheet(wb, ExcelMappingService.SHEET_JOBS,
+                    new String[]{"任务编号", "任务名称", "来源模式", "主源表", "主源表别名", "全局WHERE条件", "自定义SQL", "目标表清单", "写入模式", "清空目标表", "前置依赖任务", "备注/AI说明"},
+                    new String[][]{
+                            {"LEGACY_PH_OW", "旧模板占位行覆盖保留测试", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                    });
+            writeSheet(wb, ExcelMappingService.SHEET_FIELDS,
+                    new String[]{"任务编号", "目标表名", "目标字段名", "目标字段中文名", "目标字段类型", "映射方式", "来源字段", "来源字段中文名", "公式或常量值", "字典码表编码", "清洗规则", "默认值", "超长策略"},
+                    new String[][]{
+                            {"LEGACY_PH_OW", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR"},
+                            {"LEGACY_PH_OW", "TGT_CUST", "CUST_NAME", "", "", "DIRECT", "t0.CUST_NAME", "", "", "", "TRIM", "", "ERROR"},
+                            {"LEGACY_PH_OW", "TGT_CUST", "", "", "", "DIRECT", "t0.OLD_MEMO", "", "", "", "", "", "ERROR"}
+                    });
+            writeSheet(wb, ExcelMappingService.SHEET_SOURCES,
+                    new String[]{"任务编号", "配置类型", "表名", "别名或顺序", "关联方式", "ON条件或分支WHERE", "UNION列对齐映射"},
+                    new String[0][]);
+            writeSheet(wb, ExcelMappingService.SHEET_RULES,
+                    new String[]{"任务编号", "规则类型", "作用对象", "主表达式/写入条件", "扩展配置"},
+                    new String[0][]);
+            writeSheet(wb, ExcelMappingService.SHEET_DICTS,
+                    new String[]{"字典编码", "字典名称", "老库源值", "新库目标值", "说明"},
+                    new String[0][]);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            wb.write(baos);
+            legacy13ColBytes = baos.toByteArray();
+        }
+
+        ExcelMappingService.ExcelImportPreviewResult legacyPreview = excelMappingService.previewExcelImport(
+                env.tgtProj.getId(),
+                new MockMultipartFile("file", "legacy_ph_13col.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", legacy13ColBytes));
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getHasReviewStatusCol());
+        Assertions.assertEquals(Boolean.FALSE, legacyPreview.getHasRemarkCol());
+        Assertions.assertEquals(0, legacyPreview.getErrorJobs());
+
+        ExcelMappingService.ExcelImportCommitResult owRes = excelMappingService.commitExcelImport(
+                env.tgtProj.getId(), buildCommitReq(legacyPreview, "OVERWRITE", false, false));
+        Assertions.assertEquals(1, owRes.getOverwrittenCount(), "Overwrite errors: " + owRes.getErrors());
+
+        MappingJobDsl afterOw = mappingJobService.parseDsl(mappingJobService.getById(seeded.getId()).getDslJson());
+        List<MappingJobDsl.FieldMappingSpec> afterFms = afterOw.getTargets().get(0).getFieldMappings();
+        Assertions.assertEquals(3, afterFms.size());
+        MappingJobDsl.FieldMappingSpec afterPh = afterFms.get(2);
+        Assertions.assertFalse(MappingJobDsl.hasTargetCol(afterPh));
+        Assertions.assertEquals("t0.OLD_MEMO", afterPh.getSourceCol());
+        Assertions.assertEquals("PENDING", afterPh.getReviewStatus());
+        Assertions.assertEquals("存量占位行批注-老模板覆盖须保留", afterPh.getRemark());
+        Assertions.assertEquals("2026-12-21T09:30:00+08:00", afterPh.getRemarkUpdatedAt());
+    }
+
     // ---- Helpers ----
 
     private MigMappingJob saveJob(Long projectId, String code, String name, MappingJobDsl dsl, List<String> deps) throws Exception {

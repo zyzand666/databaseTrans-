@@ -566,6 +566,12 @@ function normalizeJobDsl(raw: MappingJobDsl): MappingJobDsl {
     next.targets = next.targets.map((t) => ({
       ...t,
       postSqls: Array.isArray(t.postSqls) ? t.postSqls : [],
+      fieldMappings: Array.isArray(t.fieldMappings)
+        ? t.fieldMappings.map((fm) => ({
+            ...fm,
+            targetCol: fm.targetCol ?? '',
+          }))
+        : [],
     }));
   }
   return next;
@@ -3254,17 +3260,19 @@ export default function MappingEditorPage() {
   };
 
   // Support deep links from Project Lineage X-Ray (?targetTable=...&targetCol=...&view=visual)
-  // and Workspace Pending-Review Drawer (?targetIdx=...&targetCol=...)
+  // and Workspace Pending-Review Drawer (?targetIdx=...&targetCol=...&rowIdx=...)
   useEffect(() => {
     if (deepLinkConsumedRef.current || !dsl || loading || (jobId && job?.id !== jobId)) return;
     const targetIdxParam = searchParams.get('targetIdx');
     const targetTable = searchParams.get('targetTable');
     const targetCol = searchParams.get('targetCol');
+    const rowIdxParam = searchParams.get('rowIdx');
     const viewParam = searchParams.get('view');
-    if (targetIdxParam === null && !targetTable && !targetCol && !viewParam) return;
+    if (targetIdxParam === null && !targetTable && !targetCol && rowIdxParam === null && !viewParam) return;
 
     deepLinkConsumedRef.current = true;
-    const hasRowJump = targetIdxParam !== null || Boolean(targetTable) || Boolean(targetCol);
+    const hasRowJump =
+      targetIdxParam !== null || Boolean(targetTable) || Boolean(targetCol) || rowIdxParam !== null;
 
     if (viewParam === 'visual' || viewParam === 'table' || viewParam === 'json') {
       handleViewModeChange(viewParam);
@@ -3321,10 +3329,17 @@ export default function MappingEditorPage() {
           return;
         }
 
-        if (targetCol) {
-          const colLower = targetCol.toLowerCase();
+        const parsedRowIdx =
+          rowIdxParam !== null && rowIdxParam.trim() !== '' ? Number(rowIdxParam) : -1;
+        const hasValidRowIdx =
+          Number.isInteger(parsedRowIdx) &&
+          parsedRowIdx >= 0 &&
+          parsedRowIdx < (tgt.fieldMappings || []).length;
+
+        if (targetCol && targetCol.trim()) {
+          const colLower = targetCol.trim().toLowerCase();
           const rowIdx = (tgt.fieldMappings || []).findIndex(
-            (fm) => fm.targetCol?.toLowerCase() === colLower
+            (fm) => (fm.targetCol || '').trim().toLowerCase() === colLower
           );
           if (rowIdx >= 0) {
             scrollAndFlashFieldRow(resolvedTargetIdx, rowIdx);
@@ -3333,13 +3348,18 @@ export default function MappingEditorPage() {
           // Fallback scan across targets if targetIdx shifted and targetCol lives in another target
           for (let ti = 0; ti < curDsl.targets.length; ti++) {
             const altIdx = (curDsl.targets[ti].fieldMappings || []).findIndex(
-              (fm) => fm.targetCol?.toLowerCase() === colLower
+              (fm) => (fm.targetCol || '').trim().toLowerCase() === colLower
             );
             if (altIdx >= 0) {
               scrollAndFlashFieldRow(ti, altIdx);
               return;
             }
           }
+        }
+
+        if (hasValidRowIdx) {
+          scrollAndFlashFieldRow(resolvedTargetIdx, parsedRowIdx);
+          return;
         }
 
         setActiveTargetIdx(resolvedTargetIdx);
@@ -3353,6 +3373,7 @@ export default function MappingEditorPage() {
     nextParams.delete('targetIdx');
     nextParams.delete('targetTable');
     nextParams.delete('targetCol');
+    nextParams.delete('rowIdx');
     nextParams.delete('view');
     setSearchParams(nextParams, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3596,7 +3617,9 @@ export default function MappingEditorPage() {
         .inspectTable(curProj.targetDsId, cleanTable, resolvedSchema || undefined, false)
         .then((meta) => {
           const cols = meta?.columns || [];
-          targetTableColsCacheRef.current.set(cacheKey, cols);
+          if (cols.length > 0) {
+            targetTableColsCacheRef.current.set(cacheKey, cols);
+          }
           return cols;
         })
         .finally(() => {
@@ -3628,7 +3651,9 @@ export default function MappingEditorPage() {
         .inspectTable(curProj.sourceDsId, cleanTable, resolvedSchema || undefined, false)
         .then((meta) => {
           const cols = meta?.columns || [];
-          sourceTableColsCacheRef.current.set(cacheKey, cols);
+          if (cols.length > 0) {
+            sourceTableColsCacheRef.current.set(cacheKey, cols);
+          }
           return cols;
         })
         .finally(() => {
@@ -4585,9 +4610,15 @@ export default function MappingEditorPage() {
       d.targets[tIdx]?.fieldMappings.push(newRow);
       return d;
     });
-    window.setTimeout(() => {
-      fieldGridRef.current?.focusCell(newUid, 'source');
-    }, 60);
+    let attempts = 0;
+    const tryFocusAddedRow = () => {
+      attempts += 1;
+      const focused = fieldGridRef.current?.focusCell(newUid, 'source');
+      if (!focused && attempts < 10) {
+        window.requestAnimationFrame(tryFocusAddedRow);
+      }
+    };
+    window.requestAnimationFrame(tryFocusAddedRow);
   }, [activeTargetIdx, currentTargetColMetas, updateDsl]);
 
   // Keep latest shortcut handlers/state in ref so keydown listener never suffers stale closures (fixes Alt+[ / Alt+])
@@ -4822,7 +4853,8 @@ export default function MappingEditorPage() {
     };
     currentTarget.fieldMappings.forEach((f) => {
       if (isEffectivelyMapped(f)) {
-        alreadyBoundTargetCols.add(f.targetCol.toLowerCase());
+        const tKey = (f.targetCol || '').trim().toLowerCase();
+        if (tKey) alreadyBoundTargetCols.add(tKey);
         if (f.sourceCol && f.sourceCol.trim()) {
           const low = f.sourceCol.trim().toLowerCase();
           alreadyUsedSrcCols.add(low);
@@ -4865,7 +4897,13 @@ export default function MappingEditorPage() {
 
       updateDsl((draft) => {
         const tgt = draft.targets[activeTargetIdx];
-        const curByCol = new Map(tgt.fieldMappings.map((f) => [f.targetCol.toLowerCase(), f]));
+        const curByCol = new Map<string, FieldMappingSpec>();
+        tgt.fieldMappings.forEach((f) => {
+          const k = (f.targetCol || '').trim().toLowerCase();
+          if (k && !curByCol.has(k)) {
+            curByCol.set(k, f);
+          }
+        });
         const hadNoRows = tgt.fieldMappings.length === 0;
         const merged: FieldMappingSpec[] = [];
 
@@ -4927,9 +4965,10 @@ export default function MappingEditorPage() {
           }
         });
 
-        // Preserve any custom/extra target column rows that aren't in currentTargetColMetas
+        // Preserve any custom/extra or pending-target column rows that aren't in currentTargetColMetas
         tgt.fieldMappings.forEach((ex) => {
-          if (!targetMetaKeySet.has(ex.targetCol.toLowerCase())) {
+          const key = (ex.targetCol || '').trim().toLowerCase();
+          if (!key || !targetMetaKeySet.has(key)) {
             merged.push(ex);
           }
         });
@@ -5672,8 +5711,13 @@ export default function MappingEditorPage() {
           }
           return nextRow;
         }
-        // Preserve existing reviewStatus & remark when re-selecting a target column; leave clearing to manual review
+        const wasPendingTarget = !(row.targetCol || '').trim();
         const nextRow: FieldMappingSpec = { ...row, targetCol: trimmedVal };
+        if (wasPendingTarget && (row.remark || '').trim() === PENDING_TARGET_COL_DEFAULT_REMARK) {
+          nextRow.remark = '';
+          nextRow.remarkUpdatedAt = undefined;
+          nextRow.reviewStatus = 'CONFIRMED';
+        }
         const nextMeta = currentTargetColMetasRef.current.find(
           (c) => c.name.toLowerCase() === trimmedVal.toLowerCase()
         );
@@ -8507,6 +8551,8 @@ export default function MappingEditorPage() {
                                 addonBefore="老键(查值键)"
                                 value={dsl.idMappingOutput.oldKeyExpr}
                                 contextData={sourceExprContextData}
+                                projectId={project?.id}
+                                sampleRows={exprSampleRowsMemo}
                                 showInlineMessage
                                 placeholder="任意一对一唯一字段或组合键，如 ID、trim(CUST_NO) 或 concat(ORG, '#', NO)"
                                 onValidationChange={(rep) =>
@@ -8538,6 +8584,8 @@ export default function MappingEditorPage() {
                                 addonBefore="新值(返回值)"
                                 value={dsl.idMappingOutput.newKeyExpr}
                                 contextData={sourceExprContextData}
+                                projectId={project?.id}
+                                sampleRows={exprSampleRowsMemo}
                                 showInlineMessage
                                 placeholder="供下游反查的新 ID 或目标值，如 $ctx.newUid"
                                 onValidationChange={(rep) =>
@@ -9234,6 +9282,8 @@ export default function MappingEditorPage() {
                                   loadTargetTableColumns={loadTargetTableColumns}
                                   loadSourceTableColumns={loadSourceTableColumns}
                                   idDomains={idMappingDomains}
+                                  projectId={project?.id}
+                                  sampleRows={exprSampleRowsMemo}
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(
                                       `rc:${activeTargetIdx}`,

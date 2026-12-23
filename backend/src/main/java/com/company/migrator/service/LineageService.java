@@ -208,11 +208,34 @@ public class LineageService {
                     }
                 }
             }
+            if (dsl != null && dsl.getContextVars() != null) {
+                for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                    if (cv != null && notBlank(cv.getExpr())) {
+                        for (String st : extractSourceLookupTablesFromExpr(cv.getExpr())) {
+                            addSchemaTable(neededSourceTablesBySchema, project.getSourceSchema(), st);
+                        }
+                    }
+                }
+            }
             if (dsl != null && dsl.getTargets() != null) {
                 for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
                     if (t != null && notBlank(t.getTable())) {
                         String sc = resolveSchema(t.getSchema(), project.getTargetSchema());
                         addSchemaTable(neededTargetTablesBySchema, sc, t.getTable().trim());
+                    }
+                    if (t != null && notBlank(t.getRouteCondition())) {
+                        for (String st : extractSourceLookupTablesFromExpr(t.getRouteCondition())) {
+                            addSchemaTable(neededSourceTablesBySchema, project.getSourceSchema(), st);
+                        }
+                    }
+                    if (t != null && t.getFieldMappings() != null) {
+                        for (MappingJobDsl.FieldMappingSpec fm : t.getFieldMappings()) {
+                            if (fm != null && notBlank(fm.getExpr())) {
+                                for (String st : extractSourceLookupTablesFromExpr(fm.getExpr())) {
+                                    addSchemaTable(neededSourceTablesBySchema, project.getSourceSchema(), st);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -407,9 +430,25 @@ public class LineageService {
                 }
             }
 
-            for (String cvExpr : ctxVarExprs.values()) {
-                collectExpressionCrossLinks(cvExpr, job, idDomainProducers, targetTableProducers,
-                        crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains);
+            Map<String, Set<String>> ctxVarTargetLookupTables = new LinkedHashMap<String, Set<String>>();
+            Map<String, Set<String>> ctxVarSourceLookupTables = new LinkedHashMap<String, Set<String>>();
+            for (Map.Entry<String, String> cvEntry : ctxVarExprs.entrySet()) {
+                Set<String> cvTgtLookups = new LinkedHashSet<String>();
+                Set<String> cvSrcLookups = new LinkedHashSet<String>();
+                collectExpressionCrossLinks(cvEntry.getValue(), job, idDomainProducers, targetTableProducers,
+                        crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains,
+                        null, cvTgtLookups, cvSrcLookups);
+                if (!cvTgtLookups.isEmpty()) {
+                    ctxVarTargetLookupTables.put(cvEntry.getKey(), cvTgtLookups);
+                }
+                if (!cvSrcLookups.isEmpty()) {
+                    ctxVarSourceLookupTables.put(cvEntry.getKey(), cvSrcLookups);
+                    for (String st : cvSrcLookups) {
+                        jobSrcTables.add(st);
+                        TableAccumulator acc = ensureTableAcc(srcTableAcc, project.getSourceSchema(), st, srcMetaByLower);
+                        acc.jobIds.add(jobIdStr);
+                    }
+                }
             }
 
             int jobFieldCount = 0;
@@ -429,8 +468,15 @@ public class LineageService {
                     boolean condActive = notBlank(routeCond) && !"true".equalsIgnoreCase(routeCond);
                     if (condActive) {
                         hasRouteCond = true;
+                        Set<String> rcSrcLookups = new LinkedHashSet<String>();
                         collectExpressionCrossLinks(routeCond, job, idDomainProducers, targetTableProducers,
-                                crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains);
+                                crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains,
+                                null, null, rcSrcLookups);
+                        for (String st : rcSrcLookups) {
+                            jobSrcTables.add(st);
+                            TableAccumulator acc = ensureTableAcc(srcTableAcc, project.getSourceSchema(), st, srcMetaByLower);
+                            acc.jobIds.add(jobIdStr);
+                        }
                     }
 
                     boolean explodeEnabled = tgt.getRowExplode() != null && tgt.getRowExplode().isEnabled();
@@ -507,9 +553,29 @@ public class LineageService {
                             String expr = fm.getExpr() != null ? fm.getExpr().trim() : "";
                             Set<String> exprIdDomains = new LinkedHashSet<String>();
                             Set<String> exprLookupTables = new LinkedHashSet<String>();
+                            Set<String> exprSourceLookupTables = new LinkedHashSet<String>();
                             collectExpressionCrossLinks(expr, job, idDomainProducers, targetTableProducers,
                                     crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains,
-                                    exprIdDomains, exprLookupTables);
+                                    exprIdDomains, exprLookupTables, exprSourceLookupTables);
+                            for (String st : exprSourceLookupTables) {
+                                jobSrcTables.add(st);
+                                TableAccumulator acc = ensureTableAcc(srcTableAcc, project.getSourceSchema(), st, srcMetaByLower);
+                                acc.jobIds.add(jobIdStr);
+                            }
+                            // Propagate lookup tables from referenced $ctx variables
+                            String exprNoQuotes = QUOTED_LITERAL_PATTERN.matcher(expr).replaceAll(" ");
+                            Matcher exprCtxM = CTX_VAR_PATTERN.matcher(exprNoQuotes);
+                            while (exprCtxM.find()) {
+                                String cvKey = exprCtxM.group(1).toLowerCase();
+                                Set<String> cvTgt = ctxVarTargetLookupTables.get(cvKey);
+                                if (cvTgt != null) {
+                                    exprLookupTables.addAll(cvTgt);
+                                }
+                                Set<String> cvSrc = ctxVarSourceLookupTables.get(cvKey);
+                                if (cvSrc != null) {
+                                    exprSourceLookupTables.addAll(cvSrc);
+                                }
+                            }
 
                             LinkedHashMap<String, TracedSourceRef> traced = new LinkedHashMap<String, TracedSourceRef>();
                             traceExpressionSources(expr, primarySourceTable, aliasToTable, bareColToTable,
@@ -517,21 +583,34 @@ public class LineageService {
                                     "EXPR", new HashSet<String>(), traced);
 
                             if (traced.isEmpty()) {
-                                LineageFieldEdge edge = buildBaseEdge(edgeSeq++, job, tgt, tgtTable, targetCol, fm, mode,
-                                        condActive ? routeCond : null, explodeEnabled);
-                                edge.setSourceTable("__RULE__");
-                                edge.setSourceCol(!exprIdDomains.isEmpty()
-                                        ? ("idLookup:" + exprIdDomains.iterator().next())
-                                        : !exprLookupTables.isEmpty()
-                                                ? ("dbLookup:" + exprLookupTables.iterator().next())
-                                                : "EXPR");
-                                edge.setReferenceKind(!exprIdDomains.isEmpty()
-                                        ? "ID_LOOKUP"
-                                        : !exprLookupTables.isEmpty() ? "TARGET_LOOKUP" : "EXPR");
-                                if (!exprIdDomains.isEmpty()) {
-                                    edge.setIdMapDomain(exprIdDomains.iterator().next());
+                                if (exprIdDomains.isEmpty() && !exprSourceLookupTables.isEmpty()) {
+                                    for (String srcLookupTbl : exprSourceLookupTables) {
+                                        TableAccumulator sAcc = ensureTableAcc(srcTableAcc, project.getSourceSchema(), srcLookupTbl, srcMetaByLower);
+                                        sAcc.jobIds.add(jobIdStr);
+                                        LineageFieldEdge edge = buildBaseEdge(edgeSeq++, job, tgt, tgtTable, targetCol, fm, mode,
+                                                condActive ? routeCond : null, explodeEnabled);
+                                        edge.setSourceTable(srcLookupTbl);
+                                        edge.setSourceCol("(sourceSql)");
+                                        edge.setReferenceKind("SOURCE_LOOKUP");
+                                        fieldEdges.add(edge);
+                                    }
+                                } else {
+                                    LineageFieldEdge edge = buildBaseEdge(edgeSeq++, job, tgt, tgtTable, targetCol, fm, mode,
+                                            condActive ? routeCond : null, explodeEnabled);
+                                    edge.setSourceTable("__RULE__");
+                                    edge.setSourceCol(!exprIdDomains.isEmpty()
+                                            ? ("idLookup:" + exprIdDomains.iterator().next())
+                                            : !exprLookupTables.isEmpty()
+                                                    ? ("dbLookup:" + exprLookupTables.iterator().next())
+                                                    : "EXPR");
+                                    edge.setReferenceKind(!exprIdDomains.isEmpty()
+                                            ? "ID_LOOKUP"
+                                            : !exprLookupTables.isEmpty() ? "TARGET_LOOKUP" : "EXPR");
+                                    if (!exprIdDomains.isEmpty()) {
+                                        edge.setIdMapDomain(exprIdDomains.iterator().next());
+                                    }
+                                    fieldEdges.add(edge);
                                 }
-                                fieldEdges.add(edge);
                             } else {
                                 for (TracedSourceRef tref : traced.values()) {
                                     TableAccumulator sAcc = ensureTableAcc(srcTableAcc, project.getSourceSchema(), tref.table, srcMetaByLower);
@@ -865,7 +944,7 @@ public class LineageService {
             Set<String> allDictCodes,
             Set<String> allIdDomains) {
         collectExpressionCrossLinks(expr, currentJob, idDomainProducers, targetTableProducers,
-                crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains, null, null);
+                crossJobLinks, crossLinkDedup, jobDictCodes, allDictCodes, allIdDomains, null, null, null);
     }
 
     private void collectExpressionCrossLinks(
@@ -879,7 +958,8 @@ public class LineageService {
             Set<String> allDictCodes,
             Set<String> allIdDomains,
             Set<String> foundIdDomains,
-            Set<String> foundLookupTables) {
+            Set<String> foundLookupTables,
+            Set<String> foundSourceLookupTables) {
         if (!notBlank(expr)) return;
 
         Matcher idMatcher = ID_LOOKUP_PATTERN.matcher(expr);
@@ -903,16 +983,19 @@ public class LineageService {
             String tbl = tgtMatcher.group(1).trim();
             if (!notBlank(tbl)) continue;
             if (foundLookupTables != null) foundLookupTables.add(tbl);
-            String tblLower = tbl.toLowerCase();
-            List<MigMappingJob> producers = targetTableProducers.get(tblLower);
-            if (producers == null && tblLower.contains(".")) {
-                producers = targetTableProducers.get(tblLower.substring(tblLower.lastIndexOf('.') + 1));
-            }
-            if (producers != null) {
-                for (MigMappingJob prod : producers) {
-                    if (!prod.getId().equals(currentJob.getId())) {
-                        addCrossLink(crossJobLinks, crossLinkDedup, prod, currentJob, "TARGET_LOOKUP", "dbLookup:" + tbl);
-                    }
+            addTargetLookupCrossLinks(tbl, "dbLookup", currentJob, targetTableProducers, crossJobLinks, crossLinkDedup);
+        }
+
+        List<LookupSqlRef> lookupSqlRefs = extractLookupSqlCalls(expr);
+        for (LookupSqlRef ref : lookupSqlRefs) {
+            List<String> sqlTables = extractTablesFromSql(ref.sql);
+            for (String tbl : sqlTables) {
+                if (!notBlank(tbl) || "DUAL".equalsIgnoreCase(tbl)) continue;
+                if (ref.sourceSide) {
+                    if (foundSourceLookupTables != null) foundSourceLookupTables.add(tbl);
+                } else {
+                    if (foundLookupTables != null) foundLookupTables.add(tbl);
+                    addTargetLookupCrossLinks(tbl, ref.funcName, currentJob, targetTableProducers, crossJobLinks, crossLinkDedup);
                 }
             }
         }
@@ -925,6 +1008,142 @@ public class LineageService {
                 allDictCodes.add(code);
             }
         }
+    }
+
+    private void addTargetLookupCrossLinks(
+            String tbl,
+            String funcPrefix,
+            MigMappingJob currentJob,
+            Map<String, List<MigMappingJob>> targetTableProducers,
+            List<LineageCrossJobLink> crossJobLinks,
+            Set<String> crossLinkDedup) {
+        String tblLower = tbl.toLowerCase();
+        List<MigMappingJob> producers = targetTableProducers.get(tblLower);
+        if (producers == null && tblLower.contains(".")) {
+            producers = targetTableProducers.get(tblLower.substring(tblLower.lastIndexOf('.') + 1));
+        }
+        if (producers != null) {
+            for (MigMappingJob prod : producers) {
+                if (!prod.getId().equals(currentJob.getId())) {
+                    addCrossLink(crossJobLinks, crossLinkDedup, prod, currentJob, "TARGET_LOOKUP", funcPrefix + ":" + tbl);
+                }
+            }
+        }
+    }
+
+    private List<String> extractSourceLookupTablesFromExpr(String expr) {
+        List<LookupSqlRef> refs = extractLookupSqlCalls(expr);
+        if (refs.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> tables = new LinkedHashSet<String>();
+        for (LookupSqlRef ref : refs) {
+            if (!ref.sourceSide) continue;
+            for (String tbl : extractTablesFromSql(ref.sql)) {
+                if (notBlank(tbl) && !"DUAL".equalsIgnoreCase(tbl)) {
+                    tables.add(tbl);
+                }
+            }
+        }
+        return tables.isEmpty() ? Collections.<String>emptyList() : new ArrayList<String>(tables);
+    }
+
+    private static final class LookupSqlRef {
+        final String funcName;
+        final boolean sourceSide;
+        final String sql;
+
+        LookupSqlRef(String funcName, boolean sourceSide, String sql) {
+            this.funcName = funcName;
+            this.sourceSide = sourceSide;
+            this.sql = sql;
+        }
+    }
+
+    private static List<LookupSqlRef> extractLookupSqlCalls(String expr) {
+        if (!notBlank(expr)) {
+            return Collections.emptyList();
+        }
+        List<LookupSqlRef> out = new ArrayList<LookupSqlRef>();
+        int len = expr.length();
+        int i = 0;
+        while (i < len) {
+            char ch = expr.charAt(i);
+            if (ch == '#' && i + 1 < len && expr.charAt(i + 1) == '#') {
+                i += 2;
+                while (i < len && expr.charAt(i) != '\n' && expr.charAt(i) != '\r') i++;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                char q = ch;
+                i++;
+                while (i < len) {
+                    char sc = expr.charAt(i);
+                    if (sc == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (sc == q) {
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (Character.isLetter(ch) || ch == '_' || ch == '$') {
+                int start = i;
+                i++;
+                while (i < len && (Character.isLetterOrDigit(expr.charAt(i))
+                        || expr.charAt(i) == '_' || expr.charAt(i) == '$')) {
+                    i++;
+                }
+                String ident = expr.substring(start, i);
+                if ("sourceSql".equals(ident) || "sourceRow".equals(ident)
+                        || "targetSql".equals(ident) || "targetRow".equals(ident)) {
+                    int p = i;
+                    while (p < len && Character.isWhitespace(expr.charAt(p))) p++;
+                    if (p < len && expr.charAt(p) == '(') {
+                        int argStart = p + 1;
+                        while (argStart < len && Character.isWhitespace(expr.charAt(argStart))) argStart++;
+                        if (argStart < len && (expr.charAt(argStart) == '\'' || expr.charAt(argStart) == '"')) {
+                            char q = expr.charAt(argStart);
+                            StringBuilder sb = new StringBuilder();
+                            int cur = argStart + 1;
+                            boolean closed = false;
+                            while (cur < len) {
+                                char sc = expr.charAt(cur);
+                                if (sc == '\\' && cur + 1 < len) {
+                                    char nx = expr.charAt(cur + 1);
+                                    if (nx == 'n') sb.append('\n');
+                                    else if (nx == 'r') sb.append('\r');
+                                    else if (nx == 't') sb.append('\t');
+                                    else sb.append(nx);
+                                    cur += 2;
+                                    continue;
+                                }
+                                if (sc == q) {
+                                    closed = true;
+                                    cur++;
+                                    break;
+                                }
+                                sb.append(sc);
+                                cur++;
+                            }
+                            if (closed && notBlank(sb.toString())) {
+                                boolean isSrc = "sourceSql".equals(ident) || "sourceRow".equals(ident);
+                                out.add(new LookupSqlRef(ident, isSrc, sb.toString()));
+                            }
+                            i = cur;
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        return out;
     }
 
     private void addCrossLink(List<LineageCrossJobLink> list,

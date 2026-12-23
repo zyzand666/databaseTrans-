@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ColumnMeta, MappingJobDsl, MigMappingJob, MigProject, ServerLintResult } from '../../types/migrator';
-import { FontScaleSwitcher } from '../../theme/FontScaleContext';
+import { FontScaleSwitcher, useFontScale } from '../../theme/FontScaleContext';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
 import type { MappingValidationIssue, MappingValidationSummary } from './mappingValidator';
 import ValidationStatusPopover from './ValidationStatusPopover';
@@ -155,6 +155,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   const [renameDraft, setRenameDraft] = useState('');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const { scale: fontScale } = useFontScale();
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1920
   );
@@ -166,8 +167,15 @@ const EditorTopBar = React.memo(function EditorTopBar({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const isTightViewport = viewportWidth <= 1420;
-  const isVeryTightViewport = viewportWidth <= 1340;
+  const effectiveWidth =
+    fontScale === 'large'
+      ? viewportWidth - 180
+      : fontScale === 'comfort'
+        ? viewportWidth - 60
+        : viewportWidth;
+  const isCompactTopbar = effectiveWidth <= 1460;
+  const hideTopologyPill = effectiveWidth <= 1360;
+  const hideCoveragePill = effectiveWidth <= 1160;
 
   useEffect(() => {
     if (!shortcutsOpen) return;
@@ -277,7 +285,10 @@ const EditorTopBar = React.memo(function EditorTopBar({
   );
 
   return (
-    <div className="editor-topbar" style={{ position: 'relative' }}>
+    <div
+      className={`editor-topbar${isCompactTopbar ? ' is-compact' : ''}`}
+      style={{ position: 'relative' }}
+    >
       <div className="editor-topbar-left">
         <Button size="small" icon={<ArrowLeft size={14} strokeWidth={1.8} />} onClick={onBack}>
           返回
@@ -352,7 +363,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
               </Tooltip>
             </div>
           ) : (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, minWidth: 0 }}>
+            <div className="editor-job-title-wrap">
               <Popover
                 open={jobSwitcherOpen}
                 onOpenChange={(o) => {
@@ -366,7 +377,6 @@ const EditorTopBar = React.memo(function EditorTopBar({
                 <button
                   type="button"
                   className="editor-job-switcher-btn"
-                  style={{ minWidth: 0 }}
                   title={`${project.name} · ${liveMappingTopology.label}${
                     mappingProgress.total > 0
                       ? ` · 覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)`
@@ -382,15 +392,19 @@ const EditorTopBar = React.memo(function EditorTopBar({
                 >
                   <span
                     style={{
+                      flex: 1,
+                      minWidth: 0,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
-                      maxWidth: 'clamp(120px, 16vw, 240px)',
+                      textAlign: 'left',
                     }}
                   >
                     {dsl.jobName || job.jobName}
                   </span>
-                  {allJobs.length > 1 && <ChevronDown size={13} strokeWidth={2} color="var(--text-muted)" />}
+                  {allJobs.length > 1 && (
+                    <ChevronDown size={13} strokeWidth={2} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                  )}
                 </button>
               </Popover>
               {onRenameJob && (
@@ -411,7 +425,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
             </div>
           )}
 
-          {!isVeryTightViewport && (
+          {!hideTopologyPill && (
             <StatusPill tone={liveMappingTopology.tone}>{liveMappingTopology.label}</StatusPill>
           )}
           <Tooltip title={`当前版本 v${job.version}（只读版本号，保存后自动递增）`}>
@@ -469,17 +483,20 @@ const EditorTopBar = React.memo(function EditorTopBar({
             job.enabled !== 1 && <StatusPill tone="neutral">已停用</StatusPill>
           )}
 
-          {!isTightViewport && mappingProgress.total > 0 && (
+          {!hideCoveragePill && mappingProgress.total > 0 && (
             <Tooltip
               title={`所属批次：${project.name} · 目标列覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
                 mappingProgress.missingRequired > 0 ? ` · 尚缺 ${mappingProgress.missingRequired} 个必填列` : ' · 全部必填列已覆盖'
               }`}
             >
               <span className="editor-topbar-coverage mono">
-                覆盖 {mappingProgress.mapped}/{mappingProgress.total} ({mappingProgress.percent}%)
+                覆盖 {mappingProgress.mapped}/{mappingProgress.total}
+                {!isCompactTopbar ? ` (${mappingProgress.percent}%)` : ''}
                 {mappingProgress.missingRequired > 0 ? (
                   <span style={{ color: 'var(--status-amber-text)', marginLeft: 4 }}>
-                    缺{mappingProgress.missingRequired}必填
+                    {isCompactTopbar
+                      ? `缺${mappingProgress.missingRequired}`
+                      : `缺${mappingProgress.missingRequired}必填`}
                   </span>
                 ) : null}
               </span>
@@ -540,7 +557,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
       </div>
 
       {/* Right Streamlined Action Cluster */}
-      <Space size={6} wrap={false} style={{ flexShrink: 0 }}>
+      <Space size={isCompactTopbar ? 4 : 6} wrap={false} style={{ flexShrink: 0 }}>
         <Space.Compact size="small">
           <Tooltip
             title={
@@ -652,7 +669,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
               icon={<Eye size={13} strokeWidth={1.9} />}
               onClick={() => onDryRun()}
             >
-              <span>抽样试跑</span>
+              <span>{isCompactTopbar ? '试跑' : '抽样试跑'}</span>
               <span
                 className="mono"
                 style={{
@@ -725,7 +742,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
               loading={saving}
               onClick={() => onSave()}
             >
-              保存版本
+              {isCompactTopbar ? '保存' : '保存版本'}
             </Button>
           </Tooltip>
           <Popover
@@ -793,7 +810,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
             icon={<Play size={13} strokeWidth={2.1} />}
             onClick={onRunCurrentJob}
           >
-            执行任务
+            {isCompactTopbar ? '执行' : '执行任务'}
           </Button>
         </Tooltip>
 

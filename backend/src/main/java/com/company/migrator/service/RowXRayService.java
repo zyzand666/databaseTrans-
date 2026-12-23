@@ -90,8 +90,6 @@ public class RowXRayService {
     private static final DateTimeFormatter DEFAULT_DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]*$");
-    private static final Pattern FORBIDDEN_SQL = Pattern.compile(
-            "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|CALL|CREATE)\\b|\\bFOR\\s+UPDATE\\b|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
     private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
     private static final Pattern SEQ_NEXT_PATTERN = Pattern.compile("\\bseqNext\\s*\\(");
     private static final Pattern SNOWFLAKE_PATTERN = Pattern.compile("\\bsnowflake\\s*\\(");
@@ -404,6 +402,16 @@ public class RowXRayService {
         idTrace.setStoreAvailable(idMapStore != null);
         res.setIdMapping(idTrace);
 
+        // Load cached project dicts and lazy TargetLookupCache / SourceLookupCache up front
+        // so Step 1 (resolveIdMapOldKey) and Step 2 (replay) share the exact same runtime context
+        Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
+        TargetLookupCache targetLookup = dslUsesDbLookup(dsl)
+                ? new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow")
+                : null;
+        TargetLookupCache sourceLookup = dslUsesSourceLookup(dsl)
+                ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
+                : null;
+
         String resolvedSourcePk = null;
         String resolvedTargetPk = null;
         SourceQueryOutcome sourceOutcome = null;
@@ -429,7 +437,8 @@ public class RowXRayService {
             }
             // Forward IdMap lookup
             if (idTrace.isEnabled() && idMapStore != null) {
-                String oldKeyForLookup = resolveIdMapOldKey(idOut, sourceOutcome, resolvedSourcePk);
+                String oldKeyForLookup = resolveIdMapOldKey(
+                        idOut, sourceOutcome, resolvedSourcePk, dicts, idMapStore, targetLookup, sourceLookup);
                 idTrace.setOldKey(oldKeyForLookup);
                 if (oldKeyForLookup != null) {
                     Object mappedNew = idMapStore.getValue(idOut.getDomain(), oldKeyForLookup);
@@ -472,15 +481,6 @@ public class RowXRayService {
                 }
             }
         }
-
-        // Load cached project dicts and lazy TargetLookupCache / SourceLookupCache
-        Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
-        TargetLookupCache targetLookup = dslUsesDbLookup(dsl)
-                ? new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow")
-                : null;
-        TargetLookupCache sourceLookup = dslUsesSourceLookup(dsl)
-                ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
-                : null;
 
         // Build target column meta map
         Map<String, ColumnMeta> targetColMetaMap = new HashMap<String, ColumnMeta>();
@@ -1556,72 +1556,7 @@ public class RowXRayService {
     }
 
     private static void validateReadOnlyFragment(String fragment, String fieldName) {
-        if (fragment == null || fragment.trim().isEmpty()) {
-            return;
-        }
-        String stripped = stripSqlLiteralsAndComments(fragment, fieldName);
-        if (stripped.contains(";") || FORBIDDEN_SQL.matcher(stripped).find()) {
-            throw new BizException(ErrorCode.DSL_INVALID,
-                    fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords");
-        }
-    }
-
-    private static String stripSqlLiteralsAndComments(String sql, String fieldName) {
-        int len = sql.length();
-        StringBuilder out = new StringBuilder(len);
-        int i = 0;
-        while (i < len) {
-            char c = sql.charAt(i);
-            if (c == '\'') {
-                i++;
-                boolean closed = false;
-                while (i < len) {
-                    if (sql.charAt(i) == '\'') {
-                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
-                            i += 2;
-                            continue;
-                        }
-                        closed = true;
-                        i++;
-                        break;
-                    }
-                    i++;
-                }
-                if (!closed) {
-                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL string literal");
-                }
-                out.append(" '' ");
-                continue;
-            }
-            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
-                i += 2;
-                while (i < len && sql.charAt(i) != '\n') {
-                    i++;
-                }
-                out.append(' ');
-                continue;
-            }
-            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-                i += 2;
-                boolean closed = false;
-                while (i + 1 < len) {
-                    if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
-                        closed = true;
-                        i += 2;
-                        break;
-                    }
-                    i++;
-                }
-                if (!closed) {
-                    throw new BizException(ErrorCode.DSL_INVALID, fieldName + " contains an unclosed SQL block comment");
-                }
-                out.append(' ');
-                continue;
-            }
-            out.append(c);
-            i++;
-        }
-        return out.toString();
+        SourceSqlBuilder.validateReadOnlyFragment(fragment, fieldName);
     }
 
     private static String summarizeSqlException(Throwable ex) {
@@ -1745,7 +1680,13 @@ public class RowXRayService {
         return env;
     }
 
-    private String resolveIdMapOldKey(MappingJobDsl.IdMappingOutputSpec idOut, SourceQueryOutcome src, String fallbackPk) {
+    private String resolveIdMapOldKey(MappingJobDsl.IdMappingOutputSpec idOut,
+                                      SourceQueryOutcome src,
+                                      String fallbackPk,
+                                      Map<String, Map<String, String>> dicts,
+                                      IdMapStore idMapStore,
+                                      TargetLookupCache targetLookup,
+                                      TargetLookupCache sourceLookup) {
         if (src != null && src.row != null && idOut != null && idOut.getOldKeyExpr() != null) {
             String expr = idOut.getOldKeyExpr().trim();
             Integer idx = src.schema.indexOf(expr);
@@ -1756,7 +1697,8 @@ public class RowXRayService {
                 }
             }
             try {
-                Map<String, Object> quickEnv = buildAviatorEnv(src.row, src.schema, null, null, null, null, null);
+                Map<String, Object> quickEnv = buildAviatorEnv(
+                        src.row, src.schema, null, dicts, idMapStore, targetLookup, sourceLookup);
                 Object v = transformEngine.evalExpr(expr, quickEnv);
                 if (v != null) {
                     return stringifyScalar(v);
@@ -1816,7 +1758,8 @@ public class RowXRayService {
         if (itemField == null) {
             return items.get(0);
         }
-        Object actualVal = getMapValueIgnoreCase(targetRow, itemField.getTargetCol());
+        String itemTargetCol = itemField.getTargetCol() != null ? itemField.getTargetCol().trim() : null;
+        Object actualVal = getMapValueIgnoreCase(targetRow, itemTargetCol);
         if (actualVal == null) {
             return items.get(0);
         }

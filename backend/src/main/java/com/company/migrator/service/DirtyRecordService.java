@@ -246,8 +246,6 @@ public class DirtyRecordService {
         }
         MigExecBatch batch = batchMapper.selectById(rec.getBatchId());
         MigProject project = projectService.getById(batch.getProjectId());
-        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
-        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 
@@ -395,8 +393,6 @@ public class DirtyRecordService {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
         }
         MigProject project = projectService.getById(batch.getProjectId());
-        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
-        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 
@@ -967,6 +963,10 @@ public class DirtyRecordService {
                     if (sigSb.length() > 0) sigSb.append(',');
                     sigSb.append(cm.getName().toLowerCase());
                 }
+                if (writeCols.isEmpty()) {
+                    failedErrors.put(rec.getId(), "最新映射规则中目标表 [" + matchedTs.getTable() + "] 无有效目标列映射，无法重放写入");
+                    continue;
+                }
 
                 TargetRow firstRow = emitted.get(0);
                 Map<String, Object> newRowMap = new LinkedHashMap<String, Object>();
@@ -1046,8 +1046,6 @@ public class DirtyRecordService {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
         }
         MigProject project = projectService.getById(batch.getProjectId());
-        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
-        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 

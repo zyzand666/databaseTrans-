@@ -82,7 +82,7 @@ export interface GridSourceColMeta {
 
 export interface FieldMappingGridHandle {
   scrollToRowByUid: (uid: string) => boolean;
-  focusCell: (uid: string, col: GridEditCol) => void;
+  focusCell: (uid: string, col: GridEditCol) => boolean;
 }
 
 export interface FieldMappingGridProps {
@@ -1452,11 +1452,11 @@ const FieldMappingGrid = React.memo(
       },
       focusCell: (uid: string, col: GridEditCol) => {
         const idx = rows.findIndex((r) => r.uid === uid);
-        if (idx >= 0) {
-          virtualizer.scrollToIndex(idx, { align: 'center' });
-        }
+        if (idx < 0) return false;
+        virtualizer.scrollToIndex(idx, { align: 'center' });
         setFocusedCell({ uid, col });
         setActiveCell({ uid, col });
+        return true;
       },
     }),
     [rows, virtualizer]
@@ -1682,10 +1682,10 @@ const FieldMappingGrid = React.memo(
   const someVisibleSelected = !allVisibleSelected && rows.some((r) => selectedUidSet.has(r.uid));
 
   const gridTemplateColumns = inlineSampleEnabled
-    ? '34px 48px minmax(196px, 1.12fr) 92px minmax(192px, 1.08fr) minmax(172px, 0.92fr) 118px minmax(224px, 1.05fr) 88px'
-    : '34px 48px minmax(225px, 1.25fr) 92px minmax(215px, 1.15fr) minmax(190px, 1fr) 118px 88px';
+    ? '32px 44px minmax(164px, 1.12fr) 86px minmax(164px, 1.08fr) minmax(144px, 0.9fr) 100px minmax(188px, 1.06fr) 82px'
+    : '32px 44px minmax(190px, 1.25fr) 86px minmax(186px, 1.15fr) minmax(168px, 1fr) 100px 82px';
 
-  const minGridWidth = inlineSampleEnabled ? 1164 : 1010;
+  const minGridWidth = inlineSampleEnabled ? 1004 : 888;
 
   const virtualItems = virtualizer.getVirtualItems();
 

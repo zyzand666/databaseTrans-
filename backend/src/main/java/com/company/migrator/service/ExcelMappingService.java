@@ -2781,8 +2781,11 @@ public class ExcelMappingService {
                 Integer fRow = d.fieldRowMap.get(fm);
                 String tgtCol = safeStr(fm.getTargetCol());
                 if (tgtCol.isEmpty()) {
-                    // Placeholder mapping row with blank targetCol: emit mild WARN (not blocking ERROR)
-                    // so pending-evaluation legacy columns with remarks/reviewStatus can round-trip cleanly.
+                    // Placeholder mapping row with blank targetCol: still audit lookup SQL calls so preview & commit
+                    // security gates stay 100% consistent, then emit mild WARN for pending-evaluation round-trip.
+                    if (!isBlank(fm.getExpr())) {
+                        checkTargetLookupSqlInExpr(fm.getExpr(), SHEET_FIELDS, fRow, "公式或常量值", d.issues);
+                    }
                     String srcCol = safeStr(fm.getSourceCol());
                     String hint = !srcCol.isEmpty() ? "来源字段「" + srcCol + "」" : "该行";
                     d.issues.add(issue("WARN", SHEET_FIELDS, fRow, "目标字段名",
@@ -2971,115 +2974,16 @@ public class ExcelMappingService {
     }
 
     /**
-     * Strictly inspects every targetRow(...) / targetSql(...) invocation outside Aviator string literals.
-     * Enforces that the first argument MUST be a single standalone static string literal (opening quote,
-     * body, closing quote, followed after optional whitespace by ',' or ')'), blocking '+' concatenation,
-     * concat(...), variable references, parenthesized expressions, and any non-read-only SQL.
+     * Strictly inspects every targetRow / targetSql / sourceRow / sourceSql invocation outside Aviator string literals.
+     * Delegates to {@link TransformEngine#validateLookupCallsInExpr(String)} so escape decoding (\n, \r, \t, unicode)
+     * and read-only SQL checks stay 100% consistent across Excel import, strict DSL validation, lint, and runtime.
      */
     private static void inspectTargetLookupCalls(String expr, List<String> violations) {
         if (isBlank(expr)) return;
-        int len = expr.length();
-        int i = 0;
-        while (i < len) {
-            char ch = expr.charAt(i);
-            // Ignore anything inside Aviator string literals
-            if (ch == '\'' || ch == '"') {
-                i = skipAviatorStringLiteral(expr, i);
-                continue;
-            }
-            if (Character.isLetter(ch) || ch == '_' || ch == '$') {
-                int start = i;
-                i++;
-                while (i < len && (Character.isLetterOrDigit(expr.charAt(i))
-                        || expr.charAt(i) == '_' || expr.charAt(i) == '$')) {
-                    i++;
-                }
-                String ident = expr.substring(start, i);
-                if ("targetRow".equals(ident) || "targetSql".equals(ident)
-                        || "sourceRow".equals(ident) || "sourceSql".equals(ident)) {
-                    int p = skipWhitespace(expr, i);
-                    if (p < len && expr.charAt(p) == '(') {
-                        int argStart = skipWhitespace(expr, p + 1);
-                        if (argStart >= len) {
-                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态只读 SELECT 字符串字面量");
-                            i = p + 1;
-                            continue;
-                        }
-                        char quote = expr.charAt(argStart);
-                        if (quote != '\'' && quote != '"') {
-                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态只读 SQL 字符串字面量（禁止传入变量、concat(...) 等函数或括号表达式）");
-                            i = p + 1;
-                            continue;
-                        }
-                        StringBuilder sqlBuf = new StringBuilder();
-                        int cur = argStart + 1;
-                        boolean closed = false;
-                        while (cur < len) {
-                            char sc = expr.charAt(cur);
-                            if (sc == '\\' && cur + 1 < len) {
-                                sqlBuf.append(expr.charAt(cur + 1));
-                                cur += 2;
-                                continue;
-                            }
-                            if (sc == quote) {
-                                closed = true;
-                                cur++;
-                                break;
-                            }
-                            sqlBuf.append(sc);
-                            cur++;
-                        }
-                        if (!closed) {
-                            violations.add(ident + " 安全校验未通过：SQL 字符串字面量未闭合");
-                            i = len;
-                            continue;
-                        }
-                        int afterQuote = skipWhitespace(expr, cur);
-                        if (afterQuote >= len || (expr.charAt(afterQuote) != ',' && expr.charAt(afterQuote) != ')')) {
-                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态字符串字面量，禁止使用 + 拼接或其他复合表达式");
-                            i = cur;
-                            continue;
-                        }
-                        String sqlErr = validateReadOnlySelectSqlSafe(sqlBuf.toString(), ident);
-                        if (sqlErr != null) {
-                            violations.add(sqlErr);
-                        }
-                        // Continue scanning after closing quote so nested targetRow/targetSql in remaining args are also checked
-                        i = cur;
-                        continue;
-                    }
-                }
-                continue;
-            }
-            i++;
+        List<String> errs = TransformEngine.validateLookupCallsInExpr(expr);
+        if (errs != null && !errs.isEmpty()) {
+            violations.addAll(errs);
         }
-    }
-
-    private static int skipAviatorStringLiteral(String s, int quoteIdx) {
-        int len = s.length();
-        char quote = s.charAt(quoteIdx);
-        int i = quoteIdx + 1;
-        while (i < len) {
-            char c = s.charAt(i);
-            if (c == '\\' && i + 1 < len) {
-                i += 2;
-                continue;
-            }
-            if (c == quote) {
-                return i + 1;
-            }
-            i++;
-        }
-        return len;
-    }
-
-    private static int skipWhitespace(String s, int idx) {
-        int len = s.length();
-        int i = idx;
-        while (i < len && Character.isWhitespace(s.charAt(i))) {
-            i++;
-        }
-        return i;
     }
 
     /**
@@ -3821,6 +3725,9 @@ public class ExcelMappingService {
             Map<String, MappingJobDsl.FieldMappingSpec> oldFieldByTableColUpper =
                     (preserveReviewStatus || preserveRemark)
                             ? new HashMap<String, MappingJobDsl.FieldMappingSpec>() : null;
+            Map<String, java.util.ArrayDeque<MappingJobDsl.FieldMappingSpec>> oldPlaceholderByKey =
+                    (preserveReviewStatus || preserveRemark)
+                            ? new HashMap<String, java.util.ArrayDeque<MappingJobDsl.FieldMappingSpec>>() : null;
             for (MappingJobDsl.TargetTableSpec ot : oldDsl.getTargets()) {
                 if (ot == null || isBlank(ot.getTable())) continue;
                 String tblUp = ot.getTable().trim().toUpperCase(Locale.ROOT);
@@ -3829,10 +3736,20 @@ public class ExcelMappingService {
                 }
                 if (oldFieldByTableColUpper != null && ot.getFieldMappings() != null) {
                     for (MappingJobDsl.FieldMappingSpec ofm : ot.getFieldMappings()) {
-                        if (ofm == null || isBlank(ofm.getTargetCol())) continue;
-                        String key = tblUp + "|" + ofm.getTargetCol().trim().toUpperCase(Locale.ROOT);
-                        if (!oldFieldByTableColUpper.containsKey(key)) {
-                            oldFieldByTableColUpper.put(key, ofm);
+                        if (ofm == null) continue;
+                        if (MappingJobDsl.hasTargetCol(ofm)) {
+                            String key = tblUp + "|" + ofm.getTargetCol().trim().toUpperCase(Locale.ROOT);
+                            if (!oldFieldByTableColUpper.containsKey(key)) {
+                                oldFieldByTableColUpper.put(key, ofm);
+                            }
+                        } else if (oldPlaceholderByKey != null) {
+                            String phKey = buildPlaceholderPreserveKey(tblUp, ofm);
+                            java.util.ArrayDeque<MappingJobDsl.FieldMappingSpec> q = oldPlaceholderByKey.get(phKey);
+                            if (q == null) {
+                                q = new java.util.ArrayDeque<MappingJobDsl.FieldMappingSpec>();
+                                oldPlaceholderByKey.put(phKey, q);
+                            }
+                            q.addLast(ofm);
                         }
                     }
                 }
@@ -3846,9 +3763,18 @@ public class ExcelMappingService {
                 }
                 if (oldFieldByTableColUpper != null && nt.getFieldMappings() != null) {
                     for (MappingJobDsl.FieldMappingSpec nfm : nt.getFieldMappings()) {
-                        if (nfm == null || isBlank(nfm.getTargetCol())) continue;
-                        String key = tblUp + "|" + nfm.getTargetCol().trim().toUpperCase(Locale.ROOT);
-                        MappingJobDsl.FieldMappingSpec oldFm = oldFieldByTableColUpper.get(key);
+                        if (nfm == null) continue;
+                        MappingJobDsl.FieldMappingSpec oldFm;
+                        if (MappingJobDsl.hasTargetCol(nfm)) {
+                            String key = tblUp + "|" + nfm.getTargetCol().trim().toUpperCase(Locale.ROOT);
+                            oldFm = oldFieldByTableColUpper.get(key);
+                        } else if (oldPlaceholderByKey != null) {
+                            String phKey = buildPlaceholderPreserveKey(tblUp, nfm);
+                            java.util.ArrayDeque<MappingJobDsl.FieldMappingSpec> q = oldPlaceholderByKey.get(phKey);
+                            oldFm = (q != null && !q.isEmpty()) ? q.pollFirst() : null;
+                        } else {
+                            oldFm = null;
+                        }
                         if (oldFm == null) continue;
                         if (preserveReviewStatus) {
                             nfm.setReviewStatus(oldFm.getReviewStatus());
@@ -3868,6 +3794,12 @@ public class ExcelMappingService {
                 }
             }
         }
+    }
+
+    private static String buildPlaceholderPreserveKey(String tblUp, MappingJobDsl.FieldMappingSpec fm) {
+        String srcUp = fm.getSourceCol() != null ? fm.getSourceCol().trim().toUpperCase(Locale.ROOT) : "";
+        String modeUp = !isBlank(fm.getMode()) ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+        return tblUp + "|__PH__|" + srcUp + "|" + modeUp;
     }
 
     private static boolean startsWithFormulaTrigger(String s) {

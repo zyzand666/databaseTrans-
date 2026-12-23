@@ -2169,7 +2169,7 @@ function scanAviatorStringContext(docText: string, pos: number): AviatorStringSc
   return { inString: false };
 }
 
-// ==================== Read-only SQL Keywords for targetRow / targetSql ====================
+// ==================== Read-only SQL Keywords for targetRow / targetSql / sourceRow / sourceSql ====================
 const TARGET_SQL_KEYWORDS: Array<{ label: string; detail: string; desc: string }> = [
   { label: 'SELECT', detail: 'SQL 关键字', desc: '指定查询返回的列列表。' },
   { label: 'FROM', detail: 'SQL 关键字', desc: '指定查询的目标库数据表。' },
@@ -2192,6 +2192,22 @@ const TARGET_SQL_KEYWORDS: Array<{ label: string; detail: string; desc: string }
   { label: 'DISTINCT', detail: 'SQL 关键字', desc: '去重查询结果。' },
   { label: 'AS', detail: 'SQL 关键字', desc: '为列或表指定别名。' },
 ];
+
+const SOURCE_SQL_KEYWORD_DESC_OVERRIDES: Record<string, string> = {
+  FROM: '指定查询的老库 / 源库数据表。',
+  'ORDER BY': '按列排序，sourceRow / sourceSql 自动取排序后的首行。',
+  JOIN: '内连接另一张老库 / 源库数据表。',
+  'LEFT JOIN': '左外连接另一张老库 / 源库数据表。',
+};
+
+function getSqlKeywordsForSide(dbSide: 'target' | 'source') {
+  if (dbSide !== 'source') return TARGET_SQL_KEYWORDS;
+  return TARGET_SQL_KEYWORDS.map((kw) =>
+    SOURCE_SQL_KEYWORD_DESC_OVERRIDES[kw.label]
+      ? { ...kw, desc: SOURCE_SQL_KEYWORD_DESC_OVERRIDES[kw.label] }
+      : kw
+  );
+}
 
 const TARGET_SQL_SECTIONS: Record<'table' | 'alias' | 'column' | 'keyword', CompletionSection> = {
   alias: { name: 'SQL 表别名', rank: 1 },
@@ -2587,7 +2603,7 @@ async function completeLookupSqlArg(
   }
 
   // 3c. SQL keywords (strictly lower weight than columns & tables in column context)
-  for (const kw of TARGET_SQL_KEYWORDS) {
+  for (const kw of getSqlKeywordsForSide(dbSide)) {
     const sc = matchScore(query, kw.label, kw.desc);
     if (sc === null) continue;
     scored.push({

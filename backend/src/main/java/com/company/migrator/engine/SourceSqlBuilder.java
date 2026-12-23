@@ -41,7 +41,7 @@ public class SourceSqlBuilder {
     private static final Pattern SAFE_SCHEMA_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
     private static final Pattern FORBIDDEN_SQL = Pattern.compile(
             "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|EXECUTE|CALL|CREATE|COPY|DO|PREPARE)\\b"
-            + "|\\bFOR\\s+UPDATE\\b"
+            + "|\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b"
             + "|\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b"
             + "|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
     private static final Pattern LEADING_ON_PATTERN = Pattern.compile("(?i)^ON(?:\\s+|(?=\\())");
@@ -937,7 +937,7 @@ public class SourceSqlBuilder {
             }
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i += 2;
-                while (i < len && sql.charAt(i) != '\n') {
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
                     i++;
                 }
                 out.append(' ');
@@ -1967,7 +1967,7 @@ public class SourceSqlBuilder {
             // Line comment --
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i += 2;
-                while (i < len && sql.charAt(i) != '\n') i++;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i++;
                 continue;
             }
             // Block comment /* ... */

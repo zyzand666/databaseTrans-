@@ -316,7 +316,8 @@ public class TransformEngine {
                 for (int i = 1; i < args.length; i++) {
                     params[i - 1] = args[i].getValue(env);
                 }
-                Object res = provider.queryScalar(sql, params);
+                boolean failFast = Boolean.TRUE.equals(env.get("__lookupFailFast"));
+                Object res = failFast ? provider.queryScalar(sql, params, true) : provider.queryScalar(sql, params);
                 return wrapAviatorValue(res);
             }
         });
@@ -338,7 +339,8 @@ public class TransformEngine {
                 for (int i = 1; i < args.length; i++) {
                     params[i - 1] = args[i].getValue(env);
                 }
-                Map<String, Object> row = provider.queryRow(sql, params);
+                boolean failFast = Boolean.TRUE.equals(env.get("__lookupFailFast"));
+                Map<String, Object> row = failFast ? provider.queryRow(sql, params, true) : provider.queryRow(sql, params);
                 return row != null ? AviatorRuntimeJavaType.valueOf(row) : AviatorNil.NIL;
             }
         });
@@ -360,7 +362,8 @@ public class TransformEngine {
                 for (int i = 1; i < args.length; i++) {
                     params[i - 1] = args[i].getValue(env);
                 }
-                Object res = provider.queryScalar(sql, params);
+                boolean failFast = Boolean.TRUE.equals(env.get("__lookupFailFast"));
+                Object res = failFast ? provider.queryScalar(sql, params, true) : provider.queryScalar(sql, params);
                 return wrapAviatorValue(res);
             }
         });
@@ -382,7 +385,8 @@ public class TransformEngine {
                 for (int i = 1; i < args.length; i++) {
                     params[i - 1] = args[i].getValue(env);
                 }
-                Map<String, Object> row = provider.queryRow(sql, params);
+                boolean failFast = Boolean.TRUE.equals(env.get("__lookupFailFast"));
+                Map<String, Object> row = failFast ? provider.queryRow(sql, params, true) : provider.queryRow(sql, params);
                 return row != null ? AviatorRuntimeJavaType.valueOf(row) : AviatorNil.NIL;
             }
         });
@@ -2355,10 +2359,248 @@ public class TransformEngine {
     private static final Set<String> FORBIDDEN_INTERNAL_VARS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
                     "__instance__", "__env__", "__exp__", "__args__",
-                    "__seq", "__dicts", "__idmapstore", "__targetlookup", "__sourcelookup"
+                    "__seq", "__dicts", "__idmapstore", "__targetlookup", "__sourcelookup", "__lookupfailfast"
             )));
     private static final Pattern FORBIDDEN_REFLECTION_PROP = Pattern.compile(
             "(?i)(?:^|\\.)(?:classloader|protectiondomain|declaredmethods|declaredfields)(?:\\.|$)");
+
+    /**
+     * Statically validates every targetSql / targetRow / sourceSql / sourceRow invocation in an Aviator expression.
+     * Enforces:
+     * 1. First argument must be a standalone static string literal ('...' or "..."), forbidding dynamic concatenation,
+     *    variables, function calls, parenthesized expressions, and Aviator #{...} interpolation;
+     * 2. Properly unescapes Aviator/Java string escape sequences (\n, \r, \t, \b, \f, \\, \', \", unicode) so
+     *    static auditing sees the exact SQL string that Aviator will pass to JDBC at runtime;
+     * 3. Validates the unescaped SQL through TargetLookupCache.validateReadOnlyQuery(sql, isSource).
+     *
+     * @return list of Chinese error messages (empty list if valid)
+     */
+    public static List<String> validateLookupCallsInExpr(String expr) {
+        if (expr == null || expr.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> violations = new ArrayList<String>();
+        int len = expr.length();
+        int i = 0;
+        while (i < len) {
+            char ch = expr.charAt(i);
+            // Skip Aviator single-line comments (## ... up to CR/LF)
+            if (ch == '#' && i + 1 < len && expr.charAt(i + 1) == '#') {
+                i = skipAviatorLineComment(expr, i);
+                continue;
+            }
+            // Skip top-level string literals
+            if (ch == '\'' || ch == '"') {
+                i = skipAviatorStringLiteral(expr, i);
+                continue;
+            }
+            if (Character.isLetter(ch) || ch == '_' || ch == '$') {
+                int start = i;
+                i++;
+                while (i < len && (Character.isLetterOrDigit(expr.charAt(i))
+                        || expr.charAt(i) == '_' || expr.charAt(i) == '$')) {
+                    i++;
+                }
+                String ident = expr.substring(start, i);
+                if ("targetSql".equals(ident) || "targetRow".equals(ident)
+                        || "sourceSql".equals(ident) || "sourceRow".equals(ident)) {
+                    // Ignore property access like obj.sourceSql(...)
+                    int prev = start - 1;
+                    while (prev >= 0 && Character.isWhitespace(expr.charAt(prev))) {
+                        prev--;
+                    }
+                    if (prev >= 0 && expr.charAt(prev) == '.') {
+                        continue;
+                    }
+                    int p = skipWsAndComments(expr, i);
+                    if (p < len && expr.charAt(p) == '(') {
+                        boolean isSource = "sourceSql".equals(ident) || "sourceRow".equals(ident);
+                        int argStart = skipWsAndComments(expr, p + 1);
+                        if (argStart >= len) {
+                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态只读 SELECT 字符串字面量");
+                            i = p + 1;
+                            continue;
+                        }
+                        char quote = expr.charAt(argStart);
+                        if (quote != '\'' && quote != '"') {
+                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态只读 SQL 字符串字面量（禁止传入变量、concat(...) 等函数或括号表达式）");
+                            i = p + 1;
+                            continue;
+                        }
+                        StringBuilder sqlBuf = new StringBuilder();
+                        int cur = argStart + 1;
+                        boolean closed = false;
+                        boolean hasInterpolation = false;
+                        boolean invalidUnicodeEscape = false;
+                        while (cur < len) {
+                            char sc = expr.charAt(cur);
+                            if (sc == '\\') {
+                                if (cur + 1 >= len) {
+                                    break;
+                                }
+                                char next = expr.charAt(cur + 1);
+                                switch (next) {
+                                    case 'n':
+                                        sqlBuf.append('\n');
+                                        cur += 2;
+                                        break;
+                                    case 'r':
+                                        sqlBuf.append('\r');
+                                        cur += 2;
+                                        break;
+                                    case 't':
+                                        sqlBuf.append('\t');
+                                        cur += 2;
+                                        break;
+                                    case 'b':
+                                        sqlBuf.append('\b');
+                                        cur += 2;
+                                        break;
+                                    case 'f':
+                                        sqlBuf.append('\f');
+                                        cur += 2;
+                                        break;
+                                    case '\\':
+                                        sqlBuf.append('\\');
+                                        cur += 2;
+                                        break;
+                                    case '\'':
+                                        sqlBuf.append('\'');
+                                        cur += 2;
+                                        break;
+                                    case '"':
+                                        sqlBuf.append('"');
+                                        cur += 2;
+                                        break;
+                                    case 'u': {
+                                        if (cur + 5 < len) {
+                                            int codePoint = parseHex4(expr, cur + 2);
+                                            if (codePoint >= 0) {
+                                                sqlBuf.append((char) codePoint);
+                                                cur += 6;
+                                            } else {
+                                                invalidUnicodeEscape = true;
+                                                cur += 2;
+                                            }
+                                        } else {
+                                            invalidUnicodeEscape = true;
+                                            cur += 2;
+                                        }
+                                        break;
+                                    }
+                                    default:
+                                        sqlBuf.append(next);
+                                        cur += 2;
+                                        break;
+                                }
+                                continue;
+                            }
+                            if (sc == quote) {
+                                closed = true;
+                                cur++;
+                                break;
+                            }
+                            if (sc == '#' && cur + 1 < len && expr.charAt(cur + 1) == '{') {
+                                hasInterpolation = true;
+                            }
+                            sqlBuf.append(sc);
+                            cur++;
+                        }
+                        if (!closed) {
+                            violations.add(ident + " 安全校验未通过：SQL 字符串字面量未闭合");
+                            i = len;
+                            continue;
+                        }
+                        if (invalidUnicodeEscape) {
+                            violations.add(ident + " 安全校验未通过：SQL 字符串包含非法 \\uXXXX Unicode 转义序列");
+                            i = cur;
+                            continue;
+                        }
+                        if (hasInterpolation) {
+                            violations.add(ident + " 安全校验未通过：禁止在 SQL 字符串中使用 #{...} 动态插值，请改用 ? 占位符传参");
+                            i = cur;
+                            continue;
+                        }
+                        int afterQuote = skipWsAndComments(expr, cur);
+                        if (afterQuote >= len || (expr.charAt(afterQuote) != ',' && expr.charAt(afterQuote) != ')')) {
+                            violations.add(ident + " 安全校验未通过：首参必须是唯一独立的静态字符串字面量，禁止使用 + 拼接或其他复合表达式");
+                            i = cur;
+                            continue;
+                        }
+                        String unescapedSql = sqlBuf.toString();
+                        try {
+                            TargetLookupCache.validateReadOnlyQuery(unescapedSql, isSource);
+                        } catch (Exception ex) {
+                            String msg = ex.getMessage() != null ? ex.getMessage() : "仅允许执行只读 SELECT / WITH 查询语句";
+                            violations.add(ident + " 安全校验未通过：" + msg);
+                        }
+                        i = afterQuote;
+                        continue;
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        return violations;
+    }
+
+    private static int skipAviatorLineComment(String expr, int start) {
+        int i = start + 2;
+        int len = expr.length();
+        while (i < len && expr.charAt(i) != '\n' && expr.charAt(i) != '\r') {
+            i++;
+        }
+        return i;
+    }
+
+    private static int skipWsAndComments(String expr, int start) {
+        int i = start;
+        int len = expr.length();
+        while (i < len) {
+            char c = expr.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            if (c == '#' && i + 1 < len && expr.charAt(i + 1) == '#') {
+                i = skipAviatorLineComment(expr, i);
+                continue;
+            }
+            break;
+        }
+        return i;
+    }
+
+    private static int skipAviatorStringLiteral(String expr, int start) {
+        char quote = expr.charAt(start);
+        int i = start + 1;
+        int len = expr.length();
+        while (i < len) {
+            char c = expr.charAt(i);
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                return i + 1;
+            }
+            i++;
+        }
+        return len;
+    }
+
+    private static int parseHex4(String s, int offset) {
+        int val = 0;
+        for (int k = 0; k < 4; k++) {
+            int d = Character.digit(s.charAt(offset + k), 16);
+            if (d < 0) {
+                return -1;
+            }
+            val = (val << 4) | d;
+        }
+        return val;
+    }
 
     private static void assertSafeCompiledExpression(Expression compiled) {
         if (compiled == null) {
@@ -2390,6 +2632,10 @@ public class TransformEngine {
         }
         Expression compiled = aviator.compile(expr, true);
         assertSafeCompiledExpression(compiled);
+        List<String> lookupErrors = validateLookupCallsInExpr(expr);
+        if (!lookupErrors.isEmpty()) {
+            throw new IllegalArgumentException(lookupErrors.get(0));
+        }
         if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
             synchronized (exprCache) {
                 if (exprCache.size() >= MAX_EXPR_CACHE_SIZE) {
@@ -2511,6 +2757,10 @@ public class TransformEngine {
         try {
             Expression compiled = aviator.compile(trimmed, false);
             assertSafeCompiledExpression(compiled);
+            List<String> lookupErrors = validateLookupCallsInExpr(trimmed);
+            if (!lookupErrors.isEmpty()) {
+                return new CachedExprValidation(lookupErrors.get(0), Collections.<String>emptyList());
+            }
             if (isCondition) {
                 // Detect accidental single '=' assignment (exclude ==, !=, >=, <=, =~)
                 if (SINGLE_ASSIGN_EQ_PATTERN.matcher(scrubbed).find()) {
@@ -2594,6 +2844,14 @@ public class TransformEngine {
         try {
             compiled = aviator.compile(trimmed, true);
             assertSafeCompiledExpression(compiled);
+            List<String> lookupErrors = validateLookupCallsInExpr(trimmed);
+            if (!lookupErrors.isEmpty()) {
+                ExprEvalItem err = new ExprEvalItem();
+                err.setOk(false);
+                err.setError(lookupErrors.get(0));
+                out.add(err);
+                return out;
+            }
         } catch (Exception ex) {
             ExprEvalItem err = new ExprEvalItem();
             err.setOk(false);
@@ -2611,9 +2869,15 @@ public class TransformEngine {
                     continue;
                 }
                 String cvName = cv.getName().trim();
+                String cvExpr = cv.getExpr().trim();
                 try {
-                    Expression ce = aviator.compile(cv.getExpr().trim(), true);
+                    Expression ce = aviator.compile(cvExpr, true);
                     assertSafeCompiledExpression(ce);
+                    List<String> cvLookupErrors = validateLookupCallsInExpr(cvExpr);
+                    if (!cvLookupErrors.isEmpty()) {
+                        ctxCompileErrors.put(cvName, cvLookupErrors.get(0));
+                        continue;
+                    }
                     ctxVarNames.add(cvName);
                     ctxVarCompiled.add(ce);
                 } catch (Exception ex) {
@@ -2655,6 +2919,7 @@ public class TransformEngine {
             }
             env.put("__seq", seqView);
             env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
+            env.put("__lookupFailFast", Boolean.TRUE);
             if (targetLookup != null) {
                 env.put("__targetLookup", targetLookup);
             }
@@ -2779,8 +3044,16 @@ public class TransformEngine {
             return row.values().iterator().next();
         }
 
+        default Object queryScalar(String sql, Object[] params, boolean failFast) {
+            return queryScalar(sql, params);
+        }
+
         default Map<String, Object> queryRow(String sql, Object[] params) {
             return null;
+        }
+
+        default Map<String, Object> queryRow(String sql, Object[] params, boolean failFast) {
+            return queryRow(sql, params);
         }
     }
 

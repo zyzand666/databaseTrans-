@@ -2795,8 +2795,11 @@ public class McpToolService {
             for (Object entryObj : (List<?>) patch.get("upsertFieldMappings")) {
                 if (!(entryObj instanceof Map)) continue;
                 Map<String, Object> entry = (Map<String, Object>) entryObj;
-                if (entry.containsKey("targetCol")) {
-                    // 便捷简写：直接传 FieldMappingSpec 列表，默认作用于第一个目标表
+                if (entry.containsKey("targetCol")
+                        || (!entry.containsKey("mappings") && !entry.containsKey("fieldMappings")
+                        && (entry.containsKey("sourceCol") || entry.containsKey("expr")
+                        || entry.containsKey("constVal") || entry.containsKey("mode")))) {
+                    // 便捷简写：直接传 FieldMappingSpec 列表（含空目标列占位行），默认作用于第一个目标表
                     if (dsl.getTargets() != null && !dsl.getTargets().isEmpty()) {
                         upsertTargetFieldMappings(dsl.getTargets().get(0), Collections.singletonList(entry));
                     }
@@ -3032,13 +3035,24 @@ public class McpToolService {
         }
         for (Object obj : items) {
             MappingJobDsl.FieldMappingSpec fm = objectMapper.convertValue(obj, MappingJobDsl.FieldMappingSpec.class);
-            if (fm == null || fm.getTargetCol() == null || fm.getTargetCol().trim().isEmpty()) continue;
+            if (fm == null) continue;
             if (fm.getMode() == null || fm.getMode().trim().isEmpty()) fm.setMode("DIRECT");
             if (fm.getOnExceedLen() == null || fm.getOnExceedLen().trim().isEmpty()) fm.setOnExceedLen("ERROR");
+            if (!MappingJobDsl.hasTargetCol(fm)) {
+                // Blank targetCol placeholder row: append with targetCol="" and default reviewStatus="PENDING"
+                fm.setTargetCol("");
+                if (isBlank(fm.getReviewStatus())) {
+                    fm.setReviewStatus("PENDING");
+                }
+                tgt.getFieldMappings().add(fm);
+                continue;
+            }
+            String trimmedTgt = fm.getTargetCol().trim();
+            fm.setTargetCol(trimmedTgt);
             boolean replaced = false;
             for (int i = 0; i < tgt.getFieldMappings().size(); i++) {
                 MappingJobDsl.FieldMappingSpec ex = tgt.getFieldMappings().get(i);
-                if (ex.getTargetCol() != null && ex.getTargetCol().equalsIgnoreCase(fm.getTargetCol().trim())) {
+                if (ex != null && ex.getTargetCol() != null && ex.getTargetCol().trim().equalsIgnoreCase(trimmedTgt)) {
                     tgt.getFieldMappings().set(i, fm);
                     replaced = true;
                     break;
@@ -3325,8 +3339,11 @@ public class McpToolService {
                 if (t.getRowExplode() != null && t.getRowExplode().isEnabled()) {
                     tm.put("rowExplode", t.getRowExplode());
                 }
-                int totalFields = t.getFieldMappings() != null ? t.getFieldMappings().size() : 0;
-                tm.put("fieldCount", Integer.valueOf(totalFields));
+                int effectiveFields = MappingJobDsl.effectiveFieldMappings(t).size();
+                int totalRawFields = t.getFieldMappings() != null ? t.getFieldMappings().size() : 0;
+                int placeholderFields = countPlaceholderFieldMappings(t);
+                tm.put("fieldCount", Integer.valueOf(effectiveFields));
+                tm.put("placeholderFieldCount", Integer.valueOf(placeholderFields));
                 if (includeFields) {
                     List<Map<String, Object>> fms = new ArrayList<Map<String, Object>>();
                     if (t.getFieldMappings() != null) {
@@ -3350,10 +3367,12 @@ public class McpToolService {
                             if (fm.getOnExceedLen() != null && !"ERROR".equalsIgnoreCase(fm.getOnExceedLen())) {
                                 f.put("onExceedLen", fm.getOnExceedLen());
                             }
+                            if (!isBlank(fm.getReviewStatus())) f.put("reviewStatus", fm.getReviewStatus());
+                            if (!isBlank(fm.getRemark())) f.put("remark", fm.getRemark());
                             fms.add(f);
                         }
                     }
-                    if (fms.size() != totalFields) {
+                    if (fms.size() != totalRawFields) {
                         tm.put("returnedFieldCount", Integer.valueOf(fms.size()));
                     }
                     tm.put("fieldMappings", fms);
@@ -3365,7 +3384,23 @@ public class McpToolService {
         return m;
     }
 
+    private static int countPlaceholderFieldMappings(MappingJobDsl.TargetTableSpec t) {
+        if (t == null || t.getFieldMappings() == null || t.getFieldMappings().isEmpty()) {
+            return 0;
+        }
+        int cnt = 0;
+        for (MappingJobDsl.FieldMappingSpec fm : t.getFieldMappings()) {
+            if (fm != null && !MappingJobDsl.hasTargetCol(fm)) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
     private static boolean isPlainDirectField(MappingJobDsl.FieldMappingSpec fm) {
+        if (!MappingJobDsl.hasTargetCol(fm)) {
+            return false;
+        }
         String mode = fm.getMode() != null ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
         boolean hasTransforms = fm.getTransforms() != null && !fm.getTransforms().isEmpty();
         boolean hasDefault = !isBlank(fm.getDefaultVal());
@@ -3375,7 +3410,7 @@ public class McpToolService {
 
     private static boolean matchesAnyKeywordToken(List<String> tokens, MappingJobDsl.FieldMappingSpec fm) {
         for (String tok : tokens) {
-            if (matchesFuzzy(tok, fm.getTargetCol(), fm.getSourceCol(), fm.getExpr(), fm.getDictCode(), fm.getConstVal())) {
+            if (matchesFuzzy(tok, fm.getTargetCol(), fm.getSourceCol(), fm.getExpr(), fm.getDictCode(), fm.getConstVal(), fm.getRemark())) {
                 return true;
             }
         }
@@ -3434,7 +3469,8 @@ public class McpToolService {
                 Map<String, Object> ts = new LinkedHashMap<String, Object>();
                 ts.put("targetId", t.getTargetId());
                 ts.put("table", t.getTable());
-                ts.put("fieldCount", Integer.valueOf(t.getFieldMappings() != null ? t.getFieldMappings().size() : 0));
+                ts.put("fieldCount", Integer.valueOf(MappingJobDsl.effectiveFieldMappings(t).size()));
+                ts.put("placeholderFieldCount", Integer.valueOf(countPlaceholderFieldMappings(t)));
                 tgtSummary.add(ts);
             }
         }
@@ -3623,7 +3659,8 @@ public class McpToolService {
                 Map<String, Object> td = new LinkedHashMap<String, Object>();
                 td.put("targetTable", tb.getTable());
                 td.put("status", "ADDED");
-                td.put("fieldCount", Integer.valueOf(tb.getFieldMappings() != null ? tb.getFieldMappings().size() : 0));
+                td.put("fieldCount", Integer.valueOf(MappingJobDsl.effectiveFieldMappings(tb).size()));
+                td.put("placeholderFieldCount", Integer.valueOf(countPlaceholderFieldMappings(tb)));
                 targetDiffs.add(td);
                 continue;
             }
@@ -3654,7 +3691,11 @@ public class McpToolService {
                     addedFields.add(compactFieldSpecForDiff(fAfter));
                 } else if (!Objects.equals(writeJsonQuietly(compactFieldSpecForDiff(fBefore)), writeJsonQuietly(compactFieldSpecForDiff(fAfter)))) {
                     Map<String, Object> md = new LinkedHashMap<String, Object>();
-                    md.put("targetCol", fAfter.getTargetCol());
+                    boolean isPlaceholder = !MappingJobDsl.hasTargetCol(fAfter);
+                    md.put("targetCol", isPlaceholder ? "" : fAfter.getTargetCol());
+                    if (isPlaceholder) {
+                        md.put("placeholder", Boolean.TRUE);
+                    }
                     md.put("before", compactFieldSpecForDiff(fBefore));
                     md.put("after", compactFieldSpecForDiff(fAfter));
                     modifiedFields.add(md);
@@ -3736,9 +3777,19 @@ public class McpToolService {
     private Map<String, MappingJobDsl.FieldMappingSpec> indexFieldsByTargetCol(List<MappingJobDsl.FieldMappingSpec> fields) {
         Map<String, MappingJobDsl.FieldMappingSpec> map = new LinkedHashMap<String, MappingJobDsl.FieldMappingSpec>();
         if (fields != null) {
+            Map<String, Integer> placeholderCounts = new HashMap<String, Integer>();
             for (MappingJobDsl.FieldMappingSpec f : fields) {
-                if (f != null && f.getTargetCol() != null && !f.getTargetCol().trim().isEmpty()) {
+                if (f == null) continue;
+                if (MappingJobDsl.hasTargetCol(f)) {
                     map.put(f.getTargetCol().trim().toLowerCase(Locale.ROOT), f);
+                } else {
+                    String srcLow = f.getSourceCol() != null ? f.getSourceCol().trim().toLowerCase(Locale.ROOT) : "";
+                    String modeUp = (f.getMode() == null || "TRANSFORM".equalsIgnoreCase(f.getMode()))
+                            ? "DIRECT" : f.getMode().trim().toUpperCase(Locale.ROOT);
+                    String baseKey = "\0ph|" + srcLow + "|" + modeUp;
+                    int occ = placeholderCounts.containsKey(baseKey) ? placeholderCounts.get(baseKey).intValue() + 1 : 1;
+                    placeholderCounts.put(baseKey, Integer.valueOf(occ));
+                    map.put(baseKey + "#" + occ, f);
                 }
             }
         }
@@ -3747,7 +3798,7 @@ public class McpToolService {
 
     private Map<String, Object> compactFieldSpecForDiff(MappingJobDsl.FieldMappingSpec f) {
         Map<String, Object> m = new LinkedHashMap<String, Object>();
-        m.put("targetCol", f.getTargetCol());
+        m.put("targetCol", MappingJobDsl.hasTargetCol(f) ? f.getTargetCol().trim() : "");
         String mode = (f.getMode() == null || "TRANSFORM".equalsIgnoreCase(f.getMode())) ? "DIRECT" : f.getMode().toUpperCase(Locale.ROOT);
         m.put("mode", mode);
         if (f.getSourceCol() != null && !f.getSourceCol().isEmpty()) m.put("sourceCol", f.getSourceCol());
@@ -3757,6 +3808,12 @@ public class McpToolService {
         if (f.getDefaultVal() != null && !f.getDefaultVal().isEmpty()) m.put("defaultVal", f.getDefaultVal());
         if (f.getTransforms() != null && !f.getTransforms().isEmpty()) m.put("transforms", f.getTransforms());
         if (f.getOnExceedLen() != null && !"ERROR".equalsIgnoreCase(f.getOnExceedLen())) m.put("onExceedLen", f.getOnExceedLen());
+        if (!isBlank(f.getReviewStatus()) && !"CONFIRMED".equalsIgnoreCase(f.getReviewStatus().trim())) {
+            m.put("reviewStatus", f.getReviewStatus().trim().toUpperCase(Locale.ROOT));
+        }
+        if (!isBlank(f.getRemark())) {
+            m.put("remark", f.getRemark().trim());
+        }
         return m;
     }
 

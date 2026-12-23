@@ -13,6 +13,8 @@ import com.company.migrator.entity.MigExecBatch;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigProject;
 import com.company.migrator.entity.MigVerifyReport;
+import com.company.migrator.mcp.McpSemanticAnalyzer;
+import com.company.migrator.mcp.McpToolService;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.RowData;
@@ -82,6 +84,12 @@ public class PlaceholderFieldMappingTest {
 
     @Autowired
     private ExcelMappingService excelMappingService;
+
+    @Autowired
+    private McpSemanticAnalyzer mcpSemanticAnalyzer;
+
+    @Autowired
+    private McpToolService mcpToolService;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -533,6 +541,292 @@ public class PlaceholderFieldMappingTest {
         Assertions.assertEquals("t0.STATUS_CD", importedPh7.getSourceCol());
         Assertions.assertEquals("PENDING", importedPh7.getReviewStatus());
         Assertions.assertEquals("末行占位：待确认状态码去向", importedPh7.getRemark());
+    }
+
+    @Test
+    void testStrictValidationBlocksUnsafeLookupInContextRouteAndPlaceholderRows() {
+        // 1) Placeholder row with write SQL in sourceSql(...) MUST be rejected by validateDslStrict
+        MappingJobDsl phBad = buildInterleavedPlaceholderDsl("JOB_PH_BAD_LOOKUP", "占位行危险反查测试");
+        phBad.getTargets().get(0).getFieldMappings().get(2)
+                .setExpr("sourceSql('SELECT 1 -- hi\\n; DELETE FROM SRC_USER')");
+        BizException phEx = Assertions.assertThrows(BizException.class, () ->
+                MappingJobService.validateDslStrict(phBad, transformEngine, Collections.<String>emptySet(), null));
+        Assertions.assertEquals(ErrorCode.DSL_INVALID, phEx.getCode());
+
+        // 2) contextVars with dynamic concatenation in targetRow(...) MUST be rejected
+        MappingJobDsl ctxBad = buildInterleavedPlaceholderDsl("JOB_CTX_BAD_LOOKUP", "上下文变量动态拼接测试");
+        MappingJobDsl.ContextVarSpec cv = new MappingJobDsl.ContextVarSpec();
+        cv.setName("badVar");
+        cv.setExpr("targetRow('SELECT * FROM TGT_USER WHERE ID = ' + t0.USER_ID)");
+        ctxBad.setContextVars(Collections.singletonList(cv));
+        BizException ctxEx = Assertions.assertThrows(BizException.class, () ->
+                MappingJobService.validateDslStrict(ctxBad, transformEngine, Collections.<String>emptySet(), null));
+        Assertions.assertEquals(ErrorCode.DSL_INVALID, ctxEx.getCode());
+
+        // 3) routeCondition with write SQL in sourceRow(...) MUST be rejected
+        MappingJobDsl routeBad = buildInterleavedPlaceholderDsl("JOB_RC_BAD_LOOKUP", "路由条件危险反查测试");
+        routeBad.getTargets().get(0).setRouteCondition("sourceSql('DROP TABLE SRC_USER') != nil");
+        BizException rcEx = Assertions.assertThrows(BizException.class, () ->
+                MappingJobService.validateDslStrict(routeBad, transformEngine, Collections.<String>emptySet(), null));
+        Assertions.assertEquals(ErrorCode.DSL_INVALID, rcEx.getCode());
+    }
+
+    @Test
+    void testCloneJobPreservesPlaceholderReviewMetadata() throws Exception {
+        LiveEnv env = setupEnv("CLONE");
+        MappingJobDsl dsl = buildInterleavedPlaceholderDsl("JOB_PH_CLONE_SRC", "克隆保留占位行备注源任务");
+        // Set review metadata on a normal mapped column too
+        MappingJobDsl.FieldMappingSpec normalName = dsl.getTargets().get(0).getFieldMappings().get(3);
+        normalName.setReviewStatus("PENDING");
+        normalName.setRemark("普通有效列备注-克隆不勾选保留时应清空");
+
+        MigMappingJob req = new MigMappingJob();
+        req.setProjectId(env.srcProj.getId());
+        req.setJobCode("JOB_PH_CLONE_SRC");
+        req.setJobName("克隆保留占位行备注源任务");
+        req.setEnabled(1);
+        req.setDslJson(objectMapper.writeValueAsString(dsl));
+        req.setDependsOnJson("[]");
+        MigMappingJob saved = mappingJobService.save(req, "初始化克隆源任务", false, false);
+
+        MappingJobService.CloneJobReq cloneReq = new MappingJobService.CloneJobReq();
+        cloneReq.setJobCode("JOB_PH_CLONE_DST");
+        cloneReq.setJobName("克隆目标任务");
+        cloneReq.setPreserveFieldReviews(Boolean.FALSE);
+        MigMappingJob cloned = mappingJobService.cloneJob(saved.getId(), cloneReq);
+
+        MappingJobDsl clonedDsl = mappingJobService.parseDsl(cloned.getDslJson());
+        List<MappingJobDsl.FieldMappingSpec> clonedFms = clonedDsl.getTargets().get(0).getFieldMappings();
+        Assertions.assertEquals(8, clonedFms.size());
+
+        // Normal effective column had its review status & remark cleared
+        Assertions.assertNull(clonedFms.get(3).getReviewStatus());
+        Assertions.assertNull(clonedFms.get(3).getRemark());
+        Assertions.assertNull(clonedFms.get(3).getRemarkUpdatedAt());
+
+        // Placeholder rows RETAINED their reviewStatus & remark
+        Assertions.assertEquals("PENDING", clonedFms.get(0).getReviewStatus());
+        Assertions.assertEquals("新表暂缺此列，待评估是否新增字段", clonedFms.get(0).getRemark());
+        Assertions.assertEquals("空白目标列占位说明", clonedFms.get(4).getRemark());
+        Assertions.assertEquals("PENDING", clonedFms.get(7).getReviewStatus());
+        Assertions.assertEquals("末行占位：待确认状态码去向", clonedFms.get(7).getRemark());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testLintDslFlagsZeroValidColumnsAndUnsafeLookupSql() throws Exception {
+        LiveEnv env = setupEnv("LINT");
+
+        // 1) Target table with ONLY placeholder rows -> lintDsl must emit ERROR diagnostic for 0 valid columns
+        MappingJobDsl allBlankDsl = buildInterleavedPlaceholderDsl("JOB_LINT_ZERO", "零有效列体检测试");
+        MappingJobDsl.TargetTableSpec tgt0 = allBlankDsl.getTargets().get(0);
+        tgt0.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>(
+                Arrays.asList(tgt0.getFieldMappings().get(0), tgt0.getFieldMappings().get(4))));
+
+        Map<String, Object> zeroReport = mcpSemanticAnalyzer.lintDsl(env.srcProj, allBlankDsl);
+        List<String> zeroWarns = (List<String>) zeroReport.get("warnings");
+        Assertions.assertNotNull(zeroWarns);
+        Assertions.assertTrue(zeroWarns.stream().anyMatch(w ->
+                        w.contains("TARGET_NO_VALID_MAPPINGS") && w.contains("缺失") && w.contains("TGT_USER")),
+                "Expected TARGET_NO_VALID_MAPPINGS error in lintDsl warnings, got: " + zeroWarns);
+
+        // 2) EXPR containing write SQL / escape bypass in sourceSql -> lintDsl must emit ERROR diagnostic ("语法错误")
+        MappingJobDsl badLookupDsl = buildInterleavedPlaceholderDsl("JOB_LINT_LOOKUP", "反查安全体检测试");
+        MappingJobDsl.FieldMappingSpec badExprCol = badLookupDsl.getTargets().get(0).getFieldMappings().get(6);
+        badExprCol.setMode("EXPR");
+        badExprCol.setConstVal(null);
+        badExprCol.setExpr("sourceSql('SELECT 1 -- hi\\n; DELETE FROM SRC_USER')");
+
+        Map<String, Object> lookupReport = mcpSemanticAnalyzer.lintDsl(env.srcProj, badLookupDsl);
+        List<String> lookupWarns = (List<String>) lookupReport.get("warnings");
+        Assertions.assertNotNull(lookupWarns);
+        Assertions.assertTrue(lookupWarns.stream().anyMatch(w ->
+                        w.contains("TGT_USER.STATUS_LABEL") && w.contains("语法错误")),
+                "Expected lookup SQL security ERROR in lintDsl warnings, got: " + lookupWarns);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testMcpUpsertFieldMappingsDetailAndSnapshotDiffWithPlaceholders() throws Exception {
+        LiveEnv env = setupEnv("MCP_PH");
+
+        // Build a clean v1 job with 4 effective columns and 0 placeholder rows (preCleanMode=NONE)
+        MappingJobDsl v1Dsl = buildInterleavedPlaceholderDsl("JOB_MCP_PH", "MCP占位行全功能测试");
+        MappingJobDsl.TargetTableSpec tgt = v1Dsl.getTargets().get(0);
+        tgt.getWriteStrategy().setPreCleanMode("NONE");
+        tgt.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>(MappingJobDsl.effectiveFieldMappings(tgt)));
+
+        MigMappingJob req = new MigMappingJob();
+        req.setProjectId(env.srcProj.getId());
+        req.setJobCode("JOB_MCP_PH");
+        req.setJobName("MCP占位行全功能测试");
+        req.setEnabled(1);
+        req.setDslJson(objectMapper.writeValueAsString(v1Dsl));
+        req.setDependsOnJson("[]");
+        MigMappingJob savedV1 = mappingJobService.save(req, "v1无占位行", false, false);
+        Assertions.assertEquals(Integer.valueOf(1), savedV1.getVersion());
+
+        // 1) [P1-4b] MCP upsertFieldMappings appends a blank-targetCol placeholder row (default reviewStatus="PENDING")
+        Map<String, Object> phEntry = new HashMap<String, Object>();
+        phEntry.put("targetCol", "");
+        phEntry.put("mode", "DIRECT");
+        phEntry.put("sourceCol", "t0.LEGACY_EXTRA_1");
+        phEntry.put("remark", "MCP追加待评估占位行");
+
+        Map<String, Object> patch = new HashMap<String, Object>();
+        patch.put("upsertFieldMappings", Collections.singletonList(phEntry));
+
+        Map<String, Object> updateArgs = new HashMap<String, Object>();
+        updateArgs.put("jobId", String.valueOf(savedV1.getId()));
+        updateArgs.put("patch", patch);
+        updateArgs.put("changeNote", "v2追加占位行");
+
+        Map<String, Object> updateRes = mcpToolService.executeTool(
+                "mig_update_mapping_job", updateArgs, "TEST", "127.0.0.1", "full");
+        Assertions.assertEquals(Boolean.TRUE, updateRes.get("ok"), "Update failed: " + updateRes);
+        Map<String, Object> updateData = (Map<String, Object>) updateRes.get("data");
+        Assertions.assertEquals(Integer.valueOf(2), updateData.get("version"));
+        List<Map<String, Object>> updateTargets = (List<Map<String, Object>>) updateData.get("targets");
+        Assertions.assertEquals(Integer.valueOf(4), updateTargets.get(0).get("fieldCount"));
+        Assertions.assertEquals(Integer.valueOf(1), updateTargets.get(0).get("placeholderFieldCount"));
+
+        MappingJobDsl v2Dsl = mappingJobService.parseDsl(mappingJobService.getById(savedV1.getId()).getDslJson());
+        List<MappingJobDsl.FieldMappingSpec> v2Fms = v2Dsl.getTargets().get(0).getFieldMappings();
+        Assertions.assertEquals(5, v2Fms.size());
+        MappingJobDsl.FieldMappingSpec appendedPh = v2Fms.get(4);
+        Assertions.assertEquals("", appendedPh.getTargetCol());
+        Assertions.assertEquals("DIRECT", appendedPh.getMode());
+        Assertions.assertEquals("t0.LEGACY_EXTRA_1", appendedPh.getSourceCol());
+        Assertions.assertEquals("PENDING", appendedPh.getReviewStatus());
+        Assertions.assertEquals("MCP追加待评估占位行", appendedPh.getRemark());
+
+        // 2) [P2-BE-6] MCP detail with compactFields=true & nonDirectOnly=true keeps DIRECT placeholder row and outputs remark/reviewStatus
+        Map<String, Object> detailArgs = new HashMap<String, Object>();
+        detailArgs.put("action", "detail");
+        detailArgs.put("jobId", String.valueOf(savedV1.getId()));
+        detailArgs.put("compactFields", Boolean.TRUE);
+        detailArgs.put("nonDirectOnly", Boolean.TRUE);
+        Map<String, Object> detailRes = mcpToolService.executeTool(
+                "mig_query_jobs", detailArgs, "TEST", "127.0.0.1", "full");
+        Assertions.assertEquals(Boolean.TRUE, detailRes.get("ok"), "Detail failed: " + detailRes);
+        Map<String, Object> detailData = (Map<String, Object>) detailRes.get("data");
+        Map<String, Object> compactDsl = (Map<String, Object>) detailData.get("dsl");
+        List<Map<String, Object>> detailTargets = (List<Map<String, Object>>) compactDsl.get("targets");
+        Assertions.assertEquals(Integer.valueOf(4), detailTargets.get(0).get("fieldCount"));
+        Assertions.assertEquals(Integer.valueOf(1), detailTargets.get(0).get("placeholderFieldCount"));
+        List<Map<String, Object>> detailFms = (List<Map<String, Object>>) detailTargets.get(0).get("fieldMappings");
+        Map<String, Object> returnedPh = null;
+        for (Map<String, Object> fm : detailFms) {
+            if ("".equals(fm.get("targetCol"))) {
+                returnedPh = fm;
+                break;
+            }
+        }
+        Assertions.assertNotNull(returnedPh, "DIRECT placeholder row must NOT be hidden by nonDirectOnly=true; got=" + detailFms);
+        Assertions.assertEquals("PENDING", returnedPh.get("reviewStatus"));
+        Assertions.assertEquals("MCP追加待评估占位行", returnedPh.get("remark"));
+
+        // 3) [P1-4a] MCP snapshotDiff detects ADD, MODIFY, and REMOVE of placeholder rows (never false identical=true)
+        Map<String, Object> diff12Args = new HashMap<String, Object>();
+        diff12Args.put("action", "snapshotDiff");
+        diff12Args.put("jobId", String.valueOf(savedV1.getId()));
+        diff12Args.put("fromVersion", Integer.valueOf(1));
+        diff12Args.put("toVersion", Integer.valueOf(2));
+        Map<String, Object> diff12Res = mcpToolService.executeTool(
+                "mig_query_jobs", diff12Args, "TEST", "127.0.0.1", "full");
+        Assertions.assertEquals(Boolean.TRUE, diff12Res.get("ok"));
+        Map<String, Object> diff12 = (Map<String, Object>) ((Map<String, Object>) diff12Res.get("data")).get("diff");
+        Assertions.assertEquals(Boolean.FALSE, diff12.get("identical"), "Adding a placeholder row must NOT be identical");
+        List<Map<String, Object>> tc12 = (List<Map<String, Object>>) diff12.get("targetsChanged");
+        Assertions.assertNotNull(tc12);
+        List<Map<String, Object>> added12 = (List<Map<String, Object>>) tc12.get(0).get("addedFields");
+        Assertions.assertNotNull(added12);
+        Assertions.assertEquals(1, added12.size());
+        Assertions.assertEquals("MCP追加待评估占位行", added12.get(0).get("remark"));
+        Assertions.assertEquals("PENDING", added12.get(0).get("reviewStatus"));
+
+        // Modify placeholder remark -> v3
+        v2Dsl.getTargets().get(0).getFieldMappings().get(4).setRemark("MCP占位行备注已更新v3");
+        MigMappingJob reqV3 = new MigMappingJob();
+        reqV3.setId(savedV1.getId());
+        reqV3.setProjectId(env.srcProj.getId());
+        reqV3.setJobCode("JOB_MCP_PH");
+        reqV3.setJobName("MCP占位行全功能测试");
+        reqV3.setEnabled(1);
+        reqV3.setDslJson(objectMapper.writeValueAsString(v2Dsl));
+        reqV3.setDependsOnJson("[]");
+        mappingJobService.save(reqV3, "v3修改占位行备注", false, false);
+
+        Map<String, Object> diff23Args = new HashMap<String, Object>();
+        diff23Args.put("action", "snapshotDiff");
+        diff23Args.put("jobId", String.valueOf(savedV1.getId()));
+        diff23Args.put("fromVersion", Integer.valueOf(2));
+        diff23Args.put("toVersion", Integer.valueOf(3));
+        Map<String, Object> diff23Res = mcpToolService.executeTool(
+                "mig_query_jobs", diff23Args, "TEST", "127.0.0.1", "full");
+        Assertions.assertEquals(Boolean.TRUE, diff23Res.get("ok"));
+        Map<String, Object> diff23 = (Map<String, Object>) ((Map<String, Object>) diff23Res.get("data")).get("diff");
+        Assertions.assertEquals(Boolean.FALSE, diff23.get("identical"), "Modifying placeholder remark must NOT be identical");
+        List<Map<String, Object>> tc23 = (List<Map<String, Object>>) diff23.get("targetsChanged");
+        List<Map<String, Object>> mod23 = (List<Map<String, Object>>) tc23.get(0).get("modifiedFields");
+        Assertions.assertNotNull(mod23);
+        Assertions.assertEquals(1, mod23.size());
+        Assertions.assertEquals(Boolean.TRUE, mod23.get(0).get("placeholder"));
+
+        // Remove placeholder row -> v4
+        v2Dsl.getTargets().get(0).getFieldMappings().remove(4);
+        MigMappingJob reqV4 = new MigMappingJob();
+        reqV4.setId(savedV1.getId());
+        reqV4.setProjectId(env.srcProj.getId());
+        reqV4.setJobCode("JOB_MCP_PH");
+        reqV4.setJobName("MCP占位行全功能测试");
+        reqV4.setEnabled(1);
+        reqV4.setDslJson(objectMapper.writeValueAsString(v2Dsl));
+        reqV4.setDependsOnJson("[]");
+        mappingJobService.save(reqV4, "v4删除占位行", false, false);
+
+        Map<String, Object> diff34Args = new HashMap<String, Object>();
+        diff34Args.put("action", "snapshotDiff");
+        diff34Args.put("jobId", String.valueOf(savedV1.getId()));
+        diff34Args.put("fromVersion", Integer.valueOf(3));
+        diff34Args.put("toVersion", Integer.valueOf(4));
+        Map<String, Object> diff34Res = mcpToolService.executeTool(
+                "mig_query_jobs", diff34Args, "TEST", "127.0.0.1", "full");
+        Assertions.assertEquals(Boolean.TRUE, diff34Res.get("ok"));
+        Map<String, Object> diff34 = (Map<String, Object>) ((Map<String, Object>) diff34Res.get("data")).get("diff");
+        Assertions.assertEquals(Boolean.FALSE, diff34.get("identical"), "Removing placeholder row must NOT be identical");
+        List<Map<String, Object>> tc34 = (List<Map<String, Object>>) diff34.get("targetsChanged");
+        List<Map<String, Object>> rem34 = (List<Map<String, Object>>) tc34.get(0).get("removedFields");
+        Assertions.assertNotNull(rem34);
+        Assertions.assertEquals(1, rem34.size());
+        Assertions.assertEquals("MCP占位行备注已更新v3", rem34.get(0).get("remark"));
+    }
+
+    @Test
+    void testCreateAndForceSaveAlsoBlockUnsafeLookupSql() throws Exception {
+        LiveEnv env = setupEnv("CREATE_FORCE_LOOKUP_GUARD");
+        MappingJobDsl badDsl = buildInterleavedPlaceholderDsl("JOB_CREATE_BAD_LOOKUP", "新建恶意反查拦截测试");
+        badDsl.getTargets().get(0).getFieldMappings().get(1).setMode("EXPR");
+        badDsl.getTargets().get(0).getFieldMappings().get(1).setExpr("sourceSql('SELECT 1 -- hi\\n; DELETE FROM SRC_USER')");
+
+        // 1. POST /api/jobs (id == null) must block unsafe lookup SQL
+        MigMappingJob createReq = new MigMappingJob();
+        createReq.setProjectId(env.srcProj.getId());
+        createReq.setJobCode("JOB_CREATE_BAD_LOOKUP");
+        createReq.setJobName("新建恶意反查拦截测试");
+        createReq.setEnabled(1);
+        createReq.setDslJson(objectMapper.writeValueAsString(badDsl));
+        createReq.setDependsOnJson("[]");
+        BizException createEx = Assertions.assertThrows(BizException.class,
+                () -> mappingJobService.save(createReq, "create", false, false));
+        Assertions.assertTrue(createEx.getMessage().contains("安全校验未通过") || createEx.getMessage().contains("read-only"),
+                "Create path must block unsafe sourceSql: " + createEx.getMessage());
+
+        // 2. forceSave=true must also block unsafe lookup SQL
+        BizException forceEx = Assertions.assertThrows(BizException.class,
+                () -> mappingJobService.save(createReq, "forceSave", false, true));
+        Assertions.assertTrue(forceEx.getMessage().contains("安全校验未通过") || forceEx.getMessage().contains("read-only"),
+                "forceSave path must block unsafe sourceSql: " + forceEx.getMessage());
     }
 
     private static ColumnMeta colMeta(String name, CanonicalType type, boolean pk) {

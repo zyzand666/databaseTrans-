@@ -809,6 +809,9 @@ public class MappingJobService {
         }
         MappingJobDsl dsl = validateDsl(req.getDslJson(), strictValidate && !lightweightMetaUpdate, projectId);
         if (!lightweightMetaUpdate) {
+            if (!autoSave && !strictValidate) {
+                validateLookupSqlSecurity(dsl);
+            }
             if (validatePostSqls && !strictValidate) {
                 validatePostSqlsStatic(dsl);
             }
@@ -1998,6 +2001,7 @@ public class MappingJobService {
         }
 
         // 2. Context variables
+        validateLookupSqlSecurity(dsl);
         if (dsl.getContextVars() != null) {
             Set<String> seenVars = new HashSet<String>();
             for (int i = 0; i < dsl.getContextVars().size(); i++) {
@@ -2016,6 +2020,10 @@ public class MappingJobService {
                 if (!vr.isValid()) {
                     throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量「$ctx." + name + "」" + vr.getMessage());
                 }
+                List<String> cvLookupErrs = TransformEngine.validateLookupCallsInExpr(cv.getExpr());
+                if (!cvLookupErrs.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量「$ctx." + name + "」" + cvLookupErrs.get(0));
+                }
             }
         }
 
@@ -2029,9 +2037,17 @@ public class MappingJobService {
             if (!oldRes.isValid()) {
                 throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + oldRes.getMessage());
             }
+            List<String> oldLookupErrs = TransformEngine.validateLookupCallsInExpr(idOut.getOldKeyExpr());
+            if (!oldLookupErrs.isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + oldLookupErrs.get(0));
+            }
             TransformEngine.ExprValidationResult newRes = exprValidator.validateExpression(idOut.getNewKeyExpr(), "expr");
             if (!newRes.isValid()) {
                 throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + newRes.getMessage());
+            }
+            List<String> newLookupErrs = TransformEngine.validateLookupCallsInExpr(idOut.getNewKeyExpr());
+            if (!newLookupErrs.isEmpty()) {
+                throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + newLookupErrs.get(0));
             }
         }
 
@@ -2053,6 +2069,10 @@ public class MappingJobService {
                 TransformEngine.ExprValidationResult rcRes = exprValidator.validateExpression(t.getRouteCondition(), "condition");
                 if (!rcRes.isValid()) {
                     throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」条件写入" + rcRes.getMessage());
+                }
+                List<String> rcLookupErrs = TransformEngine.validateLookupCallsInExpr(t.getRouteCondition());
+                if (!rcLookupErrs.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」条件写入" + rcLookupErrs.get(0));
                 }
             }
 
@@ -2082,9 +2102,17 @@ public class MappingJobService {
             for (int rIdx = 0; rIdx < fms.size(); rIdx++) {
                 MappingJobDsl.FieldMappingSpec fm = fms.get(rIdx);
                 int rowNum = rIdx + 1;
+                if (fm != null && !isBlank(fm.getExpr())) {
+                    List<String> fmLookupErrs = TransformEngine.validateLookupCallsInExpr(fm.getExpr());
+                    if (!fmLookupErrs.isEmpty()) {
+                        String colDesc = MappingJobDsl.hasTargetCol(fm) ? fm.getTargetCol().trim() : "待评估占位行";
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」第 " + rowNum + " 行（" + colDesc + "）" + fmLookupErrs.get(0));
+                    }
+                }
                 if (!MappingJobDsl.hasTargetCol(fm)) {
                     // Placeholder row with blank targetCol (e.g. legacy source column pending evaluation):
-                    // skip strict blocking validation so it can be saved & annotated cleanly.
+                    // lookup SQL safety was already enforced above; skip normal blocking validation so drafts can be saved cleanly.
                     continue;
                 }
                 validTargetColCount++;
@@ -2165,6 +2193,75 @@ public class MappingJobService {
 
             // Validate enabled Post-SQLs strictly (single safe DML/ANALYZE statement only)
             validateTargetPostSqlsStatic(t, tLabel);
+        }
+    }
+
+    /**
+     * Static read-only SQL & literal-first-arg security audit for all sourceSql/sourceRow/targetSql/targetRow
+     * invocations across contextVars, idMappingOutput, routeCondition, and fieldMappings (including placeholder rows).
+     * Enforced on POST /api/jobs, PUT /api/jobs/{id}, and forceSave so malicious write SQL can never be persisted.
+     */
+    public static void validateLookupSqlSecurity(MappingJobDsl dsl) {
+        if (dsl == null) {
+            return;
+        }
+        if (dsl.getContextVars() != null) {
+            for (int i = 0; i < dsl.getContextVars().size(); i++) {
+                MappingJobDsl.ContextVarSpec cv = dsl.getContextVars().get(i);
+                if (cv == null || isBlank(cv.getExpr())) {
+                    continue;
+                }
+                List<String> errs = TransformEngine.validateLookupCallsInExpr(cv.getExpr());
+                if (!errs.isEmpty()) {
+                    String name = !isBlank(cv.getName()) ? cv.getName().trim() : ("#" + (i + 1));
+                    throw new BizException(ErrorCode.DSL_INVALID, "公共临时变量「$ctx." + name + "」" + errs.get(0));
+                }
+            }
+        }
+        MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
+        if (idOut != null && idOut.isEnabled()) {
+            if (!isBlank(idOut.getOldKeyExpr())) {
+                List<String> errs = TransformEngine.validateLookupCallsInExpr(idOut.getOldKeyExpr());
+                if (!errs.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + errs.get(0));
+                }
+            }
+            if (!isBlank(idOut.getNewKeyExpr())) {
+                List<String> errs = TransformEngine.validateLookupCallsInExpr(idOut.getNewKeyExpr());
+                if (!errs.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + errs.get(0));
+                }
+            }
+        }
+        if (dsl.getTargets() != null) {
+            for (int tIdx = 0; tIdx < dsl.getTargets().size(); tIdx++) {
+                MappingJobDsl.TargetTableSpec t = dsl.getTargets().get(tIdx);
+                if (t == null) {
+                    continue;
+                }
+                String tLabel = !isBlank(t.getTable()) ? t.getTable().trim()
+                        : (!isBlank(t.getTargetId()) ? t.getTargetId().trim() : ("目标表 #" + (tIdx + 1)));
+                if (!isBlank(t.getRouteCondition())) {
+                    List<String> rcErrs = TransformEngine.validateLookupCallsInExpr(t.getRouteCondition());
+                    if (!rcErrs.isEmpty()) {
+                        throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」条件写入" + rcErrs.get(0));
+                    }
+                }
+                if (t.getFieldMappings() != null) {
+                    for (int rIdx = 0; rIdx < t.getFieldMappings().size(); rIdx++) {
+                        MappingJobDsl.FieldMappingSpec fm = t.getFieldMappings().get(rIdx);
+                        if (fm == null || isBlank(fm.getExpr())) {
+                            continue;
+                        }
+                        List<String> fmErrs = TransformEngine.validateLookupCallsInExpr(fm.getExpr());
+                        if (!fmErrs.isEmpty()) {
+                            String colDesc = MappingJobDsl.hasTargetCol(fm) ? fm.getTargetCol().trim() : "待评估占位行";
+                            throw new BizException(ErrorCode.DSL_INVALID,
+                                    "目标表「" + tLabel + "」第 " + (rIdx + 1) + " 行（" + colDesc + "）" + fmErrs.get(0));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3478,6 +3575,8 @@ public class MappingJobService {
                         if (ts == null || ts.getFieldMappings() == null) continue;
                         for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
                             if (fm == null) continue;
+                            // Preserve remark & reviewStatus on blank-targetCol placeholder rows so pending-evaluation hints are retained after clone
+                            if (!MappingJobDsl.hasTargetCol(fm)) continue;
                             fm.setReviewStatus(null);
                             fm.setRemark(null);
                             fm.setRemarkUpdatedAt(null);

@@ -1543,6 +1543,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                     "idLookup('domain_name', old_id)",
                     "dbLookup('target_table', 'match_col', src_col, 'ret_col', 'default')",
                     "targetSql('SELECT col FROM tgt_tbl WHERE k = ?', src_col)",
+                    "targetRow('SELECT c1, c2 FROM tgt_tbl WHERE k = ?', src_col)",
                     "sourceSql('SELECT col FROM old_tbl WHERE k = ?', src_col)",
                     "sourceRow('SELECT c1, c2 FROM old_tbl WHERE k = ?', src_col)",
                   ]
