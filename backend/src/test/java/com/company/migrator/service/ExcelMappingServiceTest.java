@@ -1178,6 +1178,37 @@ public class ExcelMappingServiceTest {
     }
 
     @Test
+    void testSourceLookupBypassBlocked() throws Exception {
+        TestEnv env = setupLiveH2Env("SRC_BYP");
+
+        byte[] bytes = buildCustomWorkbook(
+                new String[][]{
+                        {"SRC_BAD_DML", "sourceSql非法写操作", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"SRC_BAD_VAR", "sourceRow非常量首参", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
+                        {"SRC_OK", "sourceSql合法只读", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
+                },
+                new String[][]{
+                        {"SRC_BAD_DML", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"SRC_BAD_DML", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "sourceSql('DELETE FROM SRC_CUST WHERE CUST_ID = ?', t0.CUST_ID)", "", "", "", "ERROR", "", ""},
+                        {"SRC_BAD_VAR", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"SRC_BAD_VAR", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "sourceRow(t0.CUST_NAME)", "", "", "", "ERROR", "", ""},
+                        {"SRC_OK", "TGT_CUST", "ID", "", "", "DIRECT", "t0.CUST_ID", "", "", "", "", "", "ERROR", "", ""},
+                        {"SRC_OK", "TGT_CUST", "CUST_NAME", "", "", "EXPR", "", "", "sourceSql('SELECT CUST_NAME FROM SRC_CUST WHERE CUST_ID = ?', t0.CUST_ID)", "", "", "", "ERROR", "", ""}
+                },
+                new String[0][],
+                new String[0][],
+                new String[0][]
+        );
+
+        ExcelMappingService.ExcelImportPreviewResult pre = excelMappingService.previewExcelImport(
+                env.srcProj.getId(),
+                new MockMultipartFile("file", "src_bypass.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes));
+        Assertions.assertEquals(2, pre.getErrorJobs(), "Both unsafe sourceSql/sourceRow usages must be ERROR");
+        Assertions.assertEquals(1, pre.getReadyJobs(), "Valid read-only sourceSql must be READY");
+    }
+
+    @Test
     void testOverwritePreservesEngineConfigAndTableSchemas() throws Exception {
         TestEnv env = setupLiveH2Env("OVW_CFG");
 

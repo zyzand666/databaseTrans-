@@ -143,6 +143,136 @@ class TargetSqlLookupTest {
         Assertions.assertDoesNotThrow(() ->
                 TargetLookupCache.validateReadOnlyTargetQuery(
                         "SELECT RATING_NBR, CREDIT_LEVEL FROM TMSDB_MOVE.LON_RATING_INFO WHERE CLTNO = ? ORDER BY TO_DATE(ENDDATE, 'yyyy-MM-dd') DESC"));
+        Assertions.assertThrows(Exception.class, () ->
+                TargetLookupCache.validateReadOnlyQuery("UPDATE OLD_SYS_PARAM SET VAL = '1'", "sourceSql/sourceRow"));
+    }
+
+    @Test
+    void testSourceRowAndSourceSqlAgainstSeparateSourceDbWithCacheAndSandbox() throws Exception {
+        final String srcUrl = "jdbc:h2:mem:source_sql_lookup_src_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        final String tgtUrl = "jdbc:h2:mem:source_sql_lookup_tgt_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection keepSrc = DriverManager.getConnection(srcUrl, "sa", "");
+             Connection keepTgt = DriverManager.getConnection(tgtUrl, "sa", "")) {
+            try (Statement st = keepSrc.createStatement()) {
+                st.execute("CREATE SCHEMA OLD_DB");
+                st.execute("CREATE TABLE OLD_DB.OLD_SYS_PARAM ("
+                        + "PARAM_CODE VARCHAR(32), PARAM_VAL VARCHAR(64), UNIT VARCHAR(16))");
+                st.execute("INSERT INTO OLD_DB.OLD_SYS_PARAM VALUES ('FX_USD', '7.25', 'CNY')");
+                st.execute("INSERT INTO OLD_DB.OLD_SYS_PARAM VALUES ('ORG_PREFIX', 'HQ', 'TEXT')");
+            }
+            try (Statement st = keepTgt.createStatement()) {
+                st.execute("CREATE SCHEMA NEW_DB");
+                st.execute("CREATE TABLE NEW_DB.NEW_DICT (CODE VARCHAR(32), NAME VARCHAR(64))");
+                st.execute("INSERT INTO NEW_DB.NEW_DICT VALUES ('A', 'ACTIVE')");
+            }
+
+            final AtomicInteger srcOpens = new AtomicInteger(0);
+            final AtomicInteger tgtOpens = new AtomicInteger(0);
+            MigDatasource srcDs = new MigDatasource();
+            srcDs.setId(101L);
+            srcDs.setDbType("H2");
+            MigDatasource tgtDs = new MigDatasource();
+            tgtDs.setId(202L);
+            tgtDs.setDbType("H2");
+
+            DynamicDataSourceManager dsManager = Mockito.mock(DynamicDataSourceManager.class);
+            Mockito.when(dsManager.getConnection(Mockito.any(MigDatasource.class))).thenAnswer(new Answer<Connection>() {
+                @Override
+                public Connection answer(InvocationOnMock invocation) throws Throwable {
+                    MigDatasource ds = invocation.getArgument(0);
+                    if (ds != null && Long.valueOf(101L).equals(ds.getId())) {
+                        srcOpens.incrementAndGet();
+                        return DriverManager.getConnection(srcUrl, "sa", "");
+                    }
+                    tgtOpens.incrementAndGet();
+                    return DriverManager.getConnection(tgtUrl, "sa", "");
+                }
+            });
+
+            TargetLookupCache targetCache = new TargetLookupCache(dsManager, tgtDs, new H2Dialect(), "NEW_DB", "targetSql/targetRow");
+            TargetLookupCache sourceCache = new TargetLookupCache(dsManager, srcDs, new H2Dialect(), "OLD_DB", "sourceSql/sourceRow");
+
+            MappingJobDsl dsl = new MappingJobDsl();
+            MappingJobDsl.ContextVarSpec cv = new MappingJobDsl.ContextVarSpec();
+            cv.setName("fx");
+            cv.setExpr("sourceRow(\"SELECT PARAM_VAL, UNIT FROM OLD_SYS_PARAM WHERE PARAM_CODE = ?\", 'FX_USD')");
+            dsl.setContextVars(Collections.singletonList(cv));
+
+            MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+            tgt.setTargetId("t1");
+            tgt.setTable("NEW_BIZ");
+
+            MappingJobDsl.FieldMappingSpec fm1 = new MappingJobDsl.FieldMappingSpec();
+            fm1.setTargetCol("FX_RATE");
+            fm1.setMode("EXPR");
+            fm1.setExpr("$ctx.fx != nil ? $ctx.fx.PARAM_VAL : nil");
+
+            MappingJobDsl.FieldMappingSpec fm2 = new MappingJobDsl.FieldMappingSpec();
+            fm2.setTargetCol("FX_UNIT");
+            fm2.setMode("EXPR");
+            fm2.setExpr("$ctx.fx != nil ? $ctx.fx.unit : nil");
+
+            MappingJobDsl.FieldMappingSpec fm3 = new MappingJobDsl.FieldMappingSpec();
+            fm3.setTargetCol("PREFIX");
+            fm3.setMode("EXPR");
+            fm3.setExpr("sourceSql(\"SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE PARAM_CODE = 'ORG_PREFIX'\")");
+
+            MappingJobDsl.FieldMappingSpec fm4 = new MappingJobDsl.FieldMappingSpec();
+            fm4.setTargetCol("TGT_NAME");
+            fm4.setMode("EXPR");
+            fm4.setExpr("targetSql(\"SELECT NAME FROM NEW_DICT WHERE CODE = ?\", t0.ST)");
+
+            tgt.setFieldMappings(Arrays.asList(fm1, fm2, fm3, fm4));
+            dsl.setTargets(Collections.singletonList(tgt));
+
+            List<ColumnMeta> tgtMetas = Arrays.asList(
+                    colMeta("FX_RATE"), colMeta("FX_UNIT"), colMeta("PREFIX"), colMeta("TGT_NAME"));
+            Map<String, List<ColumnMeta>> tgtColMap = Collections.singletonMap("t1", tgtMetas);
+
+            RowSchema schema = new RowSchema(
+                    Collections.singletonList("t0.ST"),
+                    Collections.singletonList(CanonicalType.STRING));
+            TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(2L));
+            TransformEngine.PreparedTransformPlan plan = engine.preparePlan(schema, dsl, tgtColMap);
+            TransformEngine.TransformContext ctx = new TransformEngine.TransformContext(
+                    new SequenceBlockAllocator().newShardSequenceView(), null, null, targetCache, sourceCache);
+
+            // Row 1: queries source DB twice (sourceRow + sourceSql) and target DB once (targetSql)
+            RowData r1 = new RowData(1);
+            r1.set(0, "A");
+            TargetRow out1 = engine.transformRow(r1, schema, dsl, tgtColMap, new H2Dialect().typeMapper(), ctx, plan)
+                    .getRowsByTarget().get("t1").get(0);
+            Assertions.assertEquals("7.25", out1.getValues()[0]);
+            Assertions.assertEquals("CNY", out1.getValues()[1]);
+            Assertions.assertEquals("HQ", out1.getValues()[2]);
+            Assertions.assertEquals("ACTIVE", out1.getValues()[3]);
+            Assertions.assertEquals(2, srcOpens.get());
+            Assertions.assertEquals(1, tgtOpens.get());
+
+            // Row 2: 100% cache hit on both source & target lookups!
+            RowData r2 = new RowData(1);
+            r2.set(0, "A");
+            TargetRow out2 = engine.transformRow(r2, schema, dsl, tgtColMap, new H2Dialect().typeMapper(), ctx, plan)
+                    .getRowsByTarget().get("t1").get(0);
+            Assertions.assertEquals("7.25", out2.getValues()[0]);
+            Assertions.assertEquals("HQ", out2.getValues()[2]);
+            Assertions.assertEquals(2, srcOpens.get());
+            Assertions.assertEquals(1, tgtOpens.get());
+
+            // Sandbox evaluation also resolves sourceSql & sourceRow against sourceCache
+            List<TransformEngine.ExprEvalItem> evalRes = engine.evalExpressionSandbox(
+                    "concat($ctx.fx.PARAM_VAL, '_', sourceSql(\"SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE PARAM_CODE = 'ORG_PREFIX'\"))",
+                    "expr",
+                    Collections.singletonList(Collections.<String, Object>singletonMap("t0.ST", "A")),
+                    null,
+                    Collections.singletonList(cv),
+                    targetCache,
+                    sourceCache,
+                    null);
+            Assertions.assertEquals(1, evalRes.size());
+            Assertions.assertTrue(evalRes.get(0).isOk());
+            Assertions.assertEquals("7.25_HQ", evalRes.get(0).getValue());
+        }
     }
 
     private static ColumnMeta colMeta(String name) {

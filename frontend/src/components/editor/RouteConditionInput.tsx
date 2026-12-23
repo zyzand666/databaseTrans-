@@ -26,8 +26,11 @@ export interface RouteConditionInputProps {
   contextVars?: ExprContextVar[];
   dicts?: ExprDictOption[];
   targetTables?: ExprTableOption[];
+  sourceTables?: ExprTableOption[];
   targetSchema?: string;
+  sourceSchema?: string;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
+  loadSourceTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
   idDomains?: string[];
   onValidationChange?: (res: ExpressionValidationReport | null) => void;
 }
@@ -93,8 +96,11 @@ export default function RouteConditionInput({
   contextVars,
   dicts,
   targetTables,
+  sourceTables,
   targetSchema,
+  sourceSchema,
   loadTargetTableColumns,
+  loadSourceTableColumns,
   idDomains,
   onValidationChange,
 }: RouteConditionInputProps) {
@@ -122,11 +128,26 @@ export default function RouteConditionInput({
       contextVars,
       dicts,
       targetTables,
+      sourceTables,
       targetSchema,
+      sourceSchema,
       loadTargetTableColumns,
+      loadSourceTableColumns,
       idDomains,
     }),
-    [sourceMode, sourceColumns, contextVars, dicts, targetTables, targetSchema, loadTargetTableColumns, idDomains]
+    [
+      sourceMode,
+      sourceColumns,
+      contextVars,
+      dicts,
+      targetTables,
+      sourceTables,
+      targetSchema,
+      sourceSchema,
+      loadTargetTableColumns,
+      loadSourceTableColumns,
+      idDomains,
+    ]
   );
 
   const examples: ConditionExample[] = useMemo(

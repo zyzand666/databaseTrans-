@@ -1423,11 +1423,13 @@ public class MappingJobService {
         if (projectId != null && dryRunExecutor != null) {
             try {
                 MigProject project = projectService.getById(projectId);
+                MigDatasource srcDs = project.getSourceDsId() != null
+                        ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
                 MigDatasource tgtDs = project.getTargetDsId() != null
                         ? datasourceService.getEntityRaw(project.getTargetDsId()) : null;
-                return dryRunExecutor.evalExpressionSandbox(project, tgtDs, expr, mode, rows, dicts, contextVars);
+                return dryRunExecutor.evalExpressionSandbox(project, srcDs, tgtDs, expr, mode, rows, dicts, contextVars);
             } catch (Exception ignored) {
-                // Fall back to pure in-memory sandbox if project/target DS lookup fails
+                // Fall back to pure in-memory sandbox if project/source/target DS lookup fails
             }
         }
         return exprValidator.evalExpressionSandbox(expr, mode, rows, dicts, contextVars);

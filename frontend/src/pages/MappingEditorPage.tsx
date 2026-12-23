@@ -937,6 +937,8 @@ export default function MappingEditorPage() {
   const targetColsMapRef = useRef<Record<string, ColumnMeta[]>>({});
   const targetTableColsCacheRef = useRef<Map<string, ColumnMeta[]>>(new Map());
   const targetTableColsInFlightRef = useRef<Map<string, Promise<ColumnMeta[]>>>(new Map());
+  const sourceTableColsCacheRef = useRef<Map<string, ColumnMeta[]>>(new Map());
+  const sourceTableColsInFlightRef = useRef<Map<string, Promise<ColumnMeta[]>>>(new Map());
   const [metaRefreshVersion, setMetaRefreshVersion] = useState(0);
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
   const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
@@ -1482,6 +1484,8 @@ export default function MappingEditorPage() {
     if (forceRefresh) {
       targetTableColsCacheRef.current.clear();
       targetTableColsInFlightRef.current.clear();
+      sourceTableColsCacheRef.current.clear();
+      sourceTableColsInFlightRef.current.clear();
       setMetaRefreshVersion((v) => v + 1);
     }
     const seq = ++loadSeqRef.current;
@@ -1549,6 +1553,8 @@ export default function MappingEditorPage() {
     if (!projectId || !jobId) return;
     targetTableColsCacheRef.current.clear();
     targetTableColsInFlightRef.current.clear();
+    sourceTableColsCacheRef.current.clear();
+    sourceTableColsInFlightRef.current.clear();
     setMetaRefreshVersion((v) => v + 1);
     pendingAutoMatchAfterSwitchRef.current = false;
     deepLinkConsumedRef.current = false;
@@ -3550,6 +3556,11 @@ export default function MappingEditorPage() {
     [tgtTables]
   );
 
+  const sourceTableOptionsForExpr = useMemo(
+    () => srcTables.map((t) => ({ tableName: t.tableName, comment: t.comment })),
+    [srcTables]
+  );
+
   const loadTargetTableColumns = useCallback(
     async (tableName: string, schema?: string): Promise<ColumnMeta[]> => {
       void metaRefreshVersion;
@@ -3598,6 +3609,38 @@ export default function MappingEditorPage() {
     [metaRefreshVersion, project?.id, project?.targetDsId, project?.targetSchema]
   );
 
+  const loadSourceTableColumns = useCallback(
+    async (tableName: string, schema?: string): Promise<ColumnMeta[]> => {
+      void metaRefreshVersion;
+      const curProj = projectRef.current;
+      const cleanTable = (tableName || '').trim().replace(/^["'`]|["'`]$/g, '');
+      if (!curProj?.sourceDsId || !cleanTable) return [];
+      const resolvedSchema = (schema || curProj.sourceSchema || '').trim();
+      const cacheKey = `${resolvedSchema.toLowerCase()}::${cleanTable.toLowerCase()}`;
+
+      const cached = sourceTableColsCacheRef.current.get(cacheKey);
+      if (cached) return cached;
+
+      const inFlight = sourceTableColsInFlightRef.current.get(cacheKey);
+      if (inFlight) return inFlight;
+
+      const req = api
+        .inspectTable(curProj.sourceDsId, cleanTable, resolvedSchema || undefined, false)
+        .then((meta) => {
+          const cols = meta?.columns || [];
+          sourceTableColsCacheRef.current.set(cacheKey, cols);
+          return cols;
+        })
+        .finally(() => {
+          sourceTableColsInFlightRef.current.delete(cacheKey);
+        });
+
+      sourceTableColsInFlightRef.current.set(cacheKey, req);
+      return req;
+    },
+    [metaRefreshVersion, project?.id, project?.sourceDsId, project?.sourceSchema]
+  );
+
   const sourceExprContextData: ExpressionCompletionContextData = useMemo(
     () => ({
       mode: 'expr',
@@ -3606,8 +3649,11 @@ export default function MappingEditorPage() {
       contextVars: dsl?.contextVars || [],
       dicts: dictOptionsForExpr,
       targetTables: targetTableOptionsForExpr,
+      sourceTables: sourceTableOptionsForExpr,
       targetSchema: project?.targetSchema,
+      sourceSchema: project?.sourceSchema,
       loadTargetTableColumns,
+      loadSourceTableColumns,
       idDomains: idMappingDomains,
     }),
     [
@@ -3616,8 +3662,11 @@ export default function MappingEditorPage() {
       srcColumns,
       dictOptionsForExpr,
       targetTableOptionsForExpr,
+      sourceTableOptionsForExpr,
       project?.targetSchema,
+      project?.sourceSchema,
       loadTargetTableColumns,
+      loadSourceTableColumns,
       idMappingDomains,
     ]
   );
@@ -5188,6 +5237,8 @@ export default function MappingEditorPage() {
     if (!project || !dsl) return;
     targetTableColsCacheRef.current.clear();
     targetTableColsInFlightRef.current.clear();
+    sourceTableColsCacheRef.current.clear();
+    sourceTableColsInFlightRef.current.clear();
     setMetaRefreshVersion((v) => v + 1);
     setMetaRefreshing(true);
     try {
@@ -8143,6 +8194,7 @@ export default function MappingEditorPage() {
                         <ContextVarGuideModalTrigger
                           primaryTargetTable={dsl.targets[0]?.table}
                           targetSchema={project?.targetSchema}
+                          sourceSchema={project?.sourceSchema}
                           sourceMode={dsl.source?.mode}
                           baseAlias={dsl.source?.baseTable?.alias}
                           onApplyTemplate={(varName, expr, usageExample) => {
@@ -8283,7 +8335,7 @@ export default function MappingEditorPage() {
                                   projectId={project?.id}
                                   allowClear
                                   showInlineMessage={false}
-                                  placeholder="计算公式，如 seqNext('目标表名') 或 targetRow('SELECT ...')"
+                                  placeholder="计算公式，如 seqNext('目标表名')、targetRow('SELECT ...') 或 sourceRow('SELECT ...')"
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(
                                       `ctx:${idx}`,
@@ -9176,8 +9228,11 @@ export default function MappingEditorPage() {
                                   contextVars={dsl.contextVars}
                                   dicts={dictOptionsForExpr}
                                   targetTables={targetTableOptionsForExpr}
+                                  sourceTables={sourceTableOptionsForExpr}
                                   targetSchema={project?.targetSchema}
+                                  sourceSchema={project?.sourceSchema}
                                   loadTargetTableColumns={loadTargetTableColumns}
+                                  loadSourceTableColumns={loadSourceTableColumns}
                                   idDomains={idMappingDomains}
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(

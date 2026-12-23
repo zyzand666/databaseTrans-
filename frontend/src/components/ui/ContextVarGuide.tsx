@@ -9,7 +9,7 @@ export interface ContextVarTemplate {
   scene: string;
   why: string;
   varName: string;
-  buildExpr: (ctx: { primaryTargetTable: string; targetSchema: string; keyColRef: string }) => string;
+  buildExpr: (ctx: { primaryTargetTable: string; targetSchema: string; sourceSchema: string; keyColRef: string }) => string;
   usageExample: string;
   tone: PillTone;
   badge: string;
@@ -36,9 +36,33 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
     buildExpr: ({ targetSchema, keyColRef }) =>
       `${keyColRef} != nil ? targetSql("SELECT COL_A FROM ${targetSchema}.新库表名 WHERE KEY_COL = ? ORDER BY ID DESC", ${keyColRef}) : nil`,
     usageExample:
-      "目标字段或写入条件直接写 $ctx.targetVal（未命中返回 nil，可配 nvl($ctx.targetVal, '默认值')）",
+      "目标字段或写入条件直接写 $ctx.targetVal（未命中返回 nil，可配 coalesce($ctx.targetVal, '默认值')）",
     tone: 'blue',
     badge: '跨库查新库 · 单值',
+  },
+  {
+    key: 'source_lookup_row',
+    scene: '查询与主宽表无直接 JOIN 关系的老库独立表，一次取回多列（如参数表、汇率表、机构配置表）',
+    why: '无需强行拼入主表 LEFT JOIN；只读查询老库第 1 行并自带 5 万条 LRU 缓存，无参或低基数查询全程仅查一次老库',
+    varName: 'srcCfg',
+    buildExpr: ({ sourceSchema }) =>
+      `sourceRow("SELECT COL_A, COL_B FROM ${sourceSchema}.老库表名 WHERE PARAM_CODE = ?", 'DEFAULT_CODE')`,
+    usageExample:
+      '目标字段切「表达式」写 $ctx.srcCfg != nil ? $ctx.srcCfg.COL_A : nil（支持输入 . 自动提示列名）',
+    tone: 'amber',
+    badge: '查老库独立表 · 多列',
+  },
+  {
+    key: 'source_lookup_sql',
+    scene: '单独一条 SQL 查老库无关联表的单个字段/配置值（支持无参或带 ? 参数）',
+    why: '也可直接写在具体字段的表达式中；自带 5 万条 LRU 缓存，仅允许只读 SELECT / WITH，零写库风险',
+    varName: 'srcVal',
+    buildExpr: ({ sourceSchema }) =>
+      `sourceSql("SELECT COL_A FROM ${sourceSchema}.老库表名 WHERE PARAM_CODE = ?", 'DEFAULT_CODE')`,
+    usageExample:
+      "字段公式直接写 $ctx.srcVal，或在单个字段里直接写 sourceSql(\"SELECT ... FROM 老库表 WHERE ...\")",
+    tone: 'violet',
+    badge: '查老库独立表 · 单值',
   },
   {
     key: 'shared_seq',
@@ -85,6 +109,7 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
 interface Props {
   primaryTargetTable?: string;
   targetSchema?: string;
+  sourceSchema?: string;
   sourceMode?: string;
   baseAlias?: string;
   onApplyTemplate?: (varName: string, expr: string, usageExample: string) => void;
@@ -93,6 +118,7 @@ interface Props {
 export function ContextVarGuideModalTrigger({
   primaryTargetTable,
   targetSchema,
+  sourceSchema,
   sourceMode,
   baseAlias,
   onApplyTemplate,
@@ -101,6 +127,7 @@ export function ContextVarGuideModalTrigger({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const resolvedTable = primaryTargetTable?.trim() || '目标表名';
   const resolvedTargetSchema = targetSchema?.trim() || 'TARGET_SCHEMA';
+  const resolvedSourceSchema = sourceSchema?.trim() || 'SOURCE_SCHEMA';
   const isJoinMode = (sourceMode || '').toUpperCase() === 'JOIN';
   const resolvedKeyColRef = isJoinMode ? `${(baseAlias || 't0').trim() || 't0'}.CLTNO` : 'CLTNO';
 
@@ -166,6 +193,7 @@ export function ContextVarGuideModalTrigger({
                   const expr = tpl.buildExpr({
                     primaryTargetTable: resolvedTable,
                     targetSchema: resolvedTargetSchema,
+                    sourceSchema: resolvedSourceSchema,
                     keyColRef: resolvedKeyColRef,
                   });
                   const isCopied = copiedKey === tpl.key;

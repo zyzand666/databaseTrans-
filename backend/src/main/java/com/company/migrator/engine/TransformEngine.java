@@ -342,6 +342,50 @@ public class TransformEngine {
                 return row != null ? AviatorRuntimeJavaType.valueOf(row) : AviatorNil.NIL;
             }
         });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "sourceSql"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length == 0) {
+                    return AviatorNil.NIL;
+                }
+                TargetLookupProvider provider = (TargetLookupProvider) env.get("__sourceLookup");
+                if (provider == null) {
+                    return AviatorNil.NIL;
+                }
+                String sql = FunctionUtils.getStringValue(args[0], env);
+                if (sql == null || sql.trim().isEmpty()) {
+                    return AviatorNil.NIL;
+                }
+                Object[] params = new Object[Math.max(0, args.length - 1)];
+                for (int i = 1; i < args.length; i++) {
+                    params[i - 1] = args[i].getValue(env);
+                }
+                Object res = provider.queryScalar(sql, params);
+                return wrapAviatorValue(res);
+            }
+        });
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "sourceRow"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length == 0) {
+                    return AviatorNil.NIL;
+                }
+                TargetLookupProvider provider = (TargetLookupProvider) env.get("__sourceLookup");
+                if (provider == null) {
+                    return AviatorNil.NIL;
+                }
+                String sql = FunctionUtils.getStringValue(args[0], env);
+                if (sql == null || sql.trim().isEmpty()) {
+                    return AviatorNil.NIL;
+                }
+                Object[] params = new Object[Math.max(0, args.length - 1)];
+                for (int i = 1; i < args.length; i++) {
+                    params[i - 1] = args[i].getValue(env);
+                }
+                Map<String, Object> row = provider.queryRow(sql, params);
+                return row != null ? AviatorRuntimeJavaType.valueOf(row) : AviatorNil.NIL;
+            }
+        });
         aviator.addFunction(new AbstractFunction() {
             @Override public String getName() { return "trim"; }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
@@ -1242,6 +1286,7 @@ public class TransformEngine {
             if ("__dicts".equals(k)) return currentCtx != null ? currentCtx.getDicts() : null;
             if ("__idMapStore".equals(k)) return currentCtx != null ? currentCtx.getIdMapStore() : null;
             if ("__targetLookup".equals(k)) return currentCtx != null ? currentCtx.getTargetLookup() : null;
+            if ("__sourceLookup".equals(k)) return currentCtx != null ? currentCtx.getSourceLookup() : null;
             Map<String, Object> aliasView = aliasViews.get(k);
             if (aliasView != null) {
                 return aliasView;
@@ -1262,7 +1307,8 @@ public class TransformEngine {
             }
             String k = (String) key;
             if ("$ctx".equals(k) || "__seq".equals(k) || "__dicts".equals(k)
-                    || "__idMapStore".equals(k) || "__targetLookup".equals(k)) {
+                    || "__idMapStore".equals(k) || "__targetLookup".equals(k)
+                    || "__sourceLookup".equals(k)) {
                 return true;
             }
             if ("$explodeIdx".equals(k)) return explodeIdx != null;
@@ -2302,13 +2348,14 @@ public class TransformEngine {
         env.put("__dicts", ctx.getDicts());
         env.put("__idMapStore", ctx.getIdMapStore());
         env.put("__targetLookup", ctx.getTargetLookup());
+        env.put("__sourceLookup", ctx.getSourceLookup());
         return env;
     }
 
     private static final Set<String> FORBIDDEN_INTERNAL_VARS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
                     "__instance__", "__env__", "__exp__", "__args__",
-                    "__seq", "__dicts", "__idmapstore", "__targetlookup"
+                    "__seq", "__dicts", "__idmapstore", "__targetlookup", "__sourcelookup"
             )));
     private static final Pattern FORBIDDEN_REFLECTION_PROP = Pattern.compile(
             "(?i)(?:^|\\.)(?:classloader|protectiondomain|declaredmethods|declaredfields)(?:\\.|$)");
@@ -2527,6 +2574,17 @@ public class TransformEngine {
                                                     List<MappingJobDsl.ContextVarSpec> contextVars,
                                                     TargetLookupProvider targetLookup,
                                                     IdMapStore idMapStore) {
+        return evalExpressionSandbox(expr, mode, sampleRows, dicts, contextVars, targetLookup, null, idMapStore);
+    }
+
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts,
+                                                    List<MappingJobDsl.ContextVarSpec> contextVars,
+                                                    TargetLookupProvider targetLookup,
+                                                    TargetLookupProvider sourceLookup,
+                                                    IdMapStore idMapStore) {
         List<ExprEvalItem> out = new ArrayList<ExprEvalItem>();
         String trimmed = expr != null ? expr.trim() : "";
         if (trimmed.isEmpty()) {
@@ -2599,6 +2657,9 @@ public class TransformEngine {
             env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
             if (targetLookup != null) {
                 env.put("__targetLookup", targetLookup);
+            }
+            if (sourceLookup != null) {
+                env.put("__sourceLookup", sourceLookup);
             }
             if (idMapStore != null) {
                 env.put("__idMapStore", idMapStore);
@@ -2728,27 +2789,38 @@ public class TransformEngine {
         private final Map<String, Map<String, String>> dicts;
         private final IdMapStore idMapStore;
         private final TargetLookupProvider targetLookup;
+        private final TargetLookupProvider sourceLookup;
 
         public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
                                 Map<String, Map<String, String>> dicts,
                                 IdMapStore idMapStore) {
-            this(sequenceView, dicts, idMapStore, null);
+            this(sequenceView, dicts, idMapStore, null, null);
         }
 
         public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
                                 Map<String, Map<String, String>> dicts,
                                 IdMapStore idMapStore,
                                 TargetLookupProvider targetLookup) {
+            this(sequenceView, dicts, idMapStore, targetLookup, null);
+        }
+
+        public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
+                                Map<String, Map<String, String>> dicts,
+                                IdMapStore idMapStore,
+                                TargetLookupProvider targetLookup,
+                                TargetLookupProvider sourceLookup) {
             this.sequenceView = sequenceView;
             this.dicts = dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap();
             this.idMapStore = idMapStore;
             this.targetLookup = targetLookup;
+            this.sourceLookup = sourceLookup;
         }
 
         public SequenceBlockAllocator.ThreadLocalSequence getSequenceView() { return sequenceView; }
         public Map<String, Map<String, String>> getDicts() { return dicts; }
         public IdMapStore getIdMapStore() { return idMapStore; }
         public TargetLookupProvider getTargetLookup() { return targetLookup; }
+        public TargetLookupProvider getSourceLookup() { return sourceLookup; }
 
         public String lookupDict(String dictCode, String srcVal, String defaultVal) {
             if (dictCode != null && srcVal != null) {

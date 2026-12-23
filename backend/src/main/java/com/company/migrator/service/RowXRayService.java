@@ -473,10 +473,13 @@ public class RowXRayService {
             }
         }
 
-        // Load cached project dicts and lazy TargetLookupCache
+        // Load cached project dicts and lazy TargetLookupCache / SourceLookupCache
         Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
         TargetLookupCache targetLookup = dslUsesDbLookup(dsl)
-                ? new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema())
+                ? new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow")
+                : null;
+        TargetLookupCache sourceLookup = dslUsesSourceLookup(dsl)
+                ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
                 : null;
 
         // Build target column meta map
@@ -507,7 +510,7 @@ public class RowXRayService {
 
             Map<String, Object> env = buildAviatorEnv(
                     sourceOutcome.row, sourceOutcome.schema,
-                    mockSeq.newShardSequenceView(), dicts, idMapStore, targetLookup);
+                    mockSeq.newShardSequenceView(), dicts, idMapStore, targetLookup, sourceLookup);
 
             // Evaluate contextVars, substituting persisted IdMap newKey when available
             String idMapCtxVarName = extractCtxVarName(idOut != null && idOut.isEnabled() ? idOut.getNewKeyExpr() : null);
@@ -1709,7 +1712,8 @@ public class RowXRayService {
             SequenceBlockAllocator.ThreadLocalSequence seqView,
             Map<String, Map<String, String>> dicts,
             IdMapStore idMapStore,
-            TargetLookupCache targetLookup) {
+            TargetLookupCache targetLookup,
+            TargetLookupCache sourceLookup) {
         Map<String, Object> env = new HashMap<String, Object>();
         Map<String, Map<String, Object>> aliasBuckets = new HashMap<String, Map<String, Object>>();
         for (int i = 0; i < schema.size(); i++) {
@@ -1737,6 +1741,7 @@ public class RowXRayService {
         env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
         env.put("__idMapStore", idMapStore);
         env.put("__targetLookup", targetLookup);
+        env.put("__sourceLookup", sourceLookup);
         return env;
     }
 
@@ -1751,7 +1756,7 @@ public class RowXRayService {
                 }
             }
             try {
-                Map<String, Object> quickEnv = buildAviatorEnv(src.row, src.schema, null, null, null, null);
+                Map<String, Object> quickEnv = buildAviatorEnv(src.row, src.schema, null, null, null, null, null);
                 Object v = transformEngine.evalExpr(expr, quickEnv);
                 if (v != null) {
                     return stringifyScalar(v);
@@ -2162,6 +2167,10 @@ public class RowXRayService {
         return expr != null && (expr.contains("dbLookup") || expr.contains("targetSql") || expr.contains("targetRow"));
     }
 
+    private static boolean exprUsesSourceLookup(String expr) {
+        return expr != null && (expr.contains("sourceSql") || expr.contains("sourceRow"));
+    }
+
     private static boolean dslUsesDbLookup(MappingJobDsl dsl) {
         if (dsl == null) return false;
         if (dsl.getContextVars() != null) {
@@ -2181,6 +2190,31 @@ public class RowXRayService {
                 if (exprUsesTargetLookup(ts.getRouteCondition())) return true;
                 for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
                     if (exprUsesTargetLookup(fm.getExpr())) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean dslUsesSourceLookup(MappingJobDsl dsl) {
+        if (dsl == null) return false;
+        if (dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null && exprUsesSourceLookup(cv.getExpr())) return true;
+            }
+        }
+        if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
+            if (exprUsesSourceLookup(dsl.getIdMappingOutput().getOldKeyExpr())
+                    || exprUsesSourceLookup(dsl.getIdMappingOutput().getNewKeyExpr())) {
+                return true;
+            }
+        }
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                if (ts == null) continue;
+                if (exprUsesSourceLookup(ts.getRouteCondition())) return true;
+                for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                    if (exprUsesSourceLookup(fm.getExpr())) return true;
                 }
             }
         }

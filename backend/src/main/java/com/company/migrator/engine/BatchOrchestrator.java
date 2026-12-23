@@ -537,7 +537,8 @@ public class BatchOrchestrator {
         DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
         DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
         Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
-        TargetLookupCache targetLookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema());
+        TargetLookupCache targetLookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
+        TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
 
         batch.setStatus("RUNNING");
         if (batch.getStartTime() == null) {
@@ -653,7 +654,7 @@ public class BatchOrchestrator {
                     inFlight++;
                     ecs.submit(() -> {
                         boolean ok = executeSingleJobRun(batch, project, sourceDs, targetDs, srcDialect, tgtDialect,
-                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, handle, batchShardPermits, isResume);
+                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, sourceLookupCache, handle, batchShardPermits, isResume);
                         return new JobOutcome(code, ok);
                     });
                 }
@@ -771,6 +772,7 @@ public class BatchOrchestrator {
             DbDialect srcDialect, DbDialect tgtDialect, MigExecJobRun jr, MappingJobDsl dsl,
             Map<String, Map<String, String>> dicts, IdMapStore idMapStore,
             TargetLookupCache targetLookupCache,
+            TargetLookupCache sourceLookupCache,
             RunningBatchHandle handle, Semaphore batchShardPermits, boolean isResume) {
 
         long jobStartMs = System.currentTimeMillis();
@@ -1072,7 +1074,7 @@ public class BatchOrchestrator {
                                 }
                                 ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
                                 TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache);
+                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache, sourceLookupCache);
                                 dirtySink = new DirtyRecordSink(
                                         batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
                                         dirtyMapper, workDirManager, objectMapper, targetColsByTable,

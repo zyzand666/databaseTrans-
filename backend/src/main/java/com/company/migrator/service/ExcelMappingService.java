@@ -437,6 +437,8 @@ public class ExcelMappingService {
                 {"Aviator函数", "dbLookup(tbl, keyCol, val, retCol[, def])", "按单键查目标库指定表并返回目标列值（内置缓存）。", "dbLookup('NEW_ORG', 'OLD_CODE', t0.ORG_CD, 'ID')"},
                 {"Aviator函数", "targetRow(sql, args...)", "在目标库执行只读 SQL 查询返回单行 Map（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量），配合 $ctx 变量可一次查询供多列复用。", "targetRow('SELECT LEVEL_CODE, RATE FROM NEW_RATING WHERE CUST_NO = ?', t1.CUST_NO)"},
                 {"Aviator函数", "targetSql(sql, args...)", "在目标库执行只读 SQL 查询返回单个标量值（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量）。", "targetSql('SELECT MAX(SEQ) FROM NEW_CFG WHERE CODE = ?', t0.CODE)"},
+                {"Aviator函数", "sourceRow(sql, args...)", "在源库（老库）执行只读 SQL 查询返回单行 Map（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量），适合查无直接关联的老库独立表并配合 $ctx 多列复用。", "sourceRow('SELECT PARAM_VAL, UNIT FROM OLD_SYS_PARAM WHERE CODE = ?', 'RATE')"},
+                {"Aviator函数", "sourceSql(sql, args...)", "在源库（老库）执行只读 SQL 查询返回单个标量值（内置 LRU 缓存，首参必须为独立静态 SELECT 字符串字面量），适合单字段独立反查老库任意表。", "sourceSql('SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE CODE = ?', 'RATE')"},
                 {"Aviator函数", "formatDate / parseDate / timestamp", "日期格式化 formatDate(val[, pat])、解析 parseDate(str[, pat])、时间戳互转 timestamp([val]) / fromTimestamp(num)；另有 now()/today()/dateAdd()/dateDiff()/year()/month()/day()。", "fromTimestamp(t0.TS_SEC) / formatDate(t0.CRT_TIME, 'yyyy-MM-dd')"},
                 {"Aviator函数", "ifNull(v, def) / coalesce(a, b, ...)", "空值兜底（等价 SQL NVL / COALESCE）；另有 ifBlank(v, def)、ifElse(cond, a, b)、decode(x, k1, v1, ..., def)、isBlank/isNotBlank。", "ifNull(t0.NICK_NAME, '匿名')"},
                 {"Aviator函数", "concat(a, b, ...) / lpad / rpad", "空安全字符串拼接与左右补齐：lpad(s, len, pad) / rpad(s, len, pad)。", "concat(t0.AREA, '-', lpad(t0.SEQ, 6, '0'))"},
@@ -992,6 +994,7 @@ public class ExcelMappingService {
         prompt.append("- 主键与标识：`seqNext('TARGET_TABLE')`、`snowflake()`、`uuid32()`、`uuid()`\n");
         prompt.append("- 码表与跨任务键值对照：`dict('DICT_CODE', val[, defaultVal])`、`idLookup('DOMAIN', keyVal)`\n");
         prompt.append("- 目标库只读反查（自动缓存，首参必须为独立静态 SQL 字面量）：`targetRow('SELECT C1, C2 FROM TGT WHERE K = ?', t0.K)`（推荐存入 `$ctx` 供多列复用）、`targetSql('SELECT C1 FROM TGT WHERE K = ?', t0.K)`、`dbLookup('TGT_TBL', 'KEY_COL', val, 'RET_COL'[, defVal])`\n");
+        prompt.append("- 源库（老库）只读反查（自动缓存，首参必须为独立静态 SQL 字面量，适合查询与主表无直接 JOIN 关系的老库参数表/维表）：`sourceRow('SELECT C1, C2 FROM OLD_CFG WHERE K = ?', t0.K)`、`sourceSql('SELECT C1 FROM OLD_CFG WHERE K = ?', t0.K)`\n");
         prompt.append("- 空值与分支：`ifNull(v, def)`、`ifBlank(v, def)`、`coalesce(a, b, ...)`、`ifElse(cond, thenVal, elseVal)`、`decode(x, k1, v1, ..., def)`、`isBlank(v)`、`isNotBlank(v)`（注意：平台空值兜底函数为 `ifNull`/`coalesce`，请勿使用 SQL `NVL` 或 `CASE WHEN`，三元判断用 `cond ? a : b`，空值判断用 `== nil` / `!= nil`）\n");
         prompt.append("- 字符串：`concat(a, b, ...)`、`trim(s)`、`upper(s)`、`lower(s)`、`substr(s, start[, len])`、`left(s, n)`、`right(s, n)`、`lpad(s, len, pad)`、`rpad(s, len, pad)`、`replace(s, old, new)`、`regexReplace(s, regex, rep)`、`splitGet(s, sep, idx[, def])`、`length(s)`、`mask(s, head, tail)`、`md5(s)`、`sha256(s)`\n");
         prompt.append("- 日期与数值：`now()`、`today()`、`formatDate(val[, 'yyyy-MM-dd HH:mm:ss'])`、`parseDate(str[, 'yyyy-MM-dd'])`、`timestamp([val])`、`fromTimestamp(num)`、`dateAdd(dt, n, 'DAYS')`、`dateDiff(dt1, dt2, 'DAYS')`、`year(dt)`、`month(dt)`、`day(dt)`、`round(n, scale)`、`toInt(v[, def])`、`toLong(v[, def])`、`toDecimal(v[, def])`、`yuanToFen(v)`、`fenToYuan(v)`、`jsonGet(json, path[, def])`\n\n");
@@ -2992,7 +2995,8 @@ public class ExcelMappingService {
                     i++;
                 }
                 String ident = expr.substring(start, i);
-                if ("targetRow".equals(ident) || "targetSql".equals(ident)) {
+                if ("targetRow".equals(ident) || "targetSql".equals(ident)
+                        || "sourceRow".equals(ident) || "sourceSql".equals(ident)) {
                     int p = skipWhitespace(expr, i);
                     if (p < len && expr.charAt(p) == '(') {
                         int argStart = skipWhitespace(expr, p + 1);

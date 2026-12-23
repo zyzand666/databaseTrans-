@@ -23,10 +23,12 @@ import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 线程安全的目标库实时反查 LRU 缓存，支撑 Aviator 表达式函数：
+ * 线程安全的数据库实时反查 LRU 缓存，支撑 Aviator 表达式函数：
  * - dbLookup(table, lookupCol, keyVal, returnCol[, defaultVal])
  * - targetSql(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行第 1 列标量值
  * - targetRow(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行 Map（支持多列一次取回 + $ctx 复用）
+ * - sourceSql(readOnlySql, param1, ...)  — 参数化只读查询源库（老库）并返回第 1 行第 1 列标量值
+ * - sourceRow(readOnlySql, param1, ...)  — 参数化只读查询源库（老库）并返回第 1 行 Map（支持多列一次取回 + $ctx 复用）
  */
 @Slf4j
 public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
@@ -41,6 +43,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private final MigDatasource targetDs;
     private final DbDialect targetDialect;
     private final String defaultSchema;
+    private final String queryLabel;
     private final Map<String, Object> cache = Collections.synchronizedMap(
             new LinkedHashMap<String, Object>(1024, 0.75f, true) {
                 @Override
@@ -53,10 +56,20 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                              MigDatasource targetDs,
                              DbDialect targetDialect,
                              String defaultSchema) {
+        this(dsManager, targetDs, targetDialect, defaultSchema, "targetSql/targetRow");
+    }
+
+    public TargetLookupCache(DynamicDataSourceManager dsManager,
+                             MigDatasource targetDs,
+                             DbDialect targetDialect,
+                             String defaultSchema,
+                             String queryLabel) {
         this.dsManager = dsManager;
         this.targetDs = targetDs;
         this.targetDialect = targetDialect;
         this.defaultSchema = defaultSchema;
+        this.queryLabel = (queryLabel != null && !queryLabel.trim().isEmpty())
+                ? queryLabel.trim() : "targetSql/targetRow";
     }
 
     @Override
@@ -123,7 +136,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             return null;
         }
         String trimmedSql = sql.trim();
-        validateReadOnlyTargetQuery(trimmedSql);
+        validateReadOnlyQuery(trimmedSql, queryLabel);
 
         String cacheKey = buildSqlCacheKey(trimmedSql, params);
         Object cached = cache.get(cacheKey);
@@ -224,7 +237,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         } catch (IllegalArgumentException iae) {
             throw iae;
         } catch (Exception e) {
-            log.warn("targetRow/targetSql 查询失败 [sql={}]: {}", trimmedSql, e.getMessage());
+            log.warn("{} 查询失败 [sql={}]: {}", queryLabel, trimmedSql, e.getMessage());
             return null;
         }
 
@@ -248,9 +261,14 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     static void validateReadOnlyTargetQuery(String sql) {
-        SourceSqlBuilder.validateReadOnlyFragment(sql, "targetSql/targetRow");
+        validateReadOnlyQuery(sql, "targetSql/targetRow");
+    }
+
+    static void validateReadOnlyQuery(String sql, String label) {
+        String tag = (label != null && !label.trim().isEmpty()) ? label.trim() : "targetSql/targetRow";
+        SourceSqlBuilder.validateReadOnlyFragment(sql, tag);
         if (!READONLY_SELECT_START.matcher(sql).find()) {
-            throw new IllegalArgumentException("targetSql/targetRow 仅允许执行只读 SELECT / WITH 查询语句");
+            throw new IllegalArgumentException(tag + " 仅允许执行只读 SELECT / WITH 查询语句");
         }
     }
 

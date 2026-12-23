@@ -246,6 +246,8 @@ public class DirtyRecordService {
         }
         MigExecBatch batch = batchMapper.selectById(rec.getBatchId());
         MigProject project = projectService.getById(batch.getProjectId());
+        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
+        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 
@@ -393,6 +395,8 @@ public class DirtyRecordService {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
         }
         MigProject project = projectService.getById(batch.getProjectId());
+        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
+        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 
@@ -781,6 +785,8 @@ public class DirtyRecordService {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
         }
         MigProject project = projectService.getById(batch.getProjectId());
+        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
+        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 
@@ -849,7 +855,10 @@ public class DirtyRecordService {
                 ? dictService.loadProjectDicts(project.getId()) : Collections.<String, Map<String, String>>emptyMap();
         SnowflakeIdGenerator sf = snowflakeIdGenerator != null ? snowflakeIdGenerator : new SnowflakeIdGenerator(3L);
         TransformEngine engine = new TransformEngine(sf);
-        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, project.getTargetSchema());
+        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
+        TargetLookupCache sourceLookupCache = (srcDs != null && srcDialect != null)
+                ? new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
+                : null;
         SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
         Map<String, TableMeta> tableMetaCache = new HashMap<String, TableMeta>();
 
@@ -928,7 +937,7 @@ public class DirtyRecordService {
             }
             RowSchema rowSchema = new RowSchema(srcColNames, srcColTypes);
             TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                    seqAlloc.newShardSequenceView(), dicts, null, lookupCache);
+                    seqAlloc.newShardSequenceView(), dicts, null, lookupCache, sourceLookupCache);
 
             try {
                 TransformEngine.PreparedTransformPlan plan = engine.preparePlan(rowSchema, dsl, targetColMetas, true);
@@ -1037,6 +1046,8 @@ public class DirtyRecordService {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次不存在: " + batchId);
         }
         MigProject project = projectService.getById(batch.getProjectId());
+        MigDatasource srcDs = project.getSourceDsId() != null ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
+        DbDialect srcDialect = srcDs != null ? dialectRegistry.get(srcDs.getDbType()) : null;
         MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
         DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
 

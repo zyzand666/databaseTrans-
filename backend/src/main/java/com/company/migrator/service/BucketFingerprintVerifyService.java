@@ -522,7 +522,8 @@ public class BucketFingerprintVerifyService {
                         validateNumericPkBound(trimmedMaxPk, "maxPk");
                     }
 
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema);
+                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                    TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
                     BisectResult result = new BisectResult();
                     result.setBatchId(batchId);
                     result.setJobCode(candidate.jobRun.getJobCode());
@@ -532,7 +533,7 @@ public class BucketFingerprintVerifyService {
                     result.setMinPk(trimmedMinPk);
                     result.setMaxPk(trimmedMaxPk);
 
-                    BisectState state = new BisectState(maxDiffRows, projectDicts, idMapStore, lookupCache);
+                    BisectState state = new BisectState(maxDiffRows, projectDicts, idMapStore, lookupCache, sourceLookupCache);
                     bisectRecursive(srcConn, tgtConn, ctx,
                             trimmedMinPk, trimmedMaxPk,
                             minInclusive, maxInclusive, 0, -1L, -1L, state, result);
@@ -879,9 +880,10 @@ public class BucketFingerprintVerifyService {
             TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(
                     fetched.schema, ctx.dsl, targetColMetas, true);
             SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-            TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema);
+            TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+            TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
             TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                    seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache);
+                    seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, sourceLookupCache);
 
             List<TargetRow> targetRows = new ArrayList<TargetRow>(fetched.rows.size());
             for (RowData row : fetched.rows) {
@@ -1658,7 +1660,7 @@ public class BucketFingerprintVerifyService {
         TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(schema, ctx.dsl, targetColMetas, false);
         SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
         TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                seqAlloc.newShardSequenceView(), state.projectDicts, state.idMapStore, state.lookupCache);
+                seqAlloc.newShardSequenceView(), state.projectDicts, state.idMapStore, state.lookupCache, state.sourceLookupCache);
 
         List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(ctx.targetSpec);
         int tgtPkMappingIdx = -1;
@@ -2836,6 +2838,7 @@ public class BucketFingerprintVerifyService {
         final Map<String, Map<String, String>> projectDicts;
         final IdMapStore idMapStore;
         final TargetLookupCache lookupCache;
+        final TargetLookupCache sourceLookupCache;
         int prunedSteps;
         int leafInspections;
         int maxDepth;
@@ -2843,11 +2846,12 @@ public class BucketFingerprintVerifyService {
         boolean leafTruncated;
 
         BisectState(int maxDiffRows, Map<String, Map<String, String>> projectDicts,
-                    IdMapStore idMapStore, TargetLookupCache lookupCache) {
+                    IdMapStore idMapStore, TargetLookupCache lookupCache, TargetLookupCache sourceLookupCache) {
             this.maxDiffRows = maxDiffRows;
             this.projectDicts = projectDicts;
             this.idMapStore = idMapStore;
             this.lookupCache = lookupCache;
+            this.sourceLookupCache = sourceLookupCache;
         }
     }
 

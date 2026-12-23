@@ -47,9 +47,12 @@ export interface ExpressionCompletionContextData {
   explodeItemAlias?: string;
   dicts?: ExprDictOption[];
   targetTables?: ExprTableOption[];
+  sourceTables?: ExprTableOption[];
   idDomains?: string[];
   targetSchema?: string;
+  sourceSchema?: string;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
+  loadSourceTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
 }
 
 type FunctionGroup = 'platform' | 'branch' | 'string' | 'number' | 'date' | 'json' | 'collection';
@@ -170,6 +173,32 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     detail: '新库 SQL 查单值',
     desc: '在目标库执行只读参数化 SELECT（支持多条件、JOIN、排序、聚合，自动取第 1 行第 1 列并带 5 万条 LRU 缓存），适合同时关联老库与新库计算单个字段。',
     example: "targetSql(\"SELECT RATING_NBR FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)",
+    group: 'platform',
+    featured: true,
+    conditionFriendly: true,
+  },
+  {
+    name: 'sourceRow',
+    shortName: 'sourceRow',
+    signature: "sourceRow('SELECT 列1, 列2 FROM 老库表 WHERE ...', 参数...)",
+    template: 'sourceRow("SELECT * FROM | WHERE 条件列 = ?", 参数)',
+    retrigger: true,
+    detail: '老库 SQL 查单行',
+    desc: '在源库（老库）执行只读参数化 SELECT（自动取首行、带 5 万条 LRU 缓存），返回整行 Map（列名大小写均可用）。适合查询与主宽表无直接关联的老库独立表/配置表，推荐写入 $ctx 变量后多列复用，如 $ctx.cfg.PARAM_VAL。',
+    example: "sourceRow(\"SELECT PARAM_VAL, UNIT FROM OLD_SYS_PARAM WHERE CODE = ?\", 'DEFAULT_RATE')",
+    group: 'platform',
+    featured: true,
+    conditionFriendly: true,
+  },
+  {
+    name: 'sourceSql',
+    shortName: 'sourceSql',
+    signature: "sourceSql('SELECT 列 FROM 老库表 WHERE ...', 参数...)",
+    template: 'sourceSql("SELECT 字段 FROM | WHERE 条件列 = ?", 参数)',
+    retrigger: true,
+    detail: '老库 SQL 查单值',
+    desc: '在源库（老库）执行只读参数化 SELECT（支持无参或带 ? 绑定参数，自动取第 1 行第 1 列并带 5 万条 LRU 缓存）。适合单个字段独立查无关联老库表/字典/参数值，相同查询自动命中内存缓存。',
+    example: "sourceSql(\"SELECT PARAM_VAL FROM OLD_SYS_PARAM WHERE CODE = ?\", 'DEFAULT_RATE')",
     group: 'platform',
     featured: true,
     conditionFriendly: true,
@@ -1924,10 +1953,11 @@ async function loadTargetColumnsCached(
   return promise;
 }
 
-function resolveCanonicalTargetTable(
+function resolveCanonicalTable(
   rawTable: string,
   explicitSchema: string | undefined,
-  data: ExpressionCompletionContextData
+  knownTables: ExprTableOption[] | undefined,
+  defaultSchema: string | undefined
 ): { tableName: string; schema?: string } | null {
   let cleanTable = stripIdentifierQuotes(rawTable);
   let schema = explicitSchema ? stripIdentifierQuotes(explicitSchema) : undefined;
@@ -1938,7 +1968,7 @@ function resolveCanonicalTargetTable(
   }
   if (!cleanTable) return null;
 
-  const tables = data.targetTables || [];
+  const tables = knownTables || [];
   if (tables.length > 0) {
     const lower = cleanTable.toLowerCase();
     const matched = tables.find((t) => {
@@ -1948,10 +1978,10 @@ function resolveCanonicalTargetTable(
       return dotIdx >= 0 && tLower.slice(dotIdx + 1) === lower;
     });
     if (matched) {
-      return { tableName: matched.tableName, schema: schema || data.targetSchema };
+      return { tableName: matched.tableName, schema: schema || defaultSchema };
     }
-    // Allow explicit cross-schema table lookup even if not in default targetTables
-    if (schema && (!data.targetSchema || schema.toLowerCase() !== data.targetSchema.toLowerCase())) {
+    // Allow explicit cross-schema table lookup even if not in default table list
+    if (schema && (!defaultSchema || schema.toLowerCase() !== defaultSchema.toLowerCase())) {
       if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable)) {
         return { tableName: cleanTable, schema };
       }
@@ -1960,9 +1990,17 @@ function resolveCanonicalTargetTable(
   }
 
   if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable) && cleanTable.length >= 2) {
-    return { tableName: cleanTable, schema: schema || data.targetSchema };
+    return { tableName: cleanTable, schema: schema || defaultSchema };
   }
   return null;
+}
+
+function resolveCanonicalTargetTable(
+  rawTable: string,
+  explicitSchema: string | undefined,
+  data: ExpressionCompletionContextData
+): { tableName: string; schema?: string } | null {
+  return resolveCanonicalTable(rawTable, explicitSchema, data.targetTables, data.targetSchema);
 }
 
 // ==================== Aviator Function Call & String Context Scanner ====================
@@ -2162,16 +2200,25 @@ const TARGET_SQL_SECTIONS: Record<'table' | 'alias' | 'column' | 'keyword', Comp
   keyword: { name: 'SQL 关键字', rank: 4 },
 };
 
+const SOURCE_SQL_SECTIONS: Record<'table' | 'alias' | 'column' | 'keyword', CompletionSection> = {
+  alias: { name: 'SQL 表别名', rank: 1 },
+  column: { name: '源库表列', rank: 2 },
+  table: { name: '源库表（老库）', rank: 3 },
+  keyword: { name: 'SQL 关键字', rank: 4 },
+};
+
 function buildTargetColumnCompletion(
   col: ExprSourceColumn,
   tableLabel?: string,
   section?: CompletionSection,
   boost = 0,
   overrideLabel?: string,
-  extraInfo?: string
+  extraInfo?: string,
+  dbSide: 'target' | 'source' = 'target'
 ): Completion {
   const label = overrideLabel || col.name;
   const typeText = formatColumnType(col);
+  const sideLabel = dbSide === 'source' ? '源库' : '目标';
   const detailParts: string[] = [];
   if (typeText) detailParts.push(typeText);
   if (col.primaryKey) detailParts.push('PK');
@@ -2179,7 +2226,7 @@ function buildTargetColumnCompletion(
   if (!col.comment && tableLabel) detailParts.push(tableLabel);
 
   const infoLines: string[] = [];
-  if (tableLabel) infoLines.push(`所属目标表：${tableLabel}`);
+  if (tableLabel) infoLines.push(`所属${sideLabel}表：${tableLabel}`);
   if (col.comment) infoLines.push(`注释：${col.comment}`);
   if (typeText) infoLines.push(`类型：${typeText}${col.nullable === false ? ' · NOT NULL' : ''}`);
   if (extraInfo) infoLines.push(extraInfo);
@@ -2187,29 +2234,35 @@ function buildTargetColumnCompletion(
   return {
     label,
     type: 'property',
-    detail: detailParts.join(' · ') || '目标表列',
+    detail: detailParts.join(' · ') || `${sideLabel}表列`,
     section,
     boost,
-    info: buildInfoNode(label, col.primaryKey ? 'PK · 目标列' : '目标列', infoLines.join('\n')),
+    info: buildInfoNode(label, col.primaryKey ? `PK · ${sideLabel}列` : `${sideLabel}列`, infoLines.join('\n')),
   };
 }
 
 function buildTargetTableCompletion(
   tbl: ExprTableOption,
   boost: number,
-  section?: CompletionSection
+  section?: CompletionSection,
+  dbSide: 'target' | 'source' = 'target'
 ): Completion {
+  const sideText = dbSide === 'source' ? '源库表' : '目标库表';
   return {
     label: tbl.tableName,
     type: 'class',
-    detail: tbl.comment ? `${tbl.comment} · 目标库表` : '目标库表',
+    detail: tbl.comment ? `${tbl.comment} · ${sideText}` : sideText,
     section,
     boost,
-    info: buildInfoNode(tbl.tableName, '目标库表', tbl.comment || '新库 / 目标库数据表'),
+    info: buildInfoNode(
+      tbl.tableName,
+      sideText,
+      tbl.comment || (dbSide === 'source' ? '老库 / 源库数据表' : '新库 / 目标库数据表')
+    ),
   };
 }
 
-// ==================== targetRow SELECT Projection Parser (for $ctx.xxx. completion) ====================
+// ==================== targetRow / sourceRow SELECT Projection Parser (for $ctx.xxx. completion) ====================
 interface SelectProjectionItem {
   wildcard?: boolean;
   tableAlias?: string;
@@ -2217,11 +2270,12 @@ interface SelectProjectionItem {
   sourceCol?: string;
 }
 
-function extractTargetRowSql(expr: string): string | null {
+function extractRowLookupSql(expr: string): { kind: 'target' | 'source'; sql: string } | null {
   if (!expr) return null;
-  const m = /\btargetRow\s*\(\s*(['"])/.exec(expr);
+  const m = /\b(targetRow|sourceRow)\s*\(\s*(['"])/.exec(expr);
   if (!m || m.index === undefined) return null;
-  const quote = m[1];
+  const kind: 'target' | 'source' = m[1] === 'sourceRow' ? 'source' : 'target';
+  const quote = m[2];
   let i = m.index + m[0].length;
   let out = '';
   while (i < expr.length) {
@@ -2232,12 +2286,12 @@ function extractTargetRowSql(expr: string): string | null {
       continue;
     }
     if (ch === quote) {
-      return out;
+      return { kind, sql: out };
     }
     out += ch;
     i++;
   }
-  return out || null;
+  return out ? { kind, sql: out } : null;
 }
 
 function extractSelectProjections(sql: string): SelectProjectionItem[] {
@@ -2350,16 +2404,23 @@ function extractSelectProjections(sql: string): SelectProjectionItem[] {
 }
 
 // ==================== Async Completion Builders ====================
-async function completeTargetSqlArg(
+async function completeLookupSqlArg(
   context: CompletionContext,
   data: ExpressionCompletionContextData,
-  capture: AviatorCallArgCapture
+  capture: AviatorCallArgCapture,
+  dbSide: 'target' | 'source'
 ): Promise<CompletionResult | null> {
+  const knownTables = dbSide === 'source' ? data.sourceTables : data.targetTables;
+  const defaultSchema = dbSide === 'source' ? data.sourceSchema : data.targetSchema;
+  const colLoader = dbSide === 'source' ? data.loadSourceTableColumns : data.loadTargetTableColumns;
+  const sections = dbSide === 'source' ? SOURCE_SQL_SECTIONS : TARGET_SQL_SECTIONS;
+  const sideName = dbSide === 'source' ? '源库（老库）' : '目标库';
+
   const tableRefs = extractSqlTableRefs(capture.fullString);
   const sqlCtx = detectSqlCursorContext(capture.beforeInString, tableRefs, {
     allowDml: false,
-    defaultSchema: data.targetSchema,
-    knownTables: data.targetTables,
+    defaultSchema,
+    knownTables,
   });
   if (!sqlCtx) return null;
 
@@ -2371,7 +2432,7 @@ async function completeTargetSqlArg(
     if (!query && !context.explicit && !sqlCtx.afterSpace && !sqlCtx.schemaPrefix) {
       return null;
     }
-    const tables = data.targetTables || [];
+    const tables = knownTables || [];
     const scored: Array<{ comp: Completion; score: number }> = [];
     for (let i = 0; i < tables.length; i++) {
       const tbl = tables[i];
@@ -2379,7 +2440,7 @@ async function completeTargetSqlArg(
       if (sc === null) continue;
       scored.push({
         score: sc + 100,
-        comp: buildTargetTableCompletion(tbl, 0, query ? undefined : TARGET_SQL_SECTIONS.table),
+        comp: buildTargetTableCompletion(tbl, 0, query ? undefined : sections.table, dbSide),
       });
     }
     if (scored.length === 0) return null;
@@ -2397,17 +2458,17 @@ async function completeTargetSqlArg(
   const loadRefsColumns = async (refsToLoad: SqlTableRef[]) => {
     const resolved: Array<{ ref: SqlTableRef; canonical: { tableName: string; schema?: string } }> = [];
     for (const ref of refsToLoad) {
-      const canonical = resolveCanonicalTargetTable(ref.tableName, ref.schema, data);
+      const canonical = resolveCanonicalTable(ref.tableName, ref.schema, knownTables, defaultSchema);
       if (canonical) resolved.push({ ref, canonical });
     }
-    if (resolved.length === 0 || !data.loadTargetTableColumns) return [];
+    if (resolved.length === 0 || !colLoader) return [];
     const results = await Promise.all(
       resolved.map(async ({ ref, canonical }) => {
         const cols = await loadTargetColumnsCached(
-          data.loadTargetTableColumns,
+          colLoader,
           canonical.tableName,
           canonical.schema,
-          data.targetSchema
+          defaultSchema
         );
         return { ref, canonical, cols };
       })
@@ -2430,8 +2491,8 @@ async function completeTargetSqlArg(
       );
     });
     if (matchingRefs.length === 0) {
-      // Prefix might be a known target table (or explicit schema.table) not yet in FROM
-      const direct = resolveCanonicalTargetTable(sqlCtx.prefix, sqlCtx.explicitSchema, data);
+      // Prefix might be a known table (or explicit schema.table) not yet in FROM
+      const direct = resolveCanonicalTable(sqlCtx.prefix, sqlCtx.explicitSchema, knownTables, defaultSchema);
       if (direct) {
         matchingRefs = [{ tableName: direct.tableName, schema: direct.schema }];
       }
@@ -2454,7 +2515,7 @@ async function completeTargetSqlArg(
         seenCols.add(key);
         scored.push({
           score: sc + 100 + (col.primaryKey ? 5 : 0),
-          comp: buildTargetColumnCompletion(col, tableLabel),
+          comp: buildTargetColumnCompletion(col, tableLabel, undefined, 0, undefined, undefined, dbSide),
         });
       }
     }
@@ -2493,14 +2554,14 @@ async function completeTargetSqlArg(
         label: ref.alias,
         type: 'namespace',
         detail: `${ref.tableName} 别名（输入 . 选列）`,
-        section: useSections ? TARGET_SQL_SECTIONS.alias : undefined,
+        section: useSections ? sections.alias : undefined,
         apply: applyTemplate(`${ref.alias}.|`, true),
-        info: buildInfoNode(ref.alias, 'SQL 表别名', `指向目标库表 ${ref.tableName}，选中后自动弹出该表所有列。`),
+        info: buildInfoNode(ref.alias, 'SQL 表别名', `指向${sideName}表 ${ref.tableName}，选中后自动弹出该表所有列。`),
       },
     });
   }
 
-  // 3b. Columns of referenced target tables
+  // 3b. Columns of referenced tables
   for (const { ref, cols } of loaded) {
     const tableLabel = ref.alias ? `${ref.tableName} (${ref.alias})` : ref.tableName;
     for (let i = 0; i < cols.length; i++) {
@@ -2515,7 +2576,11 @@ async function completeTargetSqlArg(
         comp: buildTargetColumnCompletion(
           col,
           tableLabel,
-          useSections ? TARGET_SQL_SECTIONS.column : undefined
+          useSections ? sections.column : undefined,
+          0,
+          undefined,
+          undefined,
+          dbSide
         ),
       });
     }
@@ -2531,7 +2596,7 @@ async function completeTargetSqlArg(
         label: kw.label,
         type: 'keyword',
         detail: kw.detail,
-        section: useSections ? TARGET_SQL_SECTIONS.keyword : undefined,
+        section: useSections ? sections.keyword : undefined,
         info: buildInfoNode(kw.label, 'SQL 关键字', kw.desc),
       },
     });
@@ -2610,31 +2675,36 @@ async function completeCtxVarProperty(
     vars.find((v) => v.name?.trim().toLowerCase() === varLower);
   if (!cv || !cv.expr) return null;
 
-  const sql = extractTargetRowSql(cv.expr);
-  if (!sql) return null;
+  const rowLookup = extractRowLookupSql(cv.expr);
+  if (!rowLookup) return null;
+  const { kind: dbSide, sql } = rowLookup;
+  const fnTag = dbSide === 'source' ? 'sourceRow' : 'targetRow';
+  const knownTables = dbSide === 'source' ? data.sourceTables : data.targetTables;
+  const defaultSchema = dbSide === 'source' ? data.sourceSchema : data.targetSchema;
+  const colLoader = dbSide === 'source' ? data.loadSourceTableColumns : data.loadTargetTableColumns;
 
   const projections = extractSelectProjections(sql);
   const tableRefs = extractSqlTableRefs(sql);
   if (projections.length === 0 && tableRefs.length === 0) return null;
 
-  // Load target table column metadata for wildcard expansion & comment/type enrichment
+  // Load table column metadata for wildcard expansion & comment/type enrichment
   const tableColsByAlias = new Map<string, { tableName: string; cols: ExprSourceColumn[] }>();
   const allLoadedTables: Array<{ ref: SqlTableRef; cols: ExprSourceColumn[] }> = [];
   const colMetaByName = new Map<string, { col: ExprSourceColumn; tableName: string }>();
 
-  if (tableRefs.length > 0 && data.loadTargetTableColumns) {
+  if (tableRefs.length > 0 && colLoader) {
     const resolved = tableRefs
-      .map((ref) => ({ ref, canonical: resolveCanonicalTargetTable(ref.tableName, ref.schema, data) }))
+      .map((ref) => ({ ref, canonical: resolveCanonicalTable(ref.tableName, ref.schema, knownTables, defaultSchema) }))
       .filter((x): x is { ref: SqlTableRef; canonical: { tableName: string; schema?: string } } => x.canonical !== null);
 
     if (resolved.length > 0) {
       const loaded = await Promise.all(
         resolved.map(async ({ ref, canonical }) => {
           const cols = await loadTargetColumnsCached(
-            data.loadTargetTableColumns,
+            colLoader,
             canonical.tableName,
             canonical.schema,
-            data.targetSchema
+            defaultSchema
           );
           return { ref, tableName: canonical.tableName, cols };
         })
@@ -2675,7 +2745,7 @@ async function completeCtxVarProperty(
     if (meta) {
       scored.push({
         score: sc + (meta.primaryKey ? 15 : 0) + 20,
-        comp: buildTargetColumnCompletion(meta, tableName, undefined, 0, outputName, extraNote),
+        comp: buildTargetColumnCompletion(meta, tableName, undefined, 0, outputName, extraNote, dbSide),
       });
     } else {
       scored.push({
@@ -2686,8 +2756,8 @@ async function completeCtxVarProperty(
           detail: extraNote || `$ctx.${cv.name} 返回列`,
           info: buildInfoNode(
             `$ctx.${cv.name}.${outputName}`,
-            'targetRow 列',
-            extraNote ? `${extraNote}\n来源公式：${cv.expr}` : `来自临时变量 $ctx.${cv.name} 的 targetRow 查询列`
+            `${fnTag} 列`,
+            extraNote ? `${extraNote}\n来源公式：${cv.expr}` : `来自临时变量 $ctx.${cv.name} 的 ${fnTag} 查询列`
           ),
         },
       });
@@ -2763,9 +2833,12 @@ export function createAviatorCompletionSource(
       const fnName = strScan.call?.fnName;
       const argIndex = strScan.call?.argIndex ?? -1;
 
-      // 1a. targetRow("..." / '...') & targetSql("..." / '...') 1st argument: SQL context-aware completion
+      // 1a. targetRow/targetSql & sourceRow/sourceSql 1st argument: SQL context-aware completion
       if ((fnName === 'targetRow' || fnName === 'targetSql') && argIndex === 0) {
-        return completeTargetSqlArg(context, data, strScan);
+        return completeLookupSqlArg(context, data, strScan, 'target');
+      }
+      if ((fnName === 'sourceRow' || fnName === 'sourceSql') && argIndex === 0) {
+        return completeLookupSqlArg(context, data, strScan, 'source');
       }
 
       // 1b. dict('...' / "...") 1st argument
@@ -2873,14 +2946,20 @@ export function createAviatorCompletionSource(
           const sc = matchScore(memberQ, cvName, cv.expr);
           if (sc === null) continue;
           const isTargetRow = Boolean(cv.expr && /\btargetRow\s*\(/.test(cv.expr));
+          const isSourceRow = Boolean(cv.expr && /\bsourceRow\s*\(/.test(cv.expr));
+          const isRowObj = isTargetRow || isSourceRow;
           options.push({
             label: cvName,
             type: 'variable',
-            detail: isTargetRow ? 'targetRow 行对象（输入 . 选列）' : cv.expr || '公共临时变量',
+            detail: isSourceRow
+              ? 'sourceRow 老库行对象（输入 . 选列）'
+              : isTargetRow
+                ? 'targetRow 新库行对象（输入 . 选列）'
+                : cv.expr || '公共临时变量',
             boost: sc + 20,
             info: buildInfoNode(
               `$ctx.${cvName}`,
-              isTargetRow ? '行对象变量' : '临时变量',
+              isRowObj ? '行对象变量' : '临时变量',
               `计算公式：${cv.expr || '未配置'}`
             ),
           });

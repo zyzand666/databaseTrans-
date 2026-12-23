@@ -236,6 +236,8 @@ public class McpKnowledgeProvider {
                 "dict('DICT_CODE', val [, defaultVal]) -> 字典码表翻译",
                 "idLookup('DOMAIN', oldKey) -> 读取前置任务产出的新旧主键对照表，返回新 ID",
                 "dbLookup('TARGET_TABLE', 'MATCH_COL', val, 'RETURN_COL') -> 查目标库维表反查字段（带缓存）",
+                "targetSql('SELECT C FROM TGT_TBL WHERE K = ?', val) / targetRow('SELECT C1, C2 FROM TGT_TBL WHERE K = ?', val) -> 目标库参数化只读 SQL 反查（带 LRU 缓存）",
+                "sourceSql('SELECT C FROM OLD_TBL WHERE K = ?', val) / sourceRow('SELECT C1, C2 FROM OLD_TBL WHERE K = ?', val) -> 源库（老库）参数化只读 SQL 反查（带 LRU 缓存，适合查无关联的老库配置/维表）",
                 "jsonGet(jsonStr, 'path.to.field') -> 从 JSON 字符串提取指定路径字段值"
         ));
         fn.put("nullAndBranch", Arrays.asList(

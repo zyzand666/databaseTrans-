@@ -80,8 +80,9 @@ public class DryRunExecutor {
     }
 
     /**
-     * Evaluates an Aviator expression in sandbox mode, wiring TargetLookupCache for dbLookup(...)
-     * whenever targetDs is available and a synthetic IdMapStore fallback when idLookup(...) is referenced.
+     * Evaluates an Aviator expression in sandbox mode, wiring TargetLookupCache for dbLookup/targetSql/targetRow
+     * (against targetDs) and sourceSql/sourceRow (against sourceDs) whenever available, plus a synthetic
+     * IdMapStore fallback when idLookup(...) is referenced.
      */
     public List<TransformEngine.ExprEvalItem> evalExpressionSandbox(
             MigProject project,
@@ -91,20 +92,45 @@ public class DryRunExecutor {
             List<Map<String, Object>> rows,
             Map<String, Map<String, String>> dicts,
             List<MappingJobDsl.ContextVarSpec> contextVars) {
-        boolean needsDbLookup = containsFunctionCall(expr, "dbLookup")
+        return evalExpressionSandbox(project, null, targetDs, expr, mode, rows, dicts, contextVars);
+    }
+
+    public List<TransformEngine.ExprEvalItem> evalExpressionSandbox(
+            MigProject project,
+            MigDatasource sourceDs,
+            MigDatasource targetDs,
+            String expr,
+            String mode,
+            List<Map<String, Object>> rows,
+            Map<String, Map<String, String>> dicts,
+            List<MappingJobDsl.ContextVarSpec> contextVars) {
+        boolean needsTargetLookup = containsFunctionCall(expr, "dbLookup")
                 || containsFunctionCall(expr, "targetSql")
                 || containsFunctionCall(expr, "targetRow")
                 || contextVarsContain(contextVars, "dbLookup")
                 || contextVarsContain(contextVars, "targetSql")
                 || contextVarsContain(contextVars, "targetRow");
+        boolean needsSourceLookup = containsFunctionCall(expr, "sourceSql")
+                || containsFunctionCall(expr, "sourceRow")
+                || contextVarsContain(contextVars, "sourceSql")
+                || contextVarsContain(contextVars, "sourceRow");
         boolean needsIdLookup = containsFunctionCall(expr, "idLookup")
                 || contextVarsContain(contextVars, "idLookup");
         TargetLookupCache lookupCache = null;
-        if (needsDbLookup && targetDs != null) {
+        if (needsTargetLookup && targetDs != null) {
             try {
                 DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
                 String defaultSchema = project != null ? project.getTargetSchema() : null;
-                lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, defaultSchema);
+                lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, defaultSchema, "targetSql/targetRow");
+            } catch (Exception ignored) {
+            }
+        }
+        TargetLookupCache sourceLookupCache = null;
+        if (needsSourceLookup && sourceDs != null) {
+            try {
+                DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
+                String defaultSrcSchema = project != null ? project.getSourceSchema() : null;
+                sourceLookupCache = new TargetLookupCache(dsManager, sourceDs, srcDialect, defaultSrcSchema, "sourceSql/sourceRow");
             } catch (Exception ignored) {
             }
         }
@@ -113,7 +139,7 @@ public class DryRunExecutor {
             if (needsIdLookup) {
                 dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
             }
-            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, dryIdMap);
+            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, sourceLookupCache, dryIdMap);
         } finally {
             if (dryIdMap != null) {
                 dryIdMap.close();
@@ -222,11 +248,14 @@ public class DryRunExecutor {
             }
         }
 
-        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema());
+        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
+        TargetLookupCache sourceLookupCache = sourceDs != null
+                ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
+                : null;
         DryRunIdMapStore dryIdMap = dslUsesIdLookup(dsl) ? openDryRunIdMapStore(project.getId()) : null;
         try {
         TransformEngine.TransformContext ctx = new TransformEngine.TransformContext(
-                mockAlloc.newShardSequenceView(), dicts, dryIdMap, lookupCache);
+                mockAlloc.newShardSequenceView(), dicts, dryIdMap, lookupCache, sourceLookupCache);
 
         // Path A: Evaluate user-provided custom source rows directly (e.g. real dirty rows or pinned boundary rows)
         if (customSourceRows != null && !customSourceRows.isEmpty()) {
