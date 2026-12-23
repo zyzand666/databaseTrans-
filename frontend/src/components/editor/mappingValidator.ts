@@ -7,7 +7,7 @@ export type ValidationSeverity = 'error' | 'warning';
 export type IssueLocation =
   | { area: 'source'; field?: string; index?: number }
   | { area: 'source_advanced'; field: 'contextVars' | 'idMappingOutput' | 'dependsOn'; index?: number }
-  | { area: 'target'; targetIdx: number; field?: 'table' | 'pkStrategy' | 'writeStrategy' | 'routeCondition' | 'rowExplode' }
+  | { area: 'target'; targetIdx: number; field?: 'table' | 'pkStrategy' | 'writeStrategy' | 'routeCondition' | 'rowExplode' | 'postSqls' }
   | { area: 'field_mapping'; targetIdx: number; rowIdx: number; colField: 'targetCol' | 'source' | 'clean' | 'exceed' }
   | { area: 'target_missing_not_null'; targetIdx: number; missingCols: string[] };
 
@@ -42,6 +42,9 @@ export interface ValidateMappingInput {
 const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_SQL_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC)\b/i;
 const SELECT_OR_WITH_RE = /^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*(SELECT|WITH)\b/i;
+const POST_SQL_FORBIDDEN_START_RE = /^\s*(DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|CALL|EXEC|EXECUTE|BEGIN|SHUTDOWN|COMMIT|ROLLBACK)\b/i;
+const POST_SQL_FORBIDDEN_DDL_RE = /\b(DROP\s+(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|SEQUENCE|TRIGGER|PROCEDURE|FUNCTION)|TRUNCATE\s+TABLE|CALL\s+\w|EXEC(?:UTE)?\s+\w)\b/i;
+const POST_SQL_ALLOWED_START_RE = /^\s*(UPDATE|DELETE|MERGE|INSERT|WITH|ANALYZE)\b/i;
 
 const KNOWN_SIMPLE_TRANSFORMS = new Set([
   'TRIM',
@@ -674,6 +677,97 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
         });
       }
     }
+
+    // Post-SQL (迁后清洗 SQL) static validation (only for enabled steps)
+    const postSqls = t.postSqls || [];
+    postSqls.forEach((ps, psIdx) => {
+      if (ps.enabled === false) return;
+      const psLabel = ps.name?.trim() ? `步骤「${ps.name.trim()}」` : `第 ${psIdx + 1} 条清洗 SQL`;
+      const rawSql = (ps.sql || '').trim();
+      if (!rawSql) {
+        push(
+          'error',
+          'POST_SQL_EMPTY',
+          tScope,
+          `迁后清洗 ${psLabel} 的 SQL 不能为空`,
+          '请在「进阶规则 -> 迁后清洗 SQL」中填写有效的清洗 DML 语句，或关闭/删除该步骤。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      const scrubbed = stripSqlCommentsAndLiterals(rawSql).trim();
+      const withoutTrailingSemi = scrubbed.replace(/;\s*$/, '').trim();
+      if (!withoutTrailingSemi) {
+        push(
+          'error',
+          'POST_SQL_EMPTY',
+          tScope,
+          `迁后清洗 ${psLabel} 仅包含注释，缺少有效 SQL 语句`,
+          '请填写有效的 UPDATE / DELETE / MERGE / INSERT / ANALYZE 语句。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      if (withoutTrailingSemi.includes(';')) {
+        push(
+          'error',
+          'POST_SQL_MULTI_STMT',
+          tScope,
+          `迁后清洗 ${psLabel} 禁止包含分号分隔的多条 SQL`,
+          '每个步骤仅允许配置单条 SQL（末尾允许单个分号），如需执行多条清洗请拆分为多个步骤。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      if (POST_SQL_FORBIDDEN_START_RE.test(withoutTrailingSemi) || POST_SQL_FORBIDDEN_DDL_RE.test(withoutTrailingSemi)) {
+        push(
+          'error',
+          'POST_SQL_FORBIDDEN',
+          tScope,
+          `迁后清洗 ${psLabel} 包含禁止的 DDL 或存储过程关键字`,
+          '为保障目标库安全，禁止执行 DROP / TRUNCATE / ALTER / CREATE / GRANT / CALL / EXEC 等高危或存储过程语句。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      if (!POST_SQL_ALLOWED_START_RE.test(withoutTrailingSemi)) {
+        push(
+          'error',
+          'POST_SQL_UNSUPPORTED_TYPE',
+          tScope,
+          `迁后清洗 ${psLabel} 语句类型不受支持`,
+          '仅允许单条 UPDATE / DELETE / MERGE / INSERT / WITH / ANALYZE 语句，不支持纯 SELECT 查询或 DDL。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      const firstWord = (withoutTrailingSemi.match(/^([A-Za-z_]+)/)?.[1] || '').toUpperCase();
+      if (firstWord === 'WITH' && !/\b(UPDATE|DELETE|MERGE|INSERT)\b/i.test(withoutTrailingSemi)) {
+        push(
+          'error',
+          'POST_SQL_UNSUPPORTED_TYPE',
+          tScope,
+          `迁后清洗 ${psLabel} 的 WITH 语句缺少写操作`,
+          'WITH 公共表表达式必须配合 UPDATE / DELETE / MERGE / INSERT 使用，不支持纯 SELECT 查询。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+        return;
+      }
+      const isUpdateOrDelete =
+        firstWord === 'UPDATE' ||
+        firstWord === 'DELETE' ||
+        (firstWord === 'WITH' && /\b(UPDATE|DELETE)\b/i.test(withoutTrailingSemi));
+      if (isUpdateOrDelete && !/\bWHERE\b/i.test(withoutTrailingSemi)) {
+        push(
+          'warning',
+          'POST_SQL_NO_WHERE',
+          tScope,
+          `迁后清洗 ${psLabel} 未包含 WHERE 条件（可能影响整表）`,
+          '检测到无 WHERE 子句的 UPDATE / DELETE 语句，执行时将作用于整张目标表，请确认是否符合预期。',
+          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+        );
+      }
+    });
 
     // Field mappings check
     const fms = t.fieldMappings || [];

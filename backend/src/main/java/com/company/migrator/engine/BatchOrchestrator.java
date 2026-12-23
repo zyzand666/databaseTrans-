@@ -102,6 +102,7 @@ public class BatchOrchestrator {
     private final MigratorProperties properties;
     private final ObjectMapper objectMapper;
     private final TransformEngine transformEngine;
+    private final PostSqlExecutor postSqlExecutor;
     private final ExecutorService jobExecutor;
     private final ExecutorService taskExecutor;
     private final ExecutorService shardExecutor;
@@ -230,6 +231,7 @@ public class BatchOrchestrator {
             MigratorProperties properties,
             ObjectMapper objectMapper,
             SnowflakeIdGenerator snowflake,
+            PostSqlExecutor postSqlExecutor,
             @Qualifier("etlJobExecutor") ExecutorService jobExecutor,
             @Qualifier("etlTaskExecutor") ExecutorService taskExecutor,
             @Qualifier("etlShardExecutor") ExecutorService shardExecutor,
@@ -251,6 +253,7 @@ public class BatchOrchestrator {
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.transformEngine = new TransformEngine(snowflake);
+        this.postSqlExecutor = postSqlExecutor;
         this.jobExecutor = jobExecutor;
         this.taskExecutor = taskExecutor;
         this.shardExecutor = shardExecutor;
@@ -447,6 +450,7 @@ public class BatchOrchestrator {
         RunningBatchHandle h = activeBatches.get(batchId);
         if (h != null) {
             h.cancelled.set(true);
+            h.cancelActiveStatements();
         } else {
             batch.setStatus("CANCELLED");
             batch.setEndTime(LocalDateTime.now());
@@ -772,6 +776,8 @@ public class BatchOrchestrator {
         jr.setStatus("RUNNING");
         if (jr.getStartTime() == null) jr.setStartTime(LocalDateTime.now());
         jr.setErrorMsg(null);
+        jr.setPostSqlStatus(null);
+        jr.setPostSqlReportJson(null);
         jobRunMapper.updateById(jr);
 
         try {
@@ -870,10 +876,15 @@ public class BatchOrchestrator {
                             jr.setDirtyRows(0L);
                             jr.setAvgTps(0.0);
                             jr.setSeqSyncStatus("SKIPPED");
-                            jr.setStatus("SUCCESS");
+                            boolean postSqlOk = executePostSqlsForJobRun(batch, project, targetDs, tgtDialect, jr, dsl, 0L, handle);
+                            if (handle.cancelled.get()) {
+                                jr.setStatus("CANCELLED");
+                            } else {
+                                jr.setStatus(postSqlOk ? "SUCCESS" : "FAILED");
+                            }
                             jr.setEndTime(LocalDateTime.now());
                             jobRunMapper.updateById(jr);
-                            return true;
+                            return postSqlOk && !handle.cancelled.get();
                         }
                         pendingWatermarkUpper = window.upperBound;
                         if (pendingWatermarkUpper != null) {
@@ -1201,8 +1212,18 @@ public class BatchOrchestrator {
                     log.warn("Sequence sync warning for job {}: {}", jr.getJobCode(), seqEx.getMessage());
                     jr.setSeqSyncStatus("FAILED");
                 }
-                // 4b. Persist incremental watermark upper bound once all shards succeed
-                if (incrementalActive && pendingWatermarkUpper != null) {
+
+                // 4a. Execute target-table Post-SQLs in order AFTER shards & sequence sync, BEFORE advancing watermark
+                if (!handle.cancelled.get()) {
+                    boolean postSqlOk = executePostSqlsForJobRun(
+                            batch, project, targetDs, tgtDialect, jr, dsl, finalJobWrite, handle);
+                    if (!postSqlOk) {
+                        allShardsOk = false;
+                    }
+                }
+
+                // 4b. Persist incremental watermark upper bound once all shards & Post-SQLs succeed
+                if (allShardsOk && !handle.cancelled.get() && incrementalActive && pendingWatermarkUpper != null) {
                     saveWatermark(project.getId(), jr.getJobId(), jr.getJobCode(), incSpec, pendingWatermarkUpper, batch.getId());
                 }
             }
@@ -1926,6 +1947,202 @@ public class BatchOrchestrator {
         }
     }
 
+    /**
+     * Executes all enabled target-table Post-SQL steps in target order, writing per-step execution report JSON
+     * and summary status onto {@code jr}. Returns false if any FAIL_JOB step failed or batch was cancelled.
+     */
+    private boolean executePostSqlsForJobRun(
+            MigExecBatch batch, MigProject project, MigDatasource targetDs, DbDialect tgtDialect,
+            MigExecJobRun jr, MappingJobDsl dsl, long finalJobWrite, RunningBatchHandle handle) {
+        if (dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            return true;
+        }
+        List<PostSqlTaskRef> enabledSteps = new ArrayList<PostSqlTaskRef>();
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts == null || ts.getPostSqls() == null || ts.getPostSqls().isEmpty()) {
+                continue;
+            }
+            String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
+                    ? ts.getSchema().trim() : project.getTargetSchema();
+            String tTable = ts.getTable() != null ? ts.getTable().trim() : "";
+            int idx = 0;
+            for (MappingJobDsl.PostSqlSpec ps : ts.getPostSqls()) {
+                idx++;
+                if (ps == null || !ps.isEnabled()) {
+                    continue;
+                }
+                String stepName = (ps.getName() != null && !ps.getName().trim().isEmpty())
+                        ? ps.getName().trim() : ("清洗步骤 #" + idx);
+                enabledSteps.add(new PostSqlTaskRef(tSchema, tTable, stepName, ps));
+            }
+        }
+        if (enabledSteps.isEmpty()) {
+            return true;
+        }
+
+        List<PostSqlExecutor.PostSqlExecItem> reportItems = new ArrayList<PostSqlExecutor.PostSqlExecItem>(enabledSteps.size());
+        boolean anyFailed = false;
+        boolean anyWarnFailed = false;
+        boolean anySuccess = false;
+        String fatalErrorMsg = null;
+
+        boolean needDbConnection = false;
+        for (PostSqlTaskRef ref : enabledSteps) {
+            if (ref.spec.isRunWhenZeroRows() || finalJobWrite > 0L) {
+                needDbConnection = true;
+                break;
+            }
+        }
+
+        String dbType = (tgtDialect != null && tgtDialect.dbType() != null && !tgtDialect.dbType().trim().isEmpty())
+                ? tgtDialect.dbType() : targetDs.getDbType();
+
+        Connection tgtConn = null;
+        try {
+            if (needDbConnection) {
+                tgtConn = borrowConnectionWithRetry(targetDs, handle);
+            }
+            for (PostSqlTaskRef ref : enabledSteps) {
+                MappingJobDsl.PostSqlSpec spec = ref.spec;
+                String renderedPreview = PostSqlExecutor.truncateSqlPreview(
+                        PostSqlExecutor.renderPlaceholders(spec.getSql(), ref.targetSchema, ref.targetTable, batch.getBatchNo()));
+
+                if (handle.cancelled.get()) {
+                    PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
+                    item.setId(spec.getId());
+                    item.setName(ref.stepName);
+                    item.setTargetTable(ref.targetTable);
+                    item.setStatus("FAILED");
+                    item.setAffectedRows(0L);
+                    item.setElapsedMs(0L);
+                    item.setMessage("批次已取消，未执行该后置清洗 SQL");
+                    item.setSqlPreview(renderedPreview);
+                    reportItems.add(item);
+                    anyFailed = true;
+                    break;
+                }
+
+                if (!spec.isRunWhenZeroRows() && finalJobWrite <= 0L) {
+                    PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
+                    item.setId(spec.getId());
+                    item.setName(ref.stepName);
+                    item.setTargetTable(ref.targetTable);
+                    PostSqlExecutor.PostSqlValidateResult vr = PostSqlExecutor.validateStatic(spec.getSql());
+                    item.setStatementType(vr.getStatementType());
+                    item.setStatus("SKIPPED");
+                    item.setAffectedRows(0L);
+                    item.setElapsedMs(0L);
+                    item.setMessage("本次写入 0 行且未开启 0 行仍执行，已跳过");
+                    item.setSqlPreview(renderedPreview);
+                    reportItems.add(item);
+                    continue;
+                }
+
+                PostSqlExecutor.PostSqlRunResult runRes = postSqlExecutor.executeInBatch(
+                        tgtConn, dbType, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
+                        handle.cancelled, handle::registerActiveStatement, handle::unregisterActiveStatement);
+
+                PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
+                item.setId(spec.getId());
+                item.setName(ref.stepName);
+                item.setTargetTable(ref.targetTable);
+                item.setStatementType(runRes.getStatementType());
+                item.setAffectedRows(runRes.getAffectedRows());
+                item.setElapsedMs(runRes.getElapsedMs());
+                item.setSqlPreview(PostSqlExecutor.truncateSqlPreview(
+                        runRes.getRenderedSql() != null && !runRes.getRenderedSql().isEmpty()
+                                ? runRes.getRenderedSql() : spec.getSql()));
+
+                if (runRes.isSuccess()) {
+                    item.setStatus("SUCCESS");
+                    item.setMessage("执行成功，影响 " + runRes.getAffectedRows() + " 行");
+                    reportItems.add(item);
+                    anySuccess = true;
+                    log.info("Post-SQL succeeded job={}, target={}, step={}, affectedRows={}, elapsedMs={}",
+                            jr.getJobCode(), ref.targetTable, ref.stepName, runRes.getAffectedRows(), runRes.getElapsedMs());
+                } else {
+                    String err = runRes.getError() != null ? runRes.getError() : "未知执行错误";
+                    boolean warnContinue = !handle.cancelled.get()
+                            && "WARN_CONTINUE".equalsIgnoreCase(spec.getOnError());
+                    if (warnContinue) {
+                        item.setStatus("WARN_FAILED");
+                        item.setMessage(err);
+                        reportItems.add(item);
+                        anyWarnFailed = true;
+                        log.warn("Post-SQL failed (WARN_CONTINUE) job={}, target={}, step={}: {}",
+                                jr.getJobCode(), ref.targetTable, ref.stepName, err);
+                    } else {
+                        item.setStatus("FAILED");
+                        item.setMessage(err);
+                        reportItems.add(item);
+                        anyFailed = true;
+                        fatalErrorMsg = "后置清洗 SQL「" + ref.stepName + "」执行失败: " + err;
+                        log.error("Post-SQL failed (FAIL_JOB) job={}, target={}, step={}: {}",
+                                jr.getJobCode(), ref.targetTable, ref.stepName, err);
+                        break;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            String err = ex.getMessage() != null ? ex.getMessage() : ex.toString();
+            PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
+            PostSqlTaskRef firstRef = enabledSteps.get(0);
+            item.setId(firstRef.spec.getId());
+            item.setName(firstRef.stepName);
+            item.setTargetTable(firstRef.targetTable);
+            item.setStatus("FAILED");
+            item.setAffectedRows(0L);
+            item.setElapsedMs(0L);
+            item.setMessage("获取目标库连接执行后置清洗 SQL 失败: " + err);
+            reportItems.add(item);
+            anyFailed = true;
+            fatalErrorMsg = "后置清洗 SQL「" + firstRef.stepName + "」执行失败: " + err;
+            log.error("Post-SQL connection/setup failed job={}: {}", jr.getJobCode(), err, ex);
+        } finally {
+            if (tgtConn != null) {
+                try {
+                    tgtConn.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        String overallStatus;
+        if (anyFailed || handle.cancelled.get()) {
+            overallStatus = "FAILED";
+        } else if (anyWarnFailed) {
+            overallStatus = "PARTIAL_WARN";
+        } else if (anySuccess) {
+            overallStatus = "SUCCESS";
+        } else {
+            overallStatus = "SKIPPED";
+        }
+        jr.setPostSqlStatus(overallStatus);
+        try {
+            jr.setPostSqlReportJson(objectMapper.writeValueAsString(reportItems));
+        } catch (Exception serEx) {
+            log.warn("Failed to serialize postSqlReportJson for job {}: {}", jr.getJobCode(), serEx.getMessage());
+        }
+        if (fatalErrorMsg != null && !handle.cancelled.get()) {
+            jr.setErrorMsg(fatalErrorMsg);
+        }
+        return !anyFailed && !handle.cancelled.get();
+    }
+
+    private static final class PostSqlTaskRef {
+        final String targetSchema;
+        final String targetTable;
+        final String stepName;
+        final MappingJobDsl.PostSqlSpec spec;
+
+        PostSqlTaskRef(String targetSchema, String targetTable, String stepName, MappingJobDsl.PostSqlSpec spec) {
+            this.targetSchema = targetSchema;
+            this.targetTable = targetTable;
+            this.stepName = stepName;
+            this.spec = spec;
+        }
+    }
+
     private static class RunningBatchHandle {
         final Long batchId;
         final String batchNo;
@@ -1938,11 +2155,39 @@ public class BatchOrchestrator {
         final AtomicLong totalWrite = new AtomicLong(0);
         final AtomicLong totalDirty = new AtomicLong(0);
         final long startEpochMs = System.currentTimeMillis();
+        final Set<Statement> activeStatements = Collections.newSetFromMap(new ConcurrentHashMap<Statement, Boolean>());
 
         RunningBatchHandle(Long batchId, String batchNo, int totalJobs) {
             this.batchId = batchId;
             this.batchNo = batchNo;
             this.totalJobs = totalJobs;
+        }
+
+        void registerActiveStatement(Statement stmt) {
+            if (stmt != null) {
+                activeStatements.add(stmt);
+                if (cancelled.get()) {
+                    try {
+                        stmt.cancel();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        void unregisterActiveStatement(Statement stmt) {
+            if (stmt != null) {
+                activeStatements.remove(stmt);
+            }
+        }
+
+        void cancelActiveStatements() {
+            for (Statement st : activeStatements) {
+                try {
+                    st.cancel();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

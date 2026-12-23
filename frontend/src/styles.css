@@ -1612,6 +1612,18 @@ button.shard-cell {
   color: var(--status-amber-text);
 }
 
+.editor-strategy-chip.is-postsql {
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet-border);
+  color: var(--status-violet-text);
+}
+
+.editor-strategy-chip.is-postsql:hover {
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet);
+  color: var(--status-violet-text);
+}
+
 .editor-strategy-chip-key {
   color: var(--text-muted);
   font-weight: 450;
@@ -1629,7 +1641,8 @@ button.shard-cell {
 }
 
 .editor-strategy-chip.is-warn .editor-strategy-chip-val,
-.editor-strategy-chip.is-accent .editor-strategy-chip-val {
+.editor-strategy-chip.is-accent .editor-strategy-chip-val,
+.editor-strategy-chip.is-postsql .editor-strategy-chip-val {
   color: inherit;
 }
 
@@ -1703,7 +1716,7 @@ button.shard-cell {
 
 .editor-advanced-drawer {
   flex-shrink: 0;
-  max-height: 290px;
+  max-height: min(54vh, 460px);
   overflow-y: auto;
   padding: 10px 12px;
   background: var(--bg-canvas);
@@ -3195,6 +3208,67 @@ button.shard-cell {
 
 .expr-editor-inline-msg.is-warning {
   color: var(--status-amber-text);
+}
+
+/* Context Variables Row Full-Width Validation Message */
+.ctx-var-row-item {
+  margin-bottom: 8px;
+}
+
+.ctx-var-row-item:last-child {
+  margin-bottom: 0;
+}
+
+.ctx-var-row-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: calc(var(--fs-xs) - 0.5px);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ctx-var-row-msg svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ctx-var-row-msg.is-error {
+  color: var(--status-red-text);
+  background: var(--status-red-soft);
+  border: 1px solid var(--status-red-border);
+}
+
+.ctx-var-row-msg.is-warning {
+  color: var(--status-amber-text);
+  background: var(--status-amber-soft);
+  border: 1px solid var(--status-amber-border);
+}
+
+/* Post-SQL Section Anchor & Card Refinements */
+.post-sql-section-anchor {
+  border-radius: var(--radius-md);
+  transition: box-shadow 0.25s ease;
+}
+
+.post-sql-step-card {
+  background: var(--bg-group);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.post-sql-step-card:hover {
+  border-color: var(--border-strong);
+}
+
+.post-sql-step-card.is-disabled {
+  opacity: 0.72;
+  background: var(--bg-subtle);
 }
 
 /* CodeMirror 6 Autocomplete Popup (Mounted on document.body) */

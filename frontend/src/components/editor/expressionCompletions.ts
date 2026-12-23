@@ -1,9 +1,11 @@
 import {
+  pickedCompletion,
   startCompletion,
   type Completion,
   type CompletionContext,
   type CompletionResult,
   type CompletionSection,
+  type CompletionSource,
 } from '@codemirror/autocomplete';
 import type { EditorView } from '@codemirror/view';
 import { formatColumnType } from '../ui/MetaSelectOptions';
@@ -46,6 +48,8 @@ export interface ExpressionCompletionContextData {
   dicts?: ExprDictOption[];
   targetTables?: ExprTableOption[];
   idDomains?: string[];
+  targetSchema?: string;
+  loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
 }
 
 type FunctionGroup = 'platform' | 'branch' | 'string' | 'number' | 'date' | 'json' | 'collection';
@@ -148,7 +152,8 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     name: 'targetRow',
     shortName: 'targetRow',
     signature: "targetRow('SELECT 列1, 列2 FROM 新库表 WHERE ...', 参数...)",
-    template: "targetRow(\"SELECT | FROM 新库表 WHERE 列 = ? ORDER BY 排序列 DESC\", 参数)",
+    template: 'targetRow("SELECT * FROM | WHERE 条件列 = ?", 参数)',
+    retrigger: true,
     detail: '新库 SQL 查单行',
     desc: '在目标库执行只读参数化 SELECT（自动取首行、带 5 万条 LRU 缓存），返回整行 Map（列名大小写均可用）。推荐写入 $ctx 变量后多个字段同时引用，如 $ctx.rating.RATING_NBR。',
     example: "targetRow(\"SELECT RATING_NBR, CREDIT_LEVEL FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)",
@@ -160,7 +165,8 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     name: 'targetSql',
     shortName: 'targetSql',
     signature: "targetSql('SELECT 列 FROM 新库表 WHERE ...', 参数...)",
-    template: "targetSql(\"SELECT | FROM 新库表 WHERE 列 = ? ORDER BY 排序列 DESC\", 参数)",
+    template: 'targetSql("SELECT 字段 FROM | WHERE 条件列 = ?", 参数)',
+    retrigger: true,
     detail: '新库 SQL 查单值',
     desc: '在目标库执行只读参数化 SELECT（支持多条件、JOIN、排序、聚合，自动取第 1 行第 1 列并带 5 万条 LRU 缓存），适合同时关联老库与新库计算单个字段。',
     example: "targetSql(\"SELECT RATING_NBR FROM LON_RATING_INFO WHERE CLTNO = ? ORDER BY ENDDATE DESC\", t0.CLTNO)",
@@ -1108,7 +1114,7 @@ const BUILTIN_IDENTIFIERS = new Set([
 ]);
 
 function applyTemplate(template: string, retrigger?: boolean) {
-  return (view: EditorView, _completion: Completion, from: number, to: number) => {
+  return (view: EditorView, completion: Completion, from: number, to: number) => {
     const selMatch = template.match(/\[\[([^\]]+)\]\]/);
     if (selMatch && selMatch.index !== undefined) {
       const placeholderText = selMatch[1];
@@ -1118,9 +1124,12 @@ function applyTemplate(template: string, retrigger?: boolean) {
       view.dispatch({
         changes: { from, to, insert },
         selection: { anchor, head },
+        annotations: pickedCompletion.of(completion),
       });
       if (retrigger) {
-        setTimeout(() => startCompletion(view), 0);
+        window.setTimeout(() => {
+          if (view.hasFocus) startCompletion(view);
+        }, 20);
       }
       return;
     }
@@ -1130,9 +1139,12 @@ function applyTemplate(template: string, retrigger?: boolean) {
     view.dispatch({
       changes: { from, to, insert },
       selection: { anchor },
+      annotations: pickedCompletion.of(completion),
     });
     if (retrigger) {
-      setTimeout(() => startCompletion(view), 0);
+      window.setTimeout(() => {
+        if (view.hasFocus) startCompletion(view);
+      }, 20);
     }
   };
 }
@@ -1417,86 +1429,1379 @@ function getColumnIndexBundle(sourceColumns: ExprSourceColumn[]): ColumnIndexBun
 const EMPTY_QUERY_COL_CAP = 18;
 const ACTIVE_QUERY_LIMIT = 48;
 
+// ==================== Shared SQL Parser & Context-Aware Helpers ====================
+export interface SqlTableRef {
+  schema?: string;
+  tableName: string;
+  alias?: string;
+}
+
+export type SqlCursorContext =
+  | { kind: 'alias_column'; prefix: string; query: string; fromOffset: number }
+  | { kind: 'table'; schemaPrefix?: string; query: string; fromOffset: number; afterSpace?: boolean }
+  | { kind: 'column'; query: string; fromOffset: number; afterTrigger?: boolean }
+  | { kind: 'general'; query: string; fromOffset: number };
+
+const SQL_NON_ALIAS_KEYWORDS = new Set([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS',
+  'ON', 'AS', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'GROUP', 'BY', 'ORDER', 'HAVING',
+  'LIMIT', 'OFFSET', 'FETCH', 'FIRST', 'NEXT', 'ROWS', 'ONLY', 'UNION', 'ALL', 'DISTINCT',
+  'SET', 'VALUES', 'INTO', 'UPDATE', 'DELETE', 'MERGE', 'INSERT', 'USING', 'WHEN', 'MATCHED',
+  'THEN', 'ELSE', 'END', 'CASE', 'BETWEEN', 'LIKE', 'ILIKE', 'EXISTS', 'FOR', 'WITH',
+  'WINDOW', 'QUALIFY', 'RETURNING', 'START', 'CONNECT', 'PRIOR', 'ASC', 'DESC', 'NULLS',
+  'LAST', 'ANALYZE', 'TABLE', 'TOP', 'OVER', 'PARTITION',
+]);
+
+function stripIdentifierQuotes(raw: string): string {
+  const s = raw.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith('`') && s.endsWith('`')) ||
+    (s.startsWith('[') && s.endsWith(']'))
+  ) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function stripSqlCommentsAndLiterals(sql: string): string {
+  let out = '';
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+    if (ch === '-' && next === '-') {
+      while (i < len && sql[i] !== '\n') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export function isInsideSqlLiteralOrComment(sqlBeforeCursor: string): boolean {
+  let i = 0;
+  const len = sqlBeforeCursor.length;
+  while (i < len) {
+    const ch = sqlBeforeCursor[i];
+    const next = i + 1 < len ? sqlBeforeCursor[i + 1] : '';
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sqlBeforeCursor[i] !== '\n') i++;
+      if (i >= len) return true;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sqlBeforeCursor[i] === '*' && sqlBeforeCursor[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return true;
+      continue;
+    }
+    if (ch === "'") {
+      i++;
+      let closed = false;
+      while (i < len) {
+        if (sqlBeforeCursor[i] === "'") {
+          if (sqlBeforeCursor[i + 1] === "'") {
+            i += 2;
+          } else {
+            i++;
+            closed = true;
+            break;
+          }
+        } else {
+          i++;
+        }
+      }
+      if (!closed) return true;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
+interface SqlSimpleToken {
+  kind: 'ident' | 'punct';
+  text: string;
+  upper: string;
+  quoted: boolean;
+}
+
+function tokenizeSqlSimple(cleanedSql: string): SqlSimpleToken[] {
+  const tokens: SqlSimpleToken[] = [];
+  let i = 0;
+  const len = cleanedSql.length;
+  while (i < len) {
+    const ch = cleanedSql[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    // Skip template placeholders like ${targetTable}
+    if (ch === '$' && cleanedSql[i + 1] === '{') {
+      const end = cleanedSql.indexOf('}', i + 2);
+      if (end > i) {
+        tokens.push({ kind: 'punct', text: cleanedSql.slice(i, end + 1), upper: '', quoted: false });
+        i = end + 1;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === '`') {
+      const q = ch;
+      let j = i + 1;
+      while (j < len && cleanedSql[j] !== q) j++;
+      const text = cleanedSql.slice(i + 1, j);
+      tokens.push({ kind: 'ident', text, upper: text.toUpperCase(), quoted: true });
+      i = j < len ? j + 1 : j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(cleanedSql[j])) j++;
+      const text = cleanedSql.slice(i, j);
+      tokens.push({ kind: 'ident', text, upper: text.toUpperCase(), quoted: false });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: 'punct', text: ch, upper: ch, quoted: false });
+    i++;
+  }
+  return tokens;
+}
+
+export function extractSqlTableRefs(sql: string): SqlTableRef[] {
+  if (!sql || !sql.trim()) return [];
+  const cleaned = stripSqlCommentsAndLiterals(sql);
+  const tokens = tokenizeSqlSimple(cleaned);
+  const refs: SqlTableRef[] = [];
+  const seen = new Set<string>();
+
+  const pushRef = (schema: string | undefined, tableName: string, alias: string | undefined) => {
+    const cleanTable = stripIdentifierQuotes(tableName);
+    if (!cleanTable || SQL_NON_ALIAS_KEYWORDS.has(cleanTable.toUpperCase())) return;
+    const cleanSchema = schema ? stripIdentifierQuotes(schema) : undefined;
+    const cleanAlias = alias ? stripIdentifierQuotes(alias) : undefined;
+    const key = `${(cleanSchema || '').toLowerCase()}::${cleanTable.toLowerCase()}::${(cleanAlias || '').toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push({ schema: cleanSchema, tableName: cleanTable, alias: cleanAlias });
+  };
+
+  const parseOneTableRef = (startIdx: number): number => {
+    const t0 = tokens[startIdx];
+    if (!t0 || t0.kind !== 'ident') return startIdx;
+    if (!t0.quoted && SQL_NON_ALIAS_KEYWORDS.has(t0.upper)) return startIdx;
+
+    let idx = startIdx;
+    let schema: string | undefined;
+    let tableName = t0.text;
+
+    if (
+      idx + 2 < tokens.length &&
+      tokens[idx + 1].kind === 'punct' &&
+      tokens[idx + 1].text === '.' &&
+      tokens[idx + 2].kind === 'ident'
+    ) {
+      schema = t0.text;
+      tableName = tokens[idx + 2].text;
+      idx += 3;
+    } else {
+      idx += 1;
+    }
+
+    let alias: string | undefined;
+    if (idx < tokens.length && tokens[idx].kind === 'ident') {
+      if (!tokens[idx].quoted && tokens[idx].upper === 'AS') {
+        if (idx + 1 < tokens.length && tokens[idx + 1].kind === 'ident') {
+          const nextTok = tokens[idx + 1];
+          if (nextTok.quoted || !SQL_NON_ALIAS_KEYWORDS.has(nextTok.upper)) {
+            alias = nextTok.text;
+            idx += 2;
+          }
+        }
+      } else if (tokens[idx].quoted || !SQL_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+        alias = tokens[idx].text;
+        idx += 1;
+      }
+    }
+
+    pushRef(schema, tableName, alias);
+    return idx;
+  };
+
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.kind === 'ident' && !tok.quoted) {
+      const up = tok.upper;
+      if (up === 'FROM' || up === 'JOIN' || up === 'UPDATE' || up === 'INTO' || up === 'USING' || up === 'ANALYZE') {
+        let nextIdx = i + 1;
+        if (up === 'ANALYZE' && nextIdx < tokens.length && tokens[nextIdx].kind === 'ident' && tokens[nextIdx].upper === 'TABLE') {
+          nextIdx++;
+        }
+        // Skip DELETE FROM double handling (FROM will handle it) and UPDATE SET inside MERGE
+        if (up === 'UPDATE' && nextIdx < tokens.length && tokens[nextIdx].kind === 'ident' && tokens[nextIdx].upper === 'SET') {
+          i = nextIdx;
+          continue;
+        }
+        let cur = parseOneTableRef(nextIdx);
+        if (up === 'FROM') {
+          while (cur < tokens.length && tokens[cur].kind === 'punct' && tokens[cur].text === ',') {
+            const afterComma = parseOneTableRef(cur + 1);
+            if (afterComma === cur + 1) break;
+            cur = afterComma;
+          }
+        }
+        i = Math.max(i + 1, cur);
+        continue;
+      }
+    }
+    i++;
+  }
+  return refs;
+}
+
+export function detectSqlCursorContext(
+  sqlBeforeCursor: string,
+  tableRefs: SqlTableRef[],
+  options?: {
+    allowDml?: boolean;
+    defaultSchema?: string;
+    knownTables?: ReadonlyArray<{ tableName: string }>;
+  }
+): SqlCursorContext | null {
+  if (isInsideSqlLiteralOrComment(sqlBeforeCursor)) {
+    return null;
+  }
+
+  const allowDml = Boolean(options?.allowDml);
+  const tableKwRegex = allowDml
+    ? /\b(?:FROM|(?:(?:LEFT|RIGHT|INNER|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN|UPDATE|INTO|USING|ANALYZE(?:\s+TABLE)?)\s+$/i
+    : /\b(?:FROM|(?:(?:LEFT|RIGHT|INNER|FULL|CROSS)\s+)?(?:OUTER\s+)?JOIN)\s+$/i;
+
+  // 1. Dot-qualified context: prefix.partial (alias.col, table.col, or schema.table)
+  const dotMatch = sqlBeforeCursor.match(
+    /(?:^|[\s(,=<>!+\-*/])(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.([A-Za-z0-9_$\u4e00-\u9fa5]*)$/
+  );
+  if (dotMatch) {
+    const prefix = dotMatch[1] || dotMatch[2] || dotMatch[3];
+    const query = dotMatch[4] || '';
+    const fromOffset = sqlBeforeCursor.length - query.length;
+    const prefixLower = prefix.toLowerCase();
+
+    // Text immediately before the prefix token
+    const matchedStr = dotMatch[0];
+    const startsWithSep = matchedStr.length > 0 && /[\s(,=<>!+\-*/]/.test(matchedStr[0]);
+    const beforePrefix = sqlBeforeCursor.slice(
+      0,
+      sqlBeforeCursor.length - matchedStr.length + (startsWithSep ? 1 : 0)
+    );
+
+    if (tableKwRegex.test(beforePrefix)) {
+      return { kind: 'table', schemaPrefix: prefix, query, fromOffset };
+    }
+    if (
+      tableRefs.some(
+        (r) =>
+          (r.alias && r.alias.toLowerCase() === prefixLower) ||
+          r.tableName.toLowerCase() === prefixLower
+      )
+    ) {
+      return { kind: 'alias_column', prefix, query, fromOffset };
+    }
+    if (options?.knownTables?.some((t) => t.tableName.toLowerCase() === prefixLower)) {
+      return { kind: 'alias_column', prefix, query, fromOffset };
+    }
+    if (options?.defaultSchema && options.defaultSchema.toLowerCase() === prefixLower) {
+      return { kind: 'table', schemaPrefix: prefix, query, fromOffset };
+    }
+    return { kind: 'alias_column', prefix, query, fromOffset };
+  }
+
+  // 2. Trailing partial word (ASCII identifier or Chinese comment search)
+  const wordMatch = sqlBeforeCursor.match(/([A-Za-z0-9_$\u4e00-\u9fa5]*)$/);
+  const query = wordMatch ? wordMatch[1] : '';
+  const fromOffset = sqlBeforeCursor.length - query.length;
+  const beforeWord = sqlBeforeCursor.slice(0, fromOffset);
+
+  // 2a. Table context right after FROM / JOIN / UPDATE / INTO / USING / ANALYZE
+  if (tableKwRegex.test(beforeWord)) {
+    return {
+      kind: 'table',
+      query,
+      fromOffset,
+      afterSpace: query.length === 0 && /\s$/.test(beforeWord),
+    };
+  }
+  // Comma inside FROM table list: FROM t1 a, |
+  if (/,\s*$/.test(beforeWord)) {
+    const cleanedBefore = stripSqlCommentsAndLiterals(beforeWord);
+    const clauseMatches = cleanedBefore.match(/\b(SELECT|FROM|WHERE|SET|ON|GROUP\s+BY|ORDER\s+BY|HAVING|VALUES|JOIN)\b/gi);
+    const lastClause = clauseMatches && clauseMatches.length > 0 ? clauseMatches[clauseMatches.length - 1].toUpperCase() : '';
+    if (lastClause === 'FROM') {
+      return {
+        kind: 'table',
+        query,
+        fromOffset,
+        afterSpace: query.length === 0 && /\s$/.test(beforeWord),
+      };
+    }
+  }
+
+  // 2b. Column context right after SELECT / WHERE / AND / OR / ON / SET / ORDER BY / GROUP BY / HAVING / , / operator
+  const colKwRegex = allowDml
+    ? /\b(?:SELECT(?:\s+DISTINCT|\s+ALL)?|WHERE|AND|OR|NOT|ON|HAVING|SET|WHEN|THEN|ELSE|CASE|(?:ORDER|GROUP|PARTITION)\s+BY)\s+$/i
+    : /\b(?:SELECT(?:\s+DISTINCT|\s+ALL)?|WHERE|AND|OR|NOT|ON|HAVING|WHEN|THEN|ELSE|CASE|(?:ORDER|GROUP|PARTITION)\s+BY)\s+$/i;
+  if (colKwRegex.test(beforeWord) || /[,\(=<>!+\-*/]\s*$/.test(beforeWord)) {
+    return {
+      kind: 'column',
+      query,
+      fromOffset,
+      afterTrigger: query.length === 0 && (/\s$/.test(beforeWord) || /[,\(=<>!+\-*/]$/.test(beforeWord.trimEnd())),
+    };
+  }
+
+  return { kind: 'general', query, fromOffset };
+}
+
+// ==================== Target Table Column Cache & In-Flight Deduplication ====================
+type TargetColLoader = (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
+
+interface TargetColCacheStore {
+  entries: Map<string, { cols: ExprSourceColumn[]; ts: number }>;
+  inFlight: Map<string, Promise<ExprSourceColumn[]>>;
+}
+
+const targetColCacheMap = new WeakMap<TargetColLoader, TargetColCacheStore>();
+const TARGET_COL_CACHE_TTL_MS = 60_000;
+const TARGET_COL_ERROR_TTL_MS = 5_000;
+const TARGET_COL_CACHE_MAX = 120;
+
+function getLoaderStore(loader: TargetColLoader): TargetColCacheStore {
+  let store = targetColCacheMap.get(loader);
+  if (!store) {
+    store = { entries: new Map(), inFlight: new Map() };
+    targetColCacheMap.set(loader, store);
+  }
+  return store;
+}
+
+function makeTargetColKey(tableName: string, schema?: string): string {
+  return `${(schema || '').trim().toLowerCase()}::${tableName.trim().toLowerCase()}`;
+}
+
+function getCachedTargetColumnsSync(
+  loader: TargetColLoader | undefined,
+  tableName: string,
+  schema: string | undefined,
+  defaultSchema: string | undefined
+): ExprSourceColumn[] | undefined {
+  if (!loader) return undefined;
+  const store = targetColCacheMap.get(loader);
+  if (!store) return undefined;
+  const effSchema = schema || defaultSchema;
+  const key = makeTargetColKey(tableName, effSchema);
+  const hit = store.entries.get(key);
+  if (!hit) return undefined;
+  if (Date.now() - hit.ts > TARGET_COL_CACHE_TTL_MS) {
+    store.entries.delete(key);
+    return undefined;
+  }
+  return hit.cols;
+}
+
+async function loadTargetColumnsCached(
+  loader: TargetColLoader | undefined,
+  tableName: string,
+  schema: string | undefined,
+  defaultSchema: string | undefined
+): Promise<ExprSourceColumn[]> {
+  if (!loader || !tableName.trim()) return [];
+  const effSchema = schema || defaultSchema;
+  const syncHit = getCachedTargetColumnsSync(loader, tableName, effSchema, defaultSchema);
+  if (syncHit !== undefined) return syncHit;
+
+  const store = getLoaderStore(loader);
+  const key = makeTargetColKey(tableName, effSchema);
+  const existing = store.inFlight.get(key);
+  if (existing) return existing;
+
+  const promise = Promise.resolve()
+    .then(() => loader(tableName, effSchema))
+    .then((cols) => {
+      const list = Array.isArray(cols) ? cols : [];
+      if (store.entries.size >= TARGET_COL_CACHE_MAX) {
+        const firstKey = store.entries.keys().next().value;
+        if (firstKey !== undefined) store.entries.delete(firstKey);
+      }
+      store.entries.set(key, { cols: list, ts: Date.now() });
+      return list;
+    })
+    .catch(() => {
+      // Short negative cache to avoid hammering backend on every keystroke
+      store.entries.set(key, {
+        cols: [],
+        ts: Date.now() - TARGET_COL_CACHE_TTL_MS + TARGET_COL_ERROR_TTL_MS,
+      });
+      return [];
+    })
+    .finally(() => {
+      store.inFlight.delete(key);
+    });
+
+  store.inFlight.set(key, promise);
+  return promise;
+}
+
+function resolveCanonicalTargetTable(
+  rawTable: string,
+  explicitSchema: string | undefined,
+  data: ExpressionCompletionContextData
+): { tableName: string; schema?: string } | null {
+  let cleanTable = stripIdentifierQuotes(rawTable);
+  let schema = explicitSchema ? stripIdentifierQuotes(explicitSchema) : undefined;
+  if (cleanTable.includes('.')) {
+    const parts = cleanTable.split('.');
+    schema = stripIdentifierQuotes(parts[0]);
+    cleanTable = stripIdentifierQuotes(parts.slice(1).join('.'));
+  }
+  if (!cleanTable) return null;
+
+  const tables = data.targetTables || [];
+  if (tables.length > 0) {
+    const lower = cleanTable.toLowerCase();
+    const matched = tables.find((t) => {
+      const tLower = t.tableName.toLowerCase();
+      if (tLower === lower) return true;
+      const dotIdx = tLower.indexOf('.');
+      return dotIdx >= 0 && tLower.slice(dotIdx + 1) === lower;
+    });
+    if (matched) {
+      return { tableName: matched.tableName, schema: schema || data.targetSchema };
+    }
+    // Allow explicit cross-schema table lookup even if not in default targetTables
+    if (schema && (!data.targetSchema || schema.toLowerCase() !== data.targetSchema.toLowerCase())) {
+      if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable)) {
+        return { tableName: cleanTable, schema };
+      }
+    }
+    return null;
+  }
+
+  if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable) && cleanTable.length >= 2) {
+    return { tableName: cleanTable, schema: schema || data.targetSchema };
+  }
+  return null;
+}
+
+// ==================== Aviator Function Call & String Context Scanner ====================
+interface AviatorCallArgCapture {
+  inString: true;
+  quote: "'" | '"';
+  contentStart: number;
+  contentEnd: number;
+  beforeInString: string;
+  fullString: string;
+  call: {
+    fnName: string;
+    argIndex: number;
+    args: Array<{ stringValue?: string }>;
+  } | null;
+}
+
+type AviatorStringScanResult = AviatorCallArgCapture | { inString: false };
+
+function scanAviatorStringContext(docText: string, pos: number): AviatorStringScanResult {
+  const stack: Array<{ fnName: string | null; argIndex: number; args: Array<{ stringValue?: string }> }> = [];
+  let inQuote: "'" | '"' | null = null;
+  let strContentStart = -1;
+  let strBuf = '';
+  let captured: {
+    quote: "'" | '"';
+    contentStart: number;
+    beforeInString: string;
+    call: { fnName: string; argIndex: number; args: Array<{ stringValue?: string }> } | null;
+  } | null = null;
+
+  const snapshotCall = () => {
+    if (stack.length === 0) return null;
+    const top = stack[stack.length - 1];
+    if (!top.fnName) return null;
+    return {
+      fnName: top.fnName,
+      argIndex: top.argIndex,
+      args: top.args.map((a) => ({ stringValue: a.stringValue })),
+    };
+  };
+
+  const len = docText.length;
+  for (let i = 0; i < len; i++) {
+    const ch = docText[i];
+
+    if (inQuote !== null) {
+      if (i === pos && !captured) {
+        captured = {
+          quote: inQuote,
+          contentStart: strContentStart,
+          beforeInString: docText.slice(strContentStart, pos),
+          call: snapshotCall(),
+        };
+      }
+      if (ch === '\\' && i + 1 < len) {
+        if (i + 1 === pos && !captured) {
+          captured = {
+            quote: inQuote,
+            contentStart: strContentStart,
+            beforeInString: docText.slice(strContentStart, pos),
+            call: snapshotCall(),
+          };
+        }
+        strBuf += docText[i + 1];
+        i++;
+        continue;
+      }
+      if (ch === inQuote) {
+        if (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (top.args[top.argIndex] && top.args[top.argIndex].stringValue === undefined) {
+            top.args[top.argIndex].stringValue = strBuf;
+          }
+        }
+        if (captured) {
+          return {
+            inString: true,
+            quote: captured.quote,
+            contentStart: captured.contentStart,
+            contentEnd: i,
+            beforeInString: captured.beforeInString,
+            fullString: docText.slice(captured.contentStart, i),
+            call: captured.call,
+          };
+        }
+        inQuote = null;
+        strContentStart = -1;
+        strBuf = '';
+        if (i >= pos) {
+          return { inString: false };
+        }
+        continue;
+      }
+      strBuf += ch;
+      continue;
+    }
+
+    // Outside string
+    if (i >= pos) {
+      return { inString: false };
+    }
+
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      strContentStart = i + 1;
+      strBuf = '';
+      continue;
+    }
+
+    if (ch === '(') {
+      // Find identifier immediately before '('
+      let j = i - 1;
+      while (j >= 0 && /\s/.test(docText[j])) j--;
+      const endIdent = j + 1;
+      while (j >= 0 && /[A-Za-z0-9_.$]/.test(docText[j])) j--;
+      const fnName = docText.slice(j + 1, endIdent);
+      stack.push({
+        fnName: fnName && /^[A-Za-z_$][A-Za-z0-9_.$]*$/.test(fnName) ? fnName : null,
+        argIndex: 0,
+        args: [{}],
+      });
+      continue;
+    }
+
+    if (ch === ',') {
+      if (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        top.argIndex++;
+        top.args.push({});
+      }
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+      continue;
+    }
+  }
+
+  // Reached EOF while still inside an unclosed string
+  if (inQuote !== null) {
+    if (!captured && pos >= strContentStart) {
+      captured = {
+        quote: inQuote,
+        contentStart: strContentStart,
+        beforeInString: docText.slice(strContentStart, pos),
+        call: snapshotCall(),
+      };
+    }
+    if (captured) {
+      return {
+        inString: true,
+        quote: captured.quote,
+        contentStart: captured.contentStart,
+        contentEnd: len,
+        beforeInString: captured.beforeInString,
+        fullString: docText.slice(captured.contentStart, len),
+        call: captured.call,
+      };
+    }
+  }
+
+  return { inString: false };
+}
+
+// ==================== Read-only SQL Keywords for targetRow / targetSql ====================
+const TARGET_SQL_KEYWORDS: Array<{ label: string; detail: string; desc: string }> = [
+  { label: 'SELECT', detail: 'SQL 关键字', desc: '指定查询返回的列列表。' },
+  { label: 'FROM', detail: 'SQL 关键字', desc: '指定查询的目标库数据表。' },
+  { label: 'WHERE', detail: 'SQL 关键字', desc: '过滤条件，支持使用 ? 绑定老库源字段参数。' },
+  { label: 'AND', detail: 'SQL 关键字', desc: '逻辑与条件组合。' },
+  { label: 'OR', detail: 'SQL 关键字', desc: '逻辑或条件组合。' },
+  { label: 'ORDER BY', detail: 'SQL 关键字', desc: '按列排序，targetRow / targetSql 自动取排序后的首行。' },
+  { label: 'DESC', detail: 'SQL 关键字', desc: '降序排列（常用于取最新一条记录）。' },
+  { label: 'ASC', detail: 'SQL 关键字', desc: '升序排列。' },
+  { label: 'JOIN', detail: 'SQL 关键字', desc: '内连接另一张目标库表。' },
+  { label: 'LEFT JOIN', detail: 'SQL 关键字', desc: '左外连接另一张目标库表。' },
+  { label: 'ON', detail: 'SQL 关键字', desc: '指定 JOIN 关联条件。' },
+  { label: 'GROUP BY', detail: 'SQL 关键字', desc: '按列分组聚合。' },
+  { label: 'HAVING', detail: 'SQL 关键字', desc: '分组后聚合条件过滤。' },
+  { label: 'LIMIT', detail: 'SQL 关键字', desc: '限制返回行数（MySQL / PG / openGauss / DM）。' },
+  { label: 'FETCH FIRST', detail: 'SQL 关键字', desc: '标准 SQL 限制返回行数（Oracle / DB2 / PG / DM）。' },
+  { label: 'IS NULL', detail: 'SQL 关键字', desc: '判断列值为空。' },
+  { label: 'IS NOT NULL', detail: 'SQL 关键字', desc: '判断列值非空。' },
+  { label: 'IN', detail: 'SQL 关键字', desc: '枚举集合包含判断。' },
+  { label: 'DISTINCT', detail: 'SQL 关键字', desc: '去重查询结果。' },
+  { label: 'AS', detail: 'SQL 关键字', desc: '为列或表指定别名。' },
+];
+
+const TARGET_SQL_SECTIONS: Record<'table' | 'alias' | 'column' | 'keyword', CompletionSection> = {
+  alias: { name: 'SQL 表别名', rank: 1 },
+  column: { name: '目标表列', rank: 2 },
+  table: { name: '目标库表', rank: 3 },
+  keyword: { name: 'SQL 关键字', rank: 4 },
+};
+
+function buildTargetColumnCompletion(
+  col: ExprSourceColumn,
+  tableLabel?: string,
+  section?: CompletionSection,
+  boost = 0,
+  overrideLabel?: string,
+  extraInfo?: string
+): Completion {
+  const label = overrideLabel || col.name;
+  const typeText = formatColumnType(col);
+  const detailParts: string[] = [];
+  if (typeText) detailParts.push(typeText);
+  if (col.primaryKey) detailParts.push('PK');
+  if (col.comment) detailParts.push(col.comment);
+  if (!col.comment && tableLabel) detailParts.push(tableLabel);
+
+  const infoLines: string[] = [];
+  if (tableLabel) infoLines.push(`所属目标表：${tableLabel}`);
+  if (col.comment) infoLines.push(`注释：${col.comment}`);
+  if (typeText) infoLines.push(`类型：${typeText}${col.nullable === false ? ' · NOT NULL' : ''}`);
+  if (extraInfo) infoLines.push(extraInfo);
+
+  return {
+    label,
+    type: 'property',
+    detail: detailParts.join(' · ') || '目标表列',
+    section,
+    boost,
+    info: buildInfoNode(label, col.primaryKey ? 'PK · 目标列' : '目标列', infoLines.join('\n')),
+  };
+}
+
+function buildTargetTableCompletion(
+  tbl: ExprTableOption,
+  boost: number,
+  section?: CompletionSection
+): Completion {
+  return {
+    label: tbl.tableName,
+    type: 'class',
+    detail: tbl.comment ? `${tbl.comment} · 目标库表` : '目标库表',
+    section,
+    boost,
+    info: buildInfoNode(tbl.tableName, '目标库表', tbl.comment || '新库 / 目标库数据表'),
+  };
+}
+
+// ==================== targetRow SELECT Projection Parser (for $ctx.xxx. completion) ====================
+interface SelectProjectionItem {
+  wildcard?: boolean;
+  tableAlias?: string;
+  outputName?: string;
+  sourceCol?: string;
+}
+
+function extractTargetRowSql(expr: string): string | null {
+  if (!expr) return null;
+  const m = /\btargetRow\s*\(\s*(['"])/.exec(expr);
+  if (!m || m.index === undefined) return null;
+  const quote = m[1];
+  let i = m.index + m[0].length;
+  let out = '';
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '\\' && i + 1 < expr.length) {
+      out += expr[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return out;
+    }
+    out += ch;
+    i++;
+  }
+  return out || null;
+}
+
+function extractSelectProjections(sql: string): SelectProjectionItem[] {
+  const cleaned = stripSqlCommentsAndLiterals(sql);
+  const selectMatch = /\bSELECT\b(?:\s+(?:DISTINCT|ALL))?(?:\s+TOP\s+\d+)?\s+/i.exec(cleaned);
+  if (!selectMatch || selectMatch.index === undefined) return [];
+  const start = selectMatch.index + selectMatch[0].length;
+
+  // Locate top-level FROM (depth 0)
+  let depth = 0;
+  let fromPos = -1;
+  for (let i = start; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      const rest = cleaned.slice(i);
+      if (/^FROM\b/i.test(rest) && (i === start || /[\s)]/.test(cleaned[i - 1]))) {
+        fromPos = i;
+        break;
+      }
+    }
+  }
+  if (fromPos <= start) return [];
+
+  const projectionStr = cleaned.slice(start, fromPos);
+  // Split by top-level commas
+  const parts: string[] = [];
+  let segStart = 0;
+  depth = 0;
+  for (let i = 0; i < projectionStr.length; i++) {
+    const ch = projectionStr[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(projectionStr.slice(segStart, i).trim());
+      segStart = i + 1;
+    }
+  }
+  const tail = projectionStr.slice(segStart).trim();
+  if (tail) parts.push(tail);
+
+  const items: SelectProjectionItem[] = [];
+  for (const rawPart of parts) {
+    if (!rawPart) continue;
+    if (rawPart === '*') {
+      items.push({ wildcard: true });
+      continue;
+    }
+    const aliasStar = rawPart.match(/^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.\*$/);
+    if (aliasStar) {
+      items.push({ wildcard: true, tableAlias: aliasStar[1] || aliasStar[2] || aliasStar[3] });
+      continue;
+    }
+
+    // Explicit AS alias
+    const asMatch = rawPart.match(
+      /^([\s\S]+?)\s+\bAS\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/i
+    );
+    if (asMatch) {
+      const lhs = asMatch[1].trim();
+      const alias = asMatch[2] || asMatch[3] || asMatch[4];
+      const simpleCol = lhs.match(
+        /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+      );
+      items.push({
+        outputName: alias,
+        tableAlias: simpleCol ? simpleCol[1] || simpleCol[2] || simpleCol[3] : undefined,
+        sourceCol: simpleCol ? simpleCol[4] || simpleCol[5] || simpleCol[6] : undefined,
+      });
+      continue;
+    }
+
+    // Simple column reference without alias: [tbl.]col
+    const bareCol = rawPart.match(
+      /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+    );
+    if (bareCol) {
+      const colName = bareCol[4] || bareCol[5] || bareCol[6];
+      items.push({
+        outputName: colName,
+        tableAlias: bareCol[1] || bareCol[2] || bareCol[3],
+        sourceCol: colName,
+      });
+      continue;
+    }
+
+    // Implicit alias (space separated at end): expr alias
+    const implicitAlias = rawPart.match(
+      /^([\s\S]+?)\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+    );
+    if (implicitAlias) {
+      const lhs = implicitAlias[1].trim();
+      const alias = implicitAlias[2] || implicitAlias[3] || implicitAlias[4];
+      if (!SQL_NON_ALIAS_KEYWORDS.has(alias.toUpperCase())) {
+        const simpleCol = lhs.match(
+          /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+        );
+        items.push({
+          outputName: alias,
+          tableAlias: simpleCol ? simpleCol[1] || simpleCol[2] || simpleCol[3] : undefined,
+          sourceCol: simpleCol ? simpleCol[4] || simpleCol[5] || simpleCol[6] : undefined,
+        });
+      }
+    }
+  }
+  return items;
+}
+
+// ==================== Async Completion Builders ====================
+async function completeTargetSqlArg(
+  context: CompletionContext,
+  data: ExpressionCompletionContextData,
+  capture: AviatorCallArgCapture
+): Promise<CompletionResult | null> {
+  const tableRefs = extractSqlTableRefs(capture.fullString);
+  const sqlCtx = detectSqlCursorContext(capture.beforeInString, tableRefs, {
+    allowDml: false,
+    defaultSchema: data.targetSchema,
+    knownTables: data.targetTables,
+  });
+  if (!sqlCtx) return null;
+
+  const from = capture.contentStart + sqlCtx.fromOffset;
+  const query = sqlCtx.query;
+
+  // 1. Table name context: FROM / JOIN / SCHEMA.
+  if (sqlCtx.kind === 'table') {
+    if (!query && !context.explicit && !sqlCtx.afterSpace && !sqlCtx.schemaPrefix) {
+      return null;
+    }
+    const tables = data.targetTables || [];
+    const scored: Array<{ comp: Completion; score: number }> = [];
+    for (let i = 0; i < tables.length; i++) {
+      const tbl = tables[i];
+      const sc = matchScore(query, tbl.tableName, tbl.comment);
+      if (sc === null) continue;
+      scored.push({
+        score: sc + 100,
+        comp: buildTargetTableCompletion(tbl, 0, query ? undefined : TARGET_SQL_SECTIONS.table),
+      });
+    }
+    if (scored.length === 0) return null;
+    scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+    const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
+    return {
+      from,
+      options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+      filter: false,
+    };
+  }
+
+  // Helper to resolve and concurrently fetch columns for a list of SqlTableRef
+  const loadRefsColumns = async (refsToLoad: SqlTableRef[]) => {
+    const resolved: Array<{ ref: SqlTableRef; canonical: { tableName: string; schema?: string } }> = [];
+    for (const ref of refsToLoad) {
+      const canonical = resolveCanonicalTargetTable(ref.tableName, ref.schema, data);
+      if (canonical) resolved.push({ ref, canonical });
+    }
+    if (resolved.length === 0 || !data.loadTargetTableColumns) return [];
+    const results = await Promise.all(
+      resolved.map(async ({ ref, canonical }) => {
+        const cols = await loadTargetColumnsCached(
+          data.loadTargetTableColumns,
+          canonical.tableName,
+          canonical.schema,
+          data.targetSchema
+        );
+        return { ref, canonical, cols };
+      })
+    );
+    return results;
+  };
+
+  // 2. Alias/table dot column context: r. | LON_RATING_INFO.
+  if (sqlCtx.kind === 'alias_column') {
+    const prefixLower = sqlCtx.prefix.toLowerCase();
+    let matchingRefs = tableRefs.filter(
+      (r) =>
+        (r.alias && r.alias.toLowerCase() === prefixLower) ||
+        r.tableName.toLowerCase() === prefixLower
+    );
+    if (matchingRefs.length === 0) {
+      // Prefix might be a known target table not yet in FROM
+      const direct = resolveCanonicalTargetTable(sqlCtx.prefix, undefined, data);
+      if (direct) {
+        matchingRefs = [{ tableName: direct.tableName, schema: direct.schema }];
+      }
+    }
+    const loaded = await loadRefsColumns(matchingRefs);
+    if (context.aborted) return null;
+
+    const scored: Array<{ comp: Completion; score: number }> = [];
+    const seenCols = new Set<string>();
+    for (const { ref, cols } of loaded) {
+      const tableLabel = ref.alias ? `${ref.tableName} (${ref.alias})` : ref.tableName;
+      for (let i = 0; i < cols.length; i++) {
+        const col = cols[i];
+        const key = col.name.toLowerCase();
+        if (seenCols.has(key)) continue;
+        const sc = matchScore(query, col.name, col.comment);
+        if (sc === null) continue;
+        seenCols.add(key);
+        scored.push({
+          score: sc + 100 + (col.primaryKey ? 5 : 0),
+          comp: buildTargetColumnCompletion(col, tableLabel),
+        });
+      }
+    }
+    if (scored.length === 0) return null;
+    scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+    const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
+    return {
+      from,
+      options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+      filter: false,
+    };
+  }
+
+  // 3. Column context or general SQL clause context
+  const isColumnCtx = sqlCtx.kind === 'column';
+  if (!query && !context.explicit && !(isColumnCtx && sqlCtx.afterTrigger && tableRefs.length > 0)) {
+    return null;
+  }
+
+  const loaded = tableRefs.length > 0 ? await loadRefsColumns(tableRefs) : [];
+  if (context.aborted) return null;
+
+  const scored: Array<{ comp: Completion; score: number }> = [];
+  const seenCols = new Set<string>();
+  const useSections = !query;
+
+  // 3a. Table aliases (e.g. r -> r.)
+  for (const ref of tableRefs) {
+    if (!ref.alias) continue;
+    const sc = matchScore(query, ref.alias, ref.tableName);
+    if (sc === null) continue;
+    scored.push({
+      score: sc + (isColumnCtx ? 115 : 65),
+      comp: {
+        label: ref.alias,
+        type: 'namespace',
+        detail: `${ref.tableName} 别名（输入 . 选列）`,
+        section: useSections ? TARGET_SQL_SECTIONS.alias : undefined,
+        apply: applyTemplate(`${ref.alias}.|`, true),
+        info: buildInfoNode(ref.alias, 'SQL 表别名', `指向目标库表 ${ref.tableName}，选中后自动弹出该表所有列。`),
+      },
+    });
+  }
+
+  // 3b. Columns of referenced target tables
+  for (const { ref, cols } of loaded) {
+    const tableLabel = ref.alias ? `${ref.tableName} (${ref.alias})` : ref.tableName;
+    for (let i = 0; i < cols.length; i++) {
+      const col = cols[i];
+      const key = `${(ref.alias || ref.tableName).toLowerCase()}::${col.name.toLowerCase()}`;
+      if (seenCols.has(key)) continue;
+      const sc = matchScore(query, col.name, col.comment);
+      if (sc === null) continue;
+      seenCols.add(key);
+      scored.push({
+        score: sc + (isColumnCtx ? 100 : 50) + (col.primaryKey ? 5 : 0),
+        comp: buildTargetColumnCompletion(
+          col,
+          tableLabel,
+          useSections ? TARGET_SQL_SECTIONS.column : undefined
+        ),
+      });
+    }
+  }
+
+  // 3c. SQL keywords (strictly lower weight than columns & tables in column context)
+  for (const kw of TARGET_SQL_KEYWORDS) {
+    const sc = matchScore(query, kw.label, kw.desc);
+    if (sc === null) continue;
+    scored.push({
+      score: sc + (isColumnCtx ? 20 : 60),
+      comp: {
+        label: kw.label,
+        type: 'keyword',
+        detail: kw.detail,
+        section: useSections ? TARGET_SQL_SECTIONS.keyword : undefined,
+        info: buildInfoNode(kw.label, 'SQL 关键字', kw.desc),
+      },
+    });
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+  const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
+  return {
+    from,
+    options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+    filter: false,
+  };
+}
+
+async function completeDbLookupColumnArg(
+  context: CompletionContext,
+  data: ExpressionCompletionContextData,
+  capture: AviatorCallArgCapture,
+  argRole: '匹配列名' | '返回列名'
+): Promise<CompletionResult | null> {
+  const rawTable = capture.call?.args[0]?.stringValue;
+  if (!rawTable || !data.loadTargetTableColumns) return null;
+  const canonical = resolveCanonicalTargetTable(rawTable, undefined, data);
+  if (!canonical) return null;
+
+  const cols = await loadTargetColumnsCached(
+    data.loadTargetTableColumns,
+    canonical.tableName,
+    canonical.schema,
+    data.targetSchema
+  );
+  if (context.aborted || cols.length === 0) return null;
+
+  const q = capture.beforeInString;
+  const from = capture.contentStart;
+  const scored: Array<{ comp: Completion; score: number }> = [];
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i];
+    const sc = matchScore(q, col.name, col.comment);
+    if (sc === null) continue;
+    scored.push({
+      score: sc + (col.primaryKey ? 15 : 0),
+      comp: buildTargetColumnCompletion(
+        col,
+        canonical.tableName,
+        undefined,
+        0,
+        undefined,
+        `dbLookup 参数：${argRole}`
+      ),
+    });
+  }
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+  const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
+  return {
+    from,
+    options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+    filter: false,
+  };
+}
+
+async function completeCtxVarProperty(
+  context: CompletionContext,
+  data: ExpressionCompletionContextData,
+  varName: string,
+  memberQ: string
+): Promise<CompletionResult | null> {
+  const vars = data.contextVars || [];
+  const varLower = varName.toLowerCase();
+  const cv =
+    vars.find((v) => v.name?.trim() === varName) ||
+    vars.find((v) => v.name?.trim().toLowerCase() === varLower);
+  if (!cv || !cv.expr) return null;
+
+  const sql = extractTargetRowSql(cv.expr);
+  if (!sql) return null;
+
+  const projections = extractSelectProjections(sql);
+  const tableRefs = extractSqlTableRefs(sql);
+  if (projections.length === 0 && tableRefs.length === 0) return null;
+
+  // Load target table column metadata for wildcard expansion & comment/type enrichment
+  const tableColsByAlias = new Map<string, { tableName: string; cols: ExprSourceColumn[] }>();
+  const allLoadedTables: Array<{ ref: SqlTableRef; cols: ExprSourceColumn[] }> = [];
+  const colMetaByName = new Map<string, { col: ExprSourceColumn; tableName: string }>();
+
+  if (tableRefs.length > 0 && data.loadTargetTableColumns) {
+    const resolved = tableRefs
+      .map((ref) => ({ ref, canonical: resolveCanonicalTargetTable(ref.tableName, ref.schema, data) }))
+      .filter((x): x is { ref: SqlTableRef; canonical: { tableName: string; schema?: string } } => x.canonical !== null);
+
+    if (resolved.length > 0) {
+      const loaded = await Promise.all(
+        resolved.map(async ({ ref, canonical }) => {
+          const cols = await loadTargetColumnsCached(
+            data.loadTargetTableColumns,
+            canonical.tableName,
+            canonical.schema,
+            data.targetSchema
+          );
+          return { ref, tableName: canonical.tableName, cols };
+        })
+      );
+      if (context.aborted) return null;
+
+      for (const item of loaded) {
+        allLoadedTables.push({ ref: item.ref, cols: item.cols });
+        tableColsByAlias.set(item.ref.tableName.toLowerCase(), { tableName: item.tableName, cols: item.cols });
+        if (item.ref.alias) {
+          tableColsByAlias.set(item.ref.alias.toLowerCase(), { tableName: item.tableName, cols: item.cols });
+        }
+        for (const col of item.cols) {
+          const k = col.name.toLowerCase();
+          if (!colMetaByName.has(k)) {
+            colMetaByName.set(k, { col, tableName: item.tableName });
+          }
+        }
+      }
+    }
+  }
+
+  const from = context.pos - memberQ.length;
+  const scored: Array<{ comp: Completion; score: number }> = [];
+  const seen = new Set<string>();
+
+  const pushColOption = (
+    outputName: string,
+    meta: ExprSourceColumn | undefined,
+    tableName: string | undefined,
+    extraNote?: string
+  ) => {
+    const key = outputName.toLowerCase();
+    if (seen.has(key)) return;
+    const sc = matchScore(memberQ, outputName, meta?.comment);
+    if (sc === null) return;
+    seen.add(key);
+    if (meta) {
+      scored.push({
+        score: sc + (meta.primaryKey ? 15 : 0) + 20,
+        comp: buildTargetColumnCompletion(meta, tableName, undefined, 0, outputName, extraNote),
+      });
+    } else {
+      scored.push({
+        score: sc + 20,
+        comp: {
+          label: outputName,
+          type: 'property',
+          detail: extraNote || `$ctx.${cv.name} 返回列`,
+          info: buildInfoNode(
+            `$ctx.${cv.name}.${outputName}`,
+            'targetRow 列',
+            extraNote ? `${extraNote}\n来源公式：${cv.expr}` : `来自临时变量 $ctx.${cv.name} 的 targetRow 查询列`
+          ),
+        },
+      });
+    }
+  };
+
+  for (const proj of projections) {
+    if (proj.wildcard) {
+      if (proj.tableAlias) {
+        const hit = tableColsByAlias.get(proj.tableAlias.toLowerCase());
+        if (hit) {
+          for (const col of hit.cols) {
+            pushColOption(col.name, col, hit.tableName, `来自 $ctx.${cv.name} (${proj.tableAlias}.*)`);
+          }
+        }
+      } else {
+        for (const { ref, cols } of allLoadedTables) {
+          for (const col of cols) {
+            pushColOption(col.name, col, ref.tableName, `来自 $ctx.${cv.name} (SELECT *)`);
+          }
+        }
+      }
+    } else if (proj.outputName) {
+      let matchedMeta: ExprSourceColumn | undefined;
+      let matchedTable: string | undefined;
+      const lookupColName = (proj.sourceCol || proj.outputName).toLowerCase();
+      if (proj.tableAlias) {
+        const aliasEntry = tableColsByAlias.get(proj.tableAlias.toLowerCase());
+        if (aliasEntry) {
+          matchedMeta = aliasEntry.cols.find((c) => c.name.toLowerCase() === lookupColName);
+          matchedTable = aliasEntry.tableName;
+        }
+      }
+      if (!matchedMeta) {
+        const globalHit = colMetaByName.get(lookupColName);
+        if (globalHit) {
+          matchedMeta = globalHit.col;
+          matchedTable = globalHit.tableName;
+        }
+      }
+      const aliasHint =
+        proj.sourceCol && proj.sourceCol.toLowerCase() !== proj.outputName.toLowerCase()
+          ? `列别名 ← ${proj.sourceCol}`
+          : undefined;
+      pushColOption(proj.outputName, matchedMeta, matchedTable, aliasHint);
+    }
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+  const cap = Math.min(scored.length, ACTIVE_QUERY_LIMIT);
+  return {
+    from,
+    options: scored.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+    filter: false,
+  };
+}
+
 export function createAviatorCompletionSource(
   getContextData: () => ExpressionCompletionContextData
-) {
-  return (context: CompletionContext): CompletionResult | null => {
+): CompletionSource {
+  return (context: CompletionContext): CompletionResult | null | Promise<CompletionResult | null> => {
     const data = getContextData();
     const isJoin = data.sourceMode === 'JOIN';
+    const docText = context.state.doc.toString();
     const line = context.state.doc.lineAt(context.pos);
     const before = line.text.slice(0, context.pos - line.from);
 
-    // 1. Inside string argument of dict('...'), seqNext('...'), dbLookup('...'), idLookup('...')
-    const dictArg = before.match(/\bdict\(\s*'([^']*)$/);
-    if (dictArg) {
-      const q = dictArg[1];
-      const from = context.pos - q.length;
-      const options: Completion[] = [];
-      for (const d of data.dicts || []) {
-        const sc = matchScore(q, d.dictName, d.dictCode);
-        if (sc === null) continue;
-        options.push({
-          label: d.dictName,
-          type: 'enum',
-          detail: '业务字典',
-          boost: sc,
-          info: buildInfoNode(d.dictName, '项目字典', `在表达式中使用 dict('${d.dictName}', 源字段, '默认值')`),
-        });
-      }
-      if (options.length > 0) {
-        return { from, options, filter: false };
-      }
-    }
+    // 1. Scan enclosing string literal & function call context (multi-line, single & double quotes, escaped quotes)
+    const strScan = scanAviatorStringContext(docText, context.pos);
+    if (strScan.inString) {
+      const fnName = strScan.call?.fnName;
+      const argIndex = strScan.call?.argIndex ?? -1;
 
-    const seqArg = before.match(/\b(?:seqNext|dbLookup)\(\s*'([^']*)$/);
-    if (seqArg) {
-      const q = seqArg[1];
-      const from = context.pos - q.length;
-      const options: Completion[] = [];
-      for (const tbl of data.targetTables || []) {
-        const sc = matchScore(q, tbl.tableName, tbl.comment);
-        if (sc === null) continue;
-        options.push({
-          label: tbl.tableName,
-          type: 'class',
-          detail: tbl.comment || '目标表',
-          boost: sc,
-          info: buildInfoNode(tbl.tableName, '目标表', tbl.comment || '目标库数据表'),
-        });
+      // 1a. targetRow("..." / '...') & targetSql("..." / '...') 1st argument: SQL context-aware completion
+      if ((fnName === 'targetRow' || fnName === 'targetSql') && argIndex === 0) {
+        return completeTargetSqlArg(context, data, strScan);
       }
-      if (options.length > 0) {
-        return { from, options, filter: false };
-      }
-    }
 
-    const idLookupArg = before.match(/\bidLookup\(\s*'([^']*)$/);
-    if (idLookupArg) {
-      const q = idLookupArg[1];
-      const from = context.pos - q.length;
-      const options: Completion[] = [];
-      for (const dom of data.idDomains || []) {
-        const sc = matchScore(q, dom);
-        if (sc === null) continue;
-        options.push({
-          label: dom,
-          type: 'constant',
-          detail: '跨任务键值对照分组',
-          boost: sc,
-        });
+      // 1b. dict('...' / "...") 1st argument
+      if (fnName === 'dict' && argIndex === 0) {
+        const q = strScan.beforeInString;
+        const from = strScan.contentStart;
+        const options: Completion[] = [];
+        for (const d of data.dicts || []) {
+          const sc = matchScore(q, d.dictName, d.dictCode);
+          if (sc === null) continue;
+          options.push({
+            label: d.dictName,
+            type: 'enum',
+            detail: '业务字典',
+            boost: sc,
+            info: buildInfoNode(d.dictName, '项目字典', `在表达式中使用 dict('${d.dictName}', 源字段, '默认值')`),
+          });
+        }
+        if (options.length > 1) {
+          options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
+        }
+        return options.length > 0 ? { from, options, filter: false } : null;
       }
-      if (options.length > 0) {
-        return { from, options, filter: false };
-      }
-    }
 
-    // Don't pop completions inside generic string literals
-    const singleQuotes = (before.match(/(?<!\\)'/g) || []).length;
-    const doubleQuotes = (before.match(/(?<!\\)"/g) || []).length;
-    if (singleQuotes % 2 === 1 || doubleQuotes % 2 === 1) {
+      // 1c. seqNext('...' / "...") 1st argument & dbLookup('...' / "...") 1st argument -> targetTables
+      if ((fnName === 'seqNext' || fnName === 'dbLookup') && argIndex === 0) {
+        const q = strScan.beforeInString;
+        const from = strScan.contentStart;
+        const options: Completion[] = [];
+        for (const tbl of data.targetTables || []) {
+          const sc = matchScore(q, tbl.tableName, tbl.comment);
+          if (sc === null) continue;
+          options.push(buildTargetTableCompletion(tbl, sc));
+        }
+        if (options.length > 1) {
+          options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
+        }
+        return options.length > 0 ? { from, options, filter: false } : null;
+      }
+
+      // 1d. dbLookup('目标表', '匹配列名', 老表字段, '返回列名'[, '默认值']) -> 2nd & 4th args: target table columns
+      if (fnName === 'dbLookup' && (argIndex === 1 || argIndex === 3)) {
+        return completeDbLookupColumnArg(
+          context,
+          data,
+          strScan,
+          argIndex === 1 ? '匹配列名' : '返回列名'
+        );
+      }
+
+      // 1e. idLookup('...' / "...") 1st argument -> idDomains
+      if (fnName === 'idLookup' && argIndex === 0) {
+        const q = strScan.beforeInString;
+        const from = strScan.contentStart;
+        const options: Completion[] = [];
+        for (const dom of data.idDomains || []) {
+          const sc = matchScore(q, dom);
+          if (sc === null) continue;
+          options.push({
+            label: dom,
+            type: 'constant',
+            detail: '跨任务键值对照分组',
+            boost: sc,
+          });
+        }
+        if (options.length > 1) {
+          options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
+        }
+        return options.length > 0 ? { from, options, filter: false } : null;
+      }
+
+      // Inside any other generic string literal -> do not pop Aviator completions
       return null;
     }
 
-    // 2. Dot member completion: alias.xxx / $ctx.xxx / string.xxx / math.xxx / seq.xxx
+    // 2a. Secondary property completion: $ctx.<varName>.<col> (must check BEFORE generic single-dot match!)
+    const ctxPropMatch = before.match(
+      /(^|[^@＠A-Za-z0-9_$])\$ctx\.([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_\u4e00-\u9fa5]*)$/
+    );
+    if (ctxPropMatch) {
+      return completeCtxVarProperty(context, data, ctxPropMatch[2], ctxPropMatch[3]);
+    }
+
+    // 2b. Dot member completion: alias.xxx / $ctx.xxx / string.xxx / math.xxx / seq.xxx
     // Skip dot-member mode when immediately preceded by '@' / '＠' so '@t0.col' or '@string.sub' replaces the leading '@'.
     const dotMatch = before.match(/(^|[^@＠A-Za-z0-9_$])(\$?[A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_\u4e00-\u9fa5]*)$/);
     if (dotMatch) {
@@ -1508,15 +2813,21 @@ export function createAviatorCompletionSource(
 
       if (owner === '$ctx') {
         for (const cv of data.contextVars || []) {
-          if (!cv.name) continue;
-          const sc = matchScore(memberQ, cv.name, cv.expr);
+          const cvName = cv.name?.trim();
+          if (!cvName) continue;
+          const sc = matchScore(memberQ, cvName, cv.expr);
           if (sc === null) continue;
+          const isTargetRow = Boolean(cv.expr && /\btargetRow\s*\(/.test(cv.expr));
           options.push({
-            label: cv.name,
+            label: cvName,
             type: 'variable',
-            detail: cv.expr || '公共临时变量',
+            detail: isTargetRow ? 'targetRow 行对象（输入 . 选列）' : cv.expr || '公共临时变量',
             boost: sc + 20,
-            info: buildInfoNode(`$ctx.${cv.name}`, '临时变量', `计算公式：${cv.expr || '未配置'}`),
+            info: buildInfoNode(
+              `$ctx.${cvName}`,
+              isTargetRow ? '行对象变量' : '临时变量',
+              `计算公式：${cv.expr || '未配置'}`
+            ),
           });
         }
         return options.length > 0 ? { from, options, filter: false } : null;
@@ -1813,8 +3124,9 @@ export function findUnknownVariables(
   }
   const declaredCtxPrefixes: string[] = [];
   for (const cv of data.contextVars || []) {
-    if (cv.name) {
-      const base = `$ctx.${cv.name}`.toLowerCase();
+    const cvName = cv.name?.trim();
+    if (cvName) {
+      const base = `$ctx.${cvName}`.toLowerCase();
       known.add(base);
       declaredCtxPrefixes.push(`${base}.`);
     }

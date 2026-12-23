@@ -38,6 +38,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Sparkles,
   Square,
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -49,6 +50,7 @@ import type {
   MigExecShard,
   MigMappingJob,
   MigProject,
+  PostSqlExecItem,
   TruncateTargetHit,
 } from '../../types/migrator';
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
@@ -127,6 +129,33 @@ function formatPrettyJson(raw?: string): string {
   } catch {
     return raw;
   }
+}
+
+function parsePostSqlReport(raw?: string): PostSqlExecItem[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed as PostSqlExecItem[];
+    if (parsed && Array.isArray(parsed.items)) return parsed.items as PostSqlExecItem[];
+  } catch {
+    // ignore malformed report json
+  }
+  return [];
+}
+
+function formatPostSqlElapsed(ms?: number): string {
+  if (typeof ms !== 'number' || Number.isNaN(ms)) return '-';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(ms >= 10000 ? 1 : 2)}s`;
+}
+
+function getPostSqlStatusMeta(status?: string): { tone: PillTone; label: string } {
+  const st = (status || '').toUpperCase();
+  if (st === 'SUCCESS') return { tone: 'green', label: '成功' };
+  if (st === 'PARTIAL_WARN' || st === 'WARN_FAILED') return { tone: 'amber', label: '含警告' };
+  if (st === 'FAILED') return { tone: 'red', label: '失败' };
+  if (st === 'SKIPPED') return { tone: 'neutral', label: '已跳过' };
+  return { tone: 'blue', label: status || '-' };
 }
 
 function parseJobDependsOn(job: MigMappingJob): string[] {
@@ -277,6 +306,12 @@ export default function ExecutionMonitorTab({
   const [copiedError, setCopiedError] = useState(false);
   const [failedShardsOnlyMap, setFailedShardsOnlyMap] = useState<Record<string, boolean>>({});
   const [expandedShardsMap, setExpandedShardsMap] = useState<Record<string, boolean>>({});
+  const [inspectPostSql, setInspectPostSql] = useState<{
+    jobDisplayName: string;
+    jobCode: string;
+    status?: string;
+    items: PostSqlExecItem[];
+  } | null>(null);
 
   // Cache projectJobs & jobNameMap once per project.id (avoid re-fetching listJobs on every batch refresh / SSE done)
   useEffect(() => {
@@ -1477,6 +1512,53 @@ export default function ExecutionMonitorTab({
                           序列同步: {jr.seqSyncStatus}
                         </StatusPill>
                       )}
+                      {(() => {
+                        const postSqlItems = parsePostSqlReport(jr.postSqlReportJson);
+                        if (!jr.postSqlStatus && postSqlItems.length === 0) return null;
+                        const meta = getPostSqlStatusMeta(jr.postSqlStatus);
+                        const okCount = postSqlItems.filter((it) => it.status === 'SUCCESS').length;
+                        const totalCount = postSqlItems.length;
+                        const totalAffected = postSqlItems.reduce(
+                          (acc, it) => acc + (Number(it.affectedRows) || 0),
+                          0
+                        );
+                        const summaryText =
+                          totalCount > 0
+                            ? (jr.postSqlStatus || '').toUpperCase() === 'SKIPPED'
+                              ? `后置清洗: 已跳过 (${totalCount})`
+                              : `后置清洗: ${okCount}/${totalCount} · ${totalAffected.toLocaleString()}行`
+                            : `后置清洗: ${meta.label}`;
+                        return (
+                          <Tooltip title="点击查看每条迁后清洗 SQL（Post-SQL）的执行明细与 SQL 预览">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setInspectPostSql({
+                                  jobDisplayName,
+                                  jobCode: jr.jobCode,
+                                  status: jr.postSqlStatus,
+                                  items: postSqlItems,
+                                })
+                              }
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                padding: 0,
+                                margin: 0,
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                flexShrink: 0,
+                              }}
+                            >
+                              <StatusPill tone={meta.tone} mono>
+                                <Sparkles size={10} strokeWidth={2} />
+                                {summaryText}
+                              </StatusPill>
+                            </button>
+                          </Tooltip>
+                        );
+                      })()}
                     </div>
                   }
                   extra={
@@ -1885,6 +1967,203 @@ export default function ExecutionMonitorTab({
               )}
             </Space>
           </Spin>
+        )}
+      </Modal>
+
+      {/* Post-SQL execution report modal */}
+      <Modal
+        open={!!inspectPostSql}
+        onCancel={() => setInspectPostSql(null)}
+        width="min(860px, 94vw)"
+        footer={
+          <Button type="primary" size="small" onClick={() => setInspectPostSql(null)}>
+            关闭
+          </Button>
+        }
+        title={
+          inspectPostSql ? (
+            <Space size={8} wrap>
+              <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" />
+              <span>迁后清洗 SQL 执行明细</span>
+              <span style={{ fontWeight: 500, color: 'var(--text-secondary)' }}>
+                {inspectPostSql.jobDisplayName}
+              </span>
+              <span className="code-inline">{inspectPostSql.jobCode}</span>
+              {inspectPostSql.status && (
+                <StatusPill tone={getPostSqlStatusMeta(inspectPostSql.status).tone}>
+                  {getPostSqlStatusMeta(inspectPostSql.status).label}
+                </StatusPill>
+              )}
+            </Space>
+          ) : (
+            '迁后清洗 SQL 执行明细'
+          )
+        }
+      >
+        {inspectPostSql && (
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            {inspectPostSql.items.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="暂无后置清洗 SQL 明细记录"
+              />
+            ) : (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    padding: '8px 12px',
+                    borderRadius: 8,
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-default)',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <Space size={14} wrap className="mono">
+                    <span>
+                      总步骤:{' '}
+                      <b style={{ color: 'var(--text-primary)' }}>
+                        {inspectPostSql.items.length}
+                      </b>
+                    </span>
+                    <span>
+                      成功:{' '}
+                      <b style={{ color: 'var(--status-green-text)' }}>
+                        {inspectPostSql.items.filter((i) => i.status === 'SUCCESS').length}
+                      </b>
+                    </span>
+                    <span>
+                      累计影响行数:{' '}
+                      <b style={{ color: 'var(--text-primary)' }}>
+                        {inspectPostSql.items
+                          .reduce((acc, it) => acc + (Number(it.affectedRows) || 0), 0)
+                          .toLocaleString()}
+                      </b>
+                    </span>
+                    <span>
+                      总耗时:{' '}
+                      <b style={{ color: 'var(--text-primary)' }}>
+                        {formatPostSqlElapsed(
+                          inspectPostSql.items.reduce(
+                            (acc, it) => acc + (Number(it.elapsedMs) || 0),
+                            0
+                          )
+                        )}
+                      </b>
+                    </span>
+                  </Space>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '62vh', overflowY: 'auto' }}>
+                  {inspectPostSql.items.map((item, idx) => {
+                    const stMeta = getPostSqlStatusMeta(item.status);
+                    return (
+                      <div
+                        key={item.id || `${item.name}_${idx}`}
+                        className="form-section-group"
+                        style={{
+                          marginBottom: 0,
+                          padding: '10px 12px',
+                          borderColor:
+                            item.status === 'FAILED'
+                              ? 'var(--status-red-border)'
+                              : item.status === 'WARN_FAILED'
+                                ? 'var(--status-amber-border)'
+                                : undefined,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            marginBottom: 6,
+                          }}
+                        >
+                          <Space size={6} wrap>
+                            <StatusPill tone="neutral" mono>
+                              #{idx + 1}
+                            </StatusPill>
+                            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                              {item.name || `清洗步骤 ${idx + 1}`}
+                            </span>
+                            {item.targetTable && (
+                              <span className="code-inline">{item.targetTable}</span>
+                            )}
+                            {item.statementType && (
+                              <StatusPill tone="neutral" mono>
+                                {item.statementType}
+                              </StatusPill>
+                            )}
+                            <StatusPill tone={stMeta.tone} dot>
+                              {stMeta.label}
+                            </StatusPill>
+                          </Space>
+                          <Space size={12} className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                            <span>
+                              影响{' '}
+                              <b style={{ color: 'var(--text-primary)' }}>
+                                {(item.affectedRows ?? 0).toLocaleString()}
+                              </b>{' '}
+                              行
+                            </span>
+                            <span>
+                              耗时{' '}
+                              <b style={{ color: 'var(--text-primary)' }}>
+                                {formatPostSqlElapsed(item.elapsedMs)}
+                              </b>
+                            </span>
+                          </Space>
+                        </div>
+
+                        {item.message && (
+                          <div
+                            style={{
+                              fontSize: 'var(--fs-xs)',
+                              marginBottom: item.sqlPreview ? 6 : 0,
+                              color:
+                                item.status === 'FAILED'
+                                  ? 'var(--status-red-text)'
+                                  : item.status === 'WARN_FAILED'
+                                    ? 'var(--status-amber-text)'
+                                    : 'var(--text-secondary)',
+                              lineHeight: 1.5,
+                              whiteSpace: 'pre-wrap',
+                              wordBreak: 'break-word',
+                            }}
+                          >
+                            {item.message}
+                          </div>
+                        )}
+
+                        {item.sqlPreview && (
+                          <pre
+                            className="terminal-box"
+                            style={{
+                              margin: 0,
+                              padding: '7px 10px',
+                              maxHeight: 150,
+                              overflow: 'auto',
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {item.sqlPreview}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </Space>
         )}
       </Modal>
 

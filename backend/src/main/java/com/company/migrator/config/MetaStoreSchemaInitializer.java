@@ -410,7 +410,13 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_INDEX, "migzyz_audit_log", "idx_migzyz_audit_mod_act", "(module, action, created_at)"),
             new IncrementalChange(
                     "V4", "2026-12-20", "性能优化：为映射任务表补充 (deleted, project_id, enabled) 复合索引，加速全局任务统计与启用筛选",
-                    MigrationKind.ADD_INDEX, "migzyz_mapping_job", "idx_migzyz_job_del_prj_en", "(deleted, project_id, enabled)")
+                    MigrationKind.ADD_INDEX, "migzyz_mapping_job", "idx_migzyz_job_del_prj_en", "(deleted, project_id, enabled)"),
+            new IncrementalChange(
+                    "V5", "2026-12-23", "功能增强：为批次任务运行态表新增迁后清洗 SQL 执行状态列 post_sql_status",
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "post_sql_status", "{VC16}"),
+            new IncrementalChange(
+                    "V5", "2026-12-23", "功能增强：为批次任务运行态表新增迁后清洗 SQL 执行明细报告列 post_sql_report_json",
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "post_sql_report_json", "{TEXT}")
     ));
 
     private MetaStoreSchemaInitializer() {
@@ -519,8 +525,11 @@ public final class MetaStoreSchemaInitializer {
 
         switch (ch.kind) {
             case ADD_COLUMN:
-                if (isOg || isPg || isH2) {
+                if (isPg || isH2) {
                     return "ALTER TABLE " + qualifiedTbl + " ADD COLUMN IF NOT EXISTS " + col + " " + def;
+                }
+                if (isOg || isMysql) {
+                    return "ALTER TABLE " + qualifiedTbl + " ADD COLUMN " + col + " " + def;
                 }
                 return "ALTER TABLE " + qualifiedTbl + " ADD " + col + " " + def;
             case MODIFY_COLUMN:

@@ -280,6 +280,48 @@ export interface UnionAlignResult {
   suggestedOriginCol?: string | null;
 }
 
+export interface PostSqlSpec {
+  id: string;
+  name: string;
+  enabled: boolean;
+  sql: string;
+  onError: 'FAIL_JOB' | 'WARN_CONTINUE';
+  runWhenZeroRows: boolean;
+  timeoutSec: number;
+}
+
+export interface PostSqlExecItem {
+  id?: string;
+  name: string;
+  targetTable: string;
+  statementType?: string;
+  status: 'SUCCESS' | 'FAILED' | 'WARN_FAILED' | 'SKIPPED';
+  affectedRows: number;
+  elapsedMs: number;
+  message?: string;
+  sqlPreview?: string;
+}
+
+export interface PostSqlValidateResult {
+  valid: boolean;
+  statementType?: string;
+  error?: string;
+  warnings: string[];
+  renderedSql?: string;
+  explainChecked?: boolean;
+  explainError?: string;
+}
+
+export interface PostSqlRunResult {
+  success: boolean;
+  statementType?: string;
+  affectedRows: number;
+  elapsedMs: number;
+  renderedSql?: string;
+  error?: string;
+  warnings: string[];
+}
+
 export interface TargetTableSpec {
   targetId: string;
   schema?: string;
@@ -305,6 +347,7 @@ export interface TargetTableSpec {
     skipEmpty: boolean;
   };
   fieldMappings: FieldMappingSpec[];
+  postSqls?: PostSqlSpec[];
 }
 
 export type FieldReviewStatus = 'CONFIRMED' | 'PENDING' | 'AI_DRAFT';
@@ -348,6 +391,7 @@ export interface MigMappingJob {
   configStatus?: 'READY' | 'NEED_FIELDS' | 'NEED_TARGET';
   pendingReviewFieldCount?: number;
   remarkedFieldCount?: number;
+  postSqlCount?: number;
 }
 
 export type MappingJob = MigMappingJob;
@@ -580,6 +624,8 @@ export interface MigExecJobRun {
   dirtyRows: number;
   avgTps: number;
   seqSyncStatus?: string;
+  postSqlStatus?: string;
+  postSqlReportJson?: string;
   errorMsg?: string;
   startTime?: string;
   endTime?: string;

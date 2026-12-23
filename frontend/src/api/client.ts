@@ -70,6 +70,8 @@ import type {
   MigProject,
   MigVerifyReport,
   OverviewProgressPayload,
+  PostSqlRunResult,
+  PostSqlValidateResult,
   PrecheckReport,
   ProjectFieldReviewResponse,
   ProjectLineageGraph,
@@ -821,6 +823,20 @@ export const api = {
     unwrap<{ valid: boolean; severity: 'ok' | 'warning' | 'error'; message: string; variables: string[] }>(
       http.post('/jobs/validate-expr', { expr, mode })
     ),
+  validatePostSql: (payload: {
+    projectId: string;
+    targetSchema?: string;
+    targetTable?: string;
+    sql: string;
+  }) => unwrap<PostSqlValidateResult>(http.post('/jobs/post-sql/validate', payload)),
+  executePostSqlOnce: (payload: {
+    projectId: string;
+    targetSchema?: string;
+    targetTable?: string;
+    name?: string;
+    sql: string;
+    timeoutSec?: number;
+  }) => unwrap<PostSqlRunResult>(http.post('/jobs/post-sql/execute', payload, HEAVY_TIMEOUT)),
   validateExprBatch: (items: Array<{ key: string; expr: string; mode?: 'condition' | 'expr' }>) => {
     const inflightKey = `post:validate-expr-batch:${JSON.stringify(items)}`;
     const existing = apiInFlight.get(inflightKey);

@@ -100,6 +100,7 @@ import SqlClauseInput, { type SqlClauseTableContext } from '../components/editor
 const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
 const ExpressionEditor = lazy(() => import('../components/editor/ExpressionEditor'));
 const JsonCodeEditor = lazy(() => import('../components/editor/JsonCodeEditor'));
+const PostSqlSection = lazy(() => import('../components/editor/PostSqlSection'));
 const QuickDictCreateModal = lazy(() => import('../components/editor/QuickDictCreateModal'));
 const RouteConditionInput = lazy(() => import('../components/editor/RouteConditionInput'));
 const SnapshotHistoryDrawer = lazy(() => import('../components/editor/SnapshotHistoryDrawer'));
@@ -558,6 +559,12 @@ function normalizeJobDsl(raw: MappingJobDsl): MappingJobDsl {
   if (!next.runtimePolicy) {
     next.runtimePolicy = { maxDirtyRows: 10000, maxDirtyRatio: 0.05, stripNul: true, parallelShards: 4, fetchSize: 2000 };
   }
+  if (Array.isArray(next.targets)) {
+    next.targets = next.targets.map((t) => ({
+      ...t,
+      postSqls: Array.isArray(t.postSqls) ? t.postSqls : [],
+    }));
+  }
   return next;
 }
 
@@ -925,6 +932,8 @@ export default function MappingEditorPage() {
   const [unionTableColsMap, setUnionTableColsMap] = useState<Record<string, ColumnMeta[]>>({});
   const [targetColsMap, setTargetColsMap] = useState<Record<string, ColumnMeta[]>>({});
   const targetColsMapRef = useRef<Record<string, ColumnMeta[]>>({});
+  const targetTableColsCacheRef = useRef<Map<string, ColumnMeta[]>>(new Map());
+  const targetTableColsInFlightRef = useRef<Map<string, Promise<ColumnMeta[]>>>(new Map());
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
   const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
   const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(
@@ -1465,6 +1474,10 @@ export default function MappingEditorPage() {
     currentDsl: MappingJobDsl,
     forceRefresh = false
   ) => {
+    if (forceRefresh) {
+      targetTableColsCacheRef.current.clear();
+      targetTableColsInFlightRef.current.clear();
+    }
     const seq = ++loadSeqRef.current;
     setMetaLoading(true);
     setMetaError({});
@@ -1528,6 +1541,8 @@ export default function MappingEditorPage() {
 
   useEffect(() => {
     if (!projectId || !jobId) return;
+    targetTableColsCacheRef.current.clear();
+    targetTableColsInFlightRef.current.clear();
     pendingAutoMatchAfterSwitchRef.current = false;
     deepLinkConsumedRef.current = false;
     setLoading(true);
@@ -3146,6 +3161,9 @@ export default function MappingEditorPage() {
       } else if (loc.field === 'rowExplode') {
         setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
         flashSectionById('editor-target-explode');
+      } else if (loc.field === 'postSqls') {
+        setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
+        flashSectionById('editor-target-post-sql-wrap');
       } else {
         flashSectionById('editor-target-strategy-bar');
       }
@@ -3444,6 +3462,11 @@ export default function MappingEditorPage() {
     return cnt;
   }, [dsl]);
 
+  const currentTargetEnabledPostSqlCount = useMemo(
+    () => (currentTarget?.postSqls || []).filter((ps) => ps.enabled !== false).length,
+    [currentTarget?.postSqls]
+  );
+
   const currentTargetAdvancedCount = useMemo(() => {
     if (!currentTarget) return 0;
     let cnt = 0;
@@ -3453,8 +3476,9 @@ export default function MappingEditorPage() {
     if (currentTarget.pkStrategy?.sequenceName?.trim() || currentTarget.pkStrategy?.autoSyncSeq === false) {
       cnt += 1;
     }
+    cnt += currentTargetEnabledPostSqlCount;
     return cnt;
-  }, [currentTarget]);
+  }, [currentTarget, currentTargetEnabledPostSqlCount]);
 
   const hasCurrentTargetAdvanced = currentTargetAdvancedCount > 0;
 
@@ -3481,6 +3505,54 @@ export default function MappingEditorPage() {
     [tgtTables]
   );
 
+  const loadTargetTableColumns = useCallback(
+    async (tableName: string, schema?: string): Promise<ColumnMeta[]> => {
+      const curProj = projectRef.current;
+      const cleanTable = (tableName || '').trim().replace(/^["'`]|["'`]$/g, '');
+      if (!curProj?.targetDsId || !cleanTable) return [];
+      const resolvedSchema = (schema || curProj.targetSchema || '').trim();
+      const cacheKey = `${resolvedSchema.toLowerCase()}::${cleanTable.toLowerCase()}`;
+
+      const cached = targetTableColsCacheRef.current.get(cacheKey);
+      if (cached) return cached;
+
+      if (!schema || resolvedSchema.toLowerCase() === (curProj.targetSchema || '').trim().toLowerCase()) {
+        const mapRef = targetColsMapRef.current;
+        if (mapRef[cleanTable] && mapRef[cleanTable].length > 0) {
+          targetTableColsCacheRef.current.set(cacheKey, mapRef[cleanTable]);
+          return mapRef[cleanTable];
+        }
+        const lowerTarget = cleanTable.toLowerCase();
+        const ciEntry = Object.entries(mapRef).find(
+          ([k, cols]) => k.toLowerCase() === lowerTarget && cols.length > 0
+        );
+        if (ciEntry) {
+          targetTableColsCacheRef.current.set(cacheKey, ciEntry[1]);
+          return ciEntry[1];
+        }
+      }
+
+      const inFlight = targetTableColsInFlightRef.current.get(cacheKey);
+      if (inFlight) return inFlight;
+
+      const req = api
+        .inspectTable(curProj.targetDsId, cleanTable, resolvedSchema || undefined, false)
+        .then((meta) => {
+          const cols = meta?.columns || [];
+          targetTableColsCacheRef.current.set(cacheKey, cols);
+          return cols;
+        })
+        .catch(() => [])
+        .finally(() => {
+          targetTableColsInFlightRef.current.delete(cacheKey);
+        });
+
+      targetTableColsInFlightRef.current.set(cacheKey, req);
+      return req;
+    },
+    []
+  );
+
   const sourceExprContextData: ExpressionCompletionContextData = useMemo(
     () => ({
       mode: 'expr',
@@ -3489,9 +3561,29 @@ export default function MappingEditorPage() {
       contextVars: dsl?.contextVars || [],
       dicts: dictOptionsForExpr,
       targetTables: targetTableOptionsForExpr,
+      targetSchema: project?.targetSchema,
+      loadTargetTableColumns,
       idDomains: idMappingDomains,
     }),
-    [dsl?.source.mode, dsl?.contextVars, srcColumns, dictOptionsForExpr, targetTableOptionsForExpr, idMappingDomains]
+    [
+      dsl?.source.mode,
+      dsl?.contextVars,
+      srcColumns,
+      dictOptionsForExpr,
+      targetTableOptionsForExpr,
+      project?.targetSchema,
+      loadTargetTableColumns,
+      idMappingDomains,
+    ]
+  );
+
+  const ctxVarExprContextDataList = useMemo(
+    () =>
+      (dsl?.contextVars || []).map((_, idx, arr) => ({
+        ...sourceExprContextData,
+        contextVars: arr.slice(0, idx),
+      })),
+    [sourceExprContextData, dsl?.contextVars]
   );
 
   const targetExprContextData: ExpressionCompletionContextData = useMemo(
@@ -5016,6 +5108,8 @@ export default function MappingEditorPage() {
 
   const handleRefreshMetadata = async () => {
     if (!project || !dsl) return;
+    targetTableColsCacheRef.current.clear();
+    targetTableColsInFlightRef.current.clear();
     setMetaRefreshing(true);
     try {
       await Promise.all([
@@ -7968,72 +8062,143 @@ export default function MappingEditorPage() {
                         未配置（1:1 保留老主键时无需填写；拆表共享新 ID 或复用公式时可点上方「怎么用？」一键套用）
                       </div>
                     ) : (
-                      dsl.contextVars.map((cv, idx) => (
-                        <Row gutter={6} align="middle" key={idx} style={{ marginBottom: 6 }}>
-                          <Col span={8}>
-                            <Input
-                              size="small"
-                              className="mono"
-                              prefix="$ctx."
-                              value={cv.name}
-                              onChange={(e) =>
-                                updateDsl(
-                                  (d) => {
-                                    d.contextVars[idx].name = e.target.value;
-                                    return d;
-                                  },
-                                  { groupKey: `ctxName_${idx}` }
-                                )
-                              }
-                            />
-                          </Col>
-                          <Col span={14}>
-                            <Suspense fallback={<Input size="small" disabled placeholder="加载表达式编辑器..." />}>
-                              <ExpressionEditor
-                                value={cv.expr}
-                                contextData={sourceExprContextData}
-                                allowClear
-                                showInlineMessage
-                                placeholder="如 seqNext('目标表名')，输入自动提示"
-                                onValidationChange={(rep) =>
-                                  handleReportExprValidation(
-                                    `ctx:${idx}`,
-                                    {
-                                      scopeLabel: `公共临时变量 #${idx + 1}`,
-                                      title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
-                                      location: { area: 'source_advanced', field: 'contextVars', index: idx },
-                                    },
-                                    rep
-                                  )
-                                }
-                                onChange={(val) =>
-                                  updateDsl(
-                                    (d) => {
-                                      d.contextVars[idx].expr = val;
+                      dsl.contextVars.map((cv, idx) => {
+                        const trimmedName = (cv.name || '').trim();
+                        let nameError: string | null = null;
+                        if (!trimmedName) {
+                          nameError = '变量名不能为空';
+                        } else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedName)) {
+                          nameError = `变量名「${trimmedName}」不合法（仅支持字母、数字、下划线且不能以数字开头）`;
+                        } else {
+                          const isDup = dsl.contextVars.some(
+                            (other, oIdx) => oIdx !== idx && (other.name || '').trim().toLowerCase() === trimmedName.toLowerCase()
+                          );
+                          if (isDup) {
+                            nameError = `变量名「$ctx.${trimmedName}」重复，请修改为唯一名称`;
+                          }
+                        }
+
+                        const exprTrimmed = (cv.expr || '').trim();
+                        const exprVal = exprTrimmed ? exprValidations[`ctx:${idx}`] : undefined;
+                        const rowErrors: string[] = [];
+                        const rowWarnings: string[] = [];
+                        if (nameError) rowErrors.push(nameError);
+                        if (!exprTrimmed) {
+                          rowErrors.push('计算公式不能为空');
+                        } else if (exprVal) {
+                          if (exprVal.severity === 'error') {
+                            rowErrors.push(exprVal.message);
+                          } else if (exprVal.severity === 'warning') {
+                            rowWarnings.push(exprVal.message);
+                          }
+                        }
+
+                        const rowMsgSeverity = rowErrors.length > 0 ? 'error' : rowWarnings.length > 0 ? 'warning' : null;
+                        const rowMsgText =
+                          rowErrors.length > 0 ? rowErrors.join('；') : rowWarnings.length > 0 ? rowWarnings.join('；') : '';
+
+                        return (
+                          <div key={idx} className="ctx-var-row-item">
+                            <Row gutter={6} align="top">
+                              <Col span={8}>
+                                <Input
+                                  size="small"
+                                  className="mono"
+                                  prefix="$ctx."
+                                  status={nameError ? 'error' : undefined}
+                                  value={cv.name}
+                                  onChange={(e) =>
+                                    updateDsl(
+                                      (d) => {
+                                        d.contextVars[idx].name = e.target.value;
+                                        return d;
+                                      },
+                                      { groupKey: `ctxName_${idx}` }
+                                    )
+                                  }
+                                />
+                              </Col>
+                              <Col span={14}>
+                                <Suspense fallback={<Input size="small" disabled placeholder="加载表达式编辑器..." />}>
+                                  <ExpressionEditor
+                                    value={cv.expr}
+                                    contextData={ctxVarExprContextDataList[idx] || sourceExprContextData}
+                                    sampleRows={exprSampleRowsMemo}
+                                    projectId={project?.id}
+                                    allowClear
+                                    showInlineMessage={false}
+                                    placeholder="如 seqNext('目标表名')，输入自动提示"
+                                    onValidationChange={(rep) =>
+                                      handleReportExprValidation(
+                                        `ctx:${idx}`,
+                                        {
+                                          scopeLabel: `公共临时变量 #${idx + 1}`,
+                                          title: `变量「$ctx.${cv.name || idx + 1}」表达式校验异常`,
+                                          location: { area: 'source_advanced', field: 'contextVars', index: idx },
+                                        },
+                                        rep
+                                      )
+                                    }
+                                    onChange={(val) =>
+                                      updateDsl(
+                                        (d) => {
+                                          d.contextVars[idx].expr = val;
+                                          return d;
+                                        },
+                                        { groupKey: `ctxExpr_${idx}` }
+                                      )
+                                    }
+                                  />
+                                </Suspense>
+                              </Col>
+                              <Col span={2} style={{ display: 'flex', justifyContent: 'center' }}>
+                                <Button
+                                  size="small"
+                                  danger
+                                  type="text"
+                                  icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                  onClick={() => {
+                                    updateDsl((d) => {
+                                      d.contextVars.splice(idx, 1);
                                       return d;
-                                    },
-                                    { groupKey: `ctxExpr_${idx}` }
-                                  )
-                                }
-                              />
-                            </Suspense>
-                          </Col>
-                          <Col span={2}>
-                            <Button
-                              size="small"
-                              danger
-                              type="text"
-                              icon={<Trash2 size={13} strokeWidth={1.8} />}
-                              onClick={() =>
-                                updateDsl((d) => {
-                                  d.contextVars.splice(idx, 1);
-                                  return d;
-                                })
-                              }
-                            />
-                          </Col>
-                        </Row>
-                      ))
+                                    });
+                                    setExprValidations((prev) => {
+                                      const next: Record<string, ExprValidationEntry> = {};
+                                      Object.entries(prev).forEach(([k, v]) => {
+                                        if (!k.startsWith('ctx:')) {
+                                          next[k] = v;
+                                        } else {
+                                          const cIdx = Number(k.slice(4));
+                                          if (cIdx < idx) {
+                                            next[k] = v;
+                                          } else if (cIdx > idx) {
+                                            next[`ctx:${cIdx - 1}`] = {
+                                              ...v,
+                                              scopeLabel: `公共临时变量 #${cIdx}`,
+                                              location: { area: 'source_advanced', field: 'contextVars', index: cIdx - 1 },
+                                            };
+                                          }
+                                        }
+                                      });
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </Col>
+                            </Row>
+                            {rowMsgSeverity && (
+                              <div className={`ctx-var-row-msg is-${rowMsgSeverity}`}>
+                                {rowMsgSeverity === 'error' ? (
+                                  <AlertCircle size={12} strokeWidth={2} />
+                                ) : (
+                                  <AlertTriangle size={12} strokeWidth={2} />
+                                )}
+                                <span>{rowMsgText}</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
                     )}
                   </div>
 
@@ -8637,6 +8802,7 @@ export default function MappingEditorPage() {
                                       pkStrategy: { mode: 'KEEP_SOURCE', autoSyncSeq: true },
                                       writeStrategy: { writeMode: 'AUTO', preCleanMode: 'NONE', batchSize: 5000 },
                                       routeCondition: 'true',
+                                      postSqls: [],
                                       fieldMappings: [],
                                     };
                                     d.targets.push(newTgt);
@@ -8792,7 +8958,7 @@ export default function MappingEditorPage() {
                                   </button>
                                 </Popover>
 
-                                <Tooltip title="配置条件写入、一列拆多行、逻辑主键及自增序列推进（选填）">
+                                <Tooltip title="配置条件写入、一列拆多行、迁后清洗 SQL、逻辑主键及自增序列推进（选填）">
                                   <button
                                     type="button"
                                     className={`editor-strategy-chip${hasCurrentTargetAdvanced ? ' is-accent' : ''}${isCurTargetAdvOpen ? ' is-open' : ''}`}
@@ -8815,6 +8981,28 @@ export default function MappingEditorPage() {
                                     )}
                                   </button>
                                 </Tooltip>
+
+                                {currentTargetEnabledPostSqlCount > 0 && (
+                                  <Tooltip title="已启用迁后清洗 SQL，点击展开并定位到清洗配置">
+                                    <button
+                                      type="button"
+                                      className="editor-strategy-chip is-postsql"
+                                      onClick={() => {
+                                        setTargetAdvancedOpenMap((prev) => ({
+                                          ...prev,
+                                          [curTargetAdvKey]: true,
+                                        }));
+                                        flashSectionById('editor-target-post-sql-wrap');
+                                      }}
+                                    >
+                                      <Sparkles size={11} strokeWidth={1.9} />
+                                      <span className="editor-strategy-chip-val">后置清洗</span>
+                                      <span className="editor-micro-badge is-violet mono">
+                                        {currentTargetEnabledPostSqlCount}
+                                      </span>
+                                    </button>
+                                  </Tooltip>
+                                )}
                               </>
                             );
                           })()}
@@ -9166,6 +9354,49 @@ export default function MappingEditorPage() {
                                       </Col>
                                     )}
                                   </Row>
+                                </div>
+                              </Col>
+
+                              {/* Row 3: Full-width Post-SQL (迁后清洗 SQL) Card */}
+                              <Col span={24}>
+                                <div
+                                  id="editor-target-post-sql-wrap"
+                                  className="post-sql-section-anchor"
+                                  style={{
+                                    boxShadow:
+                                      flashingSection === 'editor-target-post-sql-wrap'
+                                        ? '0 0 0 2px var(--brand-primary)'
+                                        : undefined,
+                                  }}
+                                >
+                                  <Suspense
+                                    fallback={
+                                      <div className="editor-advanced-card" style={{ padding: '12px 14px' }}>
+                                        <Space size={8}>
+                                          <Spin size="small" />
+                                          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                            加载迁后清洗 SQL 配置...
+                                          </span>
+                                        </Space>
+                                      </div>
+                                    }
+                                  >
+                                    <PostSqlSection
+                                      projectId={project.id}
+                                      targetSchema={currentTarget.schema || project.targetSchema}
+                                      targetTable={currentTarget.table || ''}
+                                      targetTables={tgtTables}
+                                      targetColumns={currentTargetColMetas}
+                                      postSqls={currentTarget.postSqls || []}
+                                      loadTargetTableColumns={loadTargetTableColumns}
+                                      onChange={(nextPostSqls) =>
+                                        updateDsl((d) => {
+                                          d.targets[activeTargetIdx].postSqls = nextPostSqls;
+                                          return d;
+                                        })
+                                      }
+                                    />
+                                  </Suspense>
                                 </div>
                               </Col>
                             </Row>

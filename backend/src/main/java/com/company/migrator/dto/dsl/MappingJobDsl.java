@@ -110,6 +110,18 @@ public class MappingJobDsl {
         private String routeCondition = "true";
         private RowExplodeSpec rowExplode;
         private List<FieldMappingSpec> fieldMappings = new ArrayList<FieldMappingSpec>();
+        private List<PostSqlSpec> postSqls = new ArrayList<PostSqlSpec>();
+    }
+
+    @Data
+    public static class PostSqlSpec {
+        private String id;
+        private String name;
+        private boolean enabled = true;
+        private String sql;
+        private String onError = "FAIL_JOB"; // FAIL_JOB / WARN_CONTINUE
+        private boolean runWhenZeroRows = false;
+        private int timeoutSec = 300;
     }
 
     @Data

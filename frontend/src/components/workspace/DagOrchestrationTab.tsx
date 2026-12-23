@@ -278,6 +278,24 @@ function extractSourceTargetSummary(j: MigMappingJob): {
   return { sourceLabel, targetLabels };
 }
 
+function getJobPostSqlCount(job: MigMappingJob): number {
+  if (typeof job.postSqlCount === 'number') {
+    return Math.max(0, job.postSqlCount);
+  }
+  if (job.dslJson) {
+    try {
+      const dsl: MappingJobDsl = JSON.parse(job.dslJson);
+      return (dsl.targets || []).reduce(
+        (sum, t) => sum + (t.postSqls || []).filter((p) => p && p.enabled !== false).length,
+        0
+      );
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
 const MAX_VISIBLE_TARGET_PILLS = 3;
 
 function InteractivePillButton({
@@ -350,6 +368,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
   const disabled = job.enabled !== 1;
   const visibleTargets = targetLabels.slice(0, MAX_VISIBLE_TARGET_PILLS);
   const hiddenTargets = targetLabels.slice(MAX_VISIBLE_TARGET_PILLS);
+  const postSqlCount = getJobPostSqlCount(job);
 
   return (
     <div
@@ -432,8 +451,20 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
         {job.jobName}
       </div>
 
-      {((job.pendingReviewFieldCount ?? 0) > 0 || (job.remarkedFieldCount ?? 0) > 0) && (
+      {((job.pendingReviewFieldCount ?? 0) > 0 || (job.remarkedFieldCount ?? 0) > 0 || postSqlCount > 0) && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+          {postSqlCount > 0 && (
+            <Tooltip
+              title={`该任务配置了 ${postSqlCount} 条已启用的迁后清洗 SQL（Post-SQL），将在写入与序列同步完成后自动执行`}
+            >
+              <span>
+                <StatusPill tone="violet" mono style={{ padding: '1px 7px' }}>
+                  <Sparkles size={10} strokeWidth={2} />
+                  后置SQL ×{postSqlCount}
+                </StatusPill>
+              </span>
+            </Tooltip>
+          )}
           {(job.pendingReviewFieldCount ?? 0) > 0 ? (
             <Tooltip
               title={`该任务有 ${job.pendingReviewFieldCount} 个字段处于「待确认 / AI待核」状态${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认 / AI待核清单`}
@@ -452,7 +483,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
                 </StatusPill>
               </InteractivePillButton>
             </Tooltip>
-          ) : (
+          ) : (job.remarkedFieldCount ?? 0) > 0 ? (
             <Tooltip title={`该任务有 ${job.remarkedFieldCount} 条字段备注，点击查看`}>
               <InteractivePillButton
                 className="nodrag nopan"
@@ -468,7 +499,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
                 </StatusPill>
               </InteractivePillButton>
             </Tooltip>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -3405,6 +3436,7 @@ export default function DagOrchestrationTab({
                 const isTruncate = Boolean(
                   r.preCleanModeSummary && r.preCleanModeSummary.toUpperCase().includes('TRUNCATE')
                 );
+                const postSqlCount = getJobPostSqlCount(r);
                 return (
                   <Space size={4} wrap>
                     <StatusPill tone={MAPPING_TONE[t] || 'neutral'}>
@@ -3445,6 +3477,16 @@ export default function DagOrchestrationTab({
                       <Tooltip title="已启用增量水位线同步（支持断点续传增量数据）">
                         <span>
                           <StatusPill tone="blue">增量</StatusPill>
+                        </span>
+                      </Tooltip>
+                    )}
+                    {postSqlCount > 0 && (
+                      <Tooltip title={`该任务配置了 ${postSqlCount} 条已启用的迁后清洗 SQL（Post-SQL）`}>
+                        <span>
+                          <StatusPill tone="violet" mono>
+                            <Sparkles size={10} strokeWidth={2} />
+                            后置SQL ×{postSqlCount}
+                          </StatusPill>
                         </span>
                       </Tooltip>
                     )}

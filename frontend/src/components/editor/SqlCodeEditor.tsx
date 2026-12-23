@@ -18,6 +18,7 @@ import {
   keymap,
   lineNumbers,
   placeholder as cmPlaceholder,
+  tooltips,
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import {
@@ -33,9 +34,12 @@ import {
   closeCompletion,
   completionKeymap,
   completionStatus,
+  pickedCompletion,
   startCompletion,
   type Completion,
   type CompletionContext,
+  type CompletionResult,
+  type CompletionSource,
 } from '@codemirror/autocomplete';
 import { tags as t } from '@lezer/highlight';
 import type { TableSummary } from '../../types/migrator';
@@ -43,8 +47,14 @@ import { copyTextToClipboard } from '../../utils/clipboard';
 import {
   buildTableSelectOptions,
   filterDualOption,
+  formatColumnType,
   renderDualOption,
 } from '../ui/MetaSelectOptions';
+import {
+  detectSqlCursorContext,
+  extractSqlTableRefs,
+  type SqlTableRef,
+} from './expressionCompletions';
 
 const SQL_KEYWORDS = new Set([
   'SELECT', 'FROM', 'WHERE', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS', 'JOIN',
@@ -53,6 +63,12 @@ const SQL_KEYWORDS = new Set([
   'LIMIT', 'OFFSET', 'FETCH', 'FIRST', 'NEXT', 'ROWS', 'ONLY', 'UNION', 'ALL', 'DISTINCT',
   'WITH', 'RECURSIVE', 'OVER', 'PARTITION', 'CAST', 'TRUE', 'FALSE', 'USING', 'TOP',
   'ROWNUM', 'DUAL', 'PRIOR', 'CONNECT', 'START', 'NULLS', 'LAST', 'FILTER', 'WINDOW',
+  // DML keywords
+  'UPDATE', 'SET', 'DELETE', 'MERGE', 'INTO', 'VALUES', 'INSERT', 'ANALYZE', 'MATCHED', 'TABLE',
+]);
+
+const DML_KEYWORDS = new Set([
+  'UPDATE', 'SET', 'DELETE', 'MERGE', 'INTO', 'VALUES', 'INSERT', 'ANALYZE', 'USING', 'MATCHED',
 ]);
 
 const SQL_FUNCTIONS = new Set([
@@ -280,7 +296,7 @@ function formatSqlReadable(raw: string): string {
       if (tok.type === 'literal') return tok.text;
       let s = tok.text.replace(/[ \t\r\n]+/g, ' ');
       s = s.replace(
-        /\b(SELECT|FROM|WHERE|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|INNER\s+JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|UNION\s+ALL|UNION|LIMIT|OFFSET|FETCH\s+FIRST)\b/gi,
+        /\b(SELECT|MERGE\s+INTO|INSERT\s+INTO|DELETE\s+FROM|WHEN\s+NOT\s+MATCHED(?:\s+THEN)?|WHEN\s+MATCHED(?:\s+THEN)?|ANALYZE\s+TABLE|UPDATE|SET|DELETE|MERGE|INSERT|VALUES|USING|ANALYZE|INTO|MATCHED|FROM|WHERE|LEFT\s+(?:OUTER\s+)?JOIN|RIGHT\s+(?:OUTER\s+)?JOIN|INNER\s+JOIN|FULL\s+(?:OUTER\s+)?JOIN|CROSS\s+JOIN|JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|UNION\s+ALL|UNION|LIMIT|OFFSET|FETCH\s+FIRST)\b/gi,
         (kw) => `\n${kw.replace(/\s+/g, ' ').toUpperCase()}`
       );
       s = s.replace(/\b(AND|OR)\b/gi, (kw) => `\n  ${kw.toUpperCase()}`);
@@ -295,13 +311,148 @@ function formatSqlReadable(raw: string): string {
   return formatted;
 }
 
+export interface SqlTableColumnOption {
+  name: string;
+  comment?: string;
+  nativeType?: string;
+  canonicalType?: string;
+  length?: number;
+  charLength?: number;
+  charUsed?: string;
+  precision?: number;
+  scale?: number;
+  nullable?: boolean;
+  primaryKey?: boolean;
+}
+
+type SqlColumnLoader = (tableName: string, schema?: string) => Promise<SqlTableColumnOption[]>;
+
+interface SqlColCacheStore {
+  entries: Map<string, { cols: SqlTableColumnOption[]; ts: number }>;
+  inFlight: Map<string, Promise<SqlTableColumnOption[]>>;
+}
+
+const sqlColCacheMap = new WeakMap<SqlColumnLoader, SqlColCacheStore>();
+const SQL_COL_CACHE_TTL_MS = 60_000;
+const SQL_COL_ERROR_TTL_MS = 5_000;
+const SQL_COL_CACHE_MAX = 120;
+
+function getSqlColStore(loader: SqlColumnLoader): SqlColCacheStore {
+  let store = sqlColCacheMap.get(loader);
+  if (!store) {
+    store = { entries: new Map(), inFlight: new Map() };
+    sqlColCacheMap.set(loader, store);
+  }
+  return store;
+}
+
+async function loadSqlTableColumnsCached(
+  loader: SqlColumnLoader | undefined,
+  tableName: string,
+  schema: string | undefined,
+  defaultSchema: string | undefined
+): Promise<SqlTableColumnOption[]> {
+  if (!loader || !tableName.trim()) return [];
+  const effSchema = schema || defaultSchema;
+  const key = `${(effSchema || '').trim().toLowerCase()}::${tableName.trim().toLowerCase()}`;
+  const store = getSqlColStore(loader);
+  const hit = store.entries.get(key);
+  if (hit && Date.now() - hit.ts <= SQL_COL_CACHE_TTL_MS) {
+    return hit.cols;
+  }
+  const existing = store.inFlight.get(key);
+  if (existing) return existing;
+
+  const p = Promise.resolve()
+    .then(() => loader(tableName, effSchema))
+    .then((cols) => {
+      const list = Array.isArray(cols) ? cols : [];
+      if (store.entries.size >= SQL_COL_CACHE_MAX) {
+        const firstKey = store.entries.keys().next().value;
+        if (firstKey !== undefined) store.entries.delete(firstKey);
+      }
+      store.entries.set(key, { cols: list, ts: Date.now() });
+      return list;
+    })
+    .catch(() => {
+      store.entries.set(key, {
+        cols: [],
+        ts: Date.now() - SQL_COL_CACHE_TTL_MS + SQL_COL_ERROR_TTL_MS,
+      });
+      return [];
+    })
+    .finally(() => {
+      store.inFlight.delete(key);
+    });
+  store.inFlight.set(key, p);
+  return p;
+}
+
+function sqlMatchScore(query: string, primary: string, secondary?: string): number | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return 0;
+  const p = primary.toLowerCase();
+  if (p === q) return 100;
+  if (p.startsWith(q)) return 80;
+  if (p.includes(q)) return 55;
+  if (secondary && secondary.toLowerCase().includes(q)) return 40;
+  return null;
+}
+
+function formatSqlColDetail(col: SqlTableColumnOption, tableLabel?: string): string {
+  const typeText = formatColumnType(col) || col.nativeType || '';
+  const parts: string[] = [];
+  if (typeText) parts.push(typeText);
+  if (col.primaryKey) parts.push('PK');
+  if (col.comment) parts.push(col.comment);
+  else if (tableLabel) parts.push(tableLabel);
+  return parts.join(' · ') || '列';
+}
+
+function resolveCanonicalSqlTable(
+  rawTable: string,
+  explicitSchema: string | undefined,
+  tables: TableSummary[],
+  defaultSchema?: string
+): { tableName: string; schema?: string } | null {
+  const cleanTable = rawTable.trim();
+  if (!cleanTable) return null;
+  if (tables.length > 0) {
+    const lower = cleanTable.toLowerCase();
+    const matched = tables.find((tbl) => {
+      const tLower = tbl.tableName.toLowerCase();
+      if (tLower === lower) return true;
+      const dotIdx = tLower.indexOf('.');
+      return dotIdx >= 0 && tLower.slice(dotIdx + 1) === lower;
+    });
+    if (matched) {
+      return { tableName: matched.tableName, schema: explicitSchema || matched.schema || defaultSchema };
+    }
+    if (explicitSchema && (!defaultSchema || explicitSchema.toLowerCase() !== defaultSchema.toLowerCase())) {
+      if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable)) {
+        return { tableName: cleanTable, schema: explicitSchema };
+      }
+    }
+    return null;
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(cleanTable) && cleanTable.length >= 2) {
+    return { tableName: cleanTable, schema: explicitSchema || defaultSchema };
+  }
+  return null;
+}
+
 interface InnerCodeMirrorProps {
   value: string;
   onChange: (next: string) => void;
   placeholder?: string;
+  mode: 'query' | 'dml';
   minHeight: number;
   maxHeight?: number;
-  completions: Completion[];
+  tables: TableSummary[];
+  sourceColumns: SqlTableColumnOption[];
+  defaultSchema?: string;
+  loadTableColumns?: SqlColumnLoader;
+  keywordAndFuncCompletions: Completion[];
   viewRefOut?: React.MutableRefObject<EditorView | null>;
 }
 
@@ -309,48 +460,356 @@ function InnerSqlCodeMirror({
   value,
   onChange,
   placeholder,
+  mode,
   minHeight,
   maxHeight,
-  completions,
+  tables,
+  sourceColumns,
+  defaultSchema,
+  loadTableColumns,
+  keywordAndFuncCompletions,
   viewRefOut,
 }: InnerCodeMirrorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-  const completionsRef = useRef(completions);
-  completionsRef.current = completions;
+  const metaRef = useRef({
+    mode,
+    tables,
+    sourceColumns,
+    defaultSchema,
+    loadTableColumns,
+    keywordAndFuncCompletions,
+  });
+  metaRef.current = {
+    mode,
+    tables,
+    sourceColumns,
+    defaultSchema,
+    loadTableColumns,
+    keywordAndFuncCompletions,
+  };
 
   useEffect(() => {
     if (!hostRef.current) return;
 
-    const completionSource = (ctx: CompletionContext) => {
-      const atWord = ctx.matchBefore(/[@＠][A-Za-z0-9_$]*/);
+    const loadRefsCols = async (refs: SqlTableRef[]) => {
+      const { tables: tbls, defaultSchema: defSchema, loadTableColumns: loader } = metaRef.current;
+      if (!loader || refs.length === 0) return [];
+      const resolved = refs
+        .map((ref) => ({ ref, canonical: resolveCanonicalSqlTable(ref.tableName, ref.schema, tbls, defSchema) }))
+        .filter((x): x is { ref: SqlTableRef; canonical: { tableName: string; schema?: string } } => x.canonical !== null);
+      if (resolved.length === 0) return [];
+      return Promise.all(
+        resolved.map(async ({ ref, canonical }) => {
+          const cols = await loadSqlTableColumnsCached(loader, canonical.tableName, canonical.schema, defSchema);
+          return { ref, tableName: canonical.tableName, cols };
+        })
+      );
+    };
+
+    const completionSource: CompletionSource = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
+      const {
+        mode: curMode,
+        tables: curTables,
+        sourceColumns: curSourceCols,
+        defaultSchema: curDefSchema,
+        keywordAndFuncCompletions: kwAndFn,
+      } = metaRef.current;
+      const tableRoleLabel = curMode === 'dml' ? '目标库表' : '老库表';
+      const fullSql = ctx.state.doc.toString();
+      const sqlBefore = ctx.state.doc.sliceString(0, ctx.pos);
+      const tableRefs = extractSqlTableRefs(fullSql);
+
+      // 1. '@' / '＠' quick trigger (searches tables, dynamically loaded columns, static columns, functions, keywords)
+      const atWord = ctx.matchBefore(/[@＠][A-Za-z0-9_$\u4e00-\u9fa5]*/);
       if (atWord) {
-        const q = atWord.text.slice(1).toLowerCase();
-        const filtered = q
-          ? completionsRef.current.filter(
-              (c) =>
-                c.label.toLowerCase().includes(q) ||
-                (typeof c.detail === 'string' && c.detail.toLowerCase().includes(q))
-            )
-          : completionsRef.current;
-        return filtered.length > 0
-          ? {
-              from: atWord.from,
-              options: filtered,
-              filter: false,
-            }
-          : null;
+        const q = atWord.text.slice(1);
+        const loaded = await loadRefsCols(tableRefs);
+        if (ctx.aborted) return null;
+
+        const scored: Array<{ comp: Completion; score: number }> = [];
+        const seen = new Set<string>();
+
+        for (const { ref, tableName, cols } of loaded) {
+          const tLabel = ref.alias ? `${tableName} (${ref.alias})` : tableName;
+          for (const col of cols) {
+            const k = `col::${col.name.toLowerCase()}`;
+            if (seen.has(k)) continue;
+            const sc = sqlMatchScore(q, col.name, col.comment);
+            if (sc === null) continue;
+            seen.add(k);
+            scored.push({
+              score: sc + 95 + (col.primaryKey ? 5 : 0),
+              comp: {
+                label: col.name,
+                type: 'property',
+                detail: formatSqlColDetail(col, tLabel),
+              },
+            });
+          }
+        }
+        for (const col of curSourceCols) {
+          const k = `col::${col.name.toLowerCase()}`;
+          if (seen.has(k)) continue;
+          const sc = sqlMatchScore(q, col.name, col.comment);
+          if (sc === null) continue;
+          seen.add(k);
+          scored.push({
+            score: sc + 90 + (col.primaryKey ? 5 : 0),
+            comp: {
+              label: col.name,
+              type: 'property',
+              detail: formatSqlColDetail(col),
+            },
+          });
+        }
+        for (const tbl of curTables) {
+          const sc = sqlMatchScore(q, tbl.tableName, tbl.comment);
+          if (sc === null) continue;
+          scored.push({
+            score: sc + 85,
+            comp: {
+              label: tbl.tableName,
+              type: 'class',
+              detail: tbl.comment ? `${tbl.comment} · ${tableRoleLabel}` : tableRoleLabel,
+            },
+          });
+        }
+        for (const item of kwAndFn) {
+          const sc = sqlMatchScore(q, item.label, typeof item.detail === 'string' ? item.detail : undefined);
+          if (sc === null) continue;
+          scored.push({ score: sc + 30, comp: item });
+        }
+        if (scored.length === 0) return null;
+        scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+        return {
+          from: atWord.from,
+          options: scored.slice(0, 60).map((s) => s.comp),
+          filter: false,
+        };
       }
-      const word = ctx.matchBefore(/[A-Za-z0-9_$]+/);
-      if (!word || (word.from === word.to && !ctx.explicit)) return null;
+
+      // 2. Context-aware SQL completion
+      const sqlCtx = detectSqlCursorContext(sqlBefore, tableRefs, {
+        allowDml: true,
+        defaultSchema: curDefSchema,
+        knownTables: curTables,
+      });
+      if (!sqlCtx) return null;
+
+      const from = sqlCtx.fromOffset;
+      const query = sqlCtx.query;
+
+      // 2a. Table name context: UPDATE / DELETE FROM / MERGE INTO / INSERT INTO / FROM / JOIN / USING / ANALYZE / SCHEMA.
+      if (sqlCtx.kind === 'table') {
+        if (!query && !ctx.explicit && !sqlCtx.afterSpace && !sqlCtx.schemaPrefix) {
+          return null;
+        }
+        const scored: Array<{ comp: Completion; score: number }> = [];
+        for (const tbl of curTables) {
+          const sc = sqlMatchScore(query, tbl.tableName, tbl.comment);
+          if (sc === null) continue;
+          scored.push({
+            score: sc + 120,
+            comp: {
+              label: tbl.tableName,
+              type: 'class',
+              detail: tbl.comment ? `${tbl.comment} · ${tableRoleLabel}` : tableRoleLabel,
+            },
+          });
+        }
+        if (scored.length === 0) return null;
+        scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+        return {
+          from,
+          options: scored.slice(0, 60).map((s) => s.comp),
+          filter: false,
+        };
+      }
+
+      // 2b. Alias or table dot column context: alias. | table.
+      if (sqlCtx.kind === 'alias_column') {
+        const prefixLower = sqlCtx.prefix.toLowerCase();
+        let matchingRefs = tableRefs.filter(
+          (r) =>
+            (r.alias && r.alias.toLowerCase() === prefixLower) ||
+            r.tableName.toLowerCase() === prefixLower
+        );
+        if (matchingRefs.length === 0) {
+          const direct = resolveCanonicalSqlTable(sqlCtx.prefix, undefined, curTables, curDefSchema);
+          if (direct) {
+            matchingRefs = [{ tableName: direct.tableName, schema: direct.schema }];
+          }
+        }
+        const loaded = await loadRefsCols(matchingRefs);
+        if (ctx.aborted) return null;
+
+        const scored: Array<{ comp: Completion; score: number }> = [];
+        const seen = new Set<string>();
+        for (const { ref, tableName, cols } of loaded) {
+          const tLabel = ref.alias ? `${tableName} (${ref.alias})` : tableName;
+          for (const col of cols) {
+            const k = col.name.toLowerCase();
+            if (seen.has(k)) continue;
+            const sc = sqlMatchScore(query, col.name, col.comment);
+            if (sc === null) continue;
+            seen.add(k);
+            scored.push({
+              score: sc + 120 + (col.primaryKey ? 5 : 0),
+              comp: {
+                label: col.name,
+                type: 'property',
+                detail: formatSqlColDetail(col, tLabel),
+              },
+            });
+          }
+        }
+        // Fallback to static sourceColumns when alias points to template table (e.g. UPDATE ${targetTable} t SET t.)
+        if (scored.length === 0 && curSourceCols.length > 0) {
+          for (const col of curSourceCols) {
+            const sc = sqlMatchScore(query, col.name, col.comment);
+            if (sc === null) continue;
+            scored.push({
+              score: sc + 100 + (col.primaryKey ? 5 : 0),
+              comp: {
+                label: col.name,
+                type: 'property',
+                detail: formatSqlColDetail(col),
+              },
+            });
+          }
+        }
+        if (scored.length === 0) return null;
+        scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+        return {
+          from,
+          options: scored.slice(0, 60).map((s) => s.comp),
+          filter: false,
+        };
+      }
+
+      // 2c. Column context or general SQL context
+      const isColCtx = sqlCtx.kind === 'column';
+      if (
+        !query &&
+        !ctx.explicit &&
+        !(isColCtx && sqlCtx.afterTrigger && (tableRefs.length > 0 || curSourceCols.length > 0))
+      ) {
+        return null;
+      }
+
+      const loaded = await loadRefsCols(tableRefs);
+      if (ctx.aborted) return null;
+
+      const scored: Array<{ comp: Completion; score: number }> = [];
+      const seenCols = new Set<string>();
+
+      // Table aliases (e.g. t -> t.)
+      for (const ref of tableRefs) {
+        if (!ref.alias) continue;
+        const sc = sqlMatchScore(query, ref.alias, ref.tableName);
+        if (sc === null) continue;
+        const aliasText = ref.alias;
+        scored.push({
+          score: sc + (isColCtx ? 118 : 70),
+          comp: {
+            label: aliasText,
+            type: 'namespace',
+            detail: `${ref.tableName} 别名（输入 . 选列）`,
+            apply: (view, completion, f, tPos) => {
+              const insert = `${aliasText}.`;
+              view.dispatch({
+                changes: { from: f, to: tPos, insert },
+                selection: { anchor: f + insert.length },
+                annotations: pickedCompletion.of(completion),
+              });
+              window.setTimeout(() => {
+                if (view.hasFocus) startCompletion(view);
+              }, 20);
+            },
+          },
+        });
+      }
+
+      // Dynamically loaded columns of referenced tables
+      for (const { ref, tableName, cols } of loaded) {
+        const tLabel = ref.alias ? `${tableName} (${ref.alias})` : tableName;
+        for (const col of cols) {
+          const k = `${(ref.alias || tableName).toLowerCase()}::${col.name.toLowerCase()}`;
+          if (seenCols.has(k)) continue;
+          const sc = sqlMatchScore(query, col.name, col.comment);
+          if (sc === null) continue;
+          seenCols.add(k);
+          scored.push({
+            score: sc + (isColCtx ? 110 : 65) + (col.primaryKey ? 5 : 0),
+            comp: {
+              label: col.name,
+              type: 'property',
+              detail: formatSqlColDetail(col, tLabel),
+            },
+          });
+        }
+      }
+
+      // Static sourceColumns (also serves targetColumns in DML mode when using ${targetTable} placeholder)
+      const loadedColNames = new Set(
+        loaded.flatMap((l) => l.cols.map((c) => c.name.toLowerCase()))
+      );
+      for (const col of curSourceCols) {
+        const low = col.name.toLowerCase();
+        if (loadedColNames.has(low)) continue;
+        const sc = sqlMatchScore(query, col.name, col.comment);
+        if (sc === null) continue;
+        scored.push({
+          score: sc + (isColCtx ? 105 : 60) + (col.primaryKey ? 5 : 0),
+          comp: {
+            label: col.name,
+            type: 'property',
+            detail: formatSqlColDetail(col),
+          },
+        });
+      }
+
+      // Tables (lower priority than columns in column/general context, still searchable)
+      for (const tbl of curTables) {
+        const sc = sqlMatchScore(query, tbl.tableName, tbl.comment);
+        if (sc === null) continue;
+        scored.push({
+          score: sc + (isColCtx ? 45 : 55),
+          comp: {
+            label: tbl.tableName,
+            type: 'class',
+            detail: tbl.comment ? `${tbl.comment} · ${tableRoleLabel}` : tableRoleLabel,
+          },
+        });
+      }
+
+      // SQL functions & keywords
+      for (const item of kwAndFn) {
+        const sc = sqlMatchScore(query, item.label, typeof item.detail === 'string' ? item.detail : undefined);
+        if (sc === null) continue;
+        const kwBoost = item.type === 'keyword' && curMode === 'dml' && DML_KEYWORDS.has(item.label) ? 10 : 0;
+        scored.push({
+          score: sc + (isColCtx ? 35 : 62) + kwBoost,
+          comp: item,
+        });
+      }
+
+      if (scored.length === 0) return null;
+      scored.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
       return {
-        from: word.from,
-        options: completionsRef.current,
-        validFor: /^[A-Za-z0-9_$]*$/,
+        from,
+        options: scored.slice(0, 60).map((s) => s.comp),
+        filter: false,
       };
     };
+
+    const defaultPlaceholder =
+      mode === 'dml'
+        ? '输入单条迁后清洗 SQL（UPDATE / DELETE / MERGE / INSERT / ANALYZE）...'
+        : '输入只读 SELECT SQL...';
 
     const state = EditorState.create({
       doc: value || '',
@@ -365,12 +824,17 @@ function InnerSqlCodeMirror({
         syntaxHighlighting(darkSqlHighlightStyle),
         buildDarkSqlTheme(minHeight, maxHeight),
         EditorView.lineWrapping,
-        cmPlaceholder(placeholder || '输入只读 SELECT SQL...'),
+        cmPlaceholder(placeholder || defaultPlaceholder),
+        tooltips({ position: 'fixed', parent: document.body }),
         autocompletion({
           override: [completionSource],
           activateOnTyping: true,
+          activateOnTypingDelay: 60,
+          maxRenderedOptions: 80,
+          icons: true,
         }),
         keymap.of([
+          { key: 'Ctrl-Space', run: startCompletion },
           { key: 'Alt-/', run: startCompletion },
           { key: 'Mod-i', run: startCompletion },
           ...closeBracketsKeymap,
@@ -399,7 +863,7 @@ function InnerSqlCodeMirror({
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [minHeight, maxHeight, placeholder]);
+  }, [minHeight, maxHeight, placeholder, mode]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -419,8 +883,13 @@ export interface SqlCodeEditorProps {
   value?: string;
   onChange?: (val: string) => void;
   placeholder?: string;
+  mode?: 'query' | 'dml';
+  /** Optional alias for sourceTables (e.g. targetTables in DML mode) */
+  tables?: TableSummary[];
   sourceTables?: TableSummary[];
-  sourceColumns?: Array<{ name: string; comment?: string }>;
+  sourceColumns?: Array<SqlTableColumnOption>;
+  defaultSchema?: string;
+  loadTableColumns?: (tableName: string, schema?: string) => Promise<SqlTableColumnOption[]>;
   height?: number | string;
   minHeight?: number;
   maxHeight?: number;
@@ -434,8 +903,12 @@ export default function SqlCodeEditor({
   value = '',
   onChange,
   placeholder,
+  mode = 'query',
+  tables,
   sourceTables = [],
   sourceColumns = [],
+  defaultSchema,
+  loadTableColumns,
   height,
   minHeight = 560,
   maxHeight = 1200,
@@ -445,6 +918,9 @@ export default function SqlCodeEditor({
   previewLoading,
 }: SqlCodeEditorProps) {
   const safeOnChange = onChange || (() => {});
+  const effectiveTables = tables ?? sourceTables;
+  const isDml = mode === 'dml';
+  const tableRoleText = isDml ? '目标库表' : '老库表';
   const inlineViewRef = useRef<EditorView | null>(null);
   const modalViewRef = useRef<EditorView | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -452,34 +928,23 @@ export default function SqlCodeEditor({
   const [insertOpen, setInsertOpen] = useState(false);
   const [modalInsertOpen, setModalInsertOpen] = useState(false);
 
-  const tableOptions = useMemo(() => buildTableSelectOptions(sourceTables), [sourceTables]);
+  const tableOptions = useMemo(() => buildTableSelectOptions(effectiveTables), [effectiveTables]);
 
-  const completions = useMemo<Completion[]>(() => {
+  const keywordAndFuncCompletions = useMemo<Completion[]>(() => {
     const list: Completion[] = [];
     SQL_KEYWORDS.forEach((kw) => {
-      list.push({ label: kw, type: 'keyword', detail: 'SQL' });
+      if (!isDml && DML_KEYWORDS.has(kw) && kw !== 'USING') return;
+      list.push({
+        label: kw,
+        type: 'keyword',
+        detail: DML_KEYWORDS.has(kw) ? 'DML' : 'SQL',
+      });
     });
     SQL_FUNCTIONS.forEach((fn) => {
       list.push({ label: fn, type: 'function', apply: `${fn}()`, detail: '函数' });
     });
-    sourceTables.forEach((tbl) => {
-      list.push({
-        label: tbl.tableName,
-        type: 'class',
-        detail: tbl.comment ? tbl.comment : '老库表',
-        boost: 2,
-      });
-    });
-    sourceColumns.forEach((col) => {
-      list.push({
-        label: col.name,
-        type: 'property',
-        detail: col.comment ? col.comment : '列',
-        boost: 1,
-      });
-    });
     return list;
-  }, [sourceTables, sourceColumns]);
+  }, [isDml]);
 
   const lineCount = useMemo(() => {
     if (!value) return 1;
@@ -503,8 +968,13 @@ export default function SqlCodeEditor({
   const handleTriggerSuggest = (isModal: boolean) => {
     const view = isModal ? modalViewRef.current : inlineViewRef.current;
     if (!view) return;
-    if (completionStatus(view.state) === 'active') {
+    const st = completionStatus(view.state);
+    if (st === 'active') {
       closeCompletion(view);
+      view.focus();
+      return;
+    }
+    if (st === 'pending') {
       view.focus();
       return;
     }
@@ -536,7 +1006,7 @@ export default function SqlCodeEditor({
     const ok = await copyTextToClipboard(value);
     if (ok) {
       setCopied(true);
-      message.success('已复制自定义 SQL');
+      message.success(isDml ? '已复制清洗 SQL' : '已复制自定义 SQL');
       window.setTimeout(() => setCopied(false), 1800);
     } else {
       message.error('复制失败，请手动选中复制');
@@ -548,7 +1018,7 @@ export default function SqlCodeEditor({
       <div className="sql-dark-toolbar-left">
         <Terminal size={12} strokeWidth={2} color="#a1a1aa" />
         <span className="mono" style={{ fontWeight: 600, color: '#e4e4e7' }}>
-          SQL
+          {isDml ? 'DML SQL' : 'SQL'}
         </span>
         <span className="mono" style={{ color: '#71717a' }}>
           {lineCount} 行
@@ -566,7 +1036,7 @@ export default function SqlCodeEditor({
             <span>提示</span>
           </button>
         </Tooltip>
-        {sourceTables.length > 0 && (
+        {effectiveTables.length > 0 && (
           <Popover
             open={isModal ? modalInsertOpen : insertOpen}
             onOpenChange={(o) => (isModal ? setModalInsertOpen(o) : setInsertOpen(o))}
@@ -575,14 +1045,14 @@ export default function SqlCodeEditor({
             content={
               <div style={{ width: 320 }}>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                  选择老库表名插入至光标处（支持搜表名或中文注释）
+                  选择{tableRoleText}名插入至光标处（支持搜表名或中文注释）
                 </div>
                 <Select
                   size="small"
                   showSearch
                   autoFocus
                   style={{ width: '100%' }}
-                  placeholder="搜索老库表名或注释..."
+                  placeholder={`搜索${tableRoleText}名或注释...`}
                   filterOption={filterDualOption}
                   optionRender={renderDualOption}
                   options={tableOptions}
@@ -595,7 +1065,7 @@ export default function SqlCodeEditor({
               </div>
             }
           >
-            <Tooltip title="快速搜索并插入老库表名到光标处">
+            <Tooltip title={`快速搜索并插入${tableRoleText}名到光标处`}>
               <button type="button" className="sql-dark-btn">
                 <Database size={11} strokeWidth={2} />
                 <span>插表名</span>
@@ -643,8 +1113,13 @@ export default function SqlCodeEditor({
             value={value}
             onChange={safeOnChange}
             placeholder={placeholder}
+            mode={mode}
             minHeight={minHeight}
-            completions={completions}
+            tables={effectiveTables}
+            sourceColumns={sourceColumns}
+            defaultSchema={defaultSchema}
+            loadTableColumns={loadTableColumns}
+            keywordAndFuncCompletions={keywordAndFuncCompletions}
             viewRefOut={inlineViewRef}
           />
         </div>
@@ -658,9 +1133,11 @@ export default function SqlCodeEditor({
         title={
           <Space size={8}>
             <Terminal size={15} strokeWidth={1.9} />
-            <span>自定义只读 SELECT SQL 编辑器</span>
+            <span>{isDml ? '迁后清洗 SQL 编辑器 (DML)' : '自定义只读 SELECT SQL 编辑器'}</span>
             <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 400 }}>
-              支持输入 @ 或点「提示」自动补全关键字/表名，禁止含分号及写操作关键字
+              {isDml
+                ? '支持输入 @、表别名. 或点「提示」自动补全表名、字段与 DML 关键字'
+                : '支持输入 @ 或点「提示」自动补全关键字/表名，禁止含分号及写操作关键字'}
             </span>
           </Space>
         }
@@ -700,9 +1177,14 @@ export default function SqlCodeEditor({
             value={value}
             onChange={safeOnChange}
             placeholder={placeholder}
+            mode={mode}
             minHeight={560}
             maxHeight={760}
-            completions={completions}
+            tables={effectiveTables}
+            sourceColumns={sourceColumns}
+            defaultSchema={defaultSchema}
+            loadTableColumns={loadTableColumns}
+            keywordAndFuncCompletions={keywordAndFuncCompletions}
             viewRefOut={modalViewRef}
           />
         </div>

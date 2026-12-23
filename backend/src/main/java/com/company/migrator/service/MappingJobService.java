@@ -15,6 +15,7 @@ import com.company.migrator.dto.MappingJobSummaryDto;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
 import com.company.migrator.engine.DryRunExecutor;
+import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SmartMetadataMatcher;
 import com.company.migrator.engine.SourceDataProfiler;
 import com.company.migrator.engine.SourceSqlBuilder;
@@ -390,6 +391,7 @@ public class MappingJobService {
         int mappedFieldCount = 0;
         int pendingReviewFieldCount = 0;
         int remarkedFieldCount = 0;
+        int postSqlCount = 0;
         boolean anyBlankTarget = false;
         boolean anyEmptyFields = false;
         if (dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
@@ -430,12 +432,20 @@ public class MappingJobService {
                         anyTruncate = true;
                     }
                 }
+                if (ts.getPostSqls() != null) {
+                    for (MappingJobDsl.PostSqlSpec ps : ts.getPostSqls()) {
+                        if (ps != null && ps.isEnabled()) {
+                            postSqlCount++;
+                        }
+                    }
+                }
             }
         }
         dto.setTargetTables(targetTables);
         dto.setMappedFieldCount(Integer.valueOf(mappedFieldCount));
         dto.setPendingReviewFieldCount(Integer.valueOf(pendingReviewFieldCount));
         dto.setRemarkedFieldCount(Integer.valueOf(remarkedFieldCount));
+        dto.setPostSqlCount(postSqlCount);
         if (anyBlankTarget) {
             dto.setConfigStatus("NEED_TARGET");
         } else if (anyEmptyFields || mappedFieldCount == 0) {
@@ -2130,6 +2140,22 @@ public class MappingJobService {
                         throw new BizException(ErrorCode.DSL_INVALID,
                                 "目标表「" + tLabel + "」配置了 " + wm + " 模式，但主键列「"
                                         + t.getPkStrategy().getPkColumn().trim() + "」未包含在字段映射中");
+                    }
+                }
+            }
+
+            // Validate enabled Post-SQLs strictly (single safe DML/ANALYZE statement only)
+            if (t.getPostSqls() != null) {
+                for (int pIdx = 0; pIdx < t.getPostSqls().size(); pIdx++) {
+                    MappingJobDsl.PostSqlSpec ps = t.getPostSqls().get(pIdx);
+                    if (ps == null || !ps.isEnabled()) {
+                        continue;
+                    }
+                    String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
+                    PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
+                    if (!pvr.isValid()) {
+                        throw new BizException(ErrorCode.DSL_INVALID,
+                                "目标表「" + tLabel + "」后置清洗 SQL「" + stepLabel + "」校验未通过：" + pvr.getError());
                     }
                 }
             }

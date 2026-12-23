@@ -8,6 +8,7 @@ import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.DryRunExecutor;
+import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SourceDataProfiler;
 import com.company.migrator.engine.SourceSqlBuilder;
 import com.company.migrator.engine.TransformEngine;
@@ -70,6 +71,7 @@ public class MappingJobController {
     private final MigJobWatermarkMapper watermarkMapper;
     private final McpSemanticAnalyzer semanticAnalyzer;
     private final MetadataService metadataService;
+    private final PostSqlExecutor postSqlExecutor;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(1L));
     private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -82,7 +84,8 @@ public class MappingJobController {
                                 AuditLogService auditLogService,
                                 MigJobWatermarkMapper watermarkMapper,
                                 McpSemanticAnalyzer semanticAnalyzer,
-                                MetadataService metadataService) {
+                                MetadataService metadataService,
+                                PostSqlExecutor postSqlExecutor) {
         this.mappingJobService = mappingJobService;
         this.projectService = projectService;
         this.datasourceService = datasourceService;
@@ -92,6 +95,7 @@ public class MappingJobController {
         this.watermarkMapper = watermarkMapper;
         this.semanticAnalyzer = semanticAnalyzer;
         this.metadataService = metadataService;
+        this.postSqlExecutor = postSqlExecutor;
     }
 
     @GetMapping("/api/projects/{projectId}/jobs")
@@ -854,6 +858,62 @@ public class MappingJobController {
         return Result.ok(mappingJobService.unionAlign(req));
     }
 
+    @PostMapping("/api/jobs/post-sql/validate")
+    public Result<PostSqlExecutor.PostSqlValidateResult> validatePostSql(@RequestBody ValidatePostSqlReq req) {
+        if (req == null || req.getProjectId() == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "projectId 不能为空");
+        }
+        MigProject project = projectService.getById(req.getProjectId());
+        MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+        DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
+        String resolvedSchema = (req.getTargetSchema() != null && !req.getTargetSchema().trim().isEmpty())
+                ? req.getTargetSchema().trim() : project.getTargetSchema();
+        PostSqlExecutor.PostSqlValidateResult res = postSqlExecutor.validate(
+                tgtDs, tgtDialect, resolvedSchema, req.getTargetTable(), req.getSql());
+        String resource = (req.getTargetTable() != null && !req.getTargetTable().trim().isEmpty())
+                ? req.getTargetTable().trim() : ("project#" + project.getId());
+        if (res.isValid()) {
+            auditLogService.recordSuccess("JOB", "POST_SQL_VALIDATE", resource, project.getId(),
+                    "后置清洗 SQL 预检通过 (" + (res.getStatementType() != null ? res.getStatementType() : "SQL")
+                            + (res.isExplainChecked() ? ", EXPLAIN 已通过" : "") + ")");
+        } else {
+            auditLogService.recordFailure("JOB", "POST_SQL_VALIDATE", resource, project.getId(),
+                    "后置清洗 SQL 预检未通过", res.getError());
+        }
+        return Result.ok(res);
+    }
+
+    @PostMapping("/api/jobs/post-sql/execute")
+    public Result<PostSqlExecutor.PostSqlRunResult> executePostSqlOnce(@RequestBody ExecutePostSqlReq req) {
+        if (req == null || req.getProjectId() == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "projectId 不能为空");
+        }
+        MigProject project = projectService.getById(req.getProjectId());
+        MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+        DbDialect tgtDialect = dialectRegistry.get(tgtDs.getDbType());
+        String resolvedSchema = (req.getTargetSchema() != null && !req.getTargetSchema().trim().isEmpty())
+                ? req.getTargetSchema().trim() : project.getTargetSchema();
+        int timeoutSec = (req.getTimeoutSec() != null && req.getTimeoutSec() > 0) ? req.getTimeoutSec() : 300;
+        PostSqlExecutor.PostSqlRunResult res = postSqlExecutor.executeOnce(
+                tgtDs, tgtDialect, resolvedSchema, req.getTargetTable(), req.getName(), req.getSql(), timeoutSec);
+        String stepName = (req.getName() != null && !req.getName().trim().isEmpty()) ? req.getName().trim() : "未命名清洗步骤";
+        String resource = (req.getTargetTable() != null && !req.getTargetTable().trim().isEmpty())
+                ? (req.getTargetTable().trim() + " / " + stepName) : stepName;
+        String sqlBrief = PostSqlExecutor.truncateSqlPreview(
+                res.getRenderedSql() != null && !res.getRenderedSql().isEmpty() ? res.getRenderedSql() : req.getSql());
+        if (res.isSuccess()) {
+            auditLogService.recordSuccess("JOB", "POST_SQL_EXECUTE", resource, project.getId(),
+                    String.format("单独试跑后置清洗 SQL 成功 (%s, 影响 %d 行, 耗时 %d ms) | SQL: %s",
+                            res.getStatementType() != null ? res.getStatementType() : "DML",
+                            res.getAffectedRows(), res.getElapsedMs(), sqlBrief));
+        } else {
+            auditLogService.recordFailure("JOB", "POST_SQL_EXECUTE", resource, project.getId(),
+                    String.format("单独试跑后置清洗 SQL 失败 (耗时 %d ms) | SQL: %s", res.getElapsedMs(), sqlBrief),
+                    res.getError());
+        }
+        return Result.ok(res);
+    }
+
     @PostMapping("/api/jobs/validate-expr")
     public Result<TransformEngine.ExprValidationResult> validateExpr(@RequestBody ValidateExprReq req) {
         String expr = req != null ? req.getExpr() : null;
@@ -1161,6 +1221,24 @@ public class MappingJobController {
     @Data
     public static class BatchValidateExprReq {
         private List<ValidateExprItem> items;
+    }
+
+    @Data
+    public static class ValidatePostSqlReq {
+        private Long projectId;
+        private String targetSchema;
+        private String targetTable;
+        private String sql;
+    }
+
+    @Data
+    public static class ExecutePostSqlReq {
+        private Long projectId;
+        private String targetSchema;
+        private String targetTable;
+        private String name;
+        private String sql;
+        private Integer timeoutSec = 300;
     }
 
     @Data

@@ -155,6 +155,7 @@ function MultilineAviatorCm({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const onChangeRef = useRef(onChange);
   const onCtrlEnterRef = useRef(onCtrlEnter);
+  const emptySuggestTimerRef = useRef<number | null>(null);
   onChangeRef.current = onChange;
   onCtrlEnterRef.current = onCtrlEnter;
 
@@ -258,6 +259,7 @@ function MultilineAviatorCm({
         autocompletion({
           override: [completionSource],
           activateOnTyping: true,
+          activateOnTypingDelay: 60,
           maxRenderedOptions: 100,
           icons: true,
           optionClass: () => 'cm-expr-opt',
@@ -265,6 +267,28 @@ function MultilineAviatorCm({
         multiKeymap,
         keymap.of([...completionKeymap, ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
+          if (update.focusChanged) {
+            if (update.view.hasFocus && update.state.doc.toString().trim().length === 0) {
+              if (emptySuggestTimerRef.current !== null) {
+                window.clearTimeout(emptySuggestTimerRef.current);
+              }
+              emptySuggestTimerRef.current = window.setTimeout(() => {
+                emptySuggestTimerRef.current = null;
+                const v = editorViewOut.current;
+                if (
+                  v &&
+                  v.hasFocus &&
+                  v.state.doc.toString().trim().length === 0 &&
+                  completionStatus(v.state) === null
+                ) {
+                  startCompletion(v);
+                }
+              }, 50);
+            } else if (!update.view.hasFocus && emptySuggestTimerRef.current !== null) {
+              window.clearTimeout(emptySuggestTimerRef.current);
+              emptySuggestTimerRef.current = null;
+            }
+          }
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
@@ -277,6 +301,10 @@ function MultilineAviatorCm({
     window.setTimeout(() => view.focus(), 30);
 
     return () => {
+      if (emptySuggestTimerRef.current !== null) {
+        window.clearTimeout(emptySuggestTimerRef.current);
+        emptySuggestTimerRef.current = null;
+      }
       if (editorViewOut.current === view) editorViewOut.current = null;
       view.destroy();
     };
@@ -536,6 +564,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
         autocompletion({
           override: [completionSource],
           activateOnTyping: true,
+          activateOnTypingDelay: 60,
           maxRenderedOptions: 100,
           icons: true,
           optionClass: () => 'cm-expr-opt',
@@ -558,7 +587,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                     v.hasFocus &&
                     !modalOpenRef.current &&
                     v.state.doc.toString().trim().length === 0 &&
-                    completionStatus(v.state) !== 'active'
+                    completionStatus(v.state) === null
                   ) {
                     startCompletion(v);
                   }
@@ -725,8 +754,13 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     e.stopPropagation();
     const view = viewRef.current;
     if (!view) return;
-    if (completionStatus(view.state) === 'active') {
+    const st = completionStatus(view.state);
+    if (st === 'active') {
       closeCompletion(view);
+      view.focus();
+      return;
+    }
+    if (st === 'pending') {
       view.focus();
       return;
     }
@@ -743,8 +777,13 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     e.stopPropagation();
     const view = modalCmViewRef.current;
     if (!view) return;
-    if (completionStatus(view.state) === 'active') {
+    const st = completionStatus(view.state);
+    if (st === 'active') {
       closeCompletion(view);
+      view.focus();
+      return;
+    }
+    if (st === 'pending') {
       view.focus();
       return;
     }

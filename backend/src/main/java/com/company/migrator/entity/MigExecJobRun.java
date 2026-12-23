@@ -23,6 +23,8 @@ public class MigExecJobRun {
     private Long dirtyRows;
     private Double avgTps;
     private String seqSyncStatus;
+    private String postSqlStatus;
+    private String postSqlReportJson;
     private String errorMsg;
     private LocalDateTime startTime;
     private LocalDateTime endTime;
