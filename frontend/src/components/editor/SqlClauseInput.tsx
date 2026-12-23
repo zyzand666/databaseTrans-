@@ -131,7 +131,7 @@ const lightClauseHighlight = HighlightStyle.define([
 ]);
 
 const lightClauseTheme = EditorView.theme({
-  '&': {
+  '&.cm-editor': {
     backgroundColor: 'transparent',
     color: 'var(--text-primary)',
     fontFamily: 'var(--font-mono)',

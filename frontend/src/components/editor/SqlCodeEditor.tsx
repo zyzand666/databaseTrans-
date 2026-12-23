@@ -194,7 +194,7 @@ const darkSqlHighlightStyle = HighlightStyle.define([
 function buildDarkSqlTheme(minHeight: number, maxHeight?: number) {
   return EditorView.theme(
     {
-      '&': {
+      '&.cm-editor': {
         backgroundColor: '#09090b',
         color: '#e4e4e7',
         fontFamily: 'var(--font-mono)',

@@ -117,7 +117,7 @@ const jsonBraceFoldService = foldService.of((state, lineStart, lineEnd) => {
 });
 
 const geistJsonTheme = EditorView.theme({
-  '&': {
+  '&.cm-editor': {
     backgroundColor: 'var(--bg-surface)',
     color: 'var(--text-primary)',
     fontFamily: 'var(--font-mono)',

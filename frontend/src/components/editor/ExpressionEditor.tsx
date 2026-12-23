@@ -173,7 +173,7 @@ function MultilineAviatorCm({
     const completionSource = createAviatorCompletionSource(() => contextDataRef.current);
 
     const multiTheme = EditorView.theme({
-      '&': {
+      '&.cm-editor': {
         backgroundColor: 'var(--bg-surface)',
         fontSize: 'var(--fs-sm)',
         fontFamily: 'var(--font-mono)',
@@ -488,7 +488,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     const completionSource = createAviatorCompletionSource(() => contextDataRef.current);
 
     const cmTheme = EditorView.theme({
-      '&': {
+      '&.cm-editor': {
         backgroundColor: 'transparent',
         fontSize: 'var(--fs-sm)',
         fontFamily: 'var(--font-mono)',
