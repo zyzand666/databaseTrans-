@@ -88,16 +88,34 @@ public class GenericTypeMapper implements TypeMapper {
             return CanonicalType.STRING;
         }
         int t = col.getJdbcType();
-        String nativeUpper = col.getNativeType() != null ? col.getNativeType().toUpperCase() : "";
+        String nativeUpper = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase() : "";
+        // Array types (_int4, _text, _bytea, text[], etc.) must not fall into scalar LOB/BYTES branches
+        if (t == Types.ARRAY || nativeUpper.startsWith("_") || nativeUpper.endsWith("[]")) {
+            return CanonicalType.STRING;
+        }
+        // TIMESTAMP WITH TIME ZONE / TIMESTAMPTZ (must NOT swallow TIME WITH TIME ZONE / TIMETZ)
+        if (t == Types.TIMESTAMP_WITH_TIMEZONE
+                || nativeUpper.startsWith("TIMESTAMPTZ")
+                || (nativeUpper.startsWith("TIMESTAMP") && nativeUpper.contains("TIME ZONE"))) {
+            return CanonicalType.TIMESTAMPTZ;
+        }
         if (nativeUpper.contains("CLOB") || nativeUpper.equals("TEXT") || nativeUpper.contains("LONGTEXT")) {
             return CanonicalType.TEXT;
         }
-        if (nativeUpper.contains("BLOB") || nativeUpper.contains("BYTEA") || nativeUpper.contains("RAW")) {
+        if (nativeUpper.contains("BLOB") || nativeUpper.contains("BYTEA") || nativeUpper.contains("LONG RAW")) {
             return CanonicalType.BLOB;
+        }
+        if ("RAW".equals(nativeUpper) || nativeUpper.startsWith("RAW(")) {
+            return CanonicalType.BYTES;
         }
         switch (t) {
             case Types.BOOLEAN:
+                return CanonicalType.BOOLEAN;
             case Types.BIT:
+                if (nativeUpper.startsWith("VARBIT") || nativeUpper.contains("BIT VARYING")
+                        || col.getLength() > 1 || col.getPrecision() > 1) {
+                    return CanonicalType.STRING;
+                }
                 return CanonicalType.BOOLEAN;
             case Types.TINYINT:
                 return CanonicalType.TINYINT;
@@ -126,8 +144,9 @@ public class GenericTypeMapper implements TypeMapper {
             case Types.TIME:
                 return CanonicalType.TIME;
             case Types.TIMESTAMP:
-            case Types.TIMESTAMP_WITH_TIMEZONE:
                 return CanonicalType.TIMESTAMP;
+            case Types.TIMESTAMP_WITH_TIMEZONE:
+                return CanonicalType.TIMESTAMPTZ;
             case Types.BINARY:
             case Types.VARBINARY:
             case Types.LONGVARBINARY:

@@ -111,10 +111,26 @@ public class OracleDialect implements DbDialect {
         @Override
         public CanonicalType toCanonical(ColumnMeta col) {
             if (col != null && col.getNativeType() != null) {
-                String nt = col.getNativeType().toUpperCase();
+                String nt = col.getNativeType().trim().toUpperCase();
+                if (nt.startsWith("TIMESTAMPTZ") || (nt.startsWith("TIMESTAMP") && nt.contains("TIME ZONE"))) {
+                    return CanonicalType.TIMESTAMPTZ;
+                }
                 if ("DATE".equals(nt) || nt.startsWith("TIMESTAMP")) {
                     // Oracle DATE stores date + time to seconds; never drop time component
                     return CanonicalType.TIMESTAMP;
+                }
+                if ("BINARY_FLOAT".equals(nt)) {
+                    return CanonicalType.FLOAT;
+                }
+                if ("BINARY_DOUBLE".equals(nt)) {
+                    return CanonicalType.DOUBLE;
+                }
+                if ("FLOAT".equals(nt) || nt.startsWith("FLOAT(")) {
+                    // Oracle FLOAT defaults to FLOAT(126) (~38 decimal digits); only precision <= 24 fits in 32-bit float
+                    if (col.getPrecision() > 0 && col.getPrecision() <= 24) {
+                        return CanonicalType.FLOAT;
+                    }
+                    return CanonicalType.DOUBLE;
                 }
                 if (nt.startsWith("NUMBER")) {
                     if (col.getScale() == 0 && col.getPrecision() > 0 && col.getPrecision() <= 9) {
@@ -279,8 +295,9 @@ public class OracleDialect implements DbDialect {
                             c.setLength(rs.getInt(3));
                             c.setCharLength(rs.getInt(4));
                             c.setCharUsed(rs.getString(5));
-                            if (rs.getObject(6) != null) c.setPrecision(rs.getInt(6));
-                            if (rs.getObject(7) != null) c.setScale(rs.getInt(7));
+                            // Explicitly clear JDBC precision / -127 scale sentinels when ALL_TAB_COLUMNS reports NULL
+                            c.setPrecision(rs.getObject(6) != null ? rs.getInt(6) : 0);
+                            c.setScale(rs.getObject(7) != null ? rs.getInt(7) : 0);
                             String cc = trimComment(rs.getString(8));
                             if (cc != null) {
                                 c.setComment(cc);

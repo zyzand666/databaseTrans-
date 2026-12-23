@@ -61,6 +61,93 @@ interface ExecDetailRow extends DdlExecEntry {
 }
 
 type SqlExportMode = 'full' | 'tables' | 'indexes' | 'sequences';
+type DdlExecType = 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE' | 'COMMENT' | 'ALTER_TABLE';
+
+function stripLeadingSqlCommentsAndWhitespace(sql: string): string {
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    while (i < n && /\s/.test(sql[i])) i += 1;
+    if (i + 1 < n && sql[i] === '-' && sql[i + 1] === '-') {
+      i += 2;
+      while (i < n && sql[i] !== '\n' && sql[i] !== '\r') i += 1;
+      continue;
+    }
+    if (i + 1 < n && sql[i] === '/' && sql[i + 1] === '*') {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (i + 1 < n && sql[i] === '/' && sql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (i + 1 < n && sql[i] === '*' && sql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return sql.slice(i);
+}
+
+function readSqlIdentifier(s: string, start: number): { value: string; nextPos: number } | null {
+  let i = start;
+  const n = s.length;
+  while (i < n && /\s/.test(s[i])) i += 1;
+  if (i >= n) return null;
+  const ch = s[i];
+  if (ch === '"' || ch === '`') {
+    let val = '';
+    i += 1;
+    while (i < n) {
+      if (s[i] === ch) {
+        if (i + 1 < n && s[i + 1] === ch) {
+          val += ch;
+          i += 2;
+          continue;
+        }
+        return val.trim() ? { value: val, nextPos: i + 1 } : null;
+      }
+      val += s[i];
+      i += 1;
+    }
+    return null;
+  }
+  if (ch === '[') {
+    const closeIdx = s.indexOf(']', i + 1);
+    if (closeIdx < 0) return null;
+    const val = s.slice(i + 1, closeIdx);
+    return val.trim() ? { value: val, nextPos: closeIdx + 1 } : null;
+  }
+  const rest = s.slice(i);
+  const m = /^[^\s("`[\].,;]+/.exec(rest);
+  if (!m || !m[0]) return null;
+  return { value: m[0], nextPos: i + m[0].length };
+}
+
+function parseDdlTargetObjectName(sql: string, kind: 'TABLE' | 'SEQUENCE'): string | null {
+  const s = stripLeadingSqlCommentsAndWhitespace(sql || '');
+  if (!s) return null;
+  const prefixRe =
+    kind === 'TABLE'
+      ? /^CREATE\s+(?:(?:GLOBAL\s+)?TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?/i
+      : /^CREATE\s+(?:TEMPORARY\s+|TEMP\s+)?SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?/i;
+  const match = prefixRe.exec(s);
+  if (!match) return null;
+  const first = readSqlIdentifier(s, match[0].length);
+  if (!first) return null;
+  let p = first.nextPos;
+  while (p < s.length && /\s/.test(s[p])) p += 1;
+  if (p < s.length && s[p] === '.') {
+    const second = readSqlIdentifier(s, p + 1);
+    return second ? second.value : null;
+  }
+  return first.value;
+}
 
 function ensureSemicolon(sql: string): string {
   const trimmed = sql.trim();
@@ -128,14 +215,18 @@ export default function DdlMigrationModal({
   const [srcTables, setSrcTables] = useState<TableSummary[]>([]);
   const [tgtTables, setTgtTables] = useState<TableSummary[]>([]);
   const [srcSequences, setSrcSequences] = useState<DdlSequenceSummary[]>([]);
+  const [sourceTablesError, setSourceTablesError] = useState<string | null>(null);
   const [targetTablesLoadFailed, setTargetTablesLoadFailed] = useState(false);
+  const [targetTablesError, setTargetTablesError] = useState<string | null>(null);
+  const [sequencesError, setSequencesError] = useState<string | null>(null);
   const [tablesLoading, setTablesLoading] = useState(false);
+  const [checkingMissingSeqs, setCheckingMissingSeqs] = useState(false);
   const [refreshingMeta, setRefreshingMeta] = useState(false);
 
   const [selectedTables, setSelectedTables] = useState<string[]>([]);
   const [selectedSequences, setSelectedSequences] = useState<string[]>([]);
-  const [seqStartOffset, setSeqStartOffset] = useState<number>(0);
-  const [varcharScale, setVarcharScale] = useState<number>(1.5);
+  const [seqStartOffset, setSeqStartOffset] = useState<number | null>(0);
+  const [varcharScale, setVarcharScale] = useState<number | null>(1.5);
   const [targetTablePrefix, setTargetTablePrefix] = useState<string>('');
   const [casePolicy, setCasePolicy] = useState<string | undefined>(undefined);
   const [includeComments, setIncludeComments] = useState<boolean>(true);
@@ -149,6 +240,8 @@ export default function DdlMigrationModal({
   const [previewKeyword, setPreviewKeyword] = useState('');
   const [previewPage, setPreviewPage] = useState(1);
   const [previewPageSize, setPreviewPageSize] = useState(20);
+  const [seqPreviewPage, setSeqPreviewPage] = useState(1);
+  const [seqPreviewPageSize, setSeqPreviewPageSize] = useState(20);
   const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
   const [seqExpandedKeys, setSeqExpandedKeys] = useState<string[]>([]);
   const [editedTableDdl, setEditedTableDdl] = useState<Record<string, string>>({});
@@ -161,7 +254,14 @@ export default function DdlMigrationModal({
   const [history, setHistory] = useState<MigDdlHistory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const historyLoadedRef = useRef(false);
+  const metaReqSeqRef = useRef(0);
+  const previewReqSeqRef = useRef(0);
+  const historyReqSeqRef = useRef(0);
+  const missingSeqReqSeqRef = useRef(0);
+  const prevProjectIdRef = useRef<string | null>(null);
+  const loadedProjectIdRef = useRef<string | null>(null);
 
   const srcTableOptions = useMemo(() => buildTableSelectOptions(srcTables), [srcTables]);
   const srcSequenceOptions = useMemo(
@@ -175,73 +275,139 @@ export default function DdlMigrationModal({
   );
 
   const loadMetadata = async (forceRefresh = false) => {
+    const reqSeq = ++metaReqSeqRef.current;
     setTablesLoading(true);
     try {
-      const srcPromise = api.listTables(project.sourceDsId, project.sourceSchema, forceRefresh);
+      const srcPromise = api
+        .listTables(project.sourceDsId, project.sourceSchema, forceRefresh)
+        .then((res) => ({ ok: true as const, data: res, error: null as string | null }))
+        .catch((e: unknown) => ({
+          ok: false as const,
+          data: [] as TableSummary[],
+          error: e instanceof Error ? e.message : '加载源库表列表失败',
+        }));
       const tgtPromise = api
         .listTables(project.targetDsId, project.targetSchema, forceRefresh)
-        .then((res) => ({ ok: true as const, data: res }))
-        .catch(() => ({ ok: false as const, data: [] as TableSummary[] }));
+        .then((res) => ({ ok: true as const, data: res, error: null as string | null }))
+        .catch((e: unknown) => ({
+          ok: false as const,
+          data: [] as TableSummary[],
+          error: e instanceof Error ? e.message : '加载目标库表清单失败',
+        }));
       const seqPromise = api
         .listDdlSequences(project.id, forceRefresh)
-        .catch(() => [] as DdlSequenceSummary[]);
+        .then((res) => ({ ok: true as const, data: res, error: null as string | null }))
+        .catch((e: unknown) => ({
+          ok: false as const,
+          data: [] as DdlSequenceSummary[],
+          error: e instanceof Error ? e.message : '加载源库序列清单失败',
+        }));
 
-      const [src, tgtRes, seqs] = await Promise.all([srcPromise, tgtPromise, seqPromise]);
-      setSrcTables(src);
-      setTgtTables(tgtRes.data);
-      setSrcSequences(seqs);
-      setTargetTablesLoadFailed(!tgtRes.ok);
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '加载源库表列表失败');
+      const [srcRes, tgtRes, seqRes] = await Promise.all([srcPromise, tgtPromise, seqPromise]);
+      if (reqSeq !== metaReqSeqRef.current) return;
+
+      if (srcRes.ok) {
+        setSrcTables(srcRes.data);
+        setSourceTablesError(null);
+      } else {
+        setSourceTablesError(srcRes.error || '加载源库表列表失败');
+      }
+
+      if (tgtRes.ok) {
+        setTgtTables(tgtRes.data);
+        setTargetTablesLoadFailed(false);
+        setTargetTablesError(null);
+      } else {
+        setTargetTablesLoadFailed(true);
+        setTargetTablesError(tgtRes.error || '加载目标库表清单失败');
+      }
+
+      if (seqRes.ok) {
+        setSrcSequences(seqRes.data);
+        setSequencesError(null);
+      } else {
+        setSequencesError(seqRes.error || '加载源库序列清单失败');
+      }
     } finally {
-      setTablesLoading(false);
+      if (reqSeq === metaReqSeqRef.current) {
+        setTablesLoading(false);
+      }
     }
   };
 
   const loadHistory = async () => {
+    const reqSeq = ++historyReqSeqRef.current;
     setHistoryLoading(true);
     try {
-      setHistory(await api.listDdlHistory(project.id));
+      const list = await api.listDdlHistory(project.id);
+      if (reqSeq !== historyReqSeqRef.current) return;
+      setHistory(list);
+      setHistoryError(null);
       historyLoadedRef.current = true;
       setHistoryLoaded(true);
-    } catch {
-      // ignore
+    } catch (e: unknown) {
+      if (reqSeq !== historyReqSeqRef.current) return;
+      setHistoryError(e instanceof Error ? e.message : '加载 DDL 执行历史失败');
     } finally {
-      setHistoryLoading(false);
+      if (reqSeq === historyReqSeqRef.current) {
+        setHistoryLoading(false);
+      }
     }
   };
 
-  const lastProjectIdRef = useRef<string | null>(null);
-
   useEffect(() => {
-    if (open) {
-      const switchedProject = lastProjectIdRef.current !== project.id;
-      lastProjectIdRef.current = project.id;
+    const projectChanged = prevProjectIdRef.current !== null && prevProjectIdRef.current !== project.id;
+    prevProjectIdRef.current = project.id;
+
+    if (projectChanged) {
+      metaReqSeqRef.current += 1;
+      previewReqSeqRef.current += 1;
+      historyReqSeqRef.current += 1;
+      missingSeqReqSeqRef.current += 1;
+      loadedProjectIdRef.current = null;
+      historyLoadedRef.current = false;
+
       setActiveTab('preview');
-      setExecResult(null);
-      setOnlyFailed(false);
-      setPreviewKeyword('');
-      setPreviewDirty(false);
+      setSrcTables([]);
+      setTgtTables([]);
+      setSrcSequences([]);
+      setSourceTablesError(null);
+      setTargetTablesLoadFailed(false);
+      setTargetTablesError(null);
+      setSequencesError(null);
+      setSelectedTables([]);
+      setSelectedSequences([]);
+      setSeqStartOffset(0);
+      setVarcharScale(1.5);
+      setTargetTablePrefix('');
+      setCasePolicy(undefined);
+      setIncludeComments(true);
+      setIncludeIndexes(true);
+      setDropIfExists(false);
       setPreviews([]);
       setSeqPreviews([]);
-      setEditedTableDdl({});
-      setEditedSeqDdl({});
+      setPreviewDirty(false);
+      setPreviewKeyword('');
+      setPreviewPage(1);
+      setSeqPreviewPage(1);
       setExpandedKeys([]);
       setSeqExpandedKeys([]);
-      if (switchedProject) {
-        setSelectedTables([]);
-        setSelectedSequences([]);
-        setSeqStartOffset(0);
-        setVarcharScale(1.5);
-        setTargetTablePrefix('');
-        setCasePolicy(undefined);
-        setIncludeComments(true);
-        setIncludeIndexes(true);
-        setDropIfExists(false);
-      }
-      historyLoadedRef.current = false;
+      setEditedTableDdl({});
+      setEditedSeqDdl({});
+      setExecResult(null);
+      setOnlyFailed(false);
+      setHistory([]);
       setHistoryLoaded(false);
-      loadMetadata(false);
+      setHistoryError(null);
+    }
+
+    if (open) {
+      if (loadedProjectIdRef.current !== project.id) {
+        loadedProjectIdRef.current = project.id;
+        void loadMetadata(false);
+      } else if (sourceTablesError || targetTablesLoadFailed || sequencesError) {
+        void loadMetadata(false);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, project.id]);
@@ -261,6 +427,10 @@ export default function DdlMigrationModal({
   };
 
   const handleSelectMissing = () => {
+    if (sourceTablesError) {
+      message.warning('源库表清单加载失败，请先点击重试后再操作');
+      return;
+    }
     if (targetTablesLoadFailed) {
       message.warning('目标库表清单加载失败，无法可靠判断缺失表，请检查目标库连接后点击重试或手动勾选源表');
       return;
@@ -286,11 +456,56 @@ export default function DdlMigrationModal({
     );
   };
 
-  const handleSelectMissingSequences = () => {
-    const missing = srcSequences.filter((s) => !s.targetExists).map((s) => s.sequenceName);
-    setSelectedSequences(missing);
-    markDirtyIfPreviewExists();
-    message.info(`已自动勾选目标库尚不存在的 ${missing.length} 个序列`);
+  const handleSelectMissingSequences = async () => {
+    if (sequencesError) {
+      message.warning('序列清单加载失败，无法可靠判断缺失序列，请点击重试后再操作');
+      return;
+    }
+    const trimmedPrefix = targetTablePrefix.trim();
+    if (!trimmedPrefix) {
+      const missing = srcSequences.filter((s) => !s.targetExists).map((s) => s.sequenceName);
+      setSelectedSequences(missing);
+      markDirtyIfPreviewExists();
+      message.info(`已自动勾选目标库尚不存在的 ${missing.length} 个序列`);
+      return;
+    }
+
+    const reqSeq = ++missingSeqReqSeqRef.current;
+    setCheckingMissingSeqs(true);
+    try {
+      let missing: string[] | null = null;
+      try {
+        const previewList = await api.previewDdlSequences(project.id, {
+          sourceSequences: srcSequences.map((s) => s.sequenceName),
+          targetTablePrefix: trimmedPrefix,
+          casePolicy,
+          startOffset: 0,
+          forceRefresh: false,
+        });
+        if (reqSeq !== missingSeqReqSeqRef.current) return;
+        if (Array.isArray(previewList) && previewList.length > 0) {
+          missing = previewList.filter((p) => !p.targetExists).map((p) => p.sourceSequence);
+        }
+      } catch {
+        // Fallback to prefix-aware local match against known existing target sequence names
+      }
+      if (reqSeq !== missingSeqReqSeqRef.current) return;
+      if (missing === null) {
+        const knownExistingLower = new Set(
+          srcSequences.filter((s) => s.targetExists).map((s) => s.sequenceName.toLowerCase())
+        );
+        missing = srcSequences
+          .filter((s) => !knownExistingLower.has((trimmedPrefix + s.sequenceName).toLowerCase()))
+          .map((s) => s.sequenceName);
+      }
+      setSelectedSequences(missing);
+      markDirtyIfPreviewExists();
+      message.info(`已按前缀「${trimmedPrefix}」自动勾选目标库尚不存在的 ${missing.length} 个序列`);
+    } finally {
+      if (reqSeq === missingSeqReqSeqRef.current) {
+        setCheckingMissingSeqs(false);
+      }
+    }
   };
 
   const handlePreview = async (forceRefresh = false) => {
@@ -298,6 +513,20 @@ export default function DdlMigrationModal({
       message.warning('请先选择至少一张源表或一个源序列');
       return;
     }
+    const effectiveVarcharScale =
+      varcharScale !== null && Number.isFinite(varcharScale) ? Math.min(4, Math.max(1, varcharScale)) : 1.5;
+    const effectiveSeqStartOffset =
+      seqStartOffset !== null && Number.isFinite(seqStartOffset) && seqStartOffset > 0
+        ? Math.floor(seqStartOffset)
+        : 0;
+    if (varcharScale !== effectiveVarcharScale) {
+      setVarcharScale(effectiveVarcharScale);
+    }
+    if (seqStartOffset !== effectiveSeqStartOffset) {
+      setSeqStartOffset(effectiveSeqStartOffset);
+    }
+
+    const reqSeq = ++previewReqSeqRef.current;
     setPreviewing(true);
     setExecResult(null);
     setOnlyFailed(false);
@@ -306,7 +535,7 @@ export default function DdlMigrationModal({
         selectedTables.length > 0
           ? api.previewDdl(project.id, {
               sourceTables: selectedTables,
-              varcharScale,
+              varcharScale: effectiveVarcharScale,
               targetTablePrefix,
               casePolicy,
               includeComments,
@@ -319,17 +548,19 @@ export default function DdlMigrationModal({
               sourceSequences: selectedSequences,
               targetTablePrefix,
               casePolicy,
-              startOffset: seqStartOffset,
+              startOffset: effectiveSeqStartOffset,
               forceRefresh,
             })
           : Promise.resolve([] as DdlSequencePreview[]);
 
       const [tableList, seqList] = await Promise.all([tablePromise, seqPromise]);
+      if (reqSeq !== previewReqSeqRef.current) return;
       setPreviews(tableList);
       setSeqPreviews(seqList);
       setPreviewDirty(false);
       setPreviewKeyword('');
       setPreviewPage(1);
+      setSeqPreviewPage(1);
       setExpandedKeys(tableList.slice(0, 2).map((p) => p.sourceTable));
       setSeqExpandedKeys(seqList.slice(0, 3).map((s) => s.sourceSequence));
       const map: Record<string, string> = {};
@@ -347,9 +578,12 @@ export default function DdlMigrationModal({
       if (seqList.length > 0) parts.push(`${seqList.length} 个序列`);
       message.success(`${forceRefresh ? '已强制拉取最新库结构并生成' : '已生成'} ${parts.join('、')} 的 DDL 预览`);
     } catch (e: unknown) {
+      if (reqSeq !== previewReqSeqRef.current) return;
       message.error(e instanceof Error ? e.message : '生成 DDL 预览失败');
     } finally {
-      setPreviewing(false);
+      if (reqSeq === previewReqSeqRef.current) {
+        setPreviewing(false);
+      }
     }
   };
 
@@ -396,6 +630,15 @@ export default function DdlMigrationModal({
     );
   }, [seqPreviews, previewKeyword]);
 
+  const pagedSeqPreviews = useMemo(
+    () =>
+      filteredSeqPreviews.slice(
+        (seqPreviewPage - 1) * seqPreviewPageSize,
+        seqPreviewPage * seqPreviewPageSize
+      ),
+    [filteredSeqPreviews, seqPreviewPage, seqPreviewPageSize]
+  );
+
   const filteredPreviews = useMemo(() => {
     const kw = previewKeyword.trim().toLowerCase();
     if (!kw) return previews;
@@ -417,7 +660,7 @@ export default function DdlMigrationModal({
 
   const runExecuteItems = async (
     items: Array<{ sourceTable: string; targetTable: string; sqls: string[] }>,
-    ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE',
+    ddlType: DdlExecType,
     useDrop: boolean,
     labelPrefix: string
   ) => {
@@ -441,11 +684,15 @@ export default function DdlMigrationModal({
       try {
         const [latestTgt, latestSeqs] = await Promise.all([
           api.listTables(project.targetDsId, project.targetSchema, true),
-          api.listDdlSequences(project.id, true).catch(() => srcSequences),
+          api.listDdlSequences(project.id, true).catch(() => null),
         ]);
         setTgtTables(latestTgt);
-        setSrcSequences(latestSeqs);
         setTargetTablesLoadFailed(false);
+        setTargetTablesError(null);
+        if (latestSeqs !== null) {
+          setSrcSequences(latestSeqs);
+          setSequencesError(null);
+        }
       } catch {
         // non-blocking target metadata refresh
       }
@@ -466,13 +713,75 @@ export default function DdlMigrationModal({
       message.warning('参数或所选对象已变更，请先点击「重新生成预览」后再执行');
       return;
     }
+    // 1. Guard against edited DDL textareas that were cleared completely empty
+    const emptyEditedNames: string[] = [];
+    seqPreviews.forEach((s) => {
+      const raw = editedSeqDdl[s.sourceSequence] ?? s.createSequenceDdl ?? '';
+      if ((s.createSequenceDdl || '').trim().length > 0 && raw.trim().length === 0) {
+        emptyEditedNames.push(`序列 ${s.targetSequence}`);
+      }
+    });
+    previews.forEach((p) => {
+      const raw = editedTableDdl[p.sourceTable] ?? p.createTableDdl ?? '';
+      if ((p.createTableDdl || '').trim().length > 0 && raw.trim().length === 0) {
+        emptyEditedNames.push(`表 ${p.targetTable}`);
+      }
+    });
+    if (emptyEditedNames.length > 0) {
+      Modal.warning({
+        title: '存在已清空的 DDL 语句',
+        width: 'min(520px, 92vw)',
+        okText: '返回检查',
+        content: (
+          <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={8}>
+            <div>以下对象的建表/建序列 DDL 已被清空，为避免误跳过或执行不完整语句，请点击「重置修改」恢复或补充完整后再执行：</div>
+            <div
+              style={{
+                maxHeight: 160,
+                overflowY: 'auto',
+                border: '1px solid var(--border-default)',
+                borderRadius: 8,
+                padding: '8px 10px',
+                background: 'var(--bg-canvas)',
+              }}
+            >
+              <Space size={6} wrap>
+                {emptyEditedNames.map((name) => (
+                  <StatusPill key={name} tone="amber" mono>
+                    {name}
+                  </StatusPill>
+                ))}
+              </Space>
+            </div>
+          </Space>
+        ),
+      });
+      return;
+    }
+
+    // 2. Parse edited SQL target names to prevent targetTable / dropIfExists desync
+    const renamedObjects: Array<{ kind: '表' | '序列'; original: string; parsed: string }> = [];
+    const unparseableEdits: string[] = [];
+
     // Put CREATE SEQUENCE items ahead of CREATE TABLE items so DEFAULT nextval('seq') resolves cleanly
     const seqItems = seqPreviews
       .map((s) => {
         const seqSql = (editedSeqDdl[s.sourceSequence] ?? s.createSequenceDdl ?? '').trim();
+        const isEdited =
+          editedSeqDdl[s.sourceSequence] !== undefined && editedSeqDdl[s.sourceSequence] !== s.createSequenceDdl;
+        let effectiveTarget = s.targetSequence;
+        if (isEdited && seqSql) {
+          const parsedName = parseDdlTargetObjectName(seqSql, 'SEQUENCE');
+          if (!parsedName) {
+            unparseableEdits.push(`序列 ${s.targetSequence}`);
+          } else if (parsedName.toLowerCase() !== s.targetSequence.toLowerCase()) {
+            effectiveTarget = parsedName;
+            renamedObjects.push({ kind: '序列', original: s.targetSequence, parsed: parsedName });
+          }
+        }
         return {
           sourceTable: s.sourceSequence,
-          targetTable: s.targetSequence,
+          targetTable: effectiveTarget,
           sqls: seqSql ? [seqSql] : [],
         };
       })
@@ -480,7 +789,19 @@ export default function DdlMigrationModal({
 
     const tableItems = previews
       .map((p) => {
-        const tableSql = editedTableDdl[p.sourceTable] ?? p.createTableDdl;
+        const tableSql = (editedTableDdl[p.sourceTable] ?? p.createTableDdl ?? '').trim();
+        const isEdited =
+          editedTableDdl[p.sourceTable] !== undefined && editedTableDdl[p.sourceTable] !== p.createTableDdl;
+        let effectiveTarget = p.targetTable;
+        if (isEdited && tableSql) {
+          const parsedName = parseDdlTargetObjectName(tableSql, 'TABLE');
+          if (!parsedName) {
+            unparseableEdits.push(`表 ${p.targetTable}`);
+          } else if (parsedName.toLowerCase() !== p.targetTable.toLowerCase()) {
+            effectiveTarget = parsedName;
+            renamedObjects.push({ kind: '表', original: p.targetTable, parsed: parsedName });
+          }
+        }
         const sqls: string[] = [
           tableSql,
           ...(includeComments ? p.commentDdls : []),
@@ -488,11 +809,63 @@ export default function DdlMigrationModal({
         ].filter((s) => !!s && s.trim().length > 0);
         return {
           sourceTable: p.sourceTable,
-          targetTable: p.targetTable,
+          targetTable: effectiveTarget,
           sqls,
         };
       })
       .filter((x) => x.sqls.length > 0);
+
+    if (dropIfExists && (renamedObjects.length > 0 || unparseableEdits.length > 0)) {
+      Modal.warning({
+        title: (
+          <Space size={8} style={{ color: 'var(--status-red-text)' }}>
+            <AlertTriangle size={16} strokeWidth={2} />
+            <span>安全拦截：手工修改了 SQL 目标名，已阻止「存在则先 DROP」</span>
+          </Space>
+        ),
+        icon: null,
+        width: 'min(580px, 92vw)',
+        okText: '返回调整',
+        content: (
+          <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={10}>
+            <Alert
+              type="error"
+              showIcon
+              message="为防止「存在则先 DROP」误删非预期表/序列，不允许在手工修改 SQL 对象名（或无法解析目标对象名）的同时开启 DROP。"
+            />
+            {renamedObjects.length > 0 && (
+              <div
+                style={{
+                  maxHeight: 160,
+                  overflowY: 'auto',
+                  border: '1px solid var(--border-default)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  background: 'var(--bg-canvas)',
+                }}
+              >
+                <Space size={6} wrap>
+                  {renamedObjects.map((r, idx) => (
+                    <StatusPill key={idx} tone="amber" mono>
+                      {r.kind}: {r.original} → {r.parsed}
+                    </StatusPill>
+                  ))}
+                </Space>
+              </div>
+            )}
+            {unparseableEdits.length > 0 && (
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                未能识别 CREATE 目标名：{unparseableEdits.join('、')}
+              </div>
+            )}
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+              请先关闭「存在则先 DROP」，或点击「重置修改」并通过上方「目标表前缀 / 命名大小写」安全改名。
+            </div>
+          </Space>
+        ),
+      });
+      return;
+    }
 
     const items = [...seqItems, ...tableItems];
     if (items.length === 0) {
@@ -502,7 +875,7 @@ export default function DdlMigrationModal({
 
     const withIndexes = includeIndexes && totalIndexes > 0;
     const withSeqs = seqItems.length > 0;
-    const ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE' =
+    const ddlType: DdlExecType =
       tableItems.length === 0 && withSeqs
         ? 'CREATE_SEQUENCE'
         : withIndexes || withSeqs
@@ -521,6 +894,9 @@ export default function DdlMigrationModal({
 
     if (dropIfExists) {
       const existingCount = existingTargetPreviews.length + existingTargetSeqPreviews.length;
+      const existDescParts: string[] = [];
+      if (existingTargetPreviews.length > 0) existDescParts.push(`${existingTargetPreviews.length} 张已存在表`);
+      if (existingTargetSeqPreviews.length > 0) existDescParts.push(`${existingTargetSeqPreviews.length} 条已存在序列`);
       Modal.confirm({
         title: (
           <Space size={8} style={{ color: 'var(--status-red-text)' }}>
@@ -540,7 +916,7 @@ export default function DdlMigrationModal({
               showIcon
               message={
                 existingCount > 0
-                  ? `已开启「存在则先 DROP」，目标 Schema（${project.targetSchema}）中以下 ${existingTargetPreviews.length} 张已存在表、${existingTargetSeqPreviews.length} 个已存在序列将被删除并重建（不可回滚）！`
+                  ? `已开启「存在则先 DROP」，目标 Schema（${project.targetSchema}）中以下 ${existDescParts.join('、')} 将被删除并重建（不可回滚）！`
                   : `已开启「存在则先 DROP」，若目标 Schema（${project.targetSchema}）中存在同名表或序列将被直接删除并重建（不可回滚），请确认无误！`
               }
             />
@@ -602,27 +978,43 @@ export default function DdlMigrationModal({
       }
     });
     const retryItems = Array.from(grouped.values());
+    const failedTypes = Array.from(
+      new Set(
+        failedRows
+          .map((r) => (r.ddlType || '').trim().toUpperCase())
+          .filter((t) => t.length > 0)
+      )
+    );
+    const knownExecTypes: DdlExecType[] = [
+      'CREATE_TABLE',
+      'CREATE_INDEX',
+      'CREATE_SEQUENCE',
+      'COMMENT',
+      'ALTER_TABLE',
+    ];
+    const ddlType: DdlExecType =
+      failedTypes.length === 1 && knownExecTypes.includes(failedTypes[0] as DdlExecType)
+        ? (failedTypes[0] as DdlExecType)
+        : 'ALL';
     const hasCreateTable = failedRows.some((r) => r.ddlType === 'CREATE_TABLE');
-    const hasCreateIndex = failedRows.some((r) => r.ddlType === 'CREATE_INDEX');
     const hasCreateSeq = failedRows.some((r) => r.ddlType === 'CREATE_SEQUENCE');
-    const typeCount = (hasCreateTable ? 1 : 0) + (hasCreateIndex ? 1 : 0) + (hasCreateSeq ? 1 : 0);
-    const ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE' =
-      typeCount > 1
-        ? 'ALL'
-        : hasCreateSeq
-          ? 'CREATE_SEQUENCE'
-          : hasCreateIndex
-            ? 'CREATE_INDEX'
-            : 'CREATE_TABLE';
 
     if (dropIfExists && (hasCreateTable || hasCreateSeq)) {
-      const targetNames = Array.from(
-        new Set(
-          failedRows
-            .filter((r) => r.ddlType === 'CREATE_TABLE' || r.ddlType === 'CREATE_SEQUENCE')
-            .map((r) => r.targetTable)
-        )
+      const tableTargets = Array.from(
+        new Set(failedRows.filter((r) => r.ddlType === 'CREATE_TABLE').map((r) => r.targetTable))
       );
+      const seqTargets = Array.from(
+        new Set(failedRows.filter((r) => r.ddlType === 'CREATE_SEQUENCE').map((r) => r.targetTable))
+      );
+      const targetDescParts: string[] = [];
+      if (tableTargets.length > 0) targetDescParts.push(`${tableTargets.length} 张表`);
+      if (seqTargets.length > 0) targetDescParts.push(`${seqTargets.length} 条序列`);
+      const retryActionText =
+        tableTargets.length > 0 && seqTargets.length > 0
+          ? '重建'
+          : seqTargets.length > 0
+            ? '创建序列'
+            : '建表';
       Modal.confirm({
         title: (
           <Space size={8} style={{ color: 'var(--status-red-text)' }}>
@@ -640,7 +1032,7 @@ export default function DdlMigrationModal({
             <Alert
               type="error"
               showIcon
-              message={`将对以下 ${targetNames.length} 张表执行 DROP 后重试建表，请确认无误：`}
+              message={`将对以下 ${targetDescParts.join('、')} 执行 DROP 后重试${retryActionText}，请确认无误：`}
             />
             <div
               style={{
@@ -653,9 +1045,14 @@ export default function DdlMigrationModal({
               }}
             >
               <Space size={6} wrap>
-                {targetNames.map((t) => (
-                  <StatusPill key={t} tone="red" mono>
-                    {project.targetSchema}.{t}
+                {seqTargets.map((s) => (
+                  <StatusPill key={`seq-${s}`} tone="red" mono>
+                    DROP SEQUENCE {project.targetSchema}.{s}
+                  </StatusPill>
+                ))}
+                {tableTargets.map((t) => (
+                  <StatusPill key={`tbl-${t}`} tone="red" mono>
+                    DROP TABLE {project.targetSchema}.{t}
                   </StatusPill>
                 ))}
               </Space>
@@ -916,14 +1313,40 @@ export default function DdlMigrationModal({
             message="支持自动转换列默认值 (DEFAULT)、建表（主键与注释）、二级索引（含 DESC 排序）与独立序列 (SEQUENCE)；源库刚变更结构时可点右上角「刷新库结构」立即拉取最新元数据。"
           />
 
+          {sourceTablesError && (
+            <Alert
+              type="error"
+              showIcon
+              message={`源库表清单加载失败：${sourceTablesError}`}
+              action={
+                <Button size="small" onClick={() => loadMetadata(true)} loading={tablesLoading}>
+                  重试
+                </Button>
+              }
+            />
+          )}
+
           {targetTablesLoadFailed && (
             <Alert
               type="warning"
               showIcon
-              message="目标库表清单拉取失败，暂时无法自动识别目标库缺失表；请检查目标库连接后点击右侧刷新，或手动选择源表。"
+              message={`目标库表清单拉取失败${targetTablesError ? `（${targetTablesError}）` : ''}，暂时无法自动识别目标库缺失表；请检查目标库连接后点击重试，或手动选择源表。`}
               action={
                 <Button size="small" onClick={() => loadMetadata(true)} loading={tablesLoading}>
-                  重试加载
+                  重试
+                </Button>
+              }
+            />
+          )}
+
+          {sequencesError && (
+            <Alert
+              type="error"
+              showIcon
+              message={`源库序列清单加载失败：${sequencesError}`}
+              action={
+                <Button size="small" onClick={() => loadMetadata(true)} loading={tablesLoading}>
+                  重试
                 </Button>
               }
             />
@@ -934,7 +1357,18 @@ export default function DdlMigrationModal({
             <Space direction="vertical" style={{ width: '100%' }} size={12}>
               <Row gutter={16}>
             <Col span={16}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  minHeight: 22,
+                  lineHeight: '22px',
+                  marginBottom: 6,
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                   选择源库表（可多选，共 {srcTables.length} 张）
                 </span>
@@ -942,7 +1376,7 @@ export default function DdlMigrationModal({
                   <Button
                     size="small"
                     type="link"
-                    style={{ padding: 0, height: 'auto' }}
+                    style={{ padding: 0, height: 22, lineHeight: '22px' }}
                     onClick={handleSelectMissing}
                   >
                     勾选目标缺失表
@@ -950,7 +1384,7 @@ export default function DdlMigrationModal({
                   <Button
                     size="small"
                     type="link"
-                    style={{ padding: 0, height: 'auto' }}
+                    style={{ padding: 0, height: 22, lineHeight: '22px' }}
                     onClick={() => {
                       setSelectedTables(srcTables.map((s) => s.tableName));
                       markDirtyIfPreviewExists();
@@ -961,7 +1395,7 @@ export default function DdlMigrationModal({
                   <Button
                     size="small"
                     type="link"
-                    style={{ padding: 0, height: 'auto' }}
+                    style={{ padding: 0, height: 22, lineHeight: '22px' }}
                     onClick={() => {
                       setSelectedTables([]);
                       markDirtyIfPreviewExists();
@@ -989,7 +1423,17 @@ export default function DdlMigrationModal({
               />
             </Col>
             <Col span={8}>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  minHeight: 22,
+                  lineHeight: '22px',
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-muted)',
+                  marginBottom: 6,
+                }}
+              >
                 目标表前缀（可选）
               </div>
               <Input
@@ -1007,7 +1451,18 @@ export default function DdlMigrationModal({
           {srcSequences.length > 0 && (
             <Row gutter={16}>
               <Col span={16}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    minHeight: 22,
+                    lineHeight: '22px',
+                    marginBottom: 6,
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                     选择源库序列 SEQUENCE（可选，共 {srcSequences.length} 个）
                   </span>
@@ -1015,15 +1470,16 @@ export default function DdlMigrationModal({
                     <Button
                       size="small"
                       type="link"
-                      style={{ padding: 0, height: 'auto' }}
-                      onClick={handleSelectMissingSequences}
+                      loading={checkingMissingSeqs}
+                      style={{ padding: 0, height: 22, lineHeight: '22px' }}
+                      onClick={() => void handleSelectMissingSequences()}
                     >
                       勾选目标缺失序列
                     </Button>
                     <Button
                       size="small"
                       type="link"
-                      style={{ padding: 0, height: 'auto' }}
+                      style={{ padding: 0, height: 22, lineHeight: '22px' }}
                       onClick={() => {
                         setSelectedSequences(srcSequences.map((s) => s.sequenceName));
                         markDirtyIfPreviewExists();
@@ -1034,7 +1490,7 @@ export default function DdlMigrationModal({
                     <Button
                       size="small"
                       type="link"
-                      style={{ padding: 0, height: 'auto' }}
+                      style={{ padding: 0, height: 22, lineHeight: '22px' }}
                       onClick={() => {
                         setSelectedSequences([]);
                         markDirtyIfPreviewExists();
@@ -1063,6 +1519,7 @@ export default function DdlMigrationModal({
                   }
                   optionRender={(opt) => {
                     const meta = (opt.data as { meta?: DdlSequenceSummary }).meta;
+                    const hasPrefix = targetTablePrefix.trim().length > 0;
                     return (
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                         <span className="mono">{opt.label}</span>
@@ -1071,7 +1528,7 @@ export default function DdlMigrationModal({
                             <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                               NEXT={meta.lastNumber}
                             </span>
-                            {meta.targetExists && <StatusPill tone="amber">已存在</StatusPill>}
+                            {!hasPrefix && meta.targetExists && <StatusPill tone="amber">已存在</StatusPill>}
                           </Space>
                         )}
                       </div>
@@ -1081,7 +1538,17 @@ export default function DdlMigrationModal({
                 />
               </Col>
               <Col span={8}>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    minHeight: 22,
+                    lineHeight: '22px',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-muted)',
+                    marginBottom: 6,
+                  }}
+                >
                   <Tooltip title="在源库 LAST_NUMBER 基础上追加的安全余量，例如填 1000 可防止切库前并发发号冲突；填 0 直接衔接 LAST_NUMBER">
                     <span>序列起始安全偏移量（可选）</span>
                   </Tooltip>
@@ -1092,8 +1559,13 @@ export default function DdlMigrationModal({
                   style={{ width: '100%' }}
                   value={seqStartOffset}
                   onChange={(v) => {
-                    setSeqStartOffset(v && v > 0 ? Math.floor(v) : 0);
+                    setSeqStartOffset(v === null ? null : Math.max(0, Math.floor(v)));
                     markDirtyIfPreviewExists();
+                  }}
+                  onBlur={() => {
+                    if (seqStartOffset === null || !Number.isFinite(seqStartOffset) || seqStartOffset < 0) {
+                      setSeqStartOffset(0);
+                    }
                   }}
                 />
               </Col>
@@ -1116,8 +1588,18 @@ export default function DdlMigrationModal({
                 style={{ width: '100%' }}
                 value={varcharScale}
                 onChange={(v) => {
-                  setVarcharScale(v || 1.5);
+                  setVarcharScale(v === null ? null : v);
                   markDirtyIfPreviewExists();
+                }}
+                onBlur={() => {
+                  if (varcharScale === null || !Number.isFinite(varcharScale)) {
+                    setVarcharScale(1.5);
+                  } else {
+                    const clamped = Math.min(4, Math.max(1, varcharScale));
+                    if (clamped !== varcharScale) {
+                      setVarcharScale(clamped);
+                    }
+                  }
                 }}
               />
             </Col>
@@ -1390,6 +1872,7 @@ export default function DdlMigrationModal({
                   onChange={(e) => {
                     setPreviewKeyword(e.target.value);
                     setPreviewPage(1);
+                    setSeqPreviewPage(1);
                   }}
                 />
                 <Space size={8}>
@@ -1399,10 +1882,10 @@ export default function DdlMigrationModal({
                     style={{ padding: 0, height: 'auto' }}
                     onClick={() => {
                       setExpandedKeys(pagedPreviews.map((p) => p.sourceTable));
-                      setSeqExpandedKeys(filteredSeqPreviews.map((s) => s.sourceSequence));
+                      setSeqExpandedKeys(pagedSeqPreviews.map((s) => s.sourceSequence));
                     }}
                   >
-                    展开当前页 ({pagedPreviews.length + filteredSeqPreviews.length})
+                    展开当前页 ({pagedPreviews.length + pagedSeqPreviews.length})
                   </Button>
                   <Button
                     size="small"
@@ -1427,9 +1910,16 @@ export default function DdlMigrationModal({
                     size="small"
                     activeKey={seqExpandedKeys}
                     onChange={(keys) => setSeqExpandedKeys(Array.isArray(keys) ? keys.map(String) : [String(keys)])}
-                    items={filteredSeqPreviews.map((s) => {
+                    items={pagedSeqPreviews.map((s) => {
                       const currentSql = editedSeqDdl[s.sourceSequence] ?? s.createSequenceDdl;
                       const isEdited = currentSql !== s.createSequenceDdl;
+                      const isSqlEmpty = isEdited && currentSql.trim().length === 0;
+                      const parsedSeqTarget = isEdited && !isSqlEmpty ? parseDdlTargetObjectName(currentSql, 'SEQUENCE') : null;
+                      const isSeqRenamed =
+                        isEdited &&
+                        !isSqlEmpty &&
+                        parsedSeqTarget !== null &&
+                        parsedSeqTarget.toLowerCase() !== s.targetSequence.toLowerCase();
                       return {
                         key: s.sourceSequence,
                         label: (
@@ -1449,6 +1939,12 @@ export default function DdlMigrationModal({
                               </StatusPill>
                             )}
                             {isEdited && <StatusPill tone="blue">已手工微调</StatusPill>}
+                            {isSqlEmpty && <StatusPill tone="red" dot>DDL 已清空</StatusPill>}
+                            {isSeqRenamed && (
+                              <StatusPill tone="amber" dot mono>
+                                已改名 → {parsedSeqTarget}
+                              </StatusPill>
+                            )}
                           </Space>
                         ),
                         extra: (
@@ -1459,7 +1955,7 @@ export default function DdlMigrationModal({
                                 type="text"
                                 icon={<Copy size={12} strokeWidth={1.8} />}
                                 onClick={() =>
-                                  copyText(ensureSemicolon(currentSql), `已复制序列 ${s.targetSequence} 的 DDL`)
+                                  copyText(ensureSemicolon(currentSql), `已复制序列 ${parsedSeqTarget || s.targetSequence} 的 DDL`)
                                 }
                               >
                                 复制 SQL
@@ -1485,21 +1981,47 @@ export default function DdlMigrationModal({
                           </Space>
                         ),
                         children: (
-                          <Input.TextArea
-                            className="mono"
-                            autoSize={{ minRows: 2, maxRows: 5 }}
-                            value={currentSql}
-                            onChange={(e) =>
-                              setEditedSeqDdl((prev) => ({
-                                ...prev,
-                                [s.sourceSequence]: e.target.value,
-                              }))
-                            }
-                          />
+                          <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                            {isSeqRenamed && (
+                              <Alert
+                                type="warning"
+                                showIcon
+                                message={`检测到手工修改了目标序列名（${s.targetSequence} → ${parsedSeqTarget}）；执行时将按新名提交，且开启「存在则先 DROP」时会被拦截以防误删。`}
+                              />
+                            )}
+                            <Input.TextArea
+                              className="mono"
+                              autoSize={{ minRows: 2, maxRows: 5 }}
+                              value={currentSql}
+                              onChange={(e) =>
+                                setEditedSeqDdl((prev) => ({
+                                  ...prev,
+                                  [s.sourceSequence]: e.target.value,
+                                }))
+                              }
+                            />
+                          </Space>
                         ),
                       };
                     })}
                   />
+                  {filteredSeqPreviews.length > seqPreviewPageSize && (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+                      <Pagination
+                        size="small"
+                        current={seqPreviewPage}
+                        pageSize={seqPreviewPageSize}
+                        total={filteredSeqPreviews.length}
+                        showSizeChanger
+                        pageSizeOptions={[10, 20, 50]}
+                        showTotal={(t) => `共 ${t} 个序列`}
+                        onChange={(p, ps) => {
+                          setSeqPreviewPage(p);
+                          setSeqPreviewPageSize(ps);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1511,7 +2033,18 @@ export default function DdlMigrationModal({
                 items={pagedPreviews.map((p) => {
                   const currentDdl = editedTableDdl[p.sourceTable] ?? p.createTableDdl;
                   const isEdited = currentDdl !== p.createTableDdl;
+                  const isSqlEmpty = isEdited && currentDdl.trim().length === 0;
+                  const parsedTableTarget = isEdited && !isSqlEmpty ? parseDdlTargetObjectName(currentDdl, 'TABLE') : null;
+                  const isTableRenamed =
+                    isEdited &&
+                    !isSqlEmpty &&
+                    parsedTableTarget !== null &&
+                    parsedTableTarget.toLowerCase() !== p.targetTable.toLowerCase();
                   const commentCount = p.commentDdls?.length || 0;
+                  const copyParts: string[] = ['建表'];
+                  if (includeComments && commentCount > 0) copyParts.push(`${commentCount} 注释`);
+                  if (includeIndexes && p.indexCount > 0) copyParts.push(`${p.indexCount} 索引`);
+                  const copySummary = copyParts.join(' + ');
                   return {
                     key: p.sourceTable,
                     label: (
@@ -1543,6 +2076,14 @@ export default function DdlMigrationModal({
                         {isEdited && (
                           <StatusPill tone="blue">已手工微调</StatusPill>
                         )}
+                        {isSqlEmpty && (
+                          <StatusPill tone="red" dot>DDL 已清空</StatusPill>
+                        )}
+                        {isTableRenamed && (
+                          <StatusPill tone="amber" dot mono>
+                            已改名 → {parsedTableTarget}
+                          </StatusPill>
+                        )}
                       </Space>
                     ),
                     extra: (
@@ -1550,15 +2091,15 @@ export default function DdlMigrationModal({
                         size={6}
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <Tooltip title="复制该表完整 SQL（建表 + 注释 + 二级索引）">
+                        <Tooltip title={`复制该表当前勾选的 SQL（${copySummary}）`}>
                           <Button
                             size="small"
                             type="text"
                             icon={<Copy size={12} strokeWidth={1.8} />}
                             onClick={() =>
                               copyText(
-                                buildTableFullSql(p, editedTableDdl, includeComments, true),
-                                `已复制 ${p.targetTable} 的完整 DDL（含 ${p.indexCount} 个索引）`
+                                buildTableFullSql(p, editedTableDdl, includeComments, includeIndexes),
+                                `已复制 ${parsedTableTarget || p.targetTable} 的 DDL（${copySummary}）`
                               )
                             }
                           >
@@ -1586,6 +2127,13 @@ export default function DdlMigrationModal({
                     ),
                     children: (
                       <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                        {isTableRenamed && (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            message={`检测到手工修改了目标表名（${p.targetTable} → ${parsedTableTarget}）；执行时将按新表名提交，下方自动生成的注释/索引语句仍指向原表名，且开启「存在则先 DROP」时将被拦截保护。`}
+                          />
+                        )}
                         {p.warnings && p.warnings.length > 0 && (
                           <Alert
                             type="warning"
@@ -1758,17 +2306,18 @@ export default function DdlMigrationModal({
                 <Table<ExecDetailRow>
                   size="small"
                   rowKey="_rowKey"
+                  tableLayout="fixed"
                   pagination={{
                     pageSize: 20,
                     showSizeChanger: true,
                     pageSizeOptions: [20, 50, 100],
                     showTotal: (t) => `共 ${t} 条`,
                   }}
-                  scroll={{ x: 'max-content' }}
+                  scroll={{ x: 960 }}
                   dataSource={filteredExecRows}
                   expandable={{
                     expandedRowRender: (r) => (
-                      <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                      <Space direction="vertical" style={{ width: '100%', maxWidth: '100%' }} size={8}>
                         <div>
                           <div
                             style={{
@@ -1842,7 +2391,7 @@ export default function DdlMigrationModal({
                     {
                       title: '类型',
                       dataIndex: 'ddlType',
-                      width: 118,
+                      width: 136,
                       render: (v: string) => (
                         <StatusPill
                           tone={
@@ -1861,14 +2410,20 @@ export default function DdlMigrationModal({
                       ),
                     },
                     {
-                      title: '目标表',
+                      title: '目标对象',
                       dataIndex: 'targetTable',
-                      width: 150,
-                      render: (v: string) => <span className="code-inline">{v}</span>,
+                      width: 156,
+                      ellipsis: true,
+                      render: (v: string) => (
+                        <span className="code-inline" title={v}>
+                          {v}
+                        </span>
+                      ),
                     },
                     {
                       title: 'SQL 语句',
                       dataIndex: 'sql',
+                      width: 310,
                       ellipsis: true,
                       render: (v: string) => (
                         <span className="mono" style={{ fontSize: 'var(--fs-xs)' }} title={v}>
@@ -1879,7 +2434,7 @@ export default function DdlMigrationModal({
                     {
                       title: '结果',
                       dataIndex: 'status',
-                      width: 90,
+                      width: 84,
                       render: (st: string) => (
                         <StatusPill tone={st === 'SUCCESS' ? 'green' : 'red'} dot>
                           {st === 'SUCCESS' ? '成功' : '失败'}
@@ -1889,7 +2444,7 @@ export default function DdlMigrationModal({
                     {
                       title: '报错信息',
                       dataIndex: 'errorMsg',
-                      width: 220,
+                      width: 226,
                       ellipsis: true,
                       render: (v?: string) => (
                         <span style={{ color: 'var(--status-red-text)', fontSize: 'var(--fs-xs)' }} title={v}>
@@ -1909,9 +2464,22 @@ export default function DdlMigrationModal({
       label: `${execResult ? '3' : '2'}. DDL 执行历史${historyLoaded ? ` (${history.length})` : ''}`,
       children: (
         <Space direction="vertical" style={{ width: '100%' }} size={8}>
+          {historyError && (
+            <Alert
+              type="error"
+              showIcon
+              message={`DDL 执行历史加载失败：${historyError}`}
+              action={
+                <Button size="small" onClick={loadHistory} loading={historyLoading}>
+                  重试
+                </Button>
+              }
+            />
+          )}
           <div style={{ textAlign: 'right' }}>
             <Button
               size="small"
+              loading={historyLoading}
               icon={<RefreshCw size={12} strokeWidth={1.8} />}
               onClick={loadHistory}
             >
@@ -1921,6 +2489,7 @@ export default function DdlMigrationModal({
           <Table<MigDdlHistory>
             size="small"
             rowKey="id"
+            tableLayout="fixed"
             loading={historyLoading}
             pagination={{
               pageSize: 10,
@@ -1928,11 +2497,11 @@ export default function DdlMigrationModal({
               pageSizeOptions: [10, 20, 50],
               showTotal: (t) => `共 ${t} 条`,
             }}
-            scroll={{ x: 'max-content' }}
+            scroll={{ x: 980 }}
             dataSource={history}
             expandable={{
               expandedRowRender: (r) => (
-                <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                <Space direction="vertical" style={{ width: '100%', maxWidth: '100%' }} size={8}>
                   <div>
                     <div
                       style={{
@@ -2006,9 +2575,9 @@ export default function DdlMigrationModal({
               {
                 title: '时间',
                 dataIndex: 'executedAt',
-                width: 158,
+                width: 176,
                 render: (v?: string) => (
-                  <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                  <span className="mono" style={{ fontSize: 'var(--fs-xs)', whiteSpace: 'nowrap' }}>
                     {v ? v.replace('T', ' ').slice(0, 19) : '-'}
                   </span>
                 ),
@@ -2016,13 +2585,18 @@ export default function DdlMigrationModal({
               {
                 title: '终端 IP',
                 dataIndex: 'clientIp',
-                width: 120,
-                render: (v?: string) => <span className="mono">{v || '-'}</span>,
+                width: 116,
+                ellipsis: true,
+                render: (v?: string) => (
+                  <span className="mono" title={v}>
+                    {v || '-'}
+                  </span>
+                ),
               },
               {
                 title: '类型',
                 dataIndex: 'ddlType',
-                width: 120,
+                width: 136,
                 render: (v: string) => (
                   <StatusPill
                     tone={
@@ -2041,15 +2615,20 @@ export default function DdlMigrationModal({
                 ),
               },
               {
-                title: '目标表',
+                title: '目标对象',
                 dataIndex: 'targetTable',
-                width: 150,
-                render: (v?: string) => <span className="code-inline">{v || '-'}</span>,
+                width: 152,
+                ellipsis: true,
+                render: (v?: string) => (
+                  <span className="code-inline" title={v}>
+                    {v || '-'}
+                  </span>
+                ),
               },
               {
                 title: '状态',
                 dataIndex: 'status',
-                width: 84,
+                width: 82,
                 render: (st: string) => (
                   <StatusPill tone={st === 'SUCCESS' ? 'green' : 'red'} dot>
                     {st === 'SUCCESS' ? '成功' : '失败'}
@@ -2059,6 +2638,7 @@ export default function DdlMigrationModal({
               {
                 title: 'DDL 语句 / 报错',
                 dataIndex: 'ddlSql',
+                width: 270,
                 ellipsis: true,
                 render: (v: string, r: MigDdlHistory) => (
                   <span className="mono" style={{ fontSize: 'var(--fs-xs)' }} title={r.errorMsg || v}>

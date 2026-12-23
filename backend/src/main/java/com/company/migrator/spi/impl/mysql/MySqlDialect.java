@@ -84,23 +84,80 @@ public class MySqlDialect implements DbDialect {
     @Override public BulkWriter bulkWriter() { return bulkWriter; }
     @Override public LifecycleHook lifecycleHook() { return lifecycleHook; }
 
+    /**
+     * Normalize MySQL / MariaDB information_schema.COLUMNS.COLUMN_DEFAULT so empty strings ('') and spaces (' ')
+     * are preserved (never destroyed by trimNullable) and non-expression string/date defaults on MySQL are cleanly quoted.
+     */
+    public static String normalizeMysqlDefaultValue(String rawDefault, String dataType, String extra, boolean isMariaDb) {
+        if (rawDefault == null) {
+            return null;
+        }
+        String trimmed = rawDefault.trim();
+        if (isMariaDb) {
+            if ("NULL".equalsIgnoreCase(trimmed)) {
+                return null;
+            }
+            return rawDefault;
+        }
+        if (extra != null && extra.toUpperCase(Locale.ROOT).contains("DEFAULT_GENERATED")) {
+            return trimmed.isEmpty() ? null : trimmed;
+        }
+        String dt = dataType != null ? dataType.trim().toLowerCase(Locale.ROOT) : "";
+        int paren = dt.indexOf('(');
+        if (paren > 0) {
+            dt = dt.substring(0, paren).trim();
+        }
+        boolean isStringType = "char".equals(dt) || "varchar".equals(dt)
+                || "tinytext".equals(dt) || "text".equals(dt) || "mediumtext".equals(dt) || "longtext".equals(dt)
+                || "enum".equals(dt) || "set".equals(dt) || "json".equals(dt);
+        if (isStringType) {
+            return "'" + rawDefault.replace("'", "''") + "'";
+        }
+        boolean isTemporalType = "date".equals(dt) || "datetime".equals(dt)
+                || "timestamp".equals(dt) || "time".equals(dt);
+        if (isTemporalType) {
+            String upper = trimmed.toUpperCase(Locale.ROOT);
+            if (upper.startsWith("CURRENT_TIMESTAMP") || upper.startsWith("NOW(")
+                    || upper.startsWith("LOCALTIME") || upper.startsWith("LOCALTIMESTAMP")
+                    || upper.startsWith("CURRENT_DATE") || upper.startsWith("CURRENT_TIME")) {
+                return trimmed;
+            }
+            if (trimmed.length() >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+                return trimmed;
+            }
+            return "'" + rawDefault.replace("'", "''") + "'";
+        }
+        return trimmed.isEmpty() ? rawDefault : trimmed;
+    }
+
     private static class MySqlTypeMapper extends GenericTypeMapper {
         @Override
         public CanonicalType toCanonical(ColumnMeta col) {
             if (col != null && col.getNativeType() != null) {
                 String nt = col.getNativeType().trim().toUpperCase(Locale.ROOT);
-                if ("DATETIME".equals(nt) || nt.startsWith("TIMESTAMP")) {
+                if ("TINYINT(1)".equals(nt)) {
+                    return CanonicalType.BOOLEAN;
+                }
+                int paren = nt.indexOf('(');
+                String base = paren > 0 ? nt.substring(0, paren).trim() : nt;
+                if (base.endsWith(" ZEROFILL")) {
+                    base = base.substring(0, base.length() - " ZEROFILL".length()).trim();
+                }
+                if (base.endsWith(" UNSIGNED")) {
+                    base = base.substring(0, base.length() - " UNSIGNED".length()).trim();
+                }
+                if ("DATETIME".equals(base) || "TIMESTAMP".equals(base)) {
                     return CanonicalType.TIMESTAMP;
                 }
-                if ("TINYTEXT".equals(nt) || "TEXT".equals(nt) || "MEDIUMTEXT".equals(nt)
-                        || "LONGTEXT".equals(nt) || "JSON".equals(nt)) {
+                if ("TINYTEXT".equals(base) || "TEXT".equals(base) || "MEDIUMTEXT".equals(base)
+                        || "LONGTEXT".equals(base) || "JSON".equals(base)) {
                     return CanonicalType.TEXT;
                 }
-                if ("TINYBLOB".equals(nt) || "BLOB".equals(nt) || "MEDIUMBLOB".equals(nt)
-                        || "LONGBLOB".equals(nt)) {
+                if ("TINYBLOB".equals(base) || "BLOB".equals(base) || "MEDIUMBLOB".equals(base)
+                        || "LONGBLOB".equals(base)) {
                     return CanonicalType.BLOB;
                 }
-                if ("YEAR".equals(nt)) {
+                if ("YEAR".equals(base)) {
                     return CanonicalType.INT;
                 }
             }
@@ -234,11 +291,17 @@ public class MySqlDialect implements DbDialect {
                 byName.put(c.getName().toLowerCase(Locale.ROOT), c);
             }
 
-            String colSql = "SELECT column_name, data_type, character_maximum_length, "
-                    + "numeric_precision, numeric_scale, column_comment, extra "
+            String colSql = "SELECT column_name, data_type, column_type, character_maximum_length, "
+                    + "numeric_precision, numeric_scale, column_comment, extra, column_default "
                     + "FROM information_schema.columns "
                     + "WHERE table_schema = ? AND table_name = ? "
                     + "ORDER BY ordinal_position";
+            boolean isMariaDb = false;
+            try {
+                String pv = conn.getMetaData() != null ? conn.getMetaData().getDatabaseProductVersion() : null;
+                isMariaDb = pv != null && pv.toLowerCase(Locale.ROOT).contains("mariadb");
+            } catch (Throwable ignored) {
+            }
             try (PreparedStatement ps = conn.prepareStatement(colSql)) {
                 ps.setString(1, targetSchema);
                 ps.setString(2, table);
@@ -253,31 +316,39 @@ public class MySqlDialect implements DbDialect {
                             continue;
                         }
                         String dataType = rs.getString(2);
-                        if (dataType != null && !dataType.trim().isEmpty()) {
-                            c.setNativeType(dataType.trim().toUpperCase(Locale.ROOT));
+                        String colType = rs.getString(3);
+                        String chosenType = (colType != null && !colType.trim().isEmpty()) ? colType.trim() : dataType;
+                        if (chosenType != null && !chosenType.trim().isEmpty()) {
+                            c.setNativeType(chosenType.trim());
                         }
-                        if (rs.getObject(3) != null) {
-                            long charLen = rs.getLong(3);
+                        if (rs.getObject(4) != null) {
+                            long charLen = rs.getLong(4);
                             int clamped = charLen > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) charLen;
                             if (clamped > 0) {
                                 c.setLength(clamped);
                                 c.setCharLength(clamped);
                             }
                         }
-                        if (rs.getObject(4) != null) {
-                            c.setPrecision(rs.getInt(4));
-                        }
                         if (rs.getObject(5) != null) {
-                            c.setScale(rs.getInt(5));
+                            int prec = rs.getInt(5);
+                            c.setPrecision(prec);
+                            if (c.getLength() <= 0 && "bit".equalsIgnoreCase(dataType) && prec > 0) {
+                                c.setLength(prec);
+                            }
                         }
-                        String cc = trimComment(rs.getString(6));
+                        if (rs.getObject(6) != null) {
+                            c.setScale(rs.getInt(6));
+                        }
+                        String cc = trimComment(rs.getString(7));
                         if (cc != null) {
                             c.setComment(cc);
                         }
-                        String extra = rs.getString(7);
+                        String extra = rs.getString(8);
                         if (extra != null && extra.toLowerCase(Locale.ROOT).contains("auto_increment")) {
                             c.setAutoIncrement(true);
                         }
+                        String rawDefault = rs.getString(9);
+                        c.setDefaultValue(normalizeMysqlDefaultValue(rawDefault, dataType, extra, isMariaDb));
                         c.setCanonicalType(typeMapper.toCanonical(c));
                     }
                 }

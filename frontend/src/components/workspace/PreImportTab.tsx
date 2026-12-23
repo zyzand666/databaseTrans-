@@ -73,6 +73,28 @@ interface IndexedRiskItem extends RiskItem {
 }
 
 const MAX_STREAM_LOG_LINES = 2000;
+const PENDING_BATCH_GEN_KEY = 'db_migrator_pending_batch_gen';
+const OPEN_BATCH_GEN_EVENT = 'dbm:open-batch-gen';
+
+function parseIgnoredTablesFromConfig(globalConfigJson?: string): string[] {
+  if (!globalConfigJson) return [];
+  try {
+    const parsed = JSON.parse(globalConfigJson) as Record<string, unknown>;
+    const raw = parsed?.ignoredTables;
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.map((x) => String(x || '').trim()).filter((x) => x.length > 0);
+    }
+    if (typeof raw === 'object') {
+      return Object.keys(raw as Record<string, unknown>)
+        .map((k) => k.trim())
+        .filter((k) => k.length > 0);
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return [];
+}
 
 function getPrecheckStorageKey(projectId: string) {
   return `db_migrator_precheck_${projectId}`;
@@ -169,6 +191,9 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const [riskSeverityFilter, setRiskSeverityFilter] = useState<'ALL' | 'ERROR' | 'WARN' | 'INFO'>('ALL');
   const [riskKeyword, setRiskKeyword] = useState('');
   const [ddlOpen, setDdlOpen] = useState(false);
+  const [ignoredSourceTables, setIgnoredSourceTables] = useState<string[]>(() =>
+    parseIgnoredTablesFromConfig(project.globalConfigJson)
+  );
   const [chaosOpen, setChaosOpen] = useState(false);
 
   // Cleanup preimport staging tables modal state
@@ -253,6 +278,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     setPrecheckViewTab('structure');
     setRiskSeverityFilter('ALL');
     setRiskKeyword('');
+    setIgnoredSourceTables(parseIgnoredTablesFromConfig(project.globalConfigJson));
     setCleanupTargetJob(null);
     setCleanupSelectedTables([]);
     schemasLoadedDsIdRef.current = null;
@@ -265,6 +291,24 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     });
     loadJobs();
   }, [project.id, project.sourceDsId, project.sourceSchema, form, loadJobs]);
+
+  useEffect(() => {
+    if (!ddlOpen) return;
+    let cancelled = false;
+    api
+      .getProject(project.id)
+      .then((latest) => {
+        if (!cancelled) {
+          setIgnoredSourceTables(parseIgnoredTablesFromConfig(latest.globalConfigJson));
+        }
+      })
+      .catch(() => {
+        // fallback to current project.globalConfigJson
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ddlOpen, project.id]);
 
   const activeJob = useMemo(
     () => jobs.find((j) => j.id === activeLogJobId) || null,
@@ -1510,21 +1554,40 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
         </Suspense>
       )}
 
-      {ddlOpen && (
-        <Suspense fallback={null}>
-          <DdlMigrationModal
-            open={ddlOpen}
-            project={project}
-            onClose={() => setDdlOpen(false)}
-            onExecuted={() => {
-              if (precheck) {
-                void handleRunPrecheck();
-              }
-            }}
-            onAfterCreateGenerateMappings={onGoToDag ? () => onGoToDag() : undefined}
-          />
-        </Suspense>
-      )}
+      <Suspense fallback={null}>
+        <DdlMigrationModal
+          open={ddlOpen}
+          project={project}
+          excludedTables={ignoredSourceTables}
+          onClose={() => setDdlOpen(false)}
+          onExecuted={() => {
+            if (precheck) {
+              void handleRunPrecheck();
+            }
+          }}
+          onAfterCreateGenerateMappings={
+            onGoToDag
+              ? (createdTables) => {
+                  setDdlOpen(false);
+                  try {
+                    sessionStorage.setItem(
+                      PENDING_BATCH_GEN_KEY,
+                      JSON.stringify({ projectId: project.id, createdTables, ts: Date.now() })
+                    );
+                  } catch {
+                    // ignore storage quota errors
+                  }
+                  window.dispatchEvent(
+                    new CustomEvent(OPEN_BATCH_GEN_EVENT, {
+                      detail: { projectId: project.id, createdTables },
+                    })
+                  );
+                  onGoToDag();
+                }
+              : undefined
+          }
+        />
+      </Suspense>
 
       <Modal
         open={!!cleanupTargetJob}

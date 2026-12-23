@@ -14,6 +14,7 @@ import {
 interface Props {
   open: boolean;
   project: MigProject;
+  initialTargetTables?: string[];
   onClose: () => void;
   onGenerated: () => void;
 }
@@ -82,7 +83,7 @@ function getReasonPill(it: BatchPreviewItem): { label: string; tone: PillTone; t
   }
 }
 
-export default function BatchGenerateModal({ open, project, onClose, onGenerated }: Props) {
+export default function BatchGenerateModal({ open, project, initialTargetTables, onClose, onGenerated }: Props) {
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [items, setItems] = useState<BatchPreviewItem[]>([]);
@@ -98,16 +99,22 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
   const [defaultNullFallback, setDefaultNullFallback] = useState<boolean>(true);
   const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
 
-  const loadPreview = async (forceRefresh = false) => {
+  const loadPreview = async (forceRefresh = false, preferredTargets?: string[]) => {
     setLoading(true);
     try {
-      const res = await api.batchPreviewJobs(project.id, forceRefresh);
-      const list = res.items || [];
-      setItems(list);
-      setTargetTables(res.targetTables || []);
+      const preferredSet = new Set(
+        (preferredTargets || [])
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => t.length > 0)
+      );
+      const res = await api.batchPreviewJobs(project.id, forceRefresh || preferredSet.size > 0);
+      const rawList = res.items || [];
       const initMap: Record<string, string> = {};
       const autoSelected: string[] = [];
-      list.forEach((it) => {
+      const preferredSelected: string[] = [];
+      const preferredSourceSet = new Set<string>();
+
+      rawList.forEach((it) => {
         if (it.matchedTargetTable) {
           initMap[it.sourceTable] = it.matchedTargetTable;
           // Auto-check high-confidence matches only; exclude already-mapped & ignored tables
@@ -115,10 +122,37 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
             autoSelected.push(it.sourceTable);
           }
         }
+        if (preferredSet.size > 0 && !it.alreadyMapped && !it.ignored) {
+          const matchedLower = it.matchedTargetTable?.toLowerCase();
+          if (matchedLower && preferredSet.has(matchedLower)) {
+            preferredSelected.push(it.sourceTable);
+            preferredSourceSet.add(it.sourceTable);
+          } else if (it.candidates && it.candidates.length > 0) {
+            const hitCandidate = it.candidates.find((c) => preferredSet.has(c.tableName.toLowerCase()));
+            if (hitCandidate) {
+              initMap[it.sourceTable] = hitCandidate.tableName;
+              preferredSelected.push(it.sourceTable);
+              preferredSourceSet.add(it.sourceTable);
+            }
+          }
+        }
       });
+
+      const list =
+        preferredSourceSet.size > 0
+          ? [
+              ...rawList.filter((it) => preferredSourceSet.has(it.sourceTable)),
+              ...rawList.filter((it) => !preferredSourceSet.has(it.sourceTable)),
+            ]
+          : rawList;
+
+      setItems(list);
+      setTargetTables(res.targetTables || []);
       setTargetOverrides(initMap);
-      setSelectedSources(autoSelected);
-      if (forceRefresh) {
+      setSelectedSources(preferredSelected.length > 0 ? preferredSelected : autoSelected);
+      if (preferredSelected.length > 0) {
+        message.info(`已自动定位并勾选刚通过结构迁移创建的 ${preferredSelected.length} 张目标表对应的映射项`);
+      } else if (forceRefresh) {
         message.success('已强制刷新源库与目标库最新表清单并重新完成智能匹配');
       }
     } catch (e: unknown) {
@@ -136,7 +170,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
       setWriteMode('AUTO');
       setPreCleanMode('NONE');
       setActiveRowKey(null);
-      loadPreview();
+      loadPreview(false, initialTargetTables);
     } else {
       setKeyword('');
       setTierFilter('ALL');
@@ -144,7 +178,7 @@ export default function BatchGenerateModal({ open, project, onClose, onGenerated
       setActiveRowKey(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, project.id]);
+  }, [open, project.id, initialTargetTables]);
 
   const baseTargetOptions = useMemo(() => buildTableSelectOptions(targetTables), [targetTables]);
 

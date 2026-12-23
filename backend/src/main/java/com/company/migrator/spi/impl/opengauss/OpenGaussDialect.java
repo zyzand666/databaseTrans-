@@ -112,11 +112,22 @@ public class OpenGaussDialect implements DbDialect {
             return "DATE".equals(nt);
         }
 
+        private static boolean isTimestampTzColumn(ColumnMeta col) {
+            if (col == null) {
+                return false;
+            }
+            if (col.getJdbcType() == Types.TIMESTAMP_WITH_TIMEZONE || col.getCanonicalType() == CanonicalType.TIMESTAMPTZ) {
+                return true;
+            }
+            String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
+            return nt.startsWith("TIMESTAMPTZ") || (nt.startsWith("TIMESTAMP") && nt.contains("TIME ZONE"));
+        }
+
         private static boolean isDateOrTimestampColumn(ColumnMeta col) {
             if (col == null) {
                 return false;
             }
-            if (isDateColumn(col)) {
+            if (isDateColumn(col) || isTimestampTzColumn(col)) {
                 return true;
             }
             String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
@@ -125,8 +136,13 @@ public class OpenGaussDialect implements DbDialect {
 
         @Override
         public CanonicalType toCanonical(ColumnMeta col) {
-            if (col != null && isDateOrTimestampColumn(col)) {
-                return CanonicalType.TIMESTAMP;
+            if (col != null) {
+                if (isTimestampTzColumn(col)) {
+                    return CanonicalType.TIMESTAMPTZ;
+                }
+                if (isDateOrTimestampColumn(col)) {
+                    return CanonicalType.TIMESTAMP;
+                }
             }
             return super.toCanonical(col);
         }

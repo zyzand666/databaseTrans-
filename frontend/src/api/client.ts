@@ -1013,7 +1013,7 @@ export const api = {
   executeDdl: async (
     projectId: string,
     payload: {
-      ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE';
+      ddlType: 'ALL' | 'CREATE_TABLE' | 'CREATE_INDEX' | 'CREATE_SEQUENCE' | 'COMMENT' | 'ALTER_TABLE';
       dropIfExists?: boolean;
       items: Array<{ sourceTable: string; targetTable: string; sqls: string[] }>;
     }

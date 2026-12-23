@@ -90,14 +90,26 @@ public class GenericMetadataInspector implements MetadataInspector {
         }
 
         Set<String> pkSet = new HashSet<String>();
+        List<int[]> pkSeqIdx = new ArrayList<int[]>();
+        List<String> pkRawCols = new ArrayList<String>();
         try (ResultSet rs = md.getPrimaryKeys(catalog, sPattern, table)) {
             while (rs.next()) {
                 String pkCol = rs.getString("COLUMN_NAME");
                 if (pkCol != null) {
+                    short keySeq = 0;
+                    try {
+                        keySeq = rs.getShort("KEY_SEQ");
+                    } catch (SQLException ignored) {
+                    }
                     pkSet.add(pkCol.toLowerCase());
-                    meta.getPrimaryKeys().add(pkCol);
+                    pkSeqIdx.add(new int[]{keySeq, pkRawCols.size()});
+                    pkRawCols.add(pkCol);
                 }
             }
+        }
+        pkSeqIdx.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));
+        for (int[] entry : pkSeqIdx) {
+            meta.getPrimaryKeys().add(pkRawCols.get(entry[1]));
         }
 
         try (ResultSet rs = md.getColumns(catalog, sPattern, table, "%")) {
@@ -111,7 +123,8 @@ public class GenericMetadataInspector implements MetadataInspector {
                 col.setLength(size);
                 col.setCharLength(size);
                 col.setPrecision(size);
-                col.setScale(rs.getInt("DECIMAL_DIGITS"));
+                int rawScale = rs.getInt("DECIMAL_DIGITS");
+                col.setScale(rawScale == -127 ? 0 : rawScale);
                 col.setNullable(rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls);
                 col.setPrimaryKey(pkSet.contains(name.toLowerCase()));
                 col.setDefaultValue(rs.getString("COLUMN_DEF"));

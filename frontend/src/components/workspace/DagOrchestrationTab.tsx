@@ -1102,6 +1102,29 @@ function InlineDepsEditor({
   );
 }
 
+function parseIgnoredTablesFromConfig(globalConfigJson?: string): string[] {
+  if (!globalConfigJson) return [];
+  try {
+    const parsed = JSON.parse(globalConfigJson) as Record<string, unknown>;
+    const raw = parsed?.ignoredTables;
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.map((x) => String(x || '').trim()).filter((x) => x.length > 0);
+    }
+    if (typeof raw === 'object') {
+      return Object.keys(raw as Record<string, unknown>)
+        .map((k) => k.trim())
+        .filter((k) => k.length > 0);
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return [];
+}
+
+const PENDING_BATCH_GEN_KEY = 'db_migrator_pending_batch_gen';
+const OPEN_BATCH_GEN_EVENT = 'dbm:open-batch-gen';
+
 interface Props {
   project: MigProject;
   targetDsName?: string;
@@ -1194,7 +1217,9 @@ export default function DagOrchestrationTab({
     }>
   >([]);
   const [selectedInferredKeys, setSelectedInferredKeys] = useState<string[]>([]);
-  const [ignoredSourceTables, setIgnoredSourceTables] = useState<string[]>([]);
+  const [ignoredSourceTables, setIgnoredSourceTables] = useState<string[]>(() =>
+    parseIgnoredTablesFromConfig(project.globalConfigJson)
+  );
 
   const loadDeletedJobs = useCallback(
     async (silent = false) => {
@@ -1229,6 +1254,7 @@ export default function DagOrchestrationTab({
     missingDisabled: MigMappingJob[];
   } | null>(null);
   const [batchGenOpen, setBatchGenOpen] = useState(false);
+  const [batchGenTargetTables, setBatchGenTargetTables] = useState<string[] | undefined>(undefined);
   const [ddlOpen, setDdlOpen] = useState(false);
   const [coverageOpen, setCoverageOpen] = useState(false);
   const [reviewTrackerOpen, setReviewTrackerOpen] = useState(false);
@@ -1939,7 +1965,7 @@ export default function DagOrchestrationTab({
     setToolsMenuOpen(false);
     dagVisibleRef.current = false;
     setOnlyDepsInDag(false);
-    setIgnoredSourceTables([]);
+    setIgnoredSourceTables(parseIgnoredTablesFromConfig(project.globalConfigJson));
     setJobsLoaded(false);
     setPage(1);
     setKeywordInput('');
@@ -1951,6 +1977,47 @@ export default function DagOrchestrationTab({
     setReviewTrackerJobFilter(null);
     setPendingRunConfirm(null);
     loadDagSummary();
+  }, [project.id]);
+
+  useEffect(() => {
+    const consumePending = (detail?: { projectId?: string; createdTables?: string[] }) => {
+      let targetProjectId = detail?.projectId;
+      let createdTables = detail?.createdTables;
+      if (!targetProjectId) {
+        try {
+          const raw = sessionStorage.getItem(PENDING_BATCH_GEN_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw) as { projectId?: string; createdTables?: string[]; ts?: number };
+          if (!parsed || parsed.projectId !== project.id) return;
+          if (typeof parsed.ts === 'number' && Date.now() - parsed.ts > 30000) {
+            sessionStorage.removeItem(PENDING_BATCH_GEN_KEY);
+            return;
+          }
+          targetProjectId = parsed.projectId;
+          createdTables = Array.isArray(parsed.createdTables) ? parsed.createdTables : undefined;
+        } catch {
+          return;
+        }
+      }
+      if (targetProjectId !== project.id) return;
+      try {
+        sessionStorage.removeItem(PENDING_BATCH_GEN_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      void refreshTargetTables(true);
+      setBatchGenTargetTables(createdTables && createdTables.length > 0 ? createdTables : undefined);
+      setBatchGenOpen(true);
+    };
+
+    consumePending();
+    const handler = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ projectId?: string; createdTables?: string[] }>;
+      consumePending(customEv.detail);
+    };
+    window.addEventListener(OPEN_BATCH_GEN_EVENT, handler);
+    return () => window.removeEventListener(OPEN_BATCH_GEN_EVENT, handler);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id]);
 
   const refreshSourceTables = async (force = false) => {
@@ -4466,7 +4533,11 @@ export default function DagOrchestrationTab({
           <BatchGenerateModal
             open={batchGenOpen}
             project={project}
-            onClose={() => setBatchGenOpen(false)}
+            initialTargetTables={batchGenTargetTables}
+            onClose={() => {
+              setBatchGenOpen(false);
+              setBatchGenTargetTables(undefined);
+            }}
             onGenerated={() => {
               void loadJobs();
               onJobsChanged?.();
@@ -4507,24 +4578,23 @@ export default function DagOrchestrationTab({
         </Suspense>
       )}
 
-      {ddlOpen && (
-        <Suspense fallback={null}>
-          <DdlMigrationModal
-            open={ddlOpen}
-            project={project}
-            excludedTables={ignoredSourceTables}
-            onClose={() => setDdlOpen(false)}
-            onExecuted={() => {
-              refreshTargetTables(false);
-            }}
-            onAfterCreateGenerateMappings={() => {
-              setDdlOpen(false);
-              void refreshTargetTables(true);
-              setBatchGenOpen(true);
-            }}
-          />
-        </Suspense>
-      )}
+      <Suspense fallback={null}>
+        <DdlMigrationModal
+          open={ddlOpen}
+          project={project}
+          excludedTables={ignoredSourceTables}
+          onClose={() => setDdlOpen(false)}
+          onExecuted={() => {
+            refreshTargetTables(false);
+          }}
+          onAfterCreateGenerateMappings={(createdTables) => {
+            setDdlOpen(false);
+            void refreshTargetTables(true);
+            setBatchGenTargetTables(createdTables && createdTables.length > 0 ? createdTables : undefined);
+            setBatchGenOpen(true);
+          }}
+        />
+      </Suspense>
 
       {Boolean(truncateGuard) && (
         <Suspense fallback={null}>

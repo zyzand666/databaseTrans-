@@ -8,6 +8,7 @@ import com.company.migrator.entity.MigProject;
 import com.company.migrator.mapper.MigProjectMapper;
 import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
+import com.company.migrator.spi.impl.mysql.MySqlDialect;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
@@ -65,7 +66,9 @@ public class MetadataService {
     private static final int MAX_CACHE_ENTRIES = 8000;
     private static final int IN_CLAUSE_CHUNK = 500;
     private static final int SCHEMA_FULL_SCAN_THRESHOLD = 50;
-    private static final Pattern PG_TYPE_MOD_PATTERN = Pattern.compile("\\((\\d+)(?:\\s*,\\s*(\\d+))?\\)");
+    static final Pattern PG_TYPE_MOD_PATTERN = Pattern.compile(
+            "\\(\\s*(\\d+)(?:\\s*,\\s*(\\d+)|\\s+(CHAR|BYTE))?\\s*\\)",
+            Pattern.CASE_INSENSITIVE);
 
     private enum BatchInspectOutcome {
         SUCCESS,
@@ -367,7 +370,8 @@ public class MetadataService {
             boolean supportsFastCatalog = !trimmedTable.isEmpty() && (
                     "ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType) || "DAMENG".equals(dbType)
                             || "OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "POSTGRES".equals(dbType)
-                            || "PG".equals(dbType) || "GAUSSDB".equals(dbType) || "MYSQL".equals(dbType));
+                            || "PG".equals(dbType) || "GAUSSDB".equals(dbType)
+                            || "MYSQL".equals(dbType) || "MARIADB".equals(dbType));
             if (supportsFastCatalog) {
                 Map<String, TableMeta> batch = inspectTablesBatch(dsId, s, Collections.singletonList(trimmedTable), forceRefresh);
                 TableMeta fastHit = batch.get(trimmedTable);
@@ -472,8 +476,8 @@ public class MetadataService {
             batchOutcome = batchInspectOracleOrDm(ds, dialect, dbType, s, missing, fetchedByUpper);
         } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "POSTGRES".equals(dbType)
                 || "PG".equals(dbType) || "GAUSSDB".equals(dbType)) {
-            batchOutcome = batchInspectPgOrOpenGauss(ds, dialect, s, missing, fetchedByUpper);
-        } else if ("MYSQL".equals(dbType)) {
+            batchOutcome = batchInspectPgOrOpenGauss(ds, dialect, dbType, s, missing, fetchedByUpper);
+        } else if ("MYSQL".equals(dbType) || "MARIADB".equals(dbType)) {
             batchOutcome = batchInspectMysql(ds, dialect, s, missing, fetchedByUpper);
         }
 
@@ -854,6 +858,32 @@ public class MetadataService {
             }
         }
 
+        // 2b. Batch DM8 IDENTITY columns via SYSCOLUMNS (INFO2 & 1 = 1), with safe fallback if restricted
+        Set<String> dmIdentityCols = new HashSet<String>();
+        if (!isOracle) {
+            String dmIdTableFilter = fullSchemaScan ? "" : ("AND t.NAME IN (" + placeholders + ") ");
+            String dmIdSql = "SELECT t.NAME, c.NAME FROM SYSCOLUMNS c "
+                    + "JOIN SYSOBJECTS t ON c.ID = t.ID "
+                    + "JOIN SYSOBJECTS s ON t.SCHID = s.ID "
+                    + "WHERE s.TYPE$ = 'SCH' AND s.NAME = ? " + dmIdTableFilter
+                    + "AND (c.INFO2 & 1) = 1";
+            try (PreparedStatement ps = conn.prepareStatement(dmIdSql)) {
+                bindOwnerAndTables(ps, owner, chunk);
+                ps.setFetchSize(2000);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String tn = rs.getString(1);
+                        String cn = rs.getString(2);
+                        if (tn == null || cn == null) continue;
+                        String tUpper = tn.toUpperCase();
+                        if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                        dmIdentityCols.add(tUpper + "\u0000" + cn.toUpperCase());
+                    }
+                }
+            } catch (SQLException ignored) {
+            }
+        }
+
         // 3. Batch columns (pure single-view query, ZERO view joins)
         String colWhere = fullSchemaScan
                 ? ownerOnlyWhere
@@ -911,6 +941,9 @@ public class MetadataService {
                         if (rs.getObject(6) != null) col.setScale(rs.getInt(6));
                         col.setNullable(!"N".equalsIgnoreCase(rs.getString(7)));
                         col.setDefaultValue(trimNullable(rs.getString(8)));
+                        if (dmIdentityCols.contains(tUpper + "\u0000" + cn.toUpperCase())) {
+                            col.setAutoIncrement(true);
+                        }
                     }
                     col.setComment(colCommentMap.get(tUpper + "\u0000" + cn.toUpperCase()));
                     List<String> pks = pkMap.get(tUpper);
@@ -952,8 +985,9 @@ public class MetadataService {
     }
 
     private BatchInspectOutcome batchInspectPgOrOpenGauss(MigDatasource ds, DbDialect dialect,
-                                                          String schema, List<String> tables,
+                                                          String dbType, String schema, List<String> tables,
                                                           Map<String, TableMeta> outByUpper) {
+        boolean isPurePostgreSql = "POSTGRESQL".equals(dbType) || "POSTGRES".equals(dbType) || "PG".equals(dbType);
         Connection acquired;
         try {
             acquired = dsManager.getConnection(ds);
@@ -983,8 +1017,10 @@ public class MetadataService {
                         ? "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
                         : ("AND c.relname IN (" + buildPlaceholders(tableCandidates.size()) + ") ");
 
+                // Order composite PK columns by exact ordinal position in con.conkey (compatible with PG 9.2.4 / openGauss)
                 Map<String, List<String>> pkMap = new HashMap<String, List<String>>();
-                String pkSql = "SELECT c.relname, a.attname "
+                Map<String, List<IndexColOrder>> pkOrdersByTable = new HashMap<String, List<IndexColOrder>>();
+                String pkSql = "SELECT c.relname, a.attname, a.attnum, con.conkey::text "
                         + "FROM pg_class c "
                         + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                         + "JOIN pg_constraint con ON con.conrelid = c.oid AND con.contype = 'p' "
@@ -1001,14 +1037,27 @@ public class MetadataService {
                             if (tn == null || cn == null) continue;
                             String tUpper = tn.toUpperCase();
                             if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
-                            pkMap.computeIfAbsent(tUpper, k -> new ArrayList<String>()).add(cn);
+                            int attnum = rs.getInt(3);
+                            String conkeyText = rs.getString(4);
+                            int ord = resolvePgIndkeyPosition(conkeyText, attnum);
+                            pkOrdersByTable.computeIfAbsent(tUpper, k -> new ArrayList<IndexColOrder>())
+                                    .add(new IndexColOrder(ord, cn, false));
                         }
                     }
+                    for (Map.Entry<String, List<IndexColOrder>> e : pkOrdersByTable.entrySet()) {
+                        e.getValue().sort(Comparator.comparingInt(o -> o.ordinal));
+                        List<String> orderedPks = new ArrayList<String>(e.getValue().size());
+                        for (IndexColOrder ico : e.getValue()) {
+                            orderedPks.add(ico.columnName);
+                        }
+                        pkMap.put(e.getKey(), orderedPks);
+                    }
                 } catch (SQLException ignored) {
+                    rollbackQuietlyIfNeeded(conn);
                 }
 
                 // Single-pass LEFT JOIN pg_description + pg_attrdef (replaces thousands of per-row col_description calls).
-                // Automatically degrades to comment-free catalog query if pg_description access is restricted.
+                // Automatically degrades to comment-free catalog query (preserving pg_attrdef defaults!) if pg_description is restricted.
                 String colSqlWithDesc = "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS full_type, "
                         + "t.typname, a.attnotnull, dc.description AS comments, dt.description AS tab_comment, "
                         + "pg_get_expr(ad.adbin, ad.adrelid) AS col_default "
@@ -1023,20 +1072,26 @@ public class MetadataService {
                         + "AND a.attnum > 0 AND NOT a.attisdropped "
                         + "ORDER BY c.relname, a.attnum";
                 String colSqlNoDesc = "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS full_type, "
-                        + "t.typname, a.attnotnull, NULL AS comments, NULL AS tab_comment, NULL AS col_default "
+                        + "t.typname, a.attnotnull, NULL AS comments, NULL AS tab_comment, "
+                        + "pg_get_expr(ad.adbin, ad.adrelid) AS col_default "
                         + "FROM pg_class c "
                         + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                         + "JOIN pg_attribute a ON a.attrelid = c.oid "
                         + "JOIN pg_type t ON t.oid = a.atttypid "
+                        + "LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum "
                         + "WHERE n.nspname IN (" + schemaPlaceholders + ") " + tableClause
                         + "AND a.attnum > 0 AND NOT a.attisdropped "
                         + "ORDER BY c.relname, a.attnum";
 
                 try {
-                    readPgColumnBatch(conn, dialect, targetSchema, schemaCandidates, tableCandidates, colSqlWithDesc, pkMap, wantedUpper, outByUpper);
+                    readPgColumnBatch(conn, dialect, isPurePostgreSql, targetSchema, schemaCandidates, tableCandidates, colSqlWithDesc, pkMap, wantedUpper, outByUpper);
                 } catch (SQLException descErr) {
+                    if (isConnectionLevelFailure(descErr)) {
+                        throw descErr;
+                    }
+                    rollbackQuietlyIfNeeded(conn);
                     log.debug("PG/openGauss pg_description join restricted ({}), falling back to comment-free catalog query", descErr.getMessage());
-                    readPgColumnBatch(conn, dialect, targetSchema, schemaCandidates, tableCandidates, colSqlNoDesc, pkMap, wantedUpper, outByUpper);
+                    readPgColumnBatch(conn, dialect, isPurePostgreSql, targetSchema, schemaCandidates, tableCandidates, colSqlNoDesc, pkMap, wantedUpper, outByUpper);
                 }
             }
             return BatchInspectOutcome.SUCCESS;
@@ -1047,6 +1102,18 @@ public class MetadataService {
                 return BatchInspectOutcome.CONNECTION_FAILED;
             }
             return BatchInspectOutcome.CATALOG_FALLBACK;
+        }
+    }
+
+    private static void rollbackQuietlyIfNeeded(Connection conn) {
+        if (conn == null) {
+            return;
+        }
+        try {
+            if (!conn.getAutoCommit()) {
+                conn.rollback();
+            }
+        } catch (SQLException ignored) {
         }
     }
 
@@ -1062,7 +1129,56 @@ public class MetadataService {
         }
     }
 
-    private void readPgColumnBatch(Connection conn, DbDialect dialect, String targetSchema,
+    static void applyPgTypeMetadata(ColumnMeta col, String fullType, String typName) {
+        String rawNative = (typName != null && !typName.trim().isEmpty())
+                ? typName.trim()
+                : (fullType != null ? fullType.trim() : "");
+        String rawLower = rawNative.toLowerCase(Locale.ROOT);
+        boolean isTemporalWithPrecision = "timestamp".equals(rawLower)
+                || "timestamptz".equals(rawLower)
+                || "time".equals(rawLower)
+                || "timetz".equals(rawLower);
+
+        String fullTrimmed = fullType != null ? fullType.trim() : null;
+        if ("interval".equals(rawLower) && fullTrimmed != null) {
+            String fullLower = fullTrimmed.toLowerCase(Locale.ROOT);
+            if (fullLower.startsWith("interval ") || fullLower.startsWith("interval(")) {
+                col.setNativeType(fullTrimmed);
+                return;
+            }
+        }
+
+        Matcher m = fullTrimmed != null ? PG_TYPE_MOD_PATTERN.matcher(fullTrimmed) : null;
+        if (m != null && m.find()) {
+            int first = Integer.parseInt(m.group(1));
+            if (isTemporalWithPrecision) {
+                col.setNativeType(rawNative + "(" + first + ")");
+                col.setPrecision(first);
+                col.setScale(first);
+            } else {
+                col.setNativeType(rawNative);
+                col.setLength(first);
+                col.setCharLength(first);
+                col.setPrecision(first);
+                if (m.group(2) != null) {
+                    col.setScale(Integer.parseInt(m.group(2)));
+                }
+                if (m.group(3) != null) {
+                    col.setCharUsed("CHAR".equalsIgnoreCase(m.group(3)) ? "C" : "B");
+                }
+            }
+        } else {
+            col.setNativeType(rawNative);
+            // Match JDBC fallback path for unbounded PG varchar (character varying with no length modifier)
+            if ("varchar".equals(rawLower)
+                    || (fullTrimmed != null && fullTrimmed.equalsIgnoreCase("character varying"))) {
+                col.setLength(Integer.MAX_VALUE);
+                col.setCharLength(Integer.MAX_VALUE);
+            }
+        }
+    }
+
+    private void readPgColumnBatch(Connection conn, DbDialect dialect, boolean isPurePostgreSql, String targetSchema,
                                    List<String> schemaCandidates, List<String> tableCandidates,
                                    String sql, Map<String, List<String>> pkMap,
                                    Set<String> wantedUpper,
@@ -1093,19 +1209,7 @@ public class MetadataService {
                     col.setName(cn);
                     String fullType = rs.getString(3);
                     String typName = rs.getString(4);
-                    col.setNativeType(typName != null ? typName : fullType);
-                    if (fullType != null) {
-                        Matcher m = PG_TYPE_MOD_PATTERN.matcher(fullType);
-                        if (m.find()) {
-                            int first = Integer.parseInt(m.group(1));
-                            col.setLength(first);
-                            col.setCharLength(first);
-                            col.setPrecision(first);
-                            if (m.group(2) != null) {
-                                col.setScale(Integer.parseInt(m.group(2)));
-                            }
-                        }
-                    }
+                    applyPgTypeMetadata(col, fullType, typName);
                     col.setNullable(!rs.getBoolean(5));
                     col.setComment(trimNullable(rs.getString(6)));
                     col.setDefaultValue(trimNullable(rs.getString(8)));
@@ -1119,6 +1223,11 @@ public class MetadataService {
                         }
                     }
                     populateJdbcAndCanonicalType(col, dialect, "POSTGRESQL");
+                    // Pure PostgreSQL DATE has no time component (unlike openGauss A-mode DATE)
+                    if (isPurePostgreSql && col.getJdbcType() == Types.DATE
+                            && "date".equalsIgnoreCase(col.getNativeType())) {
+                        col.setCanonicalType(CanonicalType.DATE);
+                    }
                     meta.getColumns().add(col);
                 }
             }
@@ -1142,6 +1251,17 @@ public class MetadataService {
             if (targetSchema == null || targetSchema.isEmpty()) {
                 return BatchInspectOutcome.CATALOG_FALLBACK;
             }
+            boolean isMariaDb = "MARIADB".equalsIgnoreCase(ds.getDbType());
+            if (!isMariaDb) {
+                try {
+                    String prodVer = conn.getMetaData() != null ? conn.getMetaData().getDatabaseProductVersion() : null;
+                    if (prodVer != null && prodVer.toLowerCase(Locale.ROOT).contains("mariadb")) {
+                        isMariaDb = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+
             boolean fullSchemaScan = tables.size() >= SCHEMA_FULL_SCAN_THRESHOLD;
             Set<String> wantedUpper = fullSchemaScan ? toUpperSet(tables) : null;
             int step = fullSchemaScan ? tables.size() : IN_CLAUSE_CHUNK;
@@ -1149,8 +1269,37 @@ public class MetadataService {
                 List<String> chunk = fullSchemaScan
                         ? null
                         : tables.subList(start, Math.min(tables.size(), start + IN_CLAUSE_CHUNK));
-                String sql = "SELECT table_name, column_name, data_type, character_maximum_length, "
-                        + "numeric_precision, numeric_scale, is_nullable, column_key, column_comment, column_default "
+
+                Map<String, String> tabCommentMap = new HashMap<String, String>();
+                String tabSql = "SELECT table_name, table_comment FROM information_schema.TABLES "
+                        + "WHERE table_schema = ?"
+                        + (fullSchemaScan ? " " : (" AND table_name IN (" + buildPlaceholders(chunk.size()) + ") "))
+                        + "AND table_comment IS NOT NULL AND table_comment <> ''";
+                try (PreparedStatement ps = conn.prepareStatement(tabSql)) {
+                    ps.setString(1, targetSchema);
+                    if (chunk != null) {
+                        for (int i = 0; i < chunk.size(); i++) {
+                            ps.setString(i + 2, chunk.get(i));
+                        }
+                    }
+                    ps.setFetchSize(2000);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            String tn = rs.getString(1);
+                            if (tn == null) continue;
+                            String tUpper = tn.toUpperCase();
+                            if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                            String cm = trimNullable(rs.getString(2));
+                            if (cm != null) {
+                                tabCommentMap.put(tUpper, cm);
+                            }
+                        }
+                    }
+                } catch (SQLException ignored) {
+                }
+
+                String sql = "SELECT table_name, column_name, data_type, column_type, character_maximum_length, "
+                        + "numeric_precision, numeric_scale, is_nullable, column_key, column_comment, column_default, extra "
                         + "FROM information_schema.COLUMNS "
                         + "WHERE table_schema = ?"
                         + (fullSchemaScan ? " " : (" AND table_name IN (" + buildPlaceholders(chunk.size()) + ") "))
@@ -1175,26 +1324,40 @@ public class MetadataService {
                                 meta = new TableMeta();
                                 meta.setSchema(targetSchema);
                                 meta.setTableName(tn);
+                                meta.setComment(tabCommentMap.get(tUpper));
                                 outByUpper.put(tUpper, meta);
                             }
                             ColumnMeta col = new ColumnMeta();
                             col.setName(cn);
-                            col.setNativeType(rs.getString(3));
-                            if (rs.getObject(4) != null) {
-                                int len = (int) Math.min(Integer.MAX_VALUE, rs.getLong(4));
+                            String dataType = rs.getString(3);
+                            String colType = rs.getString(4);
+                            col.setNativeType((colType != null && !colType.trim().isEmpty()) ? colType.trim() : dataType);
+                            if (rs.getObject(5) != null) {
+                                int len = (int) Math.min(Integer.MAX_VALUE, rs.getLong(5));
                                 col.setLength(len);
                                 col.setCharLength(len);
                             }
-                            if (rs.getObject(5) != null) col.setPrecision(rs.getInt(5));
-                            if (rs.getObject(6) != null) col.setScale(rs.getInt(6));
-                            col.setNullable(!"NO".equalsIgnoreCase(rs.getString(7)));
-                            boolean isPk = "PRI".equalsIgnoreCase(rs.getString(8));
+                            if (rs.getObject(6) != null) {
+                                int prec = rs.getInt(6);
+                                col.setPrecision(prec);
+                                if (col.getLength() <= 0 && "bit".equalsIgnoreCase(dataType) && prec > 0) {
+                                    col.setLength(prec);
+                                }
+                            }
+                            if (rs.getObject(7) != null) col.setScale(rs.getInt(7));
+                            col.setNullable(!"NO".equalsIgnoreCase(rs.getString(8)));
+                            boolean isPk = "PRI".equalsIgnoreCase(rs.getString(9));
                             col.setPrimaryKey(isPk);
                             if (isPk) {
                                 meta.getPrimaryKeys().add(cn);
                             }
-                            col.setComment(trimNullable(rs.getString(9)));
-                            col.setDefaultValue(trimNullable(rs.getString(10)));
+                            col.setComment(trimNullable(rs.getString(10)));
+                            String extra = rs.getString(12);
+                            if (extra != null && extra.toLowerCase(Locale.ROOT).contains("auto_increment")) {
+                                col.setAutoIncrement(true);
+                            }
+                            col.setDefaultValue(MySqlDialect.normalizeMysqlDefaultValue(
+                                    rs.getString(11), dataType, extra, isMariaDb));
                             populateJdbcAndCanonicalType(col, dialect, "MYSQL");
                             meta.getColumns().add(col);
                         }
@@ -1228,15 +1391,32 @@ public class MetadataService {
         if (nativeType == null || nativeType.trim().isEmpty()) {
             return 0;
         }
-        String nt = nativeType.trim().toUpperCase();
+        String nt = nativeType.trim().toUpperCase(Locale.ROOT);
+        // PG/openGauss array types (_int4, _text, _bytea, text[], etc.)
+        if (nt.startsWith("_") || nt.endsWith("[]")) {
+            return Types.ARRAY;
+        }
+        if ("MYSQL".equals(dialectFamily) && "TINYINT(1)".equals(nt)) {
+            return Types.BIT;
+        }
         int paren = nt.indexOf('(');
         String base = paren > 0 ? nt.substring(0, paren).trim() : nt;
+        if (base.endsWith(" ZEROFILL")) {
+            base = base.substring(0, base.length() - " ZEROFILL".length()).trim();
+        }
         if (base.endsWith(" UNSIGNED")) {
             base = base.substring(0, base.length() - " UNSIGNED".length()).trim();
         }
         boolean isPg = "POSTGRESQL".equals(dialectFamily);
 
-        if (base.startsWith("TIMESTAMP") || "TIMESTAMPTZ".equals(base) || "DATETIME".equals(base)) {
+        if ("INTERVAL".equals(base) || base.startsWith("INTERVAL ")
+                || "POINT".equals(base) || base.endsWith("RANGE")) {
+            return Types.OTHER;
+        }
+        if ("TIMESTAMPTZ".equals(base) || (base.startsWith("TIMESTAMP") && nt.contains("TIME ZONE"))) {
+            return Types.TIMESTAMP_WITH_TIMEZONE;
+        }
+        if (base.startsWith("TIMESTAMP") || "DATETIME".equals(base)) {
             return Types.TIMESTAMP;
         }
         if (base.startsWith("TIME") || "TIMETZ".equals(base)) {
@@ -1248,7 +1428,7 @@ public class MetadataService {
         if ("BOOL".equals(base) || "BOOLEAN".equals(base)) {
             return Types.BOOLEAN;
         }
-        if ("BIT".equals(base) || "VARBIT".equals(base)) {
+        if ("BIT".equals(base) || "VARBIT".equals(base) || "BIT VARYING".equals(base)) {
             return Types.BIT;
         }
         if ("TINYINT".equals(base) || "INT1".equals(base) || "BYTE".equals(base)) {
@@ -1453,7 +1633,7 @@ public class MetadataService {
         } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "POSTGRES".equals(dbType)
                 || "PG".equals(dbType) || "GAUSSDB".equals(dbType)) {
             batchOk = batchInspectPgOrOpenGaussIndexes(ds, s, missing, fetchedByUpper);
-        } else if ("MYSQL".equals(dbType)) {
+        } else if ("MYSQL".equals(dbType) || "MARIADB".equals(dbType)) {
             batchOk = batchInspectMysqlIndexes(ds, s, missing, fetchedByUpper);
         }
 
@@ -1767,7 +1947,10 @@ public class MetadataService {
                         ? "AND t.relkind IN ('r', 'p') "
                         : ("AND t.relname IN (" + buildPlaceholders(tableCandidates.size()) + ") ");
 
-                String sql = "SELECT t.relname, i.relname, ix.indisunique, a.attname, a.attnum, ix.indkey::text, ix.indoption::text "
+                // Exclude partial indexes (indpred IS NULL), expression indexes (indexprs IS NULL and no 0 in indkey),
+                // and slice INCLUDE covering columns via indnkeyatts (PG 11+) with clean fallback for openGauss / PG 9.2.4.
+                String sqlWithKeyAtts = "SELECT t.relname, i.relname, ix.indisunique, a.attname, a.attnum, "
+                        + "ix.indkey::text, ix.indoption::text, ix.indnkeyatts "
                         + "FROM pg_index ix "
                         + "JOIN pg_class t ON t.oid = ix.indrelid "
                         + "JOIN pg_class i ON i.oid = ix.indexrelid "
@@ -1775,39 +1958,50 @@ public class MetadataService {
                         + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) "
                         + "WHERE n.nspname IN (" + schemaPlaceholders + ") " + tableClause
                         + "AND NOT ix.indisprimary AND ix.indisvalid "
+                        + "AND ix.indpred IS NULL "
+                        + "AND ix.indexprs IS NULL "
+                        + "AND NOT (0 = ANY(ix.indkey::int2[])) "
+                        + "ORDER BY t.relname, i.relname";
+                String sqlLegacyPg = "SELECT t.relname, i.relname, ix.indisunique, a.attname, a.attnum, "
+                        + "ix.indkey::text, ix.indoption::text, NULL AS indnkeyatts "
+                        + "FROM pg_index ix "
+                        + "JOIN pg_class t ON t.oid = ix.indrelid "
+                        + "JOIN pg_class i ON i.oid = ix.indexrelid "
+                        + "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                        + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) "
+                        + "WHERE n.nspname IN (" + schemaPlaceholders + ") " + tableClause
+                        + "AND NOT ix.indisprimary AND ix.indisvalid "
+                        + "AND ix.indpred IS NULL "
+                        + "AND ix.indexprs IS NULL "
                         + "ORDER BY t.relname, i.relname";
 
                 Map<String, Map<String, List<IndexColOrder>>> tmpByTbl = new LinkedHashMap<String, Map<String, List<IndexColOrder>>>();
                 Map<String, Map<String, Boolean>> uniqByTbl = new HashMap<String, Map<String, Boolean>>();
-                try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                    bindPgCandidates(ps, schemaCandidates, tableCandidates);
-                    ps.setFetchSize(2000);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            String tbl = rs.getString(1);
-                            String idxName = rs.getString(2);
-                            boolean unique = rs.getBoolean(3);
-                            String col = rs.getString(4);
-                            int attnum = rs.getInt(5);
-                            String indkeyText = rs.getString(6);
-                            String indoptText = rs.getString(7);
-                            if (tbl == null || idxName == null || col == null) continue;
-                            String tUpper = tbl.toUpperCase();
-                            if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
-                            int ord = resolvePgIndkeyPosition(indkeyText, attnum);
-                            boolean desc = resolvePgIndoptionDesc(indoptText, ord);
-                            uniqByTbl.computeIfAbsent(tUpper, k -> new HashMap<String, Boolean>()).put(idxName, unique);
-                            tmpByTbl.computeIfAbsent(tUpper, k -> new LinkedHashMap<String, List<IndexColOrder>>())
-                                    .computeIfAbsent(idxName, k -> new ArrayList<IndexColOrder>())
-                                    .add(new IndexColOrder(ord, col, desc));
-                        }
+                Set<String> invalidIndexes = new HashSet<String>();
+                try {
+                    readPgIndexChunk(conn, schemaCandidates, tableCandidates, sqlWithKeyAtts,
+                            wantedUpper, tmpByTbl, uniqByTbl, invalidIndexes);
+                } catch (SQLException keyAttErr) {
+                    if (isConnectionLevelFailure(keyAttErr)) {
+                        throw keyAttErr;
                     }
+                    rollbackQuietlyIfNeeded(conn);
+                    tmpByTbl.clear();
+                    uniqByTbl.clear();
+                    invalidIndexes.clear();
+                    log.debug("PG/openGauss indnkeyatts index query unavailable ({}), falling back to PG 9.x compatible query",
+                            keyAttErr.getMessage());
+                    readPgIndexChunk(conn, schemaCandidates, tableCandidates, sqlLegacyPg,
+                            wantedUpper, tmpByTbl, uniqByTbl, invalidIndexes);
                 }
                 for (Map.Entry<String, Map<String, List<IndexColOrder>>> te : tmpByTbl.entrySet()) {
                     String tUpper = te.getKey();
                     Map<String, Boolean> uMap = uniqByTbl.get(tUpper);
                     List<SecondaryIndexMeta> list = outByUpper.computeIfAbsent(tUpper, k -> new ArrayList<SecondaryIndexMeta>());
                     for (Map.Entry<String, List<IndexColOrder>> ie : te.getValue().entrySet()) {
+                        if (invalidIndexes.contains(tUpper + "\u0000" + ie.getKey())) {
+                            continue;
+                        }
                         ie.getValue().sort(Comparator.comparingInt(o -> o.ordinal));
                         SecondaryIndexMeta im = new SecondaryIndexMeta(ie.getKey(), uMap != null && Boolean.TRUE.equals(uMap.get(ie.getKey())));
                         for (IndexColOrder ico : ie.getValue()) {
@@ -1823,6 +2017,51 @@ public class MetadataService {
         } catch (Exception e) {
             log.warn("Batch index inspect failed for PG/openGauss ({}): {}", schema, e.getMessage());
             return false;
+        }
+    }
+
+    private void readPgIndexChunk(Connection conn, List<String> schemaCandidates, List<String> tableCandidates,
+                                  String sql, Set<String> wantedUpper,
+                                  Map<String, Map<String, List<IndexColOrder>>> tmpByTbl,
+                                  Map<String, Map<String, Boolean>> uniqByTbl,
+                                  Set<String> invalidIndexes) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            bindPgCandidates(ps, schemaCandidates, tableCandidates);
+            ps.setFetchSize(2000);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String tbl = rs.getString(1);
+                    String idxName = rs.getString(2);
+                    boolean unique = rs.getBoolean(3);
+                    String col = rs.getString(4);
+                    int attnum = rs.getInt(5);
+                    String indkeyText = rs.getString(6);
+                    String indoptText = rs.getString(7);
+                    Object keyAttsObj = rs.getObject(8);
+                    int indnkeyatts = (keyAttsObj instanceof Number) ? ((Number) keyAttsObj).intValue() : 0;
+                    if (tbl == null || idxName == null || col == null) continue;
+                    String tUpper = tbl.toUpperCase();
+                    if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                    // Defensive check: reject entire index if any expression slot (attnum=0) exists in indkey
+                    if (pgIndkeyHasExpression(indkeyText)) {
+                        invalidIndexes.add(tUpper + "\u0000" + idxName);
+                        continue;
+                    }
+                    int ord = resolvePgIndkeyPosition(indkeyText, attnum);
+                    if (ord < 0 || ord == Integer.MAX_VALUE) {
+                        continue;
+                    }
+                    // PG 11+ INCLUDE (covering) columns sit at positions >= indnkeyatts and must NOT become key columns
+                    if (indnkeyatts > 0 && ord >= indnkeyatts) {
+                        continue;
+                    }
+                    boolean desc = resolvePgIndoptionDesc(indoptText, ord);
+                    uniqByTbl.computeIfAbsent(tUpper, k -> new HashMap<String, Boolean>()).put(idxName, unique);
+                    tmpByTbl.computeIfAbsent(tUpper, k -> new LinkedHashMap<String, List<IndexColOrder>>())
+                            .computeIfAbsent(idxName, k -> new ArrayList<IndexColOrder>())
+                            .add(new IndexColOrder(ord, col, desc));
+                }
+            }
         }
     }
 
@@ -1842,7 +2081,7 @@ public class MetadataService {
                 List<String> chunk = fullSchemaScan
                         ? null
                         : tables.subList(start, Math.min(tables.size(), start + IN_CLAUSE_CHUNK));
-                String sql = "SELECT table_name, index_name, non_unique, column_name, seq_in_index "
+                String sql = "SELECT table_name, index_name, non_unique, column_name, seq_in_index, index_type, collation "
                         + "FROM information_schema.STATISTICS "
                         + "WHERE table_schema = ?"
                         + (fullSchemaScan ? " " : (" AND table_name IN (" + buildPlaceholders(chunk.size()) + ") "))
@@ -1850,6 +2089,7 @@ public class MetadataService {
                         + "ORDER BY table_name, index_name, seq_in_index";
 
                 Map<String, Map<String, SecondaryIndexMeta>> tmpByTbl = new LinkedHashMap<String, Map<String, SecondaryIndexMeta>>();
+                Set<String> invalidIndexes = new HashSet<String>();
                 try (PreparedStatement ps = conn.prepareStatement(sql)) {
                     ps.setString(1, targetSchema);
                     if (chunk != null) {
@@ -1862,21 +2102,47 @@ public class MetadataService {
                         while (rs.next()) {
                             String tbl = rs.getString(1);
                             String idxName = rs.getString(2);
-                            boolean unique = rs.getInt(3) == 0;
-                            String col = rs.getString(4);
-                            if (tbl == null || idxName == null || col == null) continue;
+                            if (tbl == null || idxName == null) continue;
                             String tUpper = tbl.toUpperCase();
                             if (wantedUpper != null && !wantedUpper.contains(tUpper)) continue;
+                            String idxKey = tUpper + "\u0000" + idxName;
+                            String indexType = rs.getString(6);
+                            // Skip non-B-tree indexes (FULLTEXT, SPATIAL, RTREE, etc.)
+                            if (indexType != null && !indexType.trim().isEmpty()
+                                    && !"BTREE".equalsIgnoreCase(indexType.trim())) {
+                                invalidIndexes.add(idxKey);
+                                continue;
+                            }
+                            String col = rs.getString(4);
+                            // MySQL 8.0 functional index column has column_name IS NULL: drop ENTIRE index so prefix is never promoted to a broken UNIQUE index
+                            if (col == null || col.trim().isEmpty()) {
+                                invalidIndexes.add(idxKey);
+                                continue;
+                            }
+                            if (invalidIndexes.contains(idxKey)) {
+                                continue;
+                            }
+                            boolean unique = rs.getInt(3) == 0;
+                            String collation = rs.getString(7);
+                            boolean desc = collation != null && "D".equalsIgnoreCase(collation.trim());
                             Map<String, SecondaryIndexMeta> tblMap = tmpByTbl.computeIfAbsent(
                                     tUpper, k -> new LinkedHashMap<String, SecondaryIndexMeta>());
                             SecondaryIndexMeta im = tblMap.computeIfAbsent(idxName, k -> new SecondaryIndexMeta(idxName, unique));
-                            im.getColumns().add(col);
+                            im.addColumn(col, desc);
                         }
                     }
                 }
                 for (Map.Entry<String, Map<String, SecondaryIndexMeta>> te : tmpByTbl.entrySet()) {
-                    List<SecondaryIndexMeta> list = outByUpper.computeIfAbsent(te.getKey(), k -> new ArrayList<SecondaryIndexMeta>());
-                    list.addAll(te.getValue().values());
+                    String tUpper = te.getKey();
+                    List<SecondaryIndexMeta> list = outByUpper.computeIfAbsent(tUpper, k -> new ArrayList<SecondaryIndexMeta>());
+                    for (Map.Entry<String, SecondaryIndexMeta> ie : te.getValue().entrySet()) {
+                        if (invalidIndexes.contains(tUpper + "\u0000" + ie.getKey())) {
+                            continue;
+                        }
+                        if (!ie.getValue().getColumns().isEmpty()) {
+                            list.add(ie.getValue());
+                        }
+                    }
                 }
             }
             return true;
@@ -1942,10 +2208,10 @@ public class MetadataService {
             String catalogArg = null;
             String schemaArg = s;
             String tableArg = table;
-            if ("MYSQL".equals(dbType)) {
+            if ("MYSQL".equals(dbType) || "MARIADB".equals(dbType)) {
                 catalogArg = s != null ? s : conn.getCatalog();
                 schemaArg = null;
-            } else if ("ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType)) {
+            } else if ("ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType) || "DAMENG".equals(dbType)) {
                 schemaArg = s != null ? s.toUpperCase() : null;
                 tableArg = table != null ? table.toUpperCase() : null;
             }
@@ -1964,12 +2230,17 @@ public class MetadataService {
         try (ResultSet rs = md.getIndexInfo(catalog, schema, table, false, true)) {
             Map<String, List<IndexColOrder>> tmp = new LinkedHashMap<String, List<IndexColOrder>>();
             Map<String, Boolean> uniqMap = new LinkedHashMap<String, Boolean>();
+            Set<String> invalidIndexes = new HashSet<String>();
             while (rs.next()) {
                 short type = rs.getShort("TYPE");
                 if (type == DatabaseMetaData.tableIndexStatistic) continue;
                 String idxName = rs.getString("INDEX_NAME");
+                if (idxName == null) continue;
                 String colName = rs.getString("COLUMN_NAME");
-                if (idxName == null || colName == null) continue;
+                if (colName == null || colName.trim().isEmpty()) {
+                    invalidIndexes.add(idxName);
+                    continue;
+                }
                 boolean nonUnique = rs.getBoolean("NON_UNIQUE");
                 short ord = rs.getShort("ORDINAL_POSITION");
                 boolean desc = "D".equalsIgnoreCase(rs.getString("ASC_OR_DESC"));
@@ -1978,6 +2249,7 @@ public class MetadataService {
                         .add(new IndexColOrder(ord, colName, desc));
             }
             for (Map.Entry<String, List<IndexColOrder>> e : tmp.entrySet()) {
+                if (invalidIndexes.contains(e.getKey())) continue;
                 e.getValue().sort(Comparator.comparingInt(o -> o.ordinal));
                 SecondaryIndexMeta im = new SecondaryIndexMeta(e.getKey(), Boolean.TRUE.equals(uniqMap.get(e.getKey())));
                 for (IndexColOrder ico : e.getValue()) {
@@ -1991,41 +2263,53 @@ public class MetadataService {
         return list;
     }
 
-    private static int resolvePgIndkeyPosition(String indkeyText, int attnum) {
-        if (indkeyText == null || indkeyText.trim().isEmpty()) {
+    static List<Integer> parsePgIntList(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        String[] parts = text.trim().split("[^0-9-]+");
+        List<Integer> nums = new ArrayList<Integer>(parts.length);
+        for (String p : parts) {
+            if (p.isEmpty()) continue;
+            try {
+                nums.add(Integer.parseInt(p));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return nums;
+    }
+
+    static boolean pgIndkeyHasExpression(String indkeyText) {
+        for (Integer v : parsePgIntList(indkeyText)) {
+            if (v != null && v.intValue() == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int resolvePgIndkeyPosition(String indkeyText, int attnum) {
+        List<Integer> nums = parsePgIntList(indkeyText);
+        if (nums.isEmpty()) {
             return attnum;
         }
-        String[] parts = indkeyText.trim().split("[^0-9-]+");
-        for (int i = 0; i < parts.length; i++) {
-            if (parts[i].isEmpty()) continue;
-            try {
-                if (Integer.parseInt(parts[i]) == attnum) {
-                    return i;
-                }
-            } catch (NumberFormatException ignored) {
+        for (int i = 0; i < nums.size(); i++) {
+            if (nums.get(i).intValue() == attnum) {
+                return i;
             }
         }
         return Integer.MAX_VALUE;
     }
 
-    private static boolean resolvePgIndoptionDesc(String indoptText, int pos) {
-        if (indoptText == null || indoptText.trim().isEmpty() || pos < 0) {
+    static boolean resolvePgIndoptionDesc(String indoptText, int pos) {
+        if (pos < 0) {
             return false;
         }
-        String[] parts = indoptText.trim().split("[^0-9-]+");
-        int idx = 0;
-        for (String p : parts) {
-            if (p.isEmpty()) continue;
-            if (idx == pos) {
-                try {
-                    return (Integer.parseInt(p) & 1) != 0;
-                } catch (NumberFormatException ignored) {
-                    return false;
-                }
-            }
-            idx++;
+        List<Integer> nums = parsePgIntList(indoptText);
+        if (pos >= nums.size()) {
+            return false;
         }
-        return false;
+        return (nums.get(pos).intValue() & 1) != 0;
     }
 
     private static class IndexColOrder {
@@ -2080,8 +2364,10 @@ public class MetadataService {
     }
 
     /**
-     * Cached sequence catalog inspection for Oracle / DM8 / openGauss / PostgreSQL.
+     * Cached sequence catalog inspection for Oracle / DM8 / openGauss / PostgreSQL / H2.
      * Uses BigDecimal for Oracle 28-digit min/max/last values to avoid 64-bit numeric overflow.
+     * Normalizes lastNumber to the next-to-issue value across all dialects and propagates connection/SQL errors
+     * without poisoning the cache with empty lists.
      */
     @SuppressWarnings("unchecked")
     public List<SequenceObjectMeta> listSequences(Long dsId, String schema, boolean forceRefresh) {
@@ -2107,16 +2393,41 @@ public class MetadataService {
                 }
             }
             long startEpoch = cacheEpoch.get();
-            String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase() : "";
-            List<SequenceObjectMeta> res = new ArrayList<SequenceObjectMeta>();
-            try (Connection conn = dsManager.getConnection(ds)) {
-                if ("ORACLE".equals(dbType) || "DM8".equals(dbType) || "DM".equals(dbType)) {
-                    res = listOracleOrDmSequences(conn, s, "ORACLE".equals(dbType));
-                } else if ("OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType) || "GAUSSDB".equals(dbType)) {
-                    res = listPgOrOpenGaussSequences(conn, s);
+            String dbType = ds.getDbType() != null ? ds.getDbType().trim().toUpperCase(Locale.ROOT) : "";
+            boolean isOracleOrDm = "ORACLE".equals(dbType) || "DM8".equals(dbType)
+                    || "DM".equals(dbType) || "DAMENG".equals(dbType);
+            boolean isPgOrOpenGauss = "OPENGAUSS".equals(dbType) || "POSTGRESQL".equals(dbType)
+                    || "POSTGRES".equals(dbType) || "PG".equals(dbType) || "GAUSSDB".equals(dbType);
+            boolean isH2 = "H2".equals(dbType);
+            if (!isOracleOrDm && !isPgOrOpenGauss && !isH2) {
+                List<SequenceObjectMeta> empty = Collections.emptyList();
+                putCacheIfFresh(key, empty, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
+                return empty;
+            }
+            if (!forceRefresh) {
+                UnreachableDsEntry unreach = getActiveUnreachable(ds);
+                if (unreach != null) {
+                    throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取序列清单失败: " + unreach.message);
                 }
+            }
+            List<SequenceObjectMeta> res;
+            try (Connection conn = dsManager.getConnection(ds)) {
+                clearUnreachableDsCache(dsId);
+                if (isOracleOrDm) {
+                    res = listOracleOrDmSequences(conn, s, "ORACLE".equals(dbType));
+                } else if (isPgOrOpenGauss) {
+                    res = listPgOrOpenGaussSequences(conn, s);
+                } else {
+                    res = listH2Sequences(conn, s);
+                }
+            } catch (BizException e) {
+                throw e;
             } catch (Exception e) {
                 log.warn("Failed to inspect sequences for dsId={} ({}): {}", dsId, dbType, e.getMessage());
+                if (isConnectionLevelFailure(e)) {
+                    markDatasourceUnreachable(ds, e.getMessage());
+                }
+                throw new BizException(ErrorCode.DATASOURCE_CONN_ERR, "获取序列清单失败: " + e.getMessage(), e);
             }
             List<SequenceObjectMeta> immutable = Collections.unmodifiableList(res);
             putCacheIfFresh(key, immutable, System.currentTimeMillis() + CACHE_TTL_MS, startEpoch);
@@ -2124,27 +2435,39 @@ public class MetadataService {
         }
     }
 
-    private List<SequenceObjectMeta> listOracleOrDmSequences(Connection conn, String schema, boolean isOracle) {
+    private List<SequenceObjectMeta> listOracleOrDmSequences(Connection conn, String schema, boolean isOracle) throws SQLException {
         String owner = resolveUpperOwner(conn, schema);
         String loginUser = resolveLoginUserUpper(conn);
         boolean preferUserViews = isOracle && owner != null && loginUser != null && loginUser.equalsIgnoreCase(owner);
 
+        SQLException lastErr = null;
         if (preferUserViews) {
-            List<SequenceObjectMeta> userList = queryOracleOrDmSequences(conn, null, true);
-            if (userList != null && !userList.isEmpty()) {
-                return userList;
+            try {
+                List<SequenceObjectMeta> userList = queryOracleOrDmSequences(conn, null, true);
+                if (!userList.isEmpty()) {
+                    return userList;
+                }
+            } catch (SQLException e) {
+                if (isConnectionLevelFailure(e)) {
+                    throw e;
+                }
+                lastErr = e;
             }
         }
         if (owner != null && !owner.isEmpty()) {
-            List<SequenceObjectMeta> allList = queryOracleOrDmSequences(conn, owner, false);
-            if (allList != null) {
-                return allList;
+            try {
+                return queryOracleOrDmSequences(conn, owner, false);
+            } catch (SQLException e) {
+                throw e;
             }
+        }
+        if (lastErr != null) {
+            throw lastErr;
         }
         return new ArrayList<SequenceObjectMeta>();
     }
 
-    private List<SequenceObjectMeta> queryOracleOrDmSequences(Connection conn, String owner, boolean useUserViews) {
+    private List<SequenceObjectMeta> queryOracleOrDmSequences(Connection conn, String owner, boolean useUserViews) throws SQLException {
         String sql = useUserViews
                 ? "SELECT sequence_name, min_value, max_value, increment_by, cycle_flag, cache_size, last_number "
                 + "FROM user_sequences ORDER BY sequence_name"
@@ -2176,11 +2499,31 @@ public class MetadataService {
             return list;
         } catch (SQLException e) {
             log.debug("Query {}_sequences failed ({}): {}", useUserViews ? "user" : "all", owner, e.getMessage());
-            return null;
+            throw e;
         }
     }
 
-    private List<SequenceObjectMeta> listPgOrOpenGaussSequences(Connection conn, String schema) {
+    static BigDecimal computePgNextSequenceNumber(BigDecimal lastValue, BigDecimal startValue,
+                                                  BigDecimal incrementBy, boolean isCalled) {
+        BigDecimal inc = (incrementBy != null && incrementBy.compareTo(BigDecimal.ZERO) != 0)
+                ? incrementBy : BigDecimal.ONE;
+        if (isCalled) {
+            if (lastValue != null) {
+                return lastValue.add(inc);
+            }
+            return startValue != null ? startValue : BigDecimal.ONE;
+        }
+        if (lastValue != null) {
+            return lastValue;
+        }
+        return startValue != null ? startValue : BigDecimal.ONE;
+    }
+
+    private static String quotePgIdent(String ident) {
+        return "\"" + ident.replace("\"", "\"\"") + "\"";
+    }
+
+    private List<SequenceObjectMeta> listPgOrOpenGaussSequences(Connection conn, String schema) throws SQLException {
         List<SequenceObjectMeta> list = new ArrayList<SequenceObjectMeta>();
         String targetSchema = (schema != null && !schema.trim().isEmpty())
                 ? schema.trim()
@@ -2197,8 +2540,8 @@ public class MetadataService {
         List<String> schemaCandidates = collectCaseVariants(Collections.singletonList(targetSchema));
         String placeholders = buildPlaceholders(schemaCandidates.size());
 
-        // 1. Standard PG 10+ / openGauss pg_sequences view
-        String pgSeqSql = "SELECT sequencename, min_value, max_value, increment_by, cycle, cache_size, COALESCE(last_value, start_value) "
+        // 1. Standard PG 10+ pg_sequences view (last_value IS NOT NULL means already called -> next is last_value + increment_by)
+        String pgSeqSql = "SELECT sequencename, min_value, max_value, increment_by, cycle, cache_size, last_value, start_value "
                 + "FROM pg_sequences WHERE schemaname IN (" + placeholders + ") ORDER BY sequencename";
         try (PreparedStatement ps = conn.prepareStatement(pgSeqSql)) {
             bindPgCandidates(ps, schemaCandidates, null);
@@ -2207,41 +2550,186 @@ public class MetadataService {
                 while (rs.next()) {
                     String name = rs.getString(1);
                     if (name == null || name.trim().isEmpty()) continue;
+                    BigDecimal inc = rs.getBigDecimal(4);
+                    BigDecimal lastVal = rs.getBigDecimal(7);
+                    BigDecimal startVal = rs.getBigDecimal(8);
                     SequenceObjectMeta sm = new SequenceObjectMeta();
                     sm.setSequenceName(name.trim());
                     sm.setMinValue(rs.getBigDecimal(2));
                     sm.setMaxValue(rs.getBigDecimal(3));
-                    sm.setIncrementBy(rs.getBigDecimal(4));
+                    sm.setIncrementBy(inc != null ? inc : BigDecimal.ONE);
                     sm.setCycle(rs.getBoolean(5));
                     sm.setCacheSize(rs.getBigDecimal(6));
-                    sm.setLastNumber(rs.getBigDecimal(7));
+                    sm.setLastNumber(computePgNextSequenceNumber(lastVal, startVal, inc, lastVal != null));
                     list.add(sm);
                 }
             }
             return list;
         } catch (SQLException e) {
-            log.debug("pg_sequences unavailable, falling back to pg_class relkind='S': {}", e.getMessage());
+            if (isConnectionLevelFailure(e)) {
+                throw e;
+            }
+            rollbackQuietlyIfNeeded(conn);
+            log.debug("pg_sequences unavailable, falling back to openGauss/PG 9.x pg_class + sequence relation inspection: {}",
+                    e.getMessage());
         }
 
-        // 2. Fallback for older openGauss / PG 9.x
-        String fallbackSql = "SELECT c.relname FROM pg_class c "
+        // 2. Real openGauss (PG 9.2.4 compat) / PG < 10 fallback: list from pg_class and inspect each sequence relation
+        String fallbackSql = "SELECT n.nspname, c.relname, c.oid FROM pg_class c "
                 + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 + "WHERE n.nspname IN (" + placeholders + ") AND c.relkind = 'S' ORDER BY c.relname";
+        List<Object[]> seqRefs = new ArrayList<Object[]>();
         try (PreparedStatement ps = conn.prepareStatement(fallbackSql)) {
             bindPgCandidates(ps, schemaCandidates, null);
             ps.setFetchSize(1000);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
+                    String actualSchema = rs.getString(1);
+                    String name = rs.getString(2);
+                    long oid = rs.getLong(3);
+                    if (actualSchema == null || name == null || name.trim().isEmpty()) continue;
+                    seqRefs.add(new Object[]{actualSchema, name.trim(), Long.valueOf(oid)});
+                }
+            }
+        }
+        for (Object[] ref : seqRefs) {
+            String actualSchema = (String) ref[0];
+            String seqName = (String) ref[1];
+            long oid = ((Long) ref[2]).longValue();
+            SequenceObjectMeta sm = inspectPgLegacySequence(conn, actualSchema, seqName, oid);
+            list.add(sm);
+        }
+        return list;
+    }
+
+    private SequenceObjectMeta inspectPgLegacySequence(Connection conn, String actualSchema, String seqName, long oid) throws SQLException {
+        SequenceObjectMeta sm = new SequenceObjectMeta();
+        sm.setSequenceName(seqName);
+        String qualified = quotePgIdent(actualSchema) + "." + quotePgIdent(seqName);
+        String relSql = "SELECT last_value, start_value, increment_by, max_value, min_value, cache_value, is_cycled, is_called FROM " + qualified;
+        try (PreparedStatement ps = conn.prepareStatement(relSql); ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                BigDecimal lastVal = rs.getBigDecimal(1);
+                BigDecimal startVal = rs.getBigDecimal(2);
+                BigDecimal inc = rs.getBigDecimal(3);
+                BigDecimal maxVal = rs.getBigDecimal(4);
+                BigDecimal minVal = rs.getBigDecimal(5);
+                BigDecimal cacheVal = rs.getBigDecimal(6);
+                boolean cycle = rs.getBoolean(7);
+                boolean isCalled = rs.getBoolean(8);
+                sm.setIncrementBy(inc != null ? inc : BigDecimal.ONE);
+                sm.setMaxValue(maxVal);
+                sm.setMinValue(minVal);
+                sm.setCacheSize(cacheVal);
+                sm.setCycle(cycle);
+                sm.setLastNumber(computePgNextSequenceNumber(lastVal, startVal, inc, isCalled));
+                return sm;
+            }
+        } catch (SQLException relErr) {
+            if (isConnectionLevelFailure(relErr)) {
+                throw relErr;
+            }
+            rollbackQuietlyIfNeeded(conn);
+            log.debug("Direct sequence relation inspection failed for {} ({}), trying pg_sequence_parameters",
+                    qualified, relErr.getMessage());
+        }
+
+        // Secondary fallback: openGauss pg_sequence_parameters(oid)
+        String paramSql = "SELECT start_value, minimum_value, maximum_value, increment, cycle_option FROM pg_sequence_parameters(?)";
+        try (PreparedStatement ps = conn.prepareStatement(paramSql)) {
+            ps.setLong(1, oid);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    BigDecimal startVal = rs.getBigDecimal(1);
+                    sm.setMinValue(rs.getBigDecimal(2));
+                    sm.setMaxValue(rs.getBigDecimal(3));
+                    BigDecimal inc = rs.getBigDecimal(4);
+                    sm.setIncrementBy(inc != null ? inc : BigDecimal.ONE);
+                    sm.setCycle(rs.getBoolean(5));
+                    sm.setLastNumber(startVal != null ? startVal : BigDecimal.ONE);
+                    return sm;
+                }
+            }
+        } catch (SQLException paramErr) {
+            if (isConnectionLevelFailure(paramErr)) {
+                throw paramErr;
+            }
+            rollbackQuietlyIfNeeded(conn);
+        }
+
+        sm.setIncrementBy(BigDecimal.ONE);
+        sm.setLastNumber(BigDecimal.ONE);
+        return sm;
+    }
+
+    private List<SequenceObjectMeta> listH2Sequences(Connection conn, String schema) throws SQLException {
+        String targetSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : null;
+        if (targetSchema == null) {
+            try {
+                targetSchema = conn.getSchema();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (targetSchema == null || targetSchema.trim().isEmpty()) {
+            targetSchema = "PUBLIC";
+        }
+        List<SequenceObjectMeta> list = new ArrayList<SequenceObjectMeta>();
+        // H2 2.x INFORMATION_SCHEMA.SEQUENCES
+        String h2V2Sql = "SELECT SEQUENCE_NAME, MINIMUM_VALUE, MAXIMUM_VALUE, INCREMENT, CYCLE_OPTION, CACHE, "
+                + "COALESCE(BASE_VALUE, START_VALUE) "
+                + "FROM INFORMATION_SCHEMA.SEQUENCES "
+                + "WHERE UPPER(SEQUENCE_SCHEMA) = UPPER(?) ORDER BY SEQUENCE_NAME";
+        try (PreparedStatement ps = conn.prepareStatement(h2V2Sql)) {
+            ps.setString(1, targetSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
                     String name = rs.getString(1);
                     if (name == null || name.trim().isEmpty()) continue;
+                    if (name.toUpperCase(Locale.ROOT).startsWith("SYSTEM_SEQUENCE_")) continue;
                     SequenceObjectMeta sm = new SequenceObjectMeta();
                     sm.setSequenceName(name.trim());
-                    sm.setIncrementBy(BigDecimal.ONE);
-                    sm.setLastNumber(BigDecimal.ONE);
+                    sm.setMinValue(rs.getBigDecimal(2));
+                    sm.setMaxValue(rs.getBigDecimal(3));
+                    BigDecimal inc = rs.getBigDecimal(4);
+                    sm.setIncrementBy(inc != null ? inc : BigDecimal.ONE);
+                    String cycleOpt = rs.getString(5);
+                    sm.setCycle("YES".equalsIgnoreCase(cycleOpt) || "TRUE".equalsIgnoreCase(cycleOpt));
+                    sm.setCacheSize(rs.getBigDecimal(6));
+                    BigDecimal nextVal = rs.getBigDecimal(7);
+                    sm.setLastNumber(nextVal != null ? nextVal : BigDecimal.ONE);
                     list.add(sm);
                 }
             }
-        } catch (SQLException ignored) {
+            return list;
+        } catch (SQLException v2Err) {
+            if (isConnectionLevelFailure(v2Err)) {
+                throw v2Err;
+            }
+        }
+        // Fallback for H2 1.4 INFORMATION_SCHEMA.SEQUENCES
+        String h2V1Sql = "SELECT SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT, IS_CYCLE, CACHE, CURRENT_VALUE "
+                + "FROM INFORMATION_SCHEMA.SEQUENCES "
+                + "WHERE UPPER(SEQUENCE_SCHEMA) = UPPER(?) ORDER BY SEQUENCE_NAME";
+        try (PreparedStatement ps = conn.prepareStatement(h2V1Sql)) {
+            ps.setString(1, targetSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String name = rs.getString(1);
+                    if (name == null || name.trim().isEmpty()) continue;
+                    if (name.toUpperCase(Locale.ROOT).startsWith("SYSTEM_SEQUENCE_")) continue;
+                    SequenceObjectMeta sm = new SequenceObjectMeta();
+                    sm.setSequenceName(name.trim());
+                    sm.setMinValue(rs.getBigDecimal(2));
+                    sm.setMaxValue(rs.getBigDecimal(3));
+                    BigDecimal inc = rs.getBigDecimal(4);
+                    sm.setIncrementBy(inc != null ? inc : BigDecimal.ONE);
+                    sm.setCycle(rs.getBoolean(5));
+                    sm.setCacheSize(rs.getBigDecimal(6));
+                    BigDecimal curVal = rs.getBigDecimal(7);
+                    sm.setLastNumber(curVal != null ? curVal : BigDecimal.ONE);
+                    list.add(sm);
+                }
+            }
         }
         return list;
     }

@@ -127,9 +127,20 @@ public class Dm8Dialect implements DbDialect {
         @Override
         public CanonicalType toCanonical(ColumnMeta col) {
             if (col != null && col.getNativeType() != null) {
-                String nt = col.getNativeType().toUpperCase();
+                String nt = col.getNativeType().trim().toUpperCase();
+                if (nt.startsWith("TIMESTAMPTZ") || (nt.startsWith("TIMESTAMP") && nt.contains("TIME ZONE"))) {
+                    return CanonicalType.TIMESTAMPTZ;
+                }
                 if ("DATE".equals(nt) || nt.startsWith("TIMESTAMP") || "DATETIME".equals(nt)) {
                     return CanonicalType.TIMESTAMP;
+                }
+                if ("BINARY_FLOAT".equals(nt) || "REAL".equals(nt)) {
+                    return CanonicalType.FLOAT;
+                }
+                if ("FLOAT".equals(nt) || nt.startsWith("FLOAT(")
+                        || "DOUBLE".equals(nt) || "DOUBLE PRECISION".equals(nt) || "BINARY_DOUBLE".equals(nt)) {
+                    // DM8 FLOAT is 64-bit IEEE double precision; never downgrade to 32-bit REAL
+                    return CanonicalType.DOUBLE;
                 }
                 if (nt.startsWith("NUMBER") || nt.startsWith("DEC") || nt.startsWith("NUMERIC")) {
                     if (col.getScale() == 0 && col.getPrecision() > 0 && col.getPrecision() <= 9) {
@@ -302,8 +313,8 @@ public class Dm8Dialect implements DbDialect {
                         if (c != null) {
                             c.setNativeType(rs.getString(2));
                             c.setLength(rs.getInt(3));
-                            if (rs.getObject(4) != null) c.setPrecision(rs.getInt(4));
-                            if (rs.getObject(5) != null) c.setScale(rs.getInt(5));
+                            c.setPrecision(rs.getObject(4) != null ? rs.getInt(4) : 0);
+                            c.setScale(rs.getObject(5) != null ? rs.getInt(5) : 0);
                             String cc = trimComment(rs.getString(6));
                             if (cc != null) {
                                 c.setComment(cc);
@@ -328,8 +339,8 @@ public class Dm8Dialect implements DbDialect {
                             if (c != null) {
                                 c.setNativeType(rs.getString(2));
                                 c.setLength(rs.getInt(3));
-                                if (rs.getObject(4) != null) c.setPrecision(rs.getInt(4));
-                                if (rs.getObject(5) != null) c.setScale(rs.getInt(5));
+                                c.setPrecision(rs.getObject(4) != null ? rs.getInt(4) : 0);
+                                c.setScale(rs.getObject(5) != null ? rs.getInt(5) : 0);
                                 c.setCanonicalType(typeMapper.toCanonical(c));
                             }
                         }
