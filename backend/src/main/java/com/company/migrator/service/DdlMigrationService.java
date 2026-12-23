@@ -66,8 +66,33 @@ public class DdlMigrationService {
             "^(?:(?:\"([^\"]+)\"|([A-Za-z0-9_$#]+))\\s*\\.\\s*)?(?:\"([^\"]+)\"|([A-Za-z0-9_$#]+))\\s*\\.\\s*NEXTVAL$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PG_NEXTVAL_PATTERN = Pattern.compile(
-            "^nextval\\s*\\(\\s*'([^']+)'(?:::regclass)?\\s*\\)$",
+            "^nextval\\s*\\(\\s*'([^']+)'(?:\\s*::\\s*(?:pg_catalog\\.)?regclass)?\\s*\\)$",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern PG_MULTIWORD_TYPE_PATTERN = Pattern.compile(
+            "^(?:(?:\"[A-Za-z0-9_$# -]+\"|[A-Za-z_][A-Za-z0-9_$#]*)\\s*\\.\\s*)?"
+                    + "(?:"
+                    + "(?:NATIONAL\\s+)?CHAR(?:ACTER)?\\s+VARYING(?:\\s*\\(\\s*\\d+(?:\\s+(?:CHAR|BYTE))?\\s*\\))?"
+                    + "|NATIONAL\\s+CHAR(?:ACTER)?(?:\\s*\\(\\s*\\d+(?:\\s+(?:CHAR|BYTE))?\\s*\\))?"
+                    + "|DOUBLE\\s+PRECISION"
+                    + "|BIT\\s+VARYING(?:\\s*\\(\\s*\\d+\\s*\\))?"
+                    + "|TIMESTAMP(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+(?:WITH|WITHOUT)\\s+TIME\\s+ZONE"
+                    + "|TIME(?:\\s*\\(\\s*\\d+\\s*\\))?\\s+(?:WITH|WITHOUT)\\s+TIME\\s+ZONE"
+                    + "|INTERVAL(?:\\s+(?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)(?:\\s+TO\\s+(?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND))?)?(?:\\s*\\(\\s*\\d+\\s*\\))?"
+                    + ")$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern PG_SINGLE_TYPE_PATTERN = Pattern.compile(
+            "^(?:(?:\"[A-Za-z0-9_$# -]+\"|[A-Za-z_][A-Za-z0-9_$#]*)\\s*\\.\\s*)?"
+                    + "(?:\"[A-Za-z0-9_$# -]+\"|[A-Za-z_][A-Za-z0-9_$#]*)"
+                    + "(?:\\s*\\(\\s*\\d+(?:\\s*,\\s*\\d+|\\s+(?:CHAR|BYTE))?\\s*\\))?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern ISO_DATE_LITERAL_PATTERN = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}$");
+    private static final Pattern ISO_TIMESTAMP_LITERAL_PATTERN = Pattern.compile(
+            "^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?$");
+    private static final Pattern ISO_TIMESTAMPTZ_LITERAL_PATTERN = Pattern.compile(
+            "^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:\\s*[+-]\\d{2}:\\d{2})$");
+    private static final Pattern ISO_TIME_LITERAL_PATTERN = Pattern.compile("^\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?$");
+    private static final Pattern DOLLAR_TAG_PATTERN = Pattern.compile("\\$[A-Za-z_][A-Za-z0-9_]*\\$");
+    private static final Pattern NATIVE_TYPE_LEN_PATTERN = Pattern.compile("\\(\\s*(\\d+)(?:\\s+(?:CHAR|BYTE))?\\s*\\)", Pattern.CASE_INSENSITIVE);
     private static final Pattern TS_FRAC_PRECISION_PATTERN = Pattern.compile("\\((\\d+)\\)");
     private static final Pattern SAFE_DDL_IDENT_PATTERN = Pattern.compile(
             "^[A-Za-z0-9_$#\\u4e00-\\u9fa5][A-Za-z0-9_$#\\u4e00-\\u9fa5-]{0,127}$");
@@ -138,6 +163,7 @@ public class DdlMigrationService {
         double varcharScale = req.getVarcharScale() != null && req.getVarcharScale() >= 1.0 && req.getVarcharScale() <= 4.0
                 ? req.getVarcharScale() : 1.5;
         String prefix = req.getTargetTablePrefix() != null ? req.getTargetTablePrefix().trim() : "";
+        String srcDbType = normalizeDbType(srcDs.getDbType());
         String tgtDbType = normalizeDbType(tgtDs.getDbType());
         String casePolicy = req.getCasePolicy() != null && !req.getCasePolicy().trim().isEmpty()
                 ? req.getCasePolicy().trim().toUpperCase()
@@ -303,7 +329,7 @@ public class DdlMigrationService {
                 indexDdls = new ArrayList<String>();
             } else {
                 createTableDdl = buildCreateTableDdl(
-                        qualifiedTgt, targetSchema, prefix, meta, tgtDbType, tgtQuoter, varcharScale, casePolicy,
+                        qualifiedTgt, targetSchema, prefix, meta, srcDbType, tgtDbType, tgtQuoter, varcharScale, casePolicy,
                         includeComments, keyOrIndexedColsLower, warnings);
                 commentDdls = includeComments
                         ? buildCommentDdls(qualifiedTgt, meta, tgtDbType, tgtQuoter, casePolicy)
@@ -1001,10 +1027,10 @@ public class DdlMigrationService {
                         .orderByDesc(MigDdlHistory::getExecutedAt)).getRecords();
     }
 
-    private String buildCreateTableDdl(String qualifiedTgt, String targetSchema, String prefix,
-                                       TableMeta meta, String tgtDbType, SqlQuoter quoter,
-                                       double varcharScale, String casePolicy, boolean includeComments,
-                                       Set<String> keyOrIndexedColsLower, List<String> warnings) {
+    static String buildCreateTableDdl(String qualifiedTgt, String targetSchema, String prefix,
+                                      TableMeta meta, String srcDbType, String tgtDbType, SqlQuoter quoter,
+                                      double varcharScale, String casePolicy, boolean includeComments,
+                                      Set<String> keyOrIndexedColsLower, List<String> warnings) {
         List<ColumnMeta> cols = meta.getColumns() != null ? meta.getColumns() : new ArrayList<ColumnMeta>();
         if (cols.isEmpty()) {
             return "";
@@ -1014,11 +1040,12 @@ public class DdlMigrationService {
         sb.append("CREATE TABLE ").append(qualifiedTgt).append(" (\n");
         for (int i = 0; i < cols.size(); i++) {
             ColumnMeta c = cols.get(i);
-            String colName = applyCase(c.getName(), casePolicy);
-            boolean isKeyOrIndexed = c.getName() != null && keyOrIndexedColsLower.contains(c.getName().toLowerCase());
+            String colName = applyCaseStatic(c.getName(), casePolicy);
+            boolean isKeyOrIndexed = c.getName() != null && keyOrIndexedColsLower != null
+                    && keyOrIndexedColsLower.contains(c.getName().toLowerCase());
             sb.append("  ").append(quoter.quoteIdentifier(colName)).append(" ")
-                    .append(mapColumnType(c, tgtDbType, varcharScale, isKeyOrIndexed));
-            String defaultClause = formatColumnDefault(c, targetSchema, prefix, tgtDbType, quoter, casePolicy, warnings);
+                    .append(mapColumnType(c, srcDbType, tgtDbType, varcharScale, isKeyOrIndexed));
+            String defaultClause = formatColumnDefault(c, targetSchema, prefix, srcDbType, tgtDbType, quoter, casePolicy, warnings);
             if (defaultClause != null && !defaultClause.isEmpty()) {
                 sb.append(" DEFAULT ").append(defaultClause);
             }
@@ -1026,7 +1053,7 @@ public class DdlMigrationService {
                 sb.append(" NOT NULL");
             }
             if (isMysql && includeComments && c.getComment() != null && !c.getComment().trim().isEmpty()) {
-                sb.append(" COMMENT '").append(escapeSql(c.getComment().trim())).append("'");
+                sb.append(" COMMENT '").append(escapeSqlStatic(c.getComment().trim())).append("'");
             }
             if (i < cols.size() - 1 || (meta.getPrimaryKeys() != null && !meta.getPrimaryKeys().isEmpty())) {
                 sb.append(",");
@@ -1037,38 +1064,55 @@ public class DdlMigrationService {
             sb.append("  PRIMARY KEY (");
             for (int i = 0; i < meta.getPrimaryKeys().size(); i++) {
                 if (i > 0) sb.append(", ");
-                sb.append(quoter.quoteIdentifier(applyCase(meta.getPrimaryKeys().get(i), casePolicy)));
+                sb.append(quoter.quoteIdentifier(applyCaseStatic(meta.getPrimaryKeys().get(i), casePolicy)));
             }
             sb.append(")\n");
         }
         sb.append(")");
         if (isMysql && includeComments && meta.getComment() != null && !meta.getComment().trim().isEmpty()) {
-            sb.append(" COMMENT='").append(escapeSql(meta.getComment().trim())).append("'");
+            sb.append(" COMMENT='").append(escapeSqlStatic(meta.getComment().trim())).append("'");
         }
         return sb.toString();
     }
 
     /**
-     * Convert source column DEFAULT expression into target-dialect-safe DEFAULT expression (DM8 / openGauss / PG).
-     * Unsupported proprietary expressions are skipped and recorded into warnings so CREATE TABLE never fails.
+     * Backward-compatible 7-parameter overload (srcDbType unknown / heterogeneous safe mode).
      */
     static String formatColumnDefault(ColumnMeta c, String targetSchema, String prefix,
                                       String tgtDbType, SqlQuoter quoter, String casePolicy,
                                       List<String> warnings) {
+        return formatColumnDefault(c, targetSchema, prefix, null, tgtDbType, quoter, casePolicy, warnings);
+    }
+
+    /**
+     * Convert source column DEFAULT expression into target-dialect-safe DEFAULT expression (DM8 / openGauss / PG / MySQL / Oracle).
+     * Supports PG/GaussDB outer type-cast stripping (quote-aware and paren-balanced), silent omission of NULL::&lt;type&gt; defaults,
+     * and safe native expression passthrough for homogeneous PG/openGauss/GaussDB migrations.
+     */
+    static String formatColumnDefault(ColumnMeta c, String targetSchema, String prefix,
+                                      String srcDbType, String tgtDbType, SqlQuoter quoter, String casePolicy,
+                                      List<String> warnings) {
         if (c == null || c.getDefaultValue() == null) {
             return null;
         }
-        String raw = c.getDefaultValue().trim();
+        String rawInput = c.getDefaultValue();
+        // Check NUL before trim() because String.trim() strips <= '\u0020' including '\0'
+        if (rawInput.indexOf('\0') >= 0) {
+            if (warnings != null) {
+                warnings.add("列 " + c.getName() + " 默认值包含非法控制字符，已跳过请手工复核");
+            }
+            return null;
+        }
+        String raw = rawInput.trim();
         if (raw.isEmpty()) {
             return null;
         }
         // Normalize embedded newlines/tabs common in Oracle ALL_TAB_COLUMNS.DATA_DEFAULT
         String cleaned = raw.replaceAll("[\\r\\n]+", " ").trim();
-        // Strip single outer parentheses around literals like (0), ('N'), (-1)
-        String unwrapped = cleaned;
-        while (unwrapped.startsWith("(") && unwrapped.endsWith(")") && isBalancedOuterParens(unwrapped)) {
-            unwrapped = unwrapped.substring(1, unwrapped.length() - 1).trim();
-        }
+        PgCastStripResult stripped = parseOuterPgTypeCasts(cleaned);
+        String unwrapped = stripped.expr;
+        String outerCastType = stripped.outermostCastType;
+
         if (unwrapped.isEmpty() || "NULL".equalsIgnoreCase(unwrapped)) {
             return null;
         }
@@ -1076,27 +1120,93 @@ public class DdlMigrationService {
         String normDb = normalizeDbType(tgtDbType);
         boolean isDm = "DM8".equals(normDb) || "ORACLE".equals(normDb);
         boolean isMysql = "MYSQL".equals(normDb);
+        boolean isOracle = "ORACLE".equals(normDb);
+        boolean homogeneousPgLike = isPgLike(srcDbType) && isPgLike(tgtDbType);
+        boolean samePgEngine = homogeneousPgLike && normalizeDbType(srcDbType).equals(normDb);
         String upper = unwrapped.toUpperCase();
 
-        // 1. Numeric literal (0, -1, 0.00, 100)
+        // 1. Numeric literal (0, -1, 0.00, 100) including cast forms like 0::numeric, (-1)::integer
         if (NUMBER_LITERAL_PATTERN.matcher(unwrapped).matches()) {
             return unwrapped;
         }
 
-        // 2. String literal ('N', '0', '')
+        // 2. String literal ('N', '0', ' ', '', 'a::b') and typed PG string literals
         if (STRING_LITERAL_PATTERN.matcher(unwrapped).matches()) {
+            if (outerCastType == null) {
+                return unwrapped;
+            }
+            String castUpper = outerCastType.trim().toUpperCase().replaceAll("\\s+", " ");
+            String castBase = stripSchemaPrefix(castUpper);
+            // Array literal cast e.g. '{a,b}'::text[] -> do NOT strip into scalar string; handle via homogeneous passthrough / warning
+            if (castUpper.endsWith("[]")) {
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            // Interval / bytea typed string literals -> preserve verbatim on homogeneous PG, warn on heterogeneous
+            if (castBase.startsWith("INTERVAL") || "BYTEA".equals(castBase)) {
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            String inner = unwrapped.substring(1, unwrapped.length() - 1);
+            // Boolean string cast e.g. 't'::boolean / 'false'::pg_catalog.bool
+            if ("BOOLEAN".equals(castBase) || "BOOL".equals(castBase)) {
+                if ("TRUE".equalsIgnoreCase(inner) || "T".equalsIgnoreCase(inner)) {
+                    return isDm ? "1" : "TRUE";
+                }
+                if ("FALSE".equalsIgnoreCase(inner) || "F".equalsIgnoreCase(inner)) {
+                    return isDm ? "0" : "FALSE";
+                }
+            }
+            // Date / Time / Timestamp typed string literals
+            if (isPgDateCast(castUpper)) {
+                if (ISO_DATE_LITERAL_PATTERN.matcher(inner).matches()) {
+                    return isMysql ? unwrapped : ("DATE " + unwrapped);
+                }
+                if (ISO_TIMESTAMP_LITERAL_PATTERN.matcher(inner).matches()) {
+                    String normTsLit = "'" + inner.replace('T', ' ') + "'";
+                    return isMysql ? normTsLit : ("TIMESTAMP " + normTsLit);
+                }
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            if (isPgTimestampTzCast(castUpper)) {
+                if (homogeneousPgLike) {
+                    return handleFallbackDefault(c, raw, cleaned, true, warnings);
+                }
+                if (ISO_TIMESTAMPTZ_LITERAL_PATTERN.matcher(inner).matches()
+                        || ISO_TIMESTAMP_LITERAL_PATTERN.matcher(inner).matches()) {
+                    if (isMysql) {
+                        return handleFallbackDefault(c, raw, cleaned, false, warnings);
+                    }
+                    return "TIMESTAMP '" + inner.replace('T', ' ') + "'";
+                }
+                return handleFallbackDefault(c, raw, cleaned, false, warnings);
+            }
+            if (isPgTimestampCast(castUpper)) {
+                if (ISO_TIMESTAMP_LITERAL_PATTERN.matcher(inner).matches()) {
+                    String normTsLit = "'" + inner.replace('T', ' ') + "'";
+                    return isMysql ? normTsLit : ("TIMESTAMP " + normTsLit);
+                }
+                if (ISO_DATE_LITERAL_PATTERN.matcher(inner).matches()) {
+                    return isMysql ? ("'" + inner + " 00:00:00'") : ("TIMESTAMP '" + inner + " 00:00:00'");
+                }
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            if (isPgTimeTzCast(castUpper)) {
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            if (isPgTimeCast(castUpper)) {
+                if (ISO_TIME_LITERAL_PATTERN.matcher(inner).matches()) {
+                    return (isMysql || isOracle) ? unwrapped : ("TIME " + unwrapped);
+                }
+                return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+            }
+            // Numeric string cast e.g. '0'::numeric -> unquoted numeric literal when valid
+            if (isPgNumericCast(castUpper) && NUMBER_LITERAL_PATTERN.matcher(inner.trim()).matches()) {
+                return inner.trim();
+            }
+            // Character / text / json / jsonb / uuid / general scalar string cast -> return clean string literal
             return unwrapped;
         }
-        // PG typed string literal e.g. 'N'::character varying -> 'N'
-        if (unwrapped.startsWith("'") && unwrapped.contains("'::")) {
-            int castPos = unwrapped.indexOf("'::");
-            String lit = unwrapped.substring(0, castPos + 1);
-            if (STRING_LITERAL_PATTERN.matcher(lit).matches()) {
-                return lit;
-            }
-        }
 
-        // 3. Boolean literal
+        // 3. Boolean literal (true, false, true::boolean, false::bool)
         if ("TRUE".equals(upper)) {
             return isDm ? "1" : "TRUE";
         }
@@ -1104,20 +1214,31 @@ public class DdlMigrationService {
             return isDm ? "0" : "FALSE";
         }
 
-        // 4. Standard date / timestamp functions
-        if ("SYSDATE".equals(upper) || "SYSDATE()".equals(upper)) {
+        // 4. Standard & PG/GaussDB date / timestamp functions
+        String compactFuncUpper = upper.replaceAll("\\s+", "");
+        if ("SYSDATE".equals(compactFuncUpper) || "SYSDATE()".equals(compactFuncUpper)) {
             return isDm ? "SYSDATE" : "CURRENT_TIMESTAMP";
         }
-        if ("SYSTIMESTAMP".equals(upper) || "CURRENT_TIMESTAMP".equals(upper)
-                || upper.startsWith("CURRENT_TIMESTAMP(")
-                || "LOCALTIMESTAMP".equals(upper) || upper.startsWith("LOCALTIMESTAMP(")
-                || "NOW()".equals(upper) || "GETDATE()".equals(upper)) {
+        if ("SYSTIMESTAMP".equals(compactFuncUpper) || "CURRENT_TIMESTAMP".equals(compactFuncUpper)
+                || compactFuncUpper.startsWith("CURRENT_TIMESTAMP(")
+                || "LOCALTIMESTAMP".equals(compactFuncUpper) || compactFuncUpper.startsWith("LOCALTIMESTAMP(")
+                || "NOW()".equals(compactFuncUpper) || "GETDATE()".equals(compactFuncUpper)
+                || "PG_SYSTIMESTAMP()".equals(compactFuncUpper)
+                || "PG_CATALOG.PG_SYSTIMESTAMP()".equals(compactFuncUpper)
+                || "CLOCK_TIMESTAMP()".equals(compactFuncUpper)
+                || "PG_CATALOG.CLOCK_TIMESTAMP()".equals(compactFuncUpper)
+                || "STATEMENT_TIMESTAMP()".equals(compactFuncUpper)
+                || "PG_CATALOG.STATEMENT_TIMESTAMP()".equals(compactFuncUpper)
+                || "TRANSACTION_TIMESTAMP()".equals(compactFuncUpper)
+                || "PG_CATALOG.TRANSACTION_TIMESTAMP()".equals(compactFuncUpper)
+                || "PG_CATALOG.NOW()".equals(compactFuncUpper)) {
             return "CURRENT_TIMESTAMP";
         }
-        if ("CURRENT_DATE".equals(upper) || "CURDATE()".equals(upper)) {
+        if ("CURRENT_DATE".equals(compactFuncUpper) || "CURDATE()".equals(compactFuncUpper)) {
             return isDm ? "CURRENT_DATE" : "CURRENT_TIMESTAMP";
         }
-        if (upper.startsWith("TO_DATE(") || upper.startsWith("TO_TIMESTAMP(")) {
+        if ((upper.startsWith("TO_DATE(") || upper.startsWith("TO_TIMESTAMP("))
+                && isSafeHomogeneousDefault(unwrapped)) {
             return unwrapped;
         }
 
@@ -1126,10 +1247,13 @@ public class DdlMigrationService {
             return isDm ? "USER" : "CURRENT_USER";
         }
 
-        // 6. Oracle SYS_GUID()
-        if ("SYS_GUID()".equals(upper)) {
+        // 6. Oracle / GaussDB A-mode SYS_GUID()
+        if ("SYS_GUID()".equals(compactFuncUpper)) {
             if (isDm) {
                 return "SYS_GUID()";
+            }
+            if (samePgEngine && isSafeHomogeneousDefault(raw)) {
+                return unwrapped;
             }
             if (warnings != null) {
                 warnings.add("列 " + c.getName() + " 默认值 SYS_GUID() 在目标库不直接兼容，已跳过请按需手工补充");
@@ -1179,11 +1303,526 @@ public class DdlMigrationService {
             }
         }
 
-        // 9. Unsupported proprietary expression (e.g. SYS_CONTEXT, USERENV, custom PL/SQL function)
+        // 9. Homogeneous PG/openGauss/GaussDB native expression passthrough vs heterogeneous strict skip+warn
+        return handleFallbackDefault(c, raw, cleaned, homogeneousPgLike, warnings);
+    }
+
+    private static String handleFallbackDefault(ColumnMeta c, String rawTrimmed, String cleaned,
+                                                boolean homogeneousPgLike, List<String> warnings) {
+        if (homogeneousPgLike) {
+            if (isSafeHomogeneousDefault(rawTrimmed)) {
+                return rawTrimmed;
+            }
+            if (warnings != null) {
+                warnings.add("列 " + c.getName() + " 默认值 [" + truncateStatic(cleaned, 60) + "] 含不安全字符或未闭合语法，已跳过请手工复核");
+            }
+            return null;
+        }
         if (warnings != null) {
             warnings.add("列 " + c.getName() + " 默认值 [" + truncateStatic(cleaned, 60) + "] 含源库专有表达式，已跳过请手工复核");
         }
         return null;
+    }
+
+    /**
+     * Basic SQL-injection & DDL-whitelist safety guard for homogeneous PG/openGauss/GaussDB DEFAULT passthrough.
+     * Ensures the expression contains no semicolons, SQL comments, dollar-quoting, control/newline injection,
+     * top-level commas, or unbalanced quotes/parentheses/brackets.
+     */
+    static boolean isSafeHomogeneousDefault(String expr) {
+        if (expr == null || expr.isEmpty()) {
+            return false;
+        }
+        if (expr.contains(";") || expr.contains("--") || expr.contains("/*") || expr.contains("*/")
+                || expr.contains("$$")) {
+            return false;
+        }
+        int len = expr.length();
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        StringBuilder outsideSingleQuote = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char ch = expr.charAt(i);
+            if (ch == '\0' || ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t')) {
+                return false;
+            }
+            if (inSingleQuote) {
+                if (ch == '\'') {
+                    if (i + 1 < len && expr.charAt(i + 1) == '\'') {
+                        i++;
+                    } else {
+                        inSingleQuote = false;
+                    }
+                }
+                continue;
+            }
+            if (inDoubleQuote) {
+                if (ch == '\'') {
+                    // Keep aligned with validateAndNormalizeDdlSql (which does not track double-quoted identifiers)
+                    return false;
+                }
+                if (ch == '"') {
+                    if (i + 1 < len && expr.charAt(i + 1) == '"') {
+                        i++;
+                    } else {
+                        inDoubleQuote = false;
+                    }
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inSingleQuote = true;
+                outsideSingleQuote.append(' ');
+                continue;
+            }
+            if (ch == '"') {
+                inDoubleQuote = true;
+                outsideSingleQuote.append(' ');
+                continue;
+            }
+            outsideSingleQuote.append(ch);
+            if (ch == '(') {
+                parenDepth++;
+            } else if (ch == ')') {
+                parenDepth--;
+                if (parenDepth < 0) {
+                    return false;
+                }
+            } else if (ch == '[') {
+                bracketDepth++;
+            } else if (ch == ']') {
+                bracketDepth--;
+                if (bracketDepth < 0) {
+                    return false;
+                }
+            } else if (ch == ',' && parenDepth == 0 && bracketDepth == 0) {
+                return false;
+            }
+        }
+        if (inSingleQuote || inDoubleQuote || parenDepth != 0 || bracketDepth != 0) {
+            return false;
+        }
+        return !DOLLAR_TAG_PATTERN.matcher(outsideSingleQuote.toString()).find();
+    }
+
+    private static final class PgCastStripResult {
+        final String expr;
+        final String outermostCastType;
+
+        PgCastStripResult(String expr, String outermostCastType) {
+            this.expr = expr;
+            this.outermostCastType = outermostCastType;
+        }
+    }
+
+    /**
+     * Quote-aware, paren-balanced outer PG/GaussDB type-cast stripper.
+     * Repeatedly unwraps balanced outer parentheses and trailing `::&lt;type&gt;` casts applied to the whole expression,
+     * never truncating `::` inside single-quoted string literals or inner sub-expressions.
+     */
+    static String stripOuterPgTypeCasts(String expr) {
+        return parseOuterPgTypeCasts(expr).expr;
+    }
+
+    private static PgCastStripResult parseOuterPgTypeCasts(String expr) {
+        if (expr == null) {
+            return new PgCastStripResult("", null);
+        }
+        String current = expr.trim();
+        String outermostCast = null;
+        int guard = 0;
+        while (!current.isEmpty() && guard++ < 16) {
+            boolean changed = false;
+            while (current.startsWith("(") && current.endsWith(")") && isBalancedOuterParens(current)) {
+                current = current.substring(1, current.length() - 1).trim();
+                changed = true;
+            }
+            if (current.isEmpty()) {
+                break;
+            }
+            int atomEnd = findLeadingPrimaryAtomEnd(current);
+            if (atomEnd > 0 && atomEnd < current.length()) {
+                int pos = skipWhitespace(current, atomEnd);
+                if (pos + 1 < current.length() && current.charAt(pos) == ':' && current.charAt(pos + 1) == ':') {
+                    String castChain = current.substring(pos + 2).trim();
+                    String lastValidCast = validateAndExtractLastCastType(castChain);
+                    if (lastValidCast != null) {
+                        if (outermostCast == null) {
+                            outermostCast = lastValidCast;
+                        }
+                        current = current.substring(0, atomEnd).trim();
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        return new PgCastStripResult(current, outermostCast);
+    }
+
+    private static int findLeadingPrimaryAtomEnd(String s) {
+        int len = s.length();
+        if (len == 0) {
+            return -1;
+        }
+        char first = s.charAt(0);
+        // 1. Single-quoted string literal (handles '' escapes)
+        if (first == '\'') {
+            int i = 1;
+            while (i < len) {
+                if (s.charAt(i) == '\'') {
+                    if (i + 1 < len && s.charAt(i + 1) == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    return i + 1;
+                }
+                i++;
+            }
+            return -1;
+        }
+        // 2. Parenthesized sub-expression
+        if (first == '(') {
+            int close = findMatchingParen(s, 0);
+            return close >= 0 ? close + 1 : -1;
+        }
+        // 3. Numeric literal (with optional unary + / -)
+        if (isAsciiDigit(first) || (first == '.' && len > 1 && isAsciiDigit(s.charAt(1)))
+                || first == '+' || first == '-') {
+            int i = 0;
+            if (first == '+' || first == '-') {
+                i = skipWhitespace(s, 1);
+                if (i >= len || (!isAsciiDigit(s.charAt(i))
+                        && !(s.charAt(i) == '.' && i + 1 < len && isAsciiDigit(s.charAt(i + 1))))) {
+                    return -1;
+                }
+            }
+            boolean seenDot = false;
+            while (i < len) {
+                char ch = s.charAt(i);
+                if (isAsciiDigit(ch)) {
+                    i++;
+                } else if (ch == '.' && !seenDot) {
+                    seenDot = true;
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            return i;
+        }
+        // 4. Identifier / qualified identifier / function call
+        if (isIdentStart(first) || first == '"') {
+            int i = consumeSqlIdentSegment(s, 0);
+            if (i <= 0) {
+                return -1;
+            }
+            while (i < len) {
+                int dotPos = skipWhitespace(s, i);
+                if (dotPos < len && s.charAt(dotPos) == '.') {
+                    int nextStart = skipWhitespace(s, dotPos + 1);
+                    int nextEnd = consumeSqlIdentSegment(s, nextStart);
+                    if (nextEnd <= nextStart) {
+                        return -1;
+                    }
+                    i = nextEnd;
+                } else {
+                    break;
+                }
+            }
+            int parenPos = skipWhitespace(s, i);
+            if (parenPos < len && s.charAt(parenPos) == '(') {
+                int close = findMatchingParen(s, parenPos);
+                if (close < 0) {
+                    return -1;
+                }
+                return close + 1;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    private static int consumeSqlIdentSegment(String s, int start) {
+        int len = s.length();
+        if (start >= len) {
+            return -1;
+        }
+        char ch = s.charAt(start);
+        if (ch == '"') {
+            int i = start + 1;
+            while (i < len) {
+                if (s.charAt(i) == '"') {
+                    if (i + 1 < len && s.charAt(i + 1) == '"') {
+                        i += 2;
+                        continue;
+                    }
+                    return i + 1;
+                }
+                i++;
+            }
+            return -1;
+        }
+        if (!isIdentStart(ch)) {
+            return -1;
+        }
+        int i = start + 1;
+        while (i < len && isIdentPart(s.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int findMatchingParen(String s, int openIdx) {
+        int len = s.length();
+        int depth = 0;
+        boolean inSingle = false;
+        boolean inDouble = false;
+        for (int i = openIdx; i < len; i++) {
+            char ch = s.charAt(i);
+            if (inSingle) {
+                if (ch == '\'') {
+                    if (i + 1 < len && s.charAt(i + 1) == '\'') {
+                        i++;
+                    } else {
+                        inSingle = false;
+                    }
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '"') {
+                    if (i + 1 < len && s.charAt(i + 1) == '"') {
+                        i++;
+                    } else {
+                        inDouble = false;
+                    }
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inSingle = true;
+            } else if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String validateAndExtractLastCastType(String castChain) {
+        if (castChain == null || castChain.isEmpty()) {
+            return null;
+        }
+        List<String> segments = new ArrayList<String>(2);
+        int len = castChain.length();
+        int segStart = 0;
+        int parenDepth = 0;
+        boolean inDouble = false;
+        for (int i = 0; i < len; i++) {
+            char ch = castChain.charAt(i);
+            if (inDouble) {
+                if (ch == '"') {
+                    if (i + 1 < len && castChain.charAt(i + 1) == '"') {
+                        i++;
+                    } else {
+                        inDouble = false;
+                    }
+                }
+                continue;
+            }
+            if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(') {
+                parenDepth++;
+            } else if (ch == ')') {
+                parenDepth--;
+                if (parenDepth < 0) {
+                    return null;
+                }
+            } else if (ch == ':' && parenDepth == 0 && i + 1 < len && castChain.charAt(i + 1) == ':') {
+                segments.add(castChain.substring(segStart, i).trim());
+                i++;
+                segStart = i + 1;
+            }
+        }
+        if (inDouble || parenDepth != 0) {
+            return null;
+        }
+        segments.add(castChain.substring(segStart).trim());
+        String last = null;
+        for (String seg : segments) {
+            if (!isValidPgTypeName(seg)) {
+                return null;
+            }
+            last = seg;
+        }
+        return last;
+    }
+
+    private static boolean isValidPgTypeName(String rawType) {
+        if (rawType == null) {
+            return false;
+        }
+        String t = rawType.trim();
+        if (t.isEmpty()) {
+            return false;
+        }
+        // Strip trailing PG array dimensions: [], [][], etc.
+        while (t.endsWith("]")) {
+            int openBracket = t.lastIndexOf('[');
+            if (openBracket < 0) {
+                return false;
+            }
+            String inside = t.substring(openBracket + 1, t.length() - 1).trim();
+            if (!inside.isEmpty()) {
+                return false;
+            }
+            t = t.substring(0, openBracket).trim();
+        }
+        if (t.isEmpty()) {
+            return false;
+        }
+        if (PG_MULTIWORD_TYPE_PATTERN.matcher(t).matches()) {
+            return true;
+        }
+        if (!PG_SINGLE_TYPE_PATTERN.matcher(t).matches()) {
+            return false;
+        }
+        String upper = t.toUpperCase();
+        return !("AND".equals(upper) || "OR".equals(upper) || "NOT".equals(upper)
+                || "THEN".equals(upper) || "ELSE".equals(upper) || "END".equals(upper)
+                || "FROM".equals(upper) || "WHERE".equals(upper) || "SELECT".equals(upper)
+                || "UNION".equals(upper));
+    }
+
+    private static boolean isPgDateCast(String castUpper) {
+        String base = stripSchemaPrefix(castUpper);
+        return "DATE".equals(base);
+    }
+
+    private static boolean isPgTimestampTzCast(String castUpper) {
+        String base = stripSchemaPrefix(castUpper);
+        return "TIMESTAMPTZ".equals(base)
+                || base.startsWith("TIMESTAMPTZ(")
+                || (base.startsWith("TIMESTAMP") && base.endsWith("WITH TIME ZONE"));
+    }
+
+    private static boolean isPgTimestampCast(String castUpper) {
+        String base = stripSchemaPrefix(castUpper);
+        if (isPgTimestampTzCast(castUpper)) {
+            return false;
+        }
+        return "TIMESTAMP".equals(base)
+                || (base.startsWith("TIMESTAMP(") && base.endsWith(")"))
+                || (base.startsWith("TIMESTAMP") && base.endsWith("WITHOUT TIME ZONE"));
+    }
+
+    private static boolean isPgTimeTzCast(String castUpper) {
+        String base = stripSchemaPrefix(castUpper);
+        return "TIMETZ".equals(base)
+                || base.startsWith("TIMETZ(")
+                || (base.startsWith("TIME") && !base.startsWith("TIMESTAMP") && base.endsWith("WITH TIME ZONE"));
+    }
+
+    private static boolean isPgTimeCast(String castUpper) {
+        if (isPgTimeTzCast(castUpper)) {
+            return false;
+        }
+        String base = stripSchemaPrefix(castUpper);
+        return "TIME".equals(base)
+                || (base.startsWith("TIME(") && base.endsWith(")"))
+                || (base.startsWith("TIME") && !base.startsWith("TIMESTAMP") && base.endsWith("WITHOUT TIME ZONE"));
+    }
+
+    private static boolean isPgNumericCast(String castUpper) {
+        String base = stripSchemaPrefix(castUpper);
+        int paren = base.indexOf('(');
+        if (paren >= 0) {
+            base = base.substring(0, paren).trim();
+        }
+        return "INT".equals(base) || "INT2".equals(base) || "INT4".equals(base) || "INT8".equals(base)
+                || "SMALLINT".equals(base) || "INTEGER".equals(base) || "BIGINT".equals(base)
+                || "NUMERIC".equals(base) || "DECIMAL".equals(base) || "DEC".equals(base) || "NUMBER".equals(base)
+                || "REAL".equals(base) || "FLOAT4".equals(base) || "FLOAT8".equals(base)
+                || "DOUBLE PRECISION".equals(base);
+    }
+
+    private static String stripSchemaPrefix(String typeUpper) {
+        int dot = typeUpper.lastIndexOf('.');
+        String s = dot >= 0 ? typeUpper.substring(dot + 1).trim() : typeUpper.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        return s;
+    }
+
+    private static int skipWhitespace(String s, int idx) {
+        int len = s.length();
+        while (idx < len && Character.isWhitespace(s.charAt(idx))) {
+            idx++;
+        }
+        return idx;
+    }
+
+    private static boolean isAsciiDigit(char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
+    private static boolean isIdentStart(char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+    }
+
+    private static boolean isIdentPart(char ch) {
+        return isIdentStart(ch) || isAsciiDigit(ch) || ch == '$' || ch == '#';
+    }
+
+    private static boolean isPgLike(String dbType) {
+        if (dbType == null || dbType.trim().isEmpty()) {
+            return false;
+        }
+        String u = normalizeDbType(dbType);
+        return "OPENGAUSS".equals(u) || "POSTGRESQL".equals(u);
+    }
+
+    private static boolean isFixedCharNativeType(String nt) {
+        if (nt == null || nt.isEmpty() || nt.indexOf('[') >= 0) {
+            return false;
+        }
+        String base = nt;
+        int paren = nt.indexOf('(');
+        if (paren >= 0) {
+            if (!nt.endsWith(")")) {
+                return false;
+            }
+            base = nt.substring(0, paren).trim();
+        }
+        return "BPCHAR".equals(base) || "CHAR".equals(base) || "CHARACTER".equals(base);
+    }
+
+    private static int extractLengthFromNativeType(String nt) {
+        if (nt == null || nt.isEmpty()) {
+            return 0;
+        }
+        Matcher m = NATIVE_TYPE_LEN_PATTERN.matcher(nt);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
+        }
+        return 0;
     }
 
     private static boolean isBalancedOuterParens(String s) {
@@ -1192,24 +1831,56 @@ public class DdlMigrationService {
         }
         int depth = 0;
         boolean inQuote = false;
+        boolean inDouble = false;
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
-            if (ch == '\'') {
-                inQuote = !inQuote;
-            } else if (!inQuote) {
-                if (ch == '(') depth++;
-                else if (ch == ')') {
-                    depth--;
-                    if (depth == 0 && i < s.length() - 1) {
-                        return false;
+            if (inQuote) {
+                if (ch == '\'') {
+                    if (i + 1 < s.length() && s.charAt(i + 1) == '\'') {
+                        i++;
+                    } else {
+                        inQuote = false;
                     }
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '"') {
+                    if (i + 1 < s.length() && s.charAt(i + 1) == '"') {
+                        i++;
+                    } else {
+                        inDouble = false;
+                    }
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inQuote = true;
+            } else if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0 && i < s.length() - 1) {
+                    return false;
+                }
+                if (depth < 0) {
+                    return false;
                 }
             }
         }
-        return depth == 0;
+        return depth == 0 && !inQuote && !inDouble;
     }
 
+    /**
+     * Backward-compatible 4-parameter overload (srcDbType unknown / heterogeneous safe mode).
+     */
     static String mapColumnType(ColumnMeta c, String tgtDbType, double varcharScale, boolean isKeyOrIndexed) {
+        return mapColumnType(c, null, tgtDbType, varcharScale, isKeyOrIndexed);
+    }
+
+    static String mapColumnType(ColumnMeta c, String srcDbType, String tgtDbType, double varcharScale, boolean isKeyOrIndexed) {
         String nt = c.getNativeType() != null ? c.getNativeType().toUpperCase().trim() : "";
         CanonicalType ct = c.getCanonicalType();
         String uDb = normalizeDbType(tgtDbType);
@@ -1386,6 +2057,17 @@ public class DdlMigrationService {
         }
 
         // String / VARCHAR / CHAR
+        // Homogeneous PG / openGauss / GaussDB fixed-length character fidelity (BPCHAR / CHAR / CHARACTER -> CHAR(n) / BPCHAR)
+        if (isPgLike(srcDbType) && isPgLike(tgtDbType) && isFixedCharNativeType(nt)) {
+            int rawLen = c.getCharLength() > 0 ? c.getCharLength() : c.getLength();
+            if (rawLen <= 0) {
+                rawLen = extractLengthFromNativeType(nt);
+            }
+            if (rawLen > 0 && rawLen < Integer.MAX_VALUE) {
+                return "CHAR(" + rawLen + ")";
+            }
+            return "BPCHAR";
+        }
         int baseLen = c.getCharLength() > 0 ? c.getCharLength() : c.getLength();
         if (baseLen <= 0) baseLen = 255;
         boolean charSemantic = "C".equalsIgnoreCase(c.getCharUsed()) || nt.startsWith("NCHAR") || nt.startsWith("NVARCHAR");
@@ -1531,6 +2213,10 @@ public class DdlMigrationService {
     }
 
     private String escapeSql(String s) {
+        return escapeSqlStatic(s);
+    }
+
+    private static String escapeSqlStatic(String s) {
         return s.replace("'", "''");
     }
 
