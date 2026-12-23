@@ -43,6 +43,7 @@ import {
   Flag,
   GitMerge,
   GripVertical,
+  Hash,
   HelpCircle,
   Loader2,
   Pin,
@@ -77,6 +78,8 @@ import type {
   ServerLintResult,
   SourceColumnProfile,
   SourceProfileResult,
+  TableSequenceConfig,
+  TableSequenceEntry,
   TableSummary,
   TargetTableSpec,
   TruncateTargetHit,
@@ -227,6 +230,7 @@ import {
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { ModeSelectionGuideModalTrigger } from '../components/ui/ModeSelectionGuide';
 import { ContextVarGuideModalTrigger } from '../components/ui/ContextVarGuide';
+import TableSequenceModal from '../components/workspace/TableSequenceModal';
 import {
   buildColumnSelectOptions,
   buildGroupedTargetColumnOptions,
@@ -918,6 +922,9 @@ export default function MappingEditorPage() {
   const [job, setJob] = useState<MigMappingJob | null>(null);
   const [allJobs, setAllJobs] = useState<MigMappingJob[]>([]);
   const [projectIdDomains, setProjectIdDomains] = useState<string[]>([]);
+  const [tableSeqOpen, setTableSeqOpen] = useState(false);
+  const [tableSeqEnabled, setTableSeqEnabled] = useState(false);
+  const [tableSeqEntries, setTableSeqEntries] = useState<TableSequenceEntry[]>([]);
   const [dsl, setDsl] = useState<MappingJobDsl | null>(null);
   const [rawDslText, setRawDslText] = useState('');
   const [dicts, setDicts] = useState<DictGroupVo[]>([]);
@@ -1579,6 +1586,24 @@ export default function MappingEditorPage() {
         setAllJobs(jobsList);
         setProjectIdDomains(domainList);
         setDicts(dList);
+        try {
+          const gCfg = p.globalConfigJson ? (JSON.parse(p.globalConfigJson) as { tableSequence?: TableSequenceConfig }) : null;
+          const tsEnabled = Boolean(gCfg?.tableSequence?.enabled);
+          setTableSeqEnabled(tsEnabled);
+          if (tsEnabled) {
+            api
+              .previewTableSequence(p.id)
+              .then((res) => {
+                if (res?.valid) setTableSeqEntries(res.entries || []);
+              })
+              .catch(() => {});
+          } else {
+            setTableSeqEntries([]);
+          }
+        } catch {
+          setTableSeqEnabled(false);
+          setTableSeqEntries([]);
+        }
         const srcDs = dsList.find((ds) => ds.id === p.sourceDsId);
         if (srcDs?.dbType) setSourceDbType(srcDs.dbType);
         const tgtDs = dsList.find((ds) => ds.id === p.targetDsId);
@@ -3680,6 +3705,7 @@ export default function MappingEditorPage() {
       loadTargetTableColumns,
       loadSourceTableColumns,
       idDomains: idMappingDomains,
+      tableSequenceCodes: tableSeqEntries,
     }),
     [
       dsl?.source.mode,
@@ -3693,6 +3719,7 @@ export default function MappingEditorPage() {
       loadTargetTableColumns,
       loadSourceTableColumns,
       idMappingDomains,
+      tableSeqEntries,
     ]
   );
 
@@ -8255,21 +8282,43 @@ export default function MappingEditorPage() {
                           }}
                         />
                       </div>
-                      <Button
-                        size="small"
-                        type="link"
-                        style={{ padding: 0 }}
-                        icon={<Plus size={12} strokeWidth={2} style={{ verticalAlign: '-1px' }} />}
-                        onClick={() =>
-                          updateDsl((d) => {
-                            const tbl = d.targets[0]?.table || '目标表名';
-                            d.contextVars.push({ name: 'newId', expr: `seqNext('${tbl}')` });
-                            return d;
-                          })
-                        }
-                      >
-                        添加变量
-                      </Button>
+                      <Space size={8}>
+                        <Tooltip
+                          title={
+                            tableSeqEnabled
+                              ? '已启用新库业务序列表，点击查看/修改配置与可用序列编码'
+                              : '配置新库公共序列表，在表达式中用 tableSeq(\'CODE\', 8) 前后拼接并迁完自动回写'
+                          }
+                        >
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{
+                              padding: 0,
+                              color: tableSeqEnabled ? '#047857' : undefined,
+                            }}
+                            icon={<Hash size={12} strokeWidth={2} style={{ verticalAlign: '-1px' }} />}
+                            onClick={() => setTableSeqOpen(true)}
+                          >
+                            {tableSeqEnabled ? '业务序列表(已启用)' : '配置业务序列表'}
+                          </Button>
+                        </Tooltip>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0 }}
+                          icon={<Plus size={12} strokeWidth={2} style={{ verticalAlign: '-1px' }} />}
+                          onClick={() =>
+                            updateDsl((d) => {
+                              const tbl = d.targets[0]?.table || '目标表名';
+                              d.contextVars.push({ name: 'newId', expr: `seqNext('${tbl}')` });
+                              return d;
+                            })
+                          }
+                        >
+                          添加变量
+                        </Button>
+                      </Space>
                     </div>
                     {dsl.contextVars.length === 0 ? (
                       <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
@@ -11807,6 +11856,25 @@ export default function MappingEditorPage() {
           </Space>
         )}
       </Modal>
+      <TableSequenceModal
+        open={tableSeqOpen}
+        project={project}
+        onClose={() => setTableSeqOpen(false)}
+        onSaved={(saved, entries) => {
+          setTableSeqEnabled(Boolean(saved.enabled));
+          setTableSeqEntries(saved.enabled ? entries : []);
+          setProject((prev) => {
+            if (!prev) return prev;
+            try {
+              const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
+              parsed.tableSequence = saved;
+              return { ...prev, globalConfigJson: JSON.stringify(parsed) };
+            } catch {
+              return prev;
+            }
+          });
+        }}
+      />
     </div>
   );
 }

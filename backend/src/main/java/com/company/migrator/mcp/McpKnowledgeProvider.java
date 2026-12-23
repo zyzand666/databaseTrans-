@@ -230,6 +230,7 @@ public class McpKnowledgeProvider {
                 "snowflake() -> 全局唯一 64 位雪花 ID (Long)",
                 "uuid() / uuid32() -> 36位 / 32位无横杠 UUID",
                 "seqNext('TARGET_TABLE') -> 从目标表序列号段分配自增 Long ID（拆表共享时请放 contextVars！）",
+                "tableSeq('SEQ_CODE'[, padWidth]) -> 从项目配置的新库业务序列表按编码取号递增（可选左补零位数），迁移完成后自动将最新序号回写到新库序列表",
                 "$ctx.变量名 -> 访问 contextVars 中按顺序算好的公共临时变量"
         ));
         fn.put("lookupAndJson", Arrays.asList(

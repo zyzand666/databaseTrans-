@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Drawer, Empty, Input, Popconfirm, Result, Space, Spin, Table, Tooltip, message } from 'antd';
-import { ArrowLeft, ArrowRight, Check, Gauge, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Gauge, Hash, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { MigDatasource, MigExecBatch, MigJobWatermark, MigMappingJob, MigProject } from '../types/migrator';
+import type { MigDatasource, MigExecBatch, MigJobWatermark, MigMappingJob, MigProject, TableSequenceConfig } from '../types/migrator';
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
 
 const PreImportTab = lazy(() => import('../components/workspace/PreImportTab'));
@@ -11,6 +11,7 @@ const DagOrchestrationTab = lazy(() => import('../components/workspace/DagOrches
 const ExecutionMonitorTab = lazy(() => import('../components/workspace/ExecutionMonitorTab'));
 const DirtyAndVerifyTab = lazy(() => import('../components/workspace/DirtyAndVerifyTab'));
 const RowXRayDrawer = lazy(() => import('../components/workspace/RowXRayDrawer'));
+const TableSequenceModal = lazy(() => import('../components/workspace/TableSequenceModal'));
 
 function TabLoadingFallback() {
   return (
@@ -79,6 +80,25 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
 
   // Workspace-level Row-Level X-Ray Tracer drawer
   const [rowXRayOpen, setRowXRayOpen] = useState(false);
+  const [tableSeqOpen, setTableSeqOpen] = useState(false);
+  const [tableSeqEnabled, setTableSeqEnabled] = useState(false);
+  const [tableSeqTableName, setTableSeqTableName] = useState('');
+
+  useEffect(() => {
+    if (!project?.globalConfigJson) {
+      setTableSeqEnabled(false);
+      setTableSeqTableName('');
+      return;
+    }
+    try {
+      const parsed = JSON.parse(project.globalConfigJson) as { tableSequence?: TableSequenceConfig };
+      setTableSeqEnabled(Boolean(parsed?.tableSequence?.enabled));
+      setTableSeqTableName(parsed?.tableSequence?.tableName || '');
+    } catch {
+      setTableSeqEnabled(false);
+      setTableSeqTableName('');
+    }
+  }, [project?.globalConfigJson]);
   const [rowXRayInit, setRowXRayInit] = useState<{
     targetTable?: string;
     pkValue?: string;
@@ -430,6 +450,31 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               单条数据 X 光
             </Button>
           </Tooltip>
+          <Tooltip
+            title={
+              tableSeqEnabled
+                ? `已启用业务序列表「${tableSeqTableName}」，可在映射表达式中直接使用 tableSeq('CODE', 8)，迁完自动回写`
+                : '配置新库公共序列表，支持在主键公式中用 tableSeq(\'CODE\', 8) 前后拼接并在迁完后自动回写序列表'
+            }
+          >
+            <Button
+              size="small"
+              icon={<Hash size={13} strokeWidth={1.9} />}
+              onClick={() => setTableSeqOpen(true)}
+              style={
+                tableSeqEnabled
+                  ? {
+                      borderColor: '#a7f3d0',
+                      background: '#ecfdf5',
+                      color: '#047857',
+                      fontWeight: 550,
+                    }
+                  : undefined
+              }
+            >
+              {tableSeqEnabled ? `业务序列表 · ${tableSeqTableName}` : '业务序列表'}
+            </Button>
+          </Tooltip>
           <Tooltip title="查看并管理当前批次下所有任务的增量同步水位线，支持一键重置重跑">
             <Button
               size="small"
@@ -702,6 +747,28 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           />
         )}
       </Drawer>
+
+      <Suspense fallback={null}>
+        <TableSequenceModal
+          open={tableSeqOpen}
+          project={project}
+          onClose={() => setTableSeqOpen(false)}
+          onSaved={(saved) => {
+            setTableSeqEnabled(Boolean(saved.enabled));
+            setTableSeqTableName(saved.tableName || '');
+            setProject((prev) => {
+              if (!prev) return prev;
+              try {
+                const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
+                parsed.tableSequence = saved;
+                return { ...prev, globalConfigJson: JSON.stringify(parsed) };
+              } catch {
+                return prev;
+              }
+            });
+          }}
+        />
+      </Suspense>
     </div>
   );
 }

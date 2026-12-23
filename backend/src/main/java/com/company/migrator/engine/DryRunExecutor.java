@@ -3,6 +3,7 @@ package com.company.migrator.engine;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigProject;
@@ -20,6 +21,7 @@ import com.company.migrator.spi.model.SequenceMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import com.company.migrator.spi.model.TargetRow;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,6 +60,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class DryRunExecutor {
     private static final long DEFAULT_DRY_RUN_SEQ_SEED = 900_000_001L;
+    private static final ObjectMapper DRY_RUN_OM = new ObjectMapper();
 
     private final DynamicDataSourceManager dsManager;
     private final DialectRegistry dialectRegistry;
@@ -116,12 +119,26 @@ public class DryRunExecutor {
                 || contextVarsContain(contextVars, "sourceRow");
         boolean needsIdLookup = containsFunctionCall(expr, "idLookup")
                 || contextVarsContain(contextVars, "idLookup");
+        boolean needsTableSeq = containsFunctionCall(expr, "tableSeq")
+                || contextVarsContain(contextVars, "tableSeq");
         TargetLookupCache lookupCache = null;
         if (needsTargetLookup && targetDs != null) {
             try {
                 DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
                 String defaultSchema = project != null ? project.getTargetSchema() : null;
                 lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, defaultSchema, "targetSql/targetRow");
+            } catch (Exception ignored) {
+            }
+        }
+        TableSequenceManager tableSeqManager = null;
+        if (needsTableSeq) {
+            try {
+                DbDialect tgtDialect = targetDs != null ? dialectRegistry.get(targetDs.getDbType()) : null;
+                String defaultSchema = project != null ? project.getTargetSchema() : null;
+                TableSequenceConfig cfg = project != null
+                        ? TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), DRY_RUN_OM)
+                        : TableSequenceConfig.defaultDisabled();
+                tableSeqManager = new TableSequenceManager(dsManager, targetDs, tgtDialect, defaultSchema, cfg, true);
             } catch (Exception ignored) {
             }
         }
@@ -139,7 +156,7 @@ public class DryRunExecutor {
             if (needsIdLookup) {
                 dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
             }
-            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, sourceLookupCache, dryIdMap);
+            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, sourceLookupCache, dryIdMap, tableSeqManager);
         } finally {
             if (dryIdMap != null) {
                 dryIdMap.close();
@@ -252,10 +269,13 @@ public class DryRunExecutor {
         TargetLookupCache sourceLookupCache = sourceDs != null
                 ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
                 : null;
+        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), DRY_RUN_OM);
+        TableSequenceManager tableSeqManager = new TableSequenceManager(
+                dsManager, targetDs, tgtDialect, project.getTargetSchema(), tableSeqCfg, true);
         DryRunIdMapStore dryIdMap = dslUsesIdLookup(dsl) ? openDryRunIdMapStore(project.getId()) : null;
         try {
         TransformEngine.TransformContext ctx = new TransformEngine.TransformContext(
-                mockAlloc.newShardSequenceView(), dicts, dryIdMap, lookupCache, sourceLookupCache);
+                mockAlloc.newShardSequenceView(), dicts, dryIdMap, lookupCache, sourceLookupCache, tableSeqManager);
 
         // Path A: Evaluate user-provided custom source rows directly (e.g. real dirty rows or pinned boundary rows)
         if (customSourceRows != null && !customSourceRows.isEmpty()) {

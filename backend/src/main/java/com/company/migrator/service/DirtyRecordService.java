@@ -8,8 +8,10 @@ import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.SequenceBlockAllocator;
+import com.company.migrator.engine.TableSequenceManager;
 import com.company.migrator.engine.TargetLookupCache;
 import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.entity.MigDatasource;
@@ -54,12 +56,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
  * Closed-loop dirty record query, online fix & retry, batch retry, and CSV export service.
  */
+@Slf4j
 @Service
 public class DirtyRecordService {
     private static final int BULK_CHUNK_SIZE = 500;
@@ -856,6 +860,9 @@ public class DirtyRecordService {
                 ? new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
                 : null;
         SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
+        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), objectMapper);
+        TableSequenceManager tableSeqManager = new TableSequenceManager(
+                dsManager, tgtDs, tgtDialect, project.getTargetSchema(), tableSeqCfg, false);
         Map<String, TableMeta> tableMetaCache = new HashMap<String, TableMeta>();
 
         // Group transformed rows by target table + writeMode + column signature
@@ -933,7 +940,7 @@ public class DirtyRecordService {
             }
             RowSchema rowSchema = new RowSchema(srcColNames, srcColTypes);
             TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                    seqAlloc.newShardSequenceView(), dicts, null, lookupCache, sourceLookupCache);
+                    seqAlloc.newShardSequenceView(), dicts, null, lookupCache, sourceLookupCache, tableSeqManager);
 
             try {
                 TransformEngine.PreparedTransformPlan plan = engine.preparePlan(rowSchema, dsl, targetColMetas, true);
@@ -1000,6 +1007,15 @@ public class DirtyRecordService {
 
         // 3. Replay grouped rows into target DB respecting writeMode
         executeReplayGroups(tgtDs, tgtDialect, groupsByTable, succeededIds, failedErrors);
+
+        // 3b. Sync table sequence back if any dirty retries consumed tableSeq(...) and succeeded
+        if (!succeededIds.isEmpty() && tableSeqManager.isAutoSyncEnabled() && !tableSeqManager.snapshotIssuedCounts().isEmpty()) {
+            try (Connection seqConn = dsManager.getConnection(tgtDs)) {
+                tableSeqManager.syncToTarget(seqConn, null);
+            } catch (Exception seqEx) {
+                log.warn("Dirty retry table sequence sync warning for batch {}: {}", batchId, seqEx.getMessage());
+            }
+        }
 
         // 4. Persist status & updated transformed/fixed JSON
         Set<Long> uniqueSucceeded = new LinkedHashSet<Long>(succeededIds);

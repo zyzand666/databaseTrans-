@@ -6,11 +6,13 @@ import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
 import com.company.migrator.engine.IdMapStore;
 import com.company.migrator.engine.SequenceBlockAllocator;
 import com.company.migrator.engine.SourceSqlBuilder;
+import com.company.migrator.engine.TableSequenceManager;
 import com.company.migrator.engine.TargetLookupCache;
 import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.entity.MigDatasource;
@@ -91,7 +93,7 @@ public class RowXRayService {
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]*$");
     private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
-    private static final Pattern SEQ_NEXT_PATTERN = Pattern.compile("\\bseqNext\\s*\\(");
+    private static final Pattern SEQ_NEXT_PATTERN = Pattern.compile("\\b(?:seqNext|tableSeq)\\s*\\(");
     private static final Pattern SNOWFLAKE_PATTERN = Pattern.compile("\\bsnowflake\\s*\\(");
     private static final Pattern UUID_PATTERN = Pattern.compile("\\buuid(?:32)?\\s*\\(");
     private static final Pattern NOW_PATTERN = Pattern.compile("\\bnow\\s*\\(");
@@ -508,9 +510,12 @@ public class RowXRayService {
                 }
             }
 
+            TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), objectMapper);
+            TableSequenceManager tableSeqManager = new TableSequenceManager(
+                    dsManager, targetDs, tgtDialect, project.getTargetSchema(), tableSeqCfg, true);
             Map<String, Object> env = buildAviatorEnv(
                     sourceOutcome.row, sourceOutcome.schema,
-                    mockSeq.newShardSequenceView(), dicts, idMapStore, targetLookup, sourceLookup);
+                    mockSeq.newShardSequenceView(), dicts, idMapStore, targetLookup, sourceLookup, tableSeqManager);
 
             // Evaluate contextVars, substituting persisted IdMap newKey when available
             String idMapCtxVarName = extractCtxVarName(idOut != null && idOut.isEnabled() ? idOut.getNewKeyExpr() : null);
@@ -1649,6 +1654,18 @@ public class RowXRayService {
             IdMapStore idMapStore,
             TargetLookupCache targetLookup,
             TargetLookupCache sourceLookup) {
+        return buildAviatorEnv(row, schema, seqView, dicts, idMapStore, targetLookup, sourceLookup, null);
+    }
+
+    private Map<String, Object> buildAviatorEnv(
+            RowData row,
+            RowSchema schema,
+            SequenceBlockAllocator.ThreadLocalSequence seqView,
+            Map<String, Map<String, String>> dicts,
+            IdMapStore idMapStore,
+            TargetLookupCache targetLookup,
+            TargetLookupCache sourceLookup,
+            TransformEngine.TableSequenceProvider tableSequenceProvider) {
         Map<String, Object> env = new HashMap<String, Object>();
         Map<String, Map<String, Object>> aliasBuckets = new HashMap<String, Map<String, Object>>();
         for (int i = 0; i < schema.size(); i++) {
@@ -1673,6 +1690,7 @@ public class RowXRayService {
         }
         env.putAll(aliasBuckets);
         env.put("__seq", seqView);
+        env.put("__tableSeq", tableSequenceProvider);
         env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
         env.put("__idMapStore", idMapStore);
         env.put("__targetLookup", targetLookup);

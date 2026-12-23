@@ -7,6 +7,7 @@ import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigExecBatch;
@@ -539,6 +540,9 @@ public class BatchOrchestrator {
         Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
         TargetLookupCache targetLookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
         TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
+        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), objectMapper);
+        final TableSequenceManager tableSequenceManager = new TableSequenceManager(
+                dsManager, targetDs, tgtDialect, project.getTargetSchema(), tableSeqCfg, false);
 
         batch.setStatus("RUNNING");
         if (batch.getStartTime() == null) {
@@ -654,7 +658,7 @@ public class BatchOrchestrator {
                     inFlight++;
                     ecs.submit(() -> {
                         boolean ok = executeSingleJobRun(batch, project, sourceDs, targetDs, srcDialect, tgtDialect,
-                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, sourceLookupCache, handle, batchShardPermits, isResume);
+                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, sourceLookupCache, tableSequenceManager, handle, batchShardPermits, isResume);
                         return new JobOutcome(code, ok);
                     });
                 }
@@ -773,6 +777,7 @@ public class BatchOrchestrator {
             Map<String, Map<String, String>> dicts, IdMapStore idMapStore,
             TargetLookupCache targetLookupCache,
             TargetLookupCache sourceLookupCache,
+            TableSequenceManager tableSequenceManager,
             RunningBatchHandle handle, Semaphore batchShardPermits, boolean isResume) {
 
         long jobStartMs = System.currentTimeMillis();
@@ -789,6 +794,10 @@ public class BatchOrchestrator {
             Map<String, List<ColumnMeta>> targetColsByTable = new LinkedHashMap<String, List<ColumnMeta>>();
             Map<String, String> targetPkCols = new LinkedHashMap<String, String>();
             SequenceBlockAllocator seqAllocator = new SequenceBlockAllocator();
+            Set<String> jobTableSeqCodes = TableSequenceManager.extractTableSeqCodes(dsl);
+            if (!jobTableSeqCodes.isEmpty() && tableSequenceManager != null) {
+                tableSequenceManager.preloadCodes(jobTableSeqCodes);
+            }
 
             try (Connection tgtConn = dsManager.getConnection(targetDs)) {
                 for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
@@ -1074,7 +1083,7 @@ public class BatchOrchestrator {
                                 }
                                 ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
                                 TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache, sourceLookupCache);
+                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache, sourceLookupCache, tableSequenceManager);
                                 dirtySink = new DirtyRecordSink(
                                         batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
                                         dirtyMapper, workDirManager, objectMapper, targetColsByTable,
@@ -1224,6 +1233,16 @@ public class BatchOrchestrator {
                             tgtDialect.lifecycleHook().syncAutoIncrementSequence(
                                     tgtConn, tSchema, ts.getTable(), resolvedPkCol, explicitSeq);
                             anySynced = true;
+                        }
+                    }
+                    if (tableSequenceManager != null && tableSequenceManager.isAutoSyncEnabled()
+                            && (TableSequenceManager.dslUsesTableSeq(dsl) || !jobTableSeqCodes.isEmpty())) {
+                        List<TableSequenceManager.SyncItemResult> syncedItems =
+                                tableSequenceManager.syncToTarget(tgtConn, jobTableSeqCodes);
+                        if (!syncedItems.isEmpty()) {
+                            anySynced = true;
+                            log.info("Job {} table sequence synced: {}",
+                                    jr.getJobCode(), TableSequenceManager.formatSyncSummary(syncedItems));
                         }
                     }
                     jr.setSeqSyncStatus(anySynced ? "SUCCESS" : "SKIPPED");

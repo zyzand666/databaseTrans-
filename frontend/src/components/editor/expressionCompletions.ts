@@ -39,6 +39,12 @@ export interface ExprTableOption {
   comment?: string;
 }
 
+export interface ExprTableSequenceOption {
+  code: string;
+  currentValue?: number;
+  nextPreview?: number;
+}
+
 export interface ExpressionCompletionContextData {
   mode: 'condition' | 'expr';
   sourceMode: string;
@@ -49,6 +55,7 @@ export interface ExpressionCompletionContextData {
   targetTables?: ExprTableOption[];
   sourceTables?: ExprTableOption[];
   idDomains?: string[];
+  tableSequenceCodes?: ExprTableSequenceOption[];
   targetSchema?: string;
   sourceSchema?: string;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
@@ -123,6 +130,18 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     detail: '表自增序列 ID',
     desc: '按目标表名分配全局递增主键 ID（线程安全分段预取），常用于重新生成自增主键或写入 $ctx 共享主键。',
     example: "seqNext('sys_user_account')",
+    group: 'platform',
+    featured: true,
+  },
+  {
+    name: 'tableSeq',
+    shortName: 'tableSeq',
+    signature: "tableSeq('序列编码'[, 补零位数])",
+    template: "tableSeq('|', 8)",
+    retrigger: true,
+    detail: '新库业务序列表发号（自动回写）',
+    desc: '从项目配置的「业务序列表」按编码读取基准值并无锁连续递增（第 2 参数可选，自动左补零位数），迁移完成后自动将最新序号回写到新库序列表；支持与 concat() 任意前后拼接。',
+    example: "concat('ORD_', tableSeq('BIZ_ORDER', 8), '_CN')",
     group: 'platform',
     featured: true,
   },
@@ -2890,6 +2909,38 @@ export function createAviatorCompletionSource(
           const sc = matchScore(q, tbl.tableName, tbl.comment);
           if (sc === null) continue;
           options.push(buildTargetTableCompletion(tbl, sc));
+        }
+        if (options.length > 1) {
+          options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));
+        }
+        return options.length > 0
+          ? { from, to: computeWordEndTo(context.state.doc, context.pos, strScan.contentEnd), options, filter: false }
+          : null;
+      }
+
+      // 1c-2. tableSeq('...' / "...") 1st argument -> configured target sequence table codes
+      if (fnName === 'tableSeq' && argIndex === 0) {
+        const q = strScan.beforeInString;
+        const from = strScan.contentStart;
+        const options: Completion[] = [];
+        for (const item of data.tableSequenceCodes || []) {
+          const sc = matchScore(q, item.code);
+          if (sc === null) continue;
+          const detailText =
+            item.currentValue !== undefined && item.nextPreview !== undefined
+              ? `当前 ${item.currentValue} · 首条 ${item.nextPreview}`
+              : '业务序列编码';
+          options.push({
+            label: item.code,
+            type: 'enum',
+            detail: detailText,
+            boost: sc,
+            info: buildInfoNode(
+              item.code,
+              '项目业务序列表编码',
+              `使用 tableSeq('${item.code}') 或 tableSeq('${item.code}', 8) 自动发号并在迁完后回写新库序列表。`
+            ),
+          });
         }
         if (options.length > 1) {
           options.sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0) || a.label.localeCompare(b.label));

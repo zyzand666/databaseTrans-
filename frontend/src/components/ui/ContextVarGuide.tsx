@@ -75,6 +75,16 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
     badge: '最常用 · 拆表共享 ID',
   },
   {
+    key: 'table_seq_pk',
+    scene: '从新库公共序列表取号 + 前后缀拼接（迁完自动回写序列表）',
+    why: '启动仅查 1 次新库序列表基准值、内存无锁连续递增，迁完自动把最新序号回写到新库序列表；放 $ctx 可供主表/子表/ID 对照复用',
+    varName: 'newBizPk',
+    buildExpr: () => "concat('ORD_', tableSeq('BIZ_ORDER', 8), '_CN')",
+    usageExample: '先在工作台配置「业务序列表」，主键及子表外键列直接填 $ctx.newBizPk',
+    tone: 'green',
+    badge: '业务序列表 · 自动回写',
+  },
+  {
     key: 'shared_snowflake',
     scene: '为单表或多表生成全局唯一 64 位雪花主键',
     why: '不依赖目标库自增序列，每行只生成一次，多张目标表可直接共用',

@@ -1,10 +1,12 @@
 package com.company.migrator.controller;
 
 import com.company.migrator.common.Result;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.entity.MigProject;
 import com.company.migrator.service.AuditLogService;
 import com.company.migrator.service.MetadataService;
 import com.company.migrator.service.ProjectService;
+import com.company.migrator.service.TableSequenceService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.Collections;
 import java.util.List;
@@ -26,15 +28,18 @@ public class ProjectController {
     private final MetadataService metadataService;
     private final ObjectMapper objectMapper;
     private final AuditLogService auditLogService;
+    private final TableSequenceService tableSequenceService;
 
     public ProjectController(ProjectService projectService,
                              MetadataService metadataService,
                              ObjectMapper objectMapper,
-                             AuditLogService auditLogService) {
+                             AuditLogService auditLogService,
+                             TableSequenceService tableSequenceService) {
         this.projectService = projectService;
         this.metadataService = metadataService;
         this.objectMapper = objectMapper;
         this.auditLogService = auditLogService;
+        this.tableSequenceService = tableSequenceService;
     }
 
     @GetMapping
@@ -140,5 +145,30 @@ public class ProjectController {
         auditLogService.recordSuccess("PROJECT", "CLONE", cloned.getProjectCode(), cloned.getId(),
                 String.format("克隆迁移批次 project#%d -> %s (%s)", id, cloned.getName(), cloned.getProjectCode()));
         return Result.ok(cloned);
+    }
+
+    @GetMapping("/{id}/table-sequence")
+    public Result<TableSequenceConfig> getTableSequenceConfig(@PathVariable Long id) {
+        return Result.ok(tableSequenceService.getConfig(id));
+    }
+
+    @PutMapping("/{id}/table-sequence")
+    public Result<TableSequenceConfig> saveTableSequenceConfig(@PathVariable Long id,
+                                                               @RequestBody TableSequenceConfig req) {
+        TableSequenceConfig saved = tableSequenceService.saveConfig(id, req);
+        auditLogService.recordSuccess("PROJECT", "UPDATE_TABLE_SEQ", "project#" + id, id,
+                saved.isEnabled()
+                        ? String.format("配置业务序列表 %s (%s / %s, mode=%s, autoSync=%s)",
+                        saved.getTableName(), saved.getCodeColumn(), saved.getValueColumn(),
+                        saved.normalizedValueMode(), saved.isAutoSync())
+                        : "关闭项目业务序列表配置");
+        return Result.ok(saved);
+    }
+
+    @PostMapping("/{id}/table-sequence/preview")
+    public Result<TableSequenceConfig.TableSequencePreviewRes> previewTableSequence(
+            @PathVariable Long id,
+            @RequestBody(required = false) TableSequenceConfig draftConfig) {
+        return Result.ok(tableSequenceService.previewEntries(id, draftConfig));
     }
 }

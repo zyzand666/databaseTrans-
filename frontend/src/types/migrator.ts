@@ -852,6 +852,37 @@ export interface MigDdlHistory {
   executedAt?: string;
 }
 
+export type TableSequenceValueMode = 'LAST_USED' | 'NEXT_VALUE';
+
+export interface TableSequenceConfig {
+  enabled: boolean;
+  schema?: string;
+  tableName?: string;
+  codeColumn?: string;
+  valueColumn?: string;
+  valueMode: TableSequenceValueMode;
+  autoSync: boolean;
+}
+
+export interface TableSequenceEntry {
+  code: string;
+  currentValue: number;
+  nextPreview: number;
+}
+
+export interface TableSequencePreviewRes {
+  valid: boolean;
+  message: string;
+  resolvedSchema?: string;
+  tableName?: string;
+  codeColumn?: string;
+  valueColumn?: string;
+  valueMode?: TableSequenceValueMode;
+  totalCount: number;
+  truncated: boolean;
+  entries: TableSequenceEntry[];
+}
+
 export type BrandBadgeTone = 'indigo' | 'zinc' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
 
 export interface SystemBranding {

@@ -85,6 +85,8 @@ import type {
   SystemInfo,
   TableCoverageReport,
   TableMeta,
+  TableSequenceConfig,
+  TableSequencePreviewRes,
   TableSummary,
   TestConnectionResult,
   TruncateTargetHit,
@@ -978,6 +980,18 @@ export const api = {
     unwrap<MigJobWatermark[]>(http.get(`/projects/${projectId}/watermarks`)),
   resetWatermark: (projectId: string, jobId: string) =>
     unwrap<void>(http.delete(`/projects/${projectId}/jobs/${jobId}/watermark`)),
+
+  getTableSequenceConfig: (projectId: string) =>
+    unwrap<TableSequenceConfig>(http.get(`/projects/${projectId}/table-sequence`)),
+  saveTableSequenceConfig: async (projectId: string, payload: TableSequenceConfig) => {
+    const res = await unwrap<TableSequenceConfig>(http.put(`/projects/${projectId}/table-sequence`, payload));
+    invalidateApiCache(`project:${projectId}:`);
+    return res;
+  },
+  previewTableSequence: (projectId: string, draftConfig?: TableSequenceConfig) =>
+    unwrap<TableSequencePreviewRes>(
+      http.post(`/projects/${projectId}/table-sequence/preview`, draftConfig ?? null)
+    ),
 
   // DDL Structure Migration
   previewDdl: (

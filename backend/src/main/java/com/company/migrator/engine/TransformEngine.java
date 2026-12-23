@@ -192,6 +192,47 @@ public class TransformEngine {
             }
         });
         aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "tableSeq"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1) {
+                String code = FunctionUtils.getStringValue(arg1, env);
+                long val = allocateTableSeqId(env, code);
+                return AviatorLong.valueOf(val);
+            }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
+                String code = FunctionUtils.getStringValue(arg1, env);
+                Object wObj = arg2.getValue(env);
+                int width = 0;
+                if (wObj != null) {
+                    Number n = wObj instanceof Number ? (Number) wObj : Long.valueOf(String.valueOf(wObj).trim());
+                    width = n.intValue();
+                }
+                if (width < 0 || width > 64) {
+                    throw new IllegalArgumentException("tableSeq 补零宽度必须在 0..64 之间，当前为: " + width);
+                }
+                long val = allocateTableSeqId(env, code);
+                if (width == 0) {
+                    return new AviatorString(String.valueOf(val));
+                }
+                String raw = String.valueOf(val);
+                if (raw.length() >= width) {
+                    return new AviatorString(raw);
+                }
+                StringBuilder sb = new StringBuilder(width);
+                for (int i = raw.length(); i < width; i++) {
+                    sb.append('0');
+                }
+                sb.append(raw);
+                return new AviatorString(sb.toString());
+            }
+            private long allocateTableSeqId(Map<String, Object> env, String code) {
+                TableSequenceProvider provider = (TableSequenceProvider) env.get("__tableSeq");
+                if (provider == null) {
+                    throw new IllegalStateException("业务序列表发号器未初始化，请先在项目工作台配置「业务序列表」");
+                }
+                return provider.nextId(code);
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
             @Override public String getName() { return "dict"; }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
                 return lookupDict(env, FunctionUtils.getStringValue(arg1, env), arg2.getValue(env), null);
@@ -2349,6 +2390,7 @@ public class TransformEngine {
         }
         env.putAll(aliasBuckets);
         env.put("__seq", ctx.getSequenceView());
+        env.put("__tableSeq", ctx.getTableSequenceProvider());
         env.put("__dicts", ctx.getDicts());
         env.put("__idMapStore", ctx.getIdMapStore());
         env.put("__targetLookup", ctx.getTargetLookup());
@@ -2359,7 +2401,7 @@ public class TransformEngine {
     private static final Set<String> FORBIDDEN_INTERNAL_VARS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
                     "__instance__", "__env__", "__exp__", "__args__",
-                    "__seq", "__dicts", "__idmapstore", "__targetlookup", "__sourcelookup", "__lookupfailfast"
+                    "__seq", "__tableseq", "__dicts", "__idmapstore", "__targetlookup", "__sourcelookup", "__lookupfailfast"
             )));
     private static final Pattern FORBIDDEN_REFLECTION_PROP = Pattern.compile(
             "(?i)(?:^|\\.)(?:classloader|protectiondomain|declaredmethods|declaredfields)(?:\\.|$)");
@@ -2835,6 +2877,18 @@ public class TransformEngine {
                                                     TargetLookupProvider targetLookup,
                                                     TargetLookupProvider sourceLookup,
                                                     IdMapStore idMapStore) {
+        return evalExpressionSandbox(expr, mode, sampleRows, dicts, contextVars, targetLookup, sourceLookup, idMapStore, null);
+    }
+
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts,
+                                                    List<MappingJobDsl.ContextVarSpec> contextVars,
+                                                    TargetLookupProvider targetLookup,
+                                                    TargetLookupProvider sourceLookup,
+                                                    IdMapStore idMapStore,
+                                                    TableSequenceProvider tableSequenceProvider) {
         List<ExprEvalItem> out = new ArrayList<ExprEvalItem>();
         String trimmed = expr != null ? expr.trim() : "";
         if (trimmed.isEmpty()) {
@@ -2918,6 +2972,9 @@ public class TransformEngine {
                 }
             }
             env.put("__seq", seqView);
+            if (tableSequenceProvider != null) {
+                env.put("__tableSeq", tableSequenceProvider);
+            }
             env.put("__dicts", dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap());
             env.put("__lookupFailFast", Boolean.TRUE);
             if (targetLookup != null) {
@@ -3057,24 +3114,29 @@ public class TransformEngine {
         }
     }
 
+    public interface TableSequenceProvider {
+        long nextId(String seqCode);
+    }
+
     public static class TransformContext {
         private final SequenceBlockAllocator.ThreadLocalSequence sequenceView;
         private final Map<String, Map<String, String>> dicts;
         private final IdMapStore idMapStore;
         private final TargetLookupProvider targetLookup;
         private final TargetLookupProvider sourceLookup;
+        private final TableSequenceProvider tableSequenceProvider;
 
         public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
                                 Map<String, Map<String, String>> dicts,
                                 IdMapStore idMapStore) {
-            this(sequenceView, dicts, idMapStore, null, null);
+            this(sequenceView, dicts, idMapStore, null, null, null);
         }
 
         public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
                                 Map<String, Map<String, String>> dicts,
                                 IdMapStore idMapStore,
                                 TargetLookupProvider targetLookup) {
-            this(sequenceView, dicts, idMapStore, targetLookup, null);
+            this(sequenceView, dicts, idMapStore, targetLookup, null, null);
         }
 
         public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
@@ -3082,11 +3144,21 @@ public class TransformEngine {
                                 IdMapStore idMapStore,
                                 TargetLookupProvider targetLookup,
                                 TargetLookupProvider sourceLookup) {
+            this(sequenceView, dicts, idMapStore, targetLookup, sourceLookup, null);
+        }
+
+        public TransformContext(SequenceBlockAllocator.ThreadLocalSequence sequenceView,
+                                Map<String, Map<String, String>> dicts,
+                                IdMapStore idMapStore,
+                                TargetLookupProvider targetLookup,
+                                TargetLookupProvider sourceLookup,
+                                TableSequenceProvider tableSequenceProvider) {
             this.sequenceView = sequenceView;
             this.dicts = dicts != null ? dicts : Collections.<String, Map<String, String>>emptyMap();
             this.idMapStore = idMapStore;
             this.targetLookup = targetLookup;
             this.sourceLookup = sourceLookup;
+            this.tableSequenceProvider = tableSequenceProvider;
         }
 
         public SequenceBlockAllocator.ThreadLocalSequence getSequenceView() { return sequenceView; }
@@ -3094,6 +3166,7 @@ public class TransformEngine {
         public IdMapStore getIdMapStore() { return idMapStore; }
         public TargetLookupProvider getTargetLookup() { return targetLookup; }
         public TargetLookupProvider getSourceLookup() { return sourceLookup; }
+        public TableSequenceProvider getTableSequenceProvider() { return tableSequenceProvider; }
 
         public String lookupDict(String dictCode, String srcVal, String defaultVal) {
             if (dictCode != null && srcVal != null) {

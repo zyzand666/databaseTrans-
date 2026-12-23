@@ -99,6 +99,7 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'POST_SQL_EXECUTE', label: '后置SQL试跑', tone: 'violet', modules: ['JOB'] },
   { code: 'MARK_IGNORE_TABLES', label: '标记无需迁移表', tone: 'amber', modules: ['PROJECT'] },
   { code: 'UNMARK_IGNORE_TABLES', label: '恢复待迁表', tone: 'green', modules: ['PROJECT'] },
+  { code: 'UPDATE_TABLE_SEQ', label: '更新业务序列表', tone: 'blue', modules: ['PROJECT'] },
   { code: 'APPLY_IMPLICIT_FK_DEPS', label: '应用隐式外键依赖', tone: 'violet', modules: ['PROJECT'] },
   { code: 'REFRESH_CACHE', label: '刷新元数据缓存', tone: 'blue', modules: ['DATASOURCE'] },
   { code: 'REFRESH_CACHE_ALL', label: '刷新全部缓存', tone: 'blue', modules: ['DATASOURCE'] },

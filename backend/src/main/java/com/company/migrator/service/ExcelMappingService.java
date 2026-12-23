@@ -431,6 +431,7 @@ public class ExcelMappingService {
                 {"高级规则", "ID_MAP_OUT", "开启跨任务键值对照沉淀（不限于主键，任意一对一唯一字段或组合键均可作为查值键），供下游依赖任务通过 idLookup('DOMAIN', 关联键) 毫秒级反查主表新值。", "ID_MAP_OUT | CONTRACT_ID | t0.CONTRACT_NO | newKeyExpr=$ctx.newId"},
                 {"清洗规则", "内置 transforms", "多个规则用逗号分隔，支持: TRIM, UPPER, LOWER, NULL_TO_EMPTY, NULL_TO_SPACE, NULL_TO_ZERO, NULL_TO_DEFAULT, EMPTY_TO_NULL, STRIP_NUL, REMOVE_NEWLINE, MASK_PHONE, MASK_IDCARD, TO_INT, TO_LONG, TO_DECIMAL, TO_DECIMAL(2), YUAN_TO_FEN, FEN_TO_YUAN, STRIP_TRAILING_ZERO, ZERO_TO_NULL, FORMAT_DATE(yyyy-MM-dd)。", "TRIM,TO_DECIMAL(2),NULL_TO_DEFAULT"},
                 {"Aviator函数", "seqNext('TBL')", "从目标库表序列/块分配器高速分配下一个唯一自增主键 ID。", "seqNext('NEW_ORDER')"},
+                {"Aviator函数", "tableSeq('CODE'[, width])", "从项目配置的目标库业务序列表按编码读取基准值并无锁自增发号（可选第2参自动左补零位数），迁完自动将最新序号回写到新库序列表。", "concat('ORD_', tableSeq('BIZ_ORDER', 8), '_CN')"},
                 {"Aviator函数", "snowflake() / uuid32()", "生成 64 位雪花算法 Long ID，或 32 位无连字符 UUID（另有 uuid() 带连字符）。", "snowflake() / uuid32()"},
                 {"Aviator函数", "dict('CODE', val[, def])", "按字典编码将老库码值翻译为新库值，未命中时返回可选默认值。", "dict('ORDER_STATUS', t0.STATUS, 'PENDING')"},
                 {"Aviator函数", "idLookup('DOMAIN', keyVal)", "跨任务查询上游任务通过 ID_MAP_OUT 沉淀的键值对照（支持老主键、业务唯一编码或组合键反查主表新 ID/值，需配置前置依赖）。", "idLookup('CONTRACT_ID', t0.OLD_CONTRACT_NO)"},
