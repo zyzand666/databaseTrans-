@@ -1539,6 +1539,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                     "jsonGet(col, 'key')",
                     'now()',
                     "seqNext('target_table')",
+                    "tableSeq('BIZ_ORDER', 8)",
                     "dict('dict_code', col, 'default')",
                     "idLookup('domain_name', old_id)",
                     "dbLookup('target_table', 'match_col', src_col, 'ret_col', 'default')",

@@ -8295,7 +8295,7 @@ export default function MappingEditorPage() {
                             type="link"
                             style={{
                               padding: 0,
-                              color: tableSeqEnabled ? '#047857' : undefined,
+                              color: tableSeqEnabled ? 'var(--status-green-text, #047857)' : undefined,
                             }}
                             icon={<Hash size={12} strokeWidth={2} style={{ verticalAlign: '-1px' }} />}
                             onClick={() => setTableSeqOpen(true)}
@@ -8428,7 +8428,7 @@ export default function MappingEditorPage() {
                                   projectId={project?.id}
                                   allowClear
                                   showInlineMessage={false}
-                                  placeholder="计算公式，如 seqNext('目标表名')、targetRow('SELECT ...') 或 sourceRow('SELECT ...')"
+                                  placeholder="计算公式，如 tableSeq('BIZ_CODE', 8)、seqNext('目标表名')、targetRow('SELECT ...') 或 sourceRow('SELECT ...')"
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(
                                       `ctx:${idx}`,
@@ -10114,7 +10114,7 @@ export default function MappingEditorPage() {
                               <Tooltip
                                 title={
                                   <div>
-                                    公式支持自动补全与实时语法校验（空框点击即提示，也可输入 @ 或点 fx 唤起）；常用：seqNext() / idLookup() / dbLookup() / dict() / concat() / now()
+                                    公式支持自动补全与实时语法校验（空框点击即提示，也可输入 @ 或点 fx 唤起）；常用：tableSeq() / seqNext() / idLookup() / dbLookup() / dict() / concat() / now()
                                   </div>
                                 }
                               >

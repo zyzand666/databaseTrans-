@@ -879,6 +879,7 @@ export interface TableSequencePreviewRes {
   valueColumn?: string;
   valueMode?: TableSequenceValueMode;
   totalCount: number;
+  invalidRowCount?: number;
   truncated: boolean;
   entries: TableSequenceEntry[];
 }

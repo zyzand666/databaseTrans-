@@ -12,6 +12,8 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -47,32 +49,56 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     private final boolean readOnly;
 
     private final ConcurrentHashMap<String, SequenceState> states = new ConcurrentHashMap<String, SequenceState>();
-    private final Object loadLock = new Object();
+    private final ConcurrentHashMap<String, Object> codeLocks = new ConcurrentHashMap<String, Object>();
+
+    private static final class QueriedSequenceValue {
+        final long value;
+        final boolean stringColumn;
+
+        QueriedSequenceValue(long value, boolean stringColumn) {
+            this.value = value;
+            this.stringColumn = stringColumn;
+        }
+    }
 
     private static final class SequenceState {
         final String code;
         final long initialDbValue;
         final boolean nextValueMode;
+        final boolean stringValueColumn;
         final AtomicLong cursor; // last issued value (initialized to baseValue - 1 for NEXT_VALUE, baseValue for LAST_USED)
         final AtomicLong issuedCount = new AtomicLong(0L);
 
-        SequenceState(String code, long initialDbValue, boolean nextValueMode) {
+        SequenceState(String code, long initialDbValue, boolean nextValueMode, boolean stringValueColumn) {
             this.code = code;
             this.initialDbValue = initialDbValue;
             this.nextValueMode = nextValueMode;
+            this.stringValueColumn = stringValueColumn;
             long startCursor = nextValueMode ? (initialDbValue - 1L) : initialDbValue;
             this.cursor = new AtomicLong(startCursor);
         }
 
         long nextId() {
-            long id = cursor.incrementAndGet();
-            issuedCount.incrementAndGet();
-            return id;
+            while (true) {
+                long cur = cursor.get();
+                if (cur >= Long.MAX_VALUE) {
+                    throw new BizException(ErrorCode.ENGINE_ERR,
+                            "业务序列表编码 [" + code + "] 序号已达 Long 最大值，无法继续发号");
+                }
+                long next = cur + 1L;
+                if (cursor.compareAndSet(cur, next)) {
+                    issuedCount.incrementAndGet();
+                    return next;
+                }
+            }
         }
 
         long computeSyncBackValue() {
             long lastIssued = cursor.get();
-            return nextValueMode ? (lastIssued + 1L) : lastIssued;
+            if (nextValueMode) {
+                return lastIssued >= Long.MAX_VALUE ? Long.MAX_VALUE : (lastIssued + 1L);
+            }
+            return lastIssued;
         }
     }
 
@@ -131,7 +157,8 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     }
 
     private SequenceState loadOrInitState(String code) {
-        synchronized (loadLock) {
+        Object lock = codeLocks.computeIfAbsent(code, k -> new Object());
+        synchronized (lock) {
             SequenceState existing = states.get(code);
             if (existing != null) {
                 return existing;
@@ -139,7 +166,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             if (!isConfiguredAndEnabled()) {
                 if (readOnly) {
                     // Dry-Run / expression sample fallback when sequence table is not yet configured
-                    SequenceState mock = new SequenceState(code, 0L, false);
+                    SequenceState mock = new SequenceState(code, 0L, false, false);
                     states.put(code, mock);
                     return mock;
                 }
@@ -147,36 +174,39 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                         "表达式调用了 tableSeq('" + code + "')，但当前项目尚未启用并配置「业务序列表」，请先在项目工作台顶部点击「业务序列表」完成配置");
             }
             config.validateForUse();
-            long dbVal;
+            boolean nextValMode = config.isNextValueMode();
+            long defaultInitialVal = nextValMode ? 1L : 0L;
+            QueriedSequenceValue queried;
             try {
-                dbVal = queryCurrentValueFromTarget(code);
+                queried = queryCurrentValueFromTarget(code);
             } catch (BizException bizEx) {
                 if (readOnly) {
-                    log.debug("Read-only tableSeq('{}') fallback to 0: {}", code, bizEx.getMessage());
-                    SequenceState mock = new SequenceState(code, 0L, config.isNextValueMode());
+                    log.debug("Read-only tableSeq('{}') fallback to {}: {}", code, defaultInitialVal, bizEx.getMessage());
+                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false);
                     states.put(code, mock);
                     return mock;
                 }
                 throw bizEx;
             } catch (Exception ex) {
                 if (readOnly) {
-                    log.debug("Read-only tableSeq('{}') fallback to 0 on DB error: {}", code, ex.getMessage());
-                    SequenceState mock = new SequenceState(code, 0L, config.isNextValueMode());
+                    log.debug("Read-only tableSeq('{}') fallback to {} on DB error: {}", code, defaultInitialVal, ex.getMessage());
+                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false);
                     states.put(code, mock);
                     return mock;
                 }
                 throw new BizException(ErrorCode.ENGINE_ERR,
                         "读取目标库业务序列表 [" + config.getTableName() + "] 编码 [" + code + "] 失败: " + ex.getMessage());
             }
-            SequenceState created = new SequenceState(code, dbVal, config.isNextValueMode());
+            SequenceState created = new SequenceState(code, queried.value, nextValMode, queried.stringColumn);
             states.put(code, created);
-            log.info("Initialized tableSeq('{}') from {}.{} (mode={}, initialValue={})",
-                    code, resolveSchema(), config.getTableName(), config.normalizedValueMode(), dbVal);
+            log.info("Initialized tableSeq('{}') from {}.{} (mode={}, initialValue={}, stringCol={})",
+                    code, resolveSchema(), config.getTableName(), config.normalizedValueMode(),
+                    queried.value, queried.stringColumn);
             return created;
         }
     }
 
-    private long queryCurrentValueFromTarget(String code) throws Exception {
+    private QueriedSequenceValue queryCurrentValueFromTarget(String code) throws Exception {
         if (dsManager == null || targetDs == null || targetDialect == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "目标数据源未初始化，无法读取业务序列表");
         }
@@ -198,25 +228,75 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                     throw new BizException(ErrorCode.INVALID_PARAM,
                             "目标库业务序列表 [" + config.getTableName() + "] 中未找到序列编码 [" + code + "]，请先在序列表中初始化该编码");
                 }
-                Object raw = rs.getObject(1);
-                return parseLongSequenceValue(raw, code);
+                boolean stringCol = false;
+                try {
+                    ResultSetMetaData rsmd = rs.getMetaData();
+                    if (rsmd != null && rsmd.getColumnCount() >= 1) {
+                        stringCol = isStringColumnType(rsmd.getColumnType(1));
+                    }
+                } catch (Throwable ignored) {}
+                Object raw = stringCol ? rs.getString(1) : rs.getObject(1);
+                if (!stringCol && raw instanceof CharSequence) {
+                    stringCol = true;
+                }
+                long defaultWhenNull = config.isNextValueMode() ? 1L : 0L;
+                long val = parseLongSequenceValue(raw, code, defaultWhenNull);
+                return new QueriedSequenceValue(val, stringCol);
             }
         }
     }
 
+    private static boolean isStringColumnType(int sqlType) {
+        switch (sqlType) {
+            case Types.CHAR:
+            case Types.VARCHAR:
+            case Types.LONGVARCHAR:
+            case Types.NCHAR:
+            case Types.NVARCHAR:
+            case Types.LONGNVARCHAR:
+            case Types.CLOB:
+            case Types.NCLOB:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public static long parseLongSequenceValue(Object raw, String code) {
+        return parseLongSequenceValue(raw, code, 0L);
+    }
+
+    public static long parseLongSequenceValue(Object raw, String code, long defaultWhenNull) {
         if (raw == null) {
-            return 0L;
+            return defaultWhenNull;
         }
         if (raw instanceof BigDecimal) {
-            return ((BigDecimal) raw).longValueExact();
+            try {
+                return ((BigDecimal) raw).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 当前值 [" + raw + "] 不是合法整数");
+            }
+        }
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            return ((Number) raw).longValue();
         }
         if (raw instanceof Number) {
-            return ((Number) raw).longValue();
+            double d = ((Number) raw).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 当前值 [" + raw + "] 不是合法整数");
+            }
+            try {
+                return BigDecimal.valueOf(d).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 当前值 [" + raw + "] 不是合法整数");
+            }
         }
         String s = String.valueOf(raw).trim();
         if (s.isEmpty()) {
-            return 0L;
+            return defaultWhenNull;
         }
         try {
             return new BigDecimal(s).longValueExact();
@@ -276,26 +356,48 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 : quoter.quoteIdentifier(config.getTableName().trim());
         String valCol = quoter.quoteIdentifier(config.getValueColumn().trim());
         String codeCol = quoter.quoteIdentifier(config.getCodeColumn().trim());
-        String updateSql = "UPDATE " + qualifiedTable + " SET " + valCol + " = ? WHERE "
+        String numericUpdateSql = "UPDATE " + qualifiedTable + " SET " + valCol + " = ? WHERE "
                 + codeCol + " = ? AND (" + valCol + " IS NULL OR " + valCol + " < ?)";
+        String stringSelectSql = "SELECT " + valCol + " FROM " + qualifiedTable + " WHERE " + codeCol + " = ?";
+        String stringUpdateSql = "UPDATE " + qualifiedTable + " SET " + valCol + " = ? WHERE "
+                + codeCol + " = ? AND (" + valCol + " IS NULL OR " + valCol + " = ?)";
 
         boolean originalAutoCommit = true;
         try {
             originalAutoCommit = tgtConn.getAutoCommit();
         } catch (Throwable ignored) {}
 
-        try (PreparedStatement ps = tgtConn.prepareStatement(updateSql)) {
-            try { ps.setQueryTimeout(30); } catch (Throwable ignored) {}
+        PreparedStatement numericPs = null;
+        PreparedStatement stringSelectPs = null;
+        PreparedStatement stringUpdatePs = null;
+        try {
             for (String code : targetCodes) {
                 SequenceState st = states.get(code);
                 if (st == null || st.issuedCount.get() <= 0L) {
                     continue;
                 }
                 long newVal = st.computeSyncBackValue();
-                ps.setLong(1, newVal);
-                ps.setString(2, code);
-                ps.setLong(3, newVal);
-                int updated = ps.executeUpdate();
+                int updated;
+                if (st.stringValueColumn) {
+                    if (stringSelectPs == null) {
+                        stringSelectPs = tgtConn.prepareStatement(stringSelectSql);
+                        try { stringSelectPs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                    }
+                    if (stringUpdatePs == null) {
+                        stringUpdatePs = tgtConn.prepareStatement(stringUpdateSql);
+                        try { stringUpdatePs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                    }
+                    updated = syncStringColumnCode(stringSelectPs, stringUpdatePs, code, newVal);
+                } else {
+                    if (numericPs == null) {
+                        numericPs = tgtConn.prepareStatement(numericUpdateSql);
+                        try { numericPs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                    }
+                    numericPs.setLong(1, newVal);
+                    numericPs.setString(2, code);
+                    numericPs.setLong(3, newVal);
+                    updated = numericPs.executeUpdate();
+                }
                 SyncItemResult item = new SyncItemResult();
                 item.setCode(code);
                 item.setInitialValue(st.initialDbValue);
@@ -303,8 +405,9 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 item.setIssuedCount(st.issuedCount.get());
                 item.setUpdatedRows(updated);
                 results.add(item);
-                log.info("Synced tableSeq('{}') to {}.{}: {} -> {} (+{}, updatedRows={})",
-                        code, schema, config.getTableName(), st.initialDbValue, newVal, st.issuedCount.get(), updated);
+                log.info("Synced tableSeq('{}') to {}.{}: {} -> {} (+{}, updatedRows={}, stringCol={})",
+                        code, schema, config.getTableName(), st.initialDbValue, newVal,
+                        st.issuedCount.get(), updated, st.stringValueColumn);
             }
             if (!originalAutoCommit) {
                 tgtConn.commit();
@@ -314,8 +417,60 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 try { tgtConn.rollback(); } catch (Throwable ignored) {}
             }
             throw ex;
+        } finally {
+            closeQuietly(numericPs);
+            closeQuietly(stringSelectPs);
+            closeQuietly(stringUpdatePs);
         }
         return results;
+    }
+
+    private static int syncStringColumnCode(PreparedStatement selectPs,
+                                            PreparedStatement updatePs,
+                                            String code,
+                                            long newVal) throws Exception {
+        String newValStr = String.valueOf(newVal);
+        for (int attempt = 0; attempt < 5; attempt++) {
+            selectPs.setString(1, code);
+            String currentRaw = null;
+            boolean found = false;
+            try (ResultSet rs = selectPs.executeQuery()) {
+                if (rs.next()) {
+                    found = true;
+                    currentRaw = rs.getString(1);
+                }
+            }
+            if (!found) {
+                return 0;
+            }
+            boolean isEmptyOrNull = (currentRaw == null || currentRaw.trim().isEmpty());
+            if (!isEmptyOrNull) {
+                long dbVal = parseLongSequenceValue(currentRaw, code);
+                if (dbVal >= newVal) {
+                    return 0;
+                }
+            }
+            updatePs.setString(1, newValStr);
+            updatePs.setString(2, code);
+            if (currentRaw == null) {
+                updatePs.setNull(3, Types.VARCHAR);
+            } else {
+                updatePs.setString(3, currentRaw);
+            }
+            int updated = updatePs.executeUpdate();
+            if (updated > 0) {
+                return updated;
+            }
+        }
+        return 0;
+    }
+
+    private static void closeQuietly(PreparedStatement ps) {
+        if (ps != null) {
+            try {
+                ps.close();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static String formatSyncSummary(List<SyncItemResult> results) {

@@ -2,6 +2,7 @@ package com.company.migrator.mcp;
 
 import com.company.migrator.common.BizException;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SourceSqlBuilder;
@@ -17,6 +18,8 @@ import com.company.migrator.spi.DialectRegistry;
 import com.company.migrator.spi.SqlQuoter;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -55,10 +58,13 @@ public class McpSemanticAnalyzer {
     private static final int PROFILE_QUERY_TIMEOUT_SEC = 10;
     private static final int TOP_VALUES_LIMIT = 10;
     private static final int MAX_VALUE_PREVIEW_LEN = 120;
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private static final Pattern CTX_REF_PATTERN = Pattern.compile("\\$ctx\\.([A-Za-z_][A-Za-z0-9_]*)");
     private static final Pattern ID_LOOKUP_PATTERN = Pattern.compile("idLookup\\s*\\(\\s*['\"]([^'\"]+)['\"]");
     private static final Pattern DICT_FUNC_PATTERN = Pattern.compile("dict\\s*\\(\\s*['\"]([^'\"]+)['\"]");
+    private static final Pattern NUMERIC_LITERAL_PATTERN = Pattern.compile("^[+-]?\\d+(?:\\.\\d+)?$");
+    private static final BigInteger MAX_TABLE_SEQ_PAD_WIDTH = BigInteger.valueOf(64L);
     private static final Pattern DATE_DASH = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}$");
     private static final Pattern DATE_COMPACT = Pattern.compile("^\\d{8}$");
     private static final Pattern DATE_SLASH = Pattern.compile("^\\d{4}/\\d{2}/\\d{2}$");
@@ -257,6 +263,11 @@ public class McpSemanticAnalyzer {
             availableIdDomainsUpper.add(dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
         }
 
+        // 2.5 解析项目业务序列表配置（供 tableSeq(...) 静态校验）
+        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(
+                project.getGlobalConfigJson(), OBJECT_MAPPER);
+        boolean tableSeqReady = isTableSeqConfiguredAndEnabled(tableSeqCfg);
+
         // 3. 收集已声明的 $ctx 变量
         Set<String> declaredCtxVars = new HashSet<String>();
         if (dsl.getContextVars() != null) {
@@ -270,15 +281,18 @@ public class McpSemanticAnalyzer {
             for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
                 if (cv != null && !isBlank(cv.getExpr())) {
                     checkExprReferences("contextVars.$ctx." + cv.getName(), cv.getExpr(),
-                            declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                            declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                            tableSeqReady, dsl, warnings);
                 }
             }
         }
         if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
             checkExprReferences("idMappingOutput.oldKeyExpr", dsl.getIdMappingOutput().getOldKeyExpr(),
-                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                    tableSeqReady, dsl, warnings);
             checkExprReferences("idMappingOutput.newKeyExpr", dsl.getIdMappingOutput().getNewKeyExpr(),
-                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                    tableSeqReady, dsl, warnings);
         }
 
         // 4. 批量拉取目标表元数据并逐表体检
@@ -292,7 +306,8 @@ public class McpSemanticAnalyzer {
 
                 if (!isBlank(tgt.getRouteCondition())) {
                     checkExprReferences(tTable + ".routeCondition", tgt.getRouteCondition(),
-                            declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                            declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                            tableSeqReady, dsl, warnings);
                 }
 
                 boolean hasValidTargetCol = false;
@@ -303,6 +318,7 @@ public class McpSemanticAnalyzer {
                         if (!MappingJobDsl.hasTargetCol(fm)) {
                             if (!isBlank(fm.getExpr())) {
                                 checkLookupCallsInExpr(tTable + ".placeholder#" + (fIdx + 1), fm.getExpr(), warnings);
+                                checkTableSeqCallsInExpr(tTable + ".placeholder#" + (fIdx + 1), fm.getExpr(), tableSeqReady, warnings);
                             }
                             continue;
                         }
@@ -323,9 +339,11 @@ public class McpSemanticAnalyzer {
                             String fMode = !isBlank(fm.getMode()) ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
                             if ("EXPR".equals(fMode) && !isBlank(fm.getExpr())) {
                                 checkExprReferences(tTable + "." + tColRaw, fm.getExpr(),
-                                        declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                                        declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                                        tableSeqReady, dsl, warnings);
                             } else if (!isBlank(fm.getExpr())) {
                                 checkLookupCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), warnings);
+                                checkTableSeqCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), tableSeqReady, warnings);
                             }
                         }
                     }
@@ -400,9 +418,11 @@ public class McpSemanticAnalyzer {
 
                         if ("EXPR".equals(fMode) && !isBlank(fm.getExpr())) {
                             checkExprReferences(tTable + "." + tColRaw, fm.getExpr(),
-                                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper, dsl, warnings);
+                                    declaredCtxVars, availableDictCodesUpper, availableIdDomainsUpper,
+                                    tableSeqReady, dsl, warnings);
                         } else if (!isBlank(fm.getExpr())) {
                             checkLookupCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), warnings);
+                            checkTableSeqCallsInExpr(tTable + "." + tColRaw, fm.getExpr(), tableSeqReady, warnings);
                         }
                     }
                 }
@@ -761,11 +781,13 @@ public class McpSemanticAnalyzer {
             Set<String> declaredCtxVars,
             Set<String> availableDictCodesUpper,
             Set<String> availableIdDomainsUpper,
+            boolean tableSeqReady,
             MappingJobDsl dsl,
             List<String> warnings
     ) {
         if (isBlank(expr)) return;
         checkLookupCallsInExpr(location, expr, warnings);
+        checkTableSeqCallsInExpr(location, expr, tableSeqReady, warnings);
         Matcher ctxM = CTX_REF_PATTERN.matcher(expr);
         while (ctxM.find()) {
             String varName = ctxM.group(1);
@@ -790,6 +812,227 @@ public class McpSemanticAnalyzer {
                 addWarn(warnings, "[" + location + "] 使用了 idLookup('" + dom + "', ...) 但任务未配置 dependsOn 前置父任务，执行时可能查不到新旧主键映射");
             }
         }
+    }
+
+    private static boolean isTableSeqConfiguredAndEnabled(TableSequenceConfig cfg) {
+        return cfg != null && cfg.isEnabled()
+                && !isBlank(cfg.getTableName())
+                && !isBlank(cfg.getCodeColumn())
+                && !isBlank(cfg.getValueColumn());
+    }
+
+    private void checkTableSeqCallsInExpr(String location, String expr, boolean tableSeqReady, List<String> warnings) {
+        if (isBlank(expr) || !expr.contains("tableSeq")) {
+            return;
+        }
+        int len = expr.length();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        boolean foundAnyCall = false;
+        final String fnName = "tableSeq";
+        final int fnLen = fnName.length();
+
+        for (int i = 0; i < len; i++) {
+            char ch = expr.charAt(i);
+            if (inSingle) {
+                if (ch == '\\' && i + 1 < len) {
+                    i++;
+                } else if (ch == '\'') {
+                    inSingle = false;
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '\\' && i + 1 < len) {
+                    i++;
+                } else if (ch == '"') {
+                    inDouble = false;
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inSingle = true;
+                continue;
+            }
+            if (ch == '"') {
+                inDouble = true;
+                continue;
+            }
+            if (ch == 't' && i + fnLen <= len && expr.startsWith(fnName, i)) {
+                boolean prevOk = (i == 0) || !isIdentChar(expr.charAt(i - 1));
+                int afterName = i + fnLen;
+                boolean nextOk = (afterName < len) && !isIdentChar(expr.charAt(afterName));
+                if (!prevOk || !nextOk) {
+                    continue;
+                }
+                int p = afterName;
+                while (p < len && Character.isWhitespace(expr.charAt(p))) {
+                    p++;
+                }
+                if (p >= len || expr.charAt(p) != '(') {
+                    continue;
+                }
+                foundAnyCall = true;
+                int closeIdx = findMatchingCloseParen(expr, p);
+                if (closeIdx < 0) {
+                    addWarn(warnings, "[" + location + "] tableSeq(...) 调用缺少右括号，请检查表达式语法错误");
+                    i = p;
+                    continue;
+                }
+                String argsRaw = expr.substring(p + 1, closeIdx);
+                List<String> args = splitTopLevelArgs(argsRaw);
+                if (args.isEmpty()) {
+                    addWarn(warnings, "[" + location + "] tableSeq(...) 缺少必填的序列编码参数（用法: tableSeq('CODE') 或 tableSeq('CODE', 补零宽度)）");
+                } else {
+                    String arg1 = args.get(0).trim();
+                    if (arg1.isEmpty()) {
+                        addWarn(warnings, "[" + location + "] tableSeq(...) 第 1 参数序列编码不能为空");
+                    } else if (isQuotedLiteral(arg1)) {
+                        String innerCode = unquoteLiteral(arg1).trim();
+                        if (innerCode.isEmpty()) {
+                            addWarn(warnings, "[" + location + "] tableSeq('') 序列编码参数不能为空字符串");
+                        }
+                    }
+                    if (args.size() > 2) {
+                        addWarn(warnings, "[" + location + "] tableSeq(...) 参数数量非法（仅支持 1 或 2 个参数，当前为 " + args.size() + " 个）");
+                    } else if (args.size() == 2) {
+                        validateTableSeqWidthArg(location, args.get(1).trim(), warnings);
+                    }
+                }
+                i = p;
+            }
+        }
+
+        if (foundAnyCall && !tableSeqReady) {
+            addWarn(warnings, "[" + location + "] 表达式调用了 tableSeq(...)，但当前项目尚未启用并配置「业务序列表」，请先在项目工作台点击「业务序列表」完成配置");
+        }
+    }
+
+    private void validateTableSeqWidthArg(String location, String arg2, List<String> warnings) {
+        if (arg2.isEmpty()) {
+            addWarn(warnings, "[" + location + "] tableSeq(...) 第 2 参数补零宽度不能为空（有效范围 0..64）");
+            return;
+        }
+        String candidate = arg2;
+        boolean quoted = isQuotedLiteral(arg2);
+        if (quoted) {
+            candidate = unquoteLiteral(arg2).trim();
+            if (candidate.isEmpty() || !NUMERIC_LITERAL_PATTERN.matcher(candidate).matches()) {
+                addWarn(warnings, "[" + location + "] tableSeq(...) 第 2 参数补零宽度 [" + arg2 + "] 非法，必须是 0..64 之间的整数");
+                return;
+            }
+        } else if (!NUMERIC_LITERAL_PATTERN.matcher(candidate).matches()) {
+            // 动态表达式参数（如 $ctx.padWidth 或列名），静态阶段放行
+            return;
+        }
+        if (candidate.indexOf('.') >= 0) {
+            addWarn(warnings, "[" + location + "] tableSeq(...) 第 2 参数补零宽度 [" + arg2 + "] 非法，必须是 0..64 之间的整数（不支持小数）");
+            return;
+        }
+        try {
+            BigInteger val = new BigInteger(candidate);
+            if (val.compareTo(BigInteger.ZERO) < 0 || val.compareTo(MAX_TABLE_SEQ_PAD_WIDTH) > 0) {
+                addWarn(warnings, "[" + location + "] tableSeq(...) 第 2 参数补零宽度 [" + arg2 + "] 超出合法范围（仅支持 0..64 之间的整数）");
+            }
+        } catch (NumberFormatException ex) {
+            addWarn(warnings, "[" + location + "] tableSeq(...) 第 2 参数补零宽度 [" + arg2 + "] 非法，必须是 0..64 之间的整数");
+        }
+    }
+
+    private static boolean isIdentChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    private static boolean isQuotedLiteral(String s) {
+        return s.length() >= 2
+                && ((s.charAt(0) == '\'' && s.charAt(s.length() - 1) == '\'')
+                || (s.charAt(0) == '"' && s.charAt(s.length() - 1) == '"'));
+    }
+
+    private static String unquoteLiteral(String s) {
+        return s.substring(1, s.length() - 1);
+    }
+
+    private static int findMatchingCloseParen(String expr, int openIdx) {
+        int depth = 0;
+        boolean inSingle = false;
+        boolean inDouble = false;
+        for (int i = openIdx; i < expr.length(); i++) {
+            char ch = expr.charAt(i);
+            if (inSingle) {
+                if (ch == '\\' && i + 1 < expr.length()) {
+                    i++;
+                } else if (ch == '\'') {
+                    inSingle = false;
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '\\' && i + 1 < expr.length()) {
+                    i++;
+                } else if (ch == '"') {
+                    inDouble = false;
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inSingle = true;
+            } else if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static List<String> splitTopLevelArgs(String raw) {
+        List<String> args = new ArrayList<String>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return args;
+        }
+        int depth = 0;
+        boolean inSingle = false;
+        boolean inDouble = false;
+        int start = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (inSingle) {
+                if (ch == '\\' && i + 1 < raw.length()) {
+                    i++;
+                } else if (ch == '\'') {
+                    inSingle = false;
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '\\' && i + 1 < raw.length()) {
+                    i++;
+                } else if (ch == '"') {
+                    inDouble = false;
+                }
+                continue;
+            }
+            if (ch == '\'') {
+                inSingle = true;
+            } else if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                if (depth > 0) depth--;
+            } else if (ch == ',' && depth == 0) {
+                args.add(raw.substring(start, i));
+                start = i + 1;
+            }
+        }
+        args.add(raw.substring(start));
+        return args;
     }
 
     private void checkLookupCallsInExpr(String location, String expr, List<String> warnings) {

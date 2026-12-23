@@ -464,15 +464,34 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               style={
                 tableSeqEnabled
                   ? {
-                      borderColor: '#a7f3d0',
-                      background: '#ecfdf5',
-                      color: '#047857',
+                      borderColor: 'var(--status-green-border, #a7f3d0)',
+                      background: 'var(--status-green-soft, #ecfdf5)',
+                      color: 'var(--status-green-text, #047857)',
                       fontWeight: 550,
                     }
                   : undefined
               }
             >
-              {tableSeqEnabled ? `业务序列表 · ${tableSeqTableName}` : '业务序列表'}
+              {tableSeqEnabled ? (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span>业务序列表 ·</span>
+                  <span
+                    className="mono"
+                    style={{
+                      maxWidth: 140,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      display: 'inline-block',
+                      verticalAlign: 'bottom',
+                    }}
+                  >
+                    {tableSeqTableName}
+                  </span>
+                </span>
+              ) : (
+                '业务序列表'
+              )}
             </Button>
           </Tooltip>
           <Tooltip title="查看并管理当前批次下所有任务的增量同步水位线，支持一键重置重跑">

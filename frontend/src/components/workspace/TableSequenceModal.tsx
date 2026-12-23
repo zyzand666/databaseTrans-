@@ -16,7 +16,7 @@ import {
   Tooltip,
   message,
 } from 'antd';
-import { CheckCircle2, Copy, Hash, Play, RefreshCw, Save, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Copy, Hash, Play, RefreshCw, Save, Sparkles } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   ColumnMeta,
@@ -67,6 +67,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
 
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewRes, setPreviewRes] = useState<TableSequencePreviewRes | null>(null);
+  const [previewStale, setPreviewStale] = useState(false);
   const [codeFilter, setCodeFilter] = useState('');
 
   const resolvedSchema = useMemo(
@@ -98,11 +99,14 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       }
       setColumnsLoading(true);
       try {
-        const meta = await api.inspectTable(project.targetDsId, schemaName || project.targetSchema, tableName.trim());
+        const meta = await api.inspectTable(project.targetDsId, tableName.trim(), schemaName || project.targetSchema);
         const cols = meta?.columns || [];
         setTableColumns(cols);
         if (autoFillEmpty && cols.length > 0) {
           setConfig((prev) => {
+            if ((prev.tableName || '').trim() !== tableName.trim()) {
+              return prev;
+            }
             let nextCode = prev.codeColumn || '';
             let nextVal = prev.valueColumn || '';
             if (!nextCode) {
@@ -146,9 +150,18 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       try {
         const res = await api.previewTableSequence(project.id, draft);
         setPreviewRes(res);
+        setPreviewStale(false);
         if (!silent) {
           if (res.valid) {
-            message.success(res.message);
+            if ((res.invalidRowCount ?? 0) > 0) {
+              message.warning(
+                res.message?.includes('跳过')
+                  ? res.message
+                  : `${res.message}（已跳过 ${res.invalidRowCount} 行非整数记录）`
+              );
+            } else {
+              message.success(res.message);
+            }
           } else {
             message.error(res.message || '序列表预览失败');
           }
@@ -163,6 +176,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
           truncated: false,
           entries: [],
         });
+        setPreviewStale(false);
         if (!silent) message.error(msg);
         return null;
       } finally {
@@ -176,7 +190,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     if (!open || !project?.id) return;
     let cancelled = false;
     setLoading(true);
+    setConfig(DEFAULT_CONFIG);
+    setTargetTables([]);
+    setTableColumns([]);
     setPreviewRes(null);
+    setPreviewStale(false);
     setCodeFilter('');
 
     api
@@ -217,6 +235,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
 
   const handleTableChange = (tbl: string) => {
     setPreviewRes(null);
+    setPreviewStale(true);
     setConfig((prev) => ({
       ...prev,
       enabled: true,
@@ -230,6 +249,17 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       setTableColumns([]);
     }
   };
+
+  const computedEntries = useMemo<TableSequenceEntry[]>(() => {
+    const list = previewRes?.entries || [];
+    return list.map((item) => ({
+      ...item,
+      nextPreview:
+        config.valueMode === 'NEXT_VALUE'
+          ? (item.currentValue ?? 1)
+          : (item.currentValue ?? 0) + 1,
+    }));
+  }, [previewRes?.entries, config.valueMode]);
 
   const handleSave = async () => {
     if (!project?.id) return;
@@ -251,11 +281,21 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     try {
       const saved = await api.saveTableSequenceConfig(project.id, config);
       setConfig(saved);
-      let entries: TableSequenceEntry[] = previewRes?.entries || [];
+      let entries: TableSequenceEntry[] = [];
       if (saved.enabled && saved.tableName && saved.codeColumn && saved.valueColumn) {
-        const res = await runPreview(saved, true);
-        if (res?.valid) {
-          entries = res.entries || [];
+        if (!previewStale && previewRes?.valid) {
+          entries = computedEntries;
+        } else {
+          const res = await runPreview(saved, true);
+          if (res?.valid) {
+            entries = (res.entries || []).map((item) => ({
+              ...item,
+              nextPreview:
+                saved.valueMode === 'NEXT_VALUE'
+                  ? (item.currentValue ?? 1)
+                  : (item.currentValue ?? 0) + 1,
+            }));
+          }
         }
       }
       message.success(saved.enabled ? '业务序列表配置已保存，可在任意映射公式中使用 tableSeq(...)' : '已关闭业务序列表配置');
@@ -269,11 +309,10 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
   };
 
   const filteredEntries = useMemo(() => {
-    const list = previewRes?.entries || [];
     const q = codeFilter.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((item) => item.code.toLowerCase().includes(q));
-  }, [previewRes?.entries, codeFilter]);
+    if (!q) return computedEntries;
+    return computedEntries.filter((item) => item.code.toLowerCase().includes(q));
+  }, [computedEntries, codeFilter]);
 
   const handleCopyExpr = async (expr: string) => {
     const ok = await copyTextToClipboard(expr);
@@ -359,20 +398,35 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
 
             <Row gutter={16}>
               <Col span={8}>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                <div
+                  style={{
+                    height: 22,
+                    display: 'flex',
+                    alignItems: 'center',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
                   目标 Schema（默认项目目标库）
                 </div>
                 <Input
                   className="mono"
                   placeholder={project?.targetSchema || '默认目标 Schema'}
                   value={config.schema || ''}
-                  onChange={(e) => setConfig((prev) => ({ ...prev, schema: e.target.value }))}
+                  onChange={(e) => {
+                    const nextSchema = e.target.value;
+                    setConfig((prev) => ({ ...prev, schema: nextSchema }));
+                    setPreviewRes(null);
+                    setPreviewStale(true);
+                  }}
                   onBlur={() => void loadTargetTables(config.schema?.trim() || project?.targetSchema || '', false)}
                 />
               </Col>
               <Col span={16}>
                 <div
                   style={{
+                    height: 22,
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
@@ -385,7 +439,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   <Button
                     type="link"
                     size="small"
-                    style={{ padding: 0, height: 18, fontSize: 'var(--fs-xs)' }}
+                    style={{ padding: 0, height: 20, lineHeight: '20px', fontSize: 'var(--fs-xs)' }}
                     icon={<RefreshCw size={11} />}
                     loading={tablesLoading}
                     onClick={() => void loadTargetTables(resolvedSchema, true)}
@@ -412,7 +466,16 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
 
             <Row gutter={16} style={{ marginTop: 12 }}>
               <Col span={12}>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                <div
+                  style={{
+                    height: 22,
+                    display: 'flex',
+                    alignItems: 'center',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
                   序列编码列（区分不同表的 Code 列）*
                 </div>
                 <Select
@@ -422,7 +485,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   loading={columnsLoading}
                   placeholder="选择编码列（如 SEQ_CODE）"
                   value={config.codeColumn || undefined}
-                  onChange={(v) => setConfig((prev) => ({ ...prev, codeColumn: v || '' }))}
+                  onChange={(v) => {
+                    setConfig((prev) => ({ ...prev, codeColumn: v || '' }));
+                    setPreviewRes(null);
+                    setPreviewStale(true);
+                  }}
                   optionFilterProp="label"
                   options={tableColumns.map((c) => ({
                     value: c.name,
@@ -431,7 +498,16 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 />
               </Col>
               <Col span={12}>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 4 }}>
+                <div
+                  style={{
+                    height: 22,
+                    display: 'flex',
+                    alignItems: 'center',
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
                   当前值列（数字序号列，迁完自动 +N 回写）*
                 </div>
                 <Select
@@ -441,7 +517,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   loading={columnsLoading}
                   placeholder="选择数值列（如 CUR_VAL）"
                   value={config.valueColumn || undefined}
-                  onChange={(v) => setConfig((prev) => ({ ...prev, valueColumn: v || '' }))}
+                  onChange={(v) => {
+                    setConfig((prev) => ({ ...prev, valueColumn: v || '' }));
+                    setPreviewRes(null);
+                    setPreviewStale(true);
+                  }}
                   optionFilterProp="label"
                   options={tableColumns.map((c) => ({
                     value: c.name,
@@ -509,12 +589,41 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               </Space>
             </div>
 
+            {previewStale && !previewRes && (
+              <Alert
+                type="warning"
+                showIcon
+                icon={<AlertTriangle size={14} />}
+                message="序列表或字段配置已变更，请点击右上角「测试并预览序列表」重新校验连接"
+                style={{ marginBottom: 10 }}
+              />
+            )}
+
             {previewRes && (
               <Alert
-                type={previewRes.valid ? 'success' : 'error'}
+                type={
+                  !previewRes.valid
+                    ? 'error'
+                    : (previewRes.invalidRowCount ?? 0) > 0
+                      ? 'warning'
+                      : 'success'
+                }
                 showIcon
-                icon={previewRes.valid ? <CheckCircle2 size={14} /> : undefined}
+                icon={
+                  !previewRes.valid
+                    ? undefined
+                    : (previewRes.invalidRowCount ?? 0) > 0
+                      ? <AlertTriangle size={14} />
+                      : <CheckCircle2 size={14} />
+                }
                 message={previewRes.message}
+                description={
+                  previewRes.valid && (previewRes.invalidRowCount ?? 0) > 0 ? (
+                    <span style={{ fontSize: 'var(--fs-xs)' }}>
+                      检测到 <span className="mono">{previewRes.invalidRowCount}</span> 行当前值不是有效整数，已自动跳过；请核对「当前值列」是否选对或清理异常行。
+                    </span>
+                  ) : undefined
+                }
                 style={{ marginBottom: 10 }}
               />
             )}

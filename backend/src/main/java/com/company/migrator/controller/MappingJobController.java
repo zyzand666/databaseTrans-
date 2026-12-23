@@ -472,8 +472,15 @@ public class MappingJobController {
             Pattern.compile("idLookup\\s*\\(\\s*['\"]([^'\"]+)['\"]");
 
     private Map<String, Object> toStructuredLintIssue(String msg, MappingJobDsl dsl, Map<String, String> idDomainProducerCode) {
-        boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失");
-        String code = msg.contains("idLookup") ? "ID_LOOKUP_DEP"
+        boolean isTableSeqMsg = msg.contains("tableSeq");
+        boolean isTableSeqUnconfigured = isTableSeqMsg && (msg.contains("尚未启用") || msg.contains("未配置"));
+        boolean isTableSeqInvalidArg = isTableSeqMsg
+                && (msg.contains("参数") || msg.contains("补零宽度") || msg.contains("超出合法范围") || msg.contains("不能为空") || msg.contains("非法"));
+        boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失")
+                || isTableSeqUnconfigured || isTableSeqInvalidArg;
+        String code = isTableSeqUnconfigured ? "TABLE_SEQ_UNCONFIGURED"
+                : isTableSeqInvalidArg ? "TABLE_SEQ_INVALID_ARG"
+                : msg.contains("idLookup") ? "ID_LOOKUP_DEP"
                 : msg.contains("dict") ? "DICT_MISSING"
                 : msg.contains("$ctx") ? "CTX_UNDECLARED"
                 : "SERVER_LINT";
@@ -481,6 +488,12 @@ public class MappingJobController {
         item.put("severity", isErr ? "ERROR" : "WARN");
         item.put("code", code);
         item.put("message", msg);
+
+        if (isTableSeqUnconfigured) {
+            item.put("suggestion", "请在项目工作台顶部点击「业务序列表」，启用并配置目标库序列表、编码列与当前值列");
+        } else if (isTableSeqInvalidArg) {
+            item.put("suggestion", "请修正 tableSeq 参数：第 1 参数为非空序列编码，可选第 2 参数为 0..64 的整数补零宽度");
+        }
 
         extractTargetLocation(msg, dsl, item);
 

@@ -1236,9 +1236,11 @@ public class BatchOrchestrator {
                         }
                     }
                     if (tableSequenceManager != null && tableSequenceManager.isAutoSyncEnabled()
-                            && (TableSequenceManager.dslUsesTableSeq(dsl) || !jobTableSeqCodes.isEmpty())) {
+                            && (TableSequenceManager.dslUsesTableSeq(dsl)
+                            || !jobTableSeqCodes.isEmpty()
+                            || !tableSequenceManager.snapshotIssuedCounts().isEmpty())) {
                         List<TableSequenceManager.SyncItemResult> syncedItems =
-                                tableSequenceManager.syncToTarget(tgtConn, jobTableSeqCodes);
+                                tableSequenceManager.syncToTarget(tgtConn, null);
                         if (!syncedItems.isEmpty()) {
                             anySynced = true;
                             log.info("Job {} table sequence synced: {}",
@@ -1271,6 +1273,12 @@ public class BatchOrchestrator {
                 if (allShardsOk && !handle.cancelled.get() && incrementalActive && pendingWatermarkUpper != null) {
                     saveWatermark(project.getId(), jr.getJobId(), jr.getJobCode(), incSpec, pendingWatermarkUpper, batch.getId());
                 }
+            } else if (finalJobWrite > 0L
+                    && tableSequenceManager != null
+                    && tableSequenceManager.isAutoSyncEnabled()
+                    && !tableSequenceManager.snapshotIssuedCounts().isEmpty()) {
+                // 兜底保护：任务发生部分分片失败/熔断/暂停/取消时，只要已有分片 COMMIT 落库，仍单调回写已消耗序号防后续撞号
+                syncTableSequenceFallback(targetDs, tableSequenceManager, jr, finalJobWrite);
             }
 
             long elapsedMs = Math.max(1L, System.currentTimeMillis() - jobStartMs);
@@ -1310,6 +1318,12 @@ public class BatchOrchestrator {
                 jr.setWriteRows(errAgg.writeRows);
                 jr.setDirtyRows(errAgg.dirtyRows);
                 jr.setAvgTps((double) errAgg.writeRows * 1000.0 / elapsedMs);
+                if (errAgg.writeRows > 0L
+                        && tableSequenceManager != null
+                        && tableSequenceManager.isAutoSyncEnabled()
+                        && !tableSequenceManager.snapshotIssuedCounts().isEmpty()) {
+                    syncTableSequenceFallback(targetDs, tableSequenceManager, jr, errAgg.writeRows);
+                }
             }
             jr.setStatus(handle.cancelled.get() ? "CANCELLED"
                     : (errAgg != null && errAgg.anyFused ? "FUSED" : "FAILED"));
@@ -1317,6 +1331,30 @@ public class BatchOrchestrator {
             jr.setEndTime(LocalDateTime.now());
             jobRunMapper.updateById(jr);
             return false;
+        }
+    }
+
+    private void syncTableSequenceFallback(
+            MigDatasource targetDs,
+            TableSequenceManager tableSequenceManager,
+            MigExecJobRun jr,
+            long writtenRows) {
+        try (Connection tgtConn = dsManager.getConnection(targetDs)) {
+            List<TableSequenceManager.SyncItemResult> syncedItems =
+                    tableSequenceManager.syncToTarget(tgtConn, null);
+            if (!syncedItems.isEmpty()) {
+                if (jr.getSeqSyncStatus() == null || jr.getSeqSyncStatus().isEmpty()) {
+                    jr.setSeqSyncStatus("SUCCESS");
+                }
+                log.info("Job {} partial-write fallback table sequence synced (writtenRows={}): {}",
+                        jr.getJobCode(), writtenRows, TableSequenceManager.formatSyncSummary(syncedItems));
+            }
+        } catch (Exception seqEx) {
+            log.warn("Partial-write fallback table sequence sync warning for job {}: {}",
+                    jr.getJobCode(), seqEx.getMessage());
+            if (jr.getSeqSyncStatus() == null || jr.getSeqSyncStatus().isEmpty()) {
+                jr.setSeqSyncStatus("FAILED");
+            }
         }
     }
 

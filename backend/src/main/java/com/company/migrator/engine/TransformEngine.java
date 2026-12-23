@@ -201,28 +201,9 @@ public class TransformEngine {
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
                 String code = FunctionUtils.getStringValue(arg1, env);
                 Object wObj = arg2.getValue(env);
-                int width = 0;
-                if (wObj != null) {
-                    Number n = wObj instanceof Number ? (Number) wObj : Long.valueOf(String.valueOf(wObj).trim());
-                    width = n.intValue();
-                }
-                if (width < 0 || width > 64) {
-                    throw new IllegalArgumentException("tableSeq 补零宽度必须在 0..64 之间，当前为: " + width);
-                }
+                int width = parseTableSeqPadWidth(wObj);
                 long val = allocateTableSeqId(env, code);
-                if (width == 0) {
-                    return new AviatorString(String.valueOf(val));
-                }
-                String raw = String.valueOf(val);
-                if (raw.length() >= width) {
-                    return new AviatorString(raw);
-                }
-                StringBuilder sb = new StringBuilder(width);
-                for (int i = raw.length(); i < width; i++) {
-                    sb.append('0');
-                }
-                sb.append(raw);
-                return new AviatorString(sb.toString());
+                return new AviatorString(formatTableSeqValue(val, width));
             }
             private long allocateTableSeqId(Map<String, Object> env, String code) {
                 TableSequenceProvider provider = (TableSequenceProvider) env.get("__tableSeq");
@@ -856,6 +837,78 @@ public class TransformEngine {
         });
     }
 
+    private static int parseTableSeqPadWidth(Object wObj) {
+        if (wObj == null) {
+            return 0;
+        }
+        long widthLong;
+        if (wObj instanceof Byte || wObj instanceof Short || wObj instanceof Integer || wObj instanceof Long) {
+            widthLong = ((Number) wObj).longValue();
+        } else if (wObj instanceof BigInteger) {
+            BigInteger bi = (BigInteger) wObj;
+            if (bi.compareTo(BigInteger.ZERO) < 0 || bi.compareTo(BigInteger.valueOf(64L)) > 0) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+            return bi.intValue();
+        } else if (wObj instanceof BigDecimal) {
+            try {
+                widthLong = ((BigDecimal) wObj).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+        } else if (wObj instanceof Double || wObj instanceof Float) {
+            double d = ((Number) wObj).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || Math.rint(d) != d) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+            try {
+                widthLong = BigDecimal.valueOf(d).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+        } else if (wObj instanceof String) {
+            String s = ((String) wObj).trim();
+            if (s.isEmpty()) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+            try {
+                widthLong = Long.parseLong(s);
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+            }
+        } else {
+            throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+        }
+        if (widthLong < 0L || widthLong > 64L) {
+            throw new IllegalArgumentException("tableSeq 补零宽度必须是 0..64 之间的整数，当前为: " + wObj);
+        }
+        return (int) widthLong;
+    }
+
+    private static String formatTableSeqValue(long val, int width) {
+        String raw = String.valueOf(val);
+        if (width <= 0 || raw.length() >= width) {
+            return raw;
+        }
+        StringBuilder sb = new StringBuilder(width);
+        if (val < 0L) {
+            // Keep leading '-' at position 0; using raw.substring avoids Long.MIN_VALUE negation overflow
+            sb.append('-');
+            int zeros = width - raw.length();
+            for (int i = 0; i < zeros; i++) {
+                sb.append('0');
+            }
+            sb.append(raw, 1, raw.length());
+        } else {
+            int zeros = width - raw.length();
+            for (int i = 0; i < zeros; i++) {
+                sb.append('0');
+            }
+            sb.append(raw);
+        }
+        return sb.toString();
+    }
+
     private static AviatorObject wrapAviatorValue(Object val) {
         if (val == null) return AviatorNil.NIL;
         if (val instanceof String) return new AviatorString((String) val);
@@ -1328,6 +1381,7 @@ public class TransformEngine {
             if (explodeAlias != null && explodeAlias.equals(k)) return explodeItem;
             if (extras != null && extras.containsKey(k)) return extras.get(k);
             if ("__seq".equals(k)) return currentCtx != null ? currentCtx.getSequenceView() : null;
+            if ("__tableSeq".equals(k)) return currentCtx != null ? currentCtx.getTableSequenceProvider() : null;
             if ("__dicts".equals(k)) return currentCtx != null ? currentCtx.getDicts() : null;
             if ("__idMapStore".equals(k)) return currentCtx != null ? currentCtx.getIdMapStore() : null;
             if ("__targetLookup".equals(k)) return currentCtx != null ? currentCtx.getTargetLookup() : null;
@@ -1351,7 +1405,7 @@ public class TransformEngine {
                 return false;
             }
             String k = (String) key;
-            if ("$ctx".equals(k) || "__seq".equals(k) || "__dicts".equals(k)
+            if ("$ctx".equals(k) || "__seq".equals(k) || "__tableSeq".equals(k) || "__dicts".equals(k)
                     || "__idMapStore".equals(k) || "__targetLookup".equals(k)
                     || "__sourceLookup".equals(k)) {
                 return true;

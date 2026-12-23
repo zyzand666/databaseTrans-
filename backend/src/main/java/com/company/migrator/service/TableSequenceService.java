@@ -58,7 +58,8 @@ public class TableSequenceService {
     public TableSequenceConfig saveConfig(Long projectId, TableSequenceConfig req) {
         MigProject project = projectService.getById(projectId);
         TableSequenceConfig cfg = req != null ? req : TableSequenceConfig.defaultDisabled();
-        cfg.setValueMode(cfg.normalizedValueMode());
+        // 先校验 valueMode（无论 enabled 为 true 还是 false），避免先归一化吞掉非法值
+        cfg.validateValueMode();
         if (cfg.isEnabled()) {
             cfg.validateForUse();
         } else {
@@ -76,6 +77,8 @@ public class TableSequenceService {
                 TableSequenceConfig.validateIdentifier(cfg.getSchema(), "序列表 Schema", false);
             }
         }
+        // 校验通过后再归一化 valueMode
+        cfg.setValueMode(cfg.normalizedValueMode());
         String merged = TableSequenceConfig.mergeIntoGlobalConfigJson(project.getGlobalConfigJson(), cfg, objectMapper);
         project.setGlobalConfigJson(merged);
         project.setUpdatedAt(LocalDateTime.now());
@@ -119,10 +122,13 @@ public class TableSequenceService {
         res.setValueColumn(cfg.getValueColumn().trim());
         res.setValueMode(cfg.normalizedValueMode());
 
-        String sql = "SELECT " + codeCol + ", " + valCol + " FROM " + qualifiedTable + " ORDER BY " + codeCol;
+        String baseSql = "SELECT " + codeCol + ", " + valCol + " FROM " + qualifiedTable + " ORDER BY " + codeCol;
+        String sql = quoter.wrapLimit(baseSql, MAX_PREVIEW_ROWS + 1);
         boolean nextValMode = cfg.isNextValueMode();
         List<TableSequenceConfig.TableSequenceEntry> entries = new ArrayList<TableSequenceConfig.TableSequenceEntry>();
         boolean truncated = false;
+        int invalidRowCount = 0;
+        List<String> invalidSampleCodes = new ArrayList<String>();
 
         try (Connection conn = dsManager.getConnection(tgtDs);
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -130,10 +136,6 @@ public class TableSequenceService {
             try { ps.setMaxRows(MAX_PREVIEW_ROWS + 1); } catch (Throwable ignored) {}
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    if (entries.size() >= MAX_PREVIEW_ROWS) {
-                        truncated = true;
-                        break;
-                    }
                     Object rawCode = rs.getObject(1);
                     if (rawCode == null) {
                         continue;
@@ -143,21 +145,59 @@ public class TableSequenceService {
                         continue;
                     }
                     Object rawVal = rs.getObject(2);
-                    long curVal = TableSequenceManager.parseLongSequenceValue(rawVal, code);
+                    long curVal;
+                    boolean isNullOrBlank = (rawVal == null)
+                            || (!(rawVal instanceof Number) && String.valueOf(rawVal).trim().isEmpty());
+                    if (isNullOrBlank) {
+                        // 与运行时 TableSequenceManager 保持一致：NULL 在 LAST_USED 下视为 0（首条发 1），NEXT_VALUE 下视为 1（首条发 1）
+                        curVal = nextValMode ? 1L : 0L;
+                    } else {
+                        try {
+                            curVal = TableSequenceManager.parseLongSequenceValue(rawVal, code);
+                        } catch (BizException | ArithmeticException | NumberFormatException parseEx) {
+                            invalidRowCount++;
+                            if (invalidSampleCodes.size() < 3) {
+                                invalidSampleCodes.add(code);
+                            }
+                            log.warn("Skip invalid table sequence row for project {}, table={}, code={}, rawVal={}: {}",
+                                    projectId, cfg.getTableName(), code, rawVal, parseEx.getMessage());
+                            continue;
+                        }
+                    }
+                    if (entries.size() >= MAX_PREVIEW_ROWS) {
+                        truncated = true;
+                        break;
+                    }
                     TableSequenceConfig.TableSequenceEntry entry = new TableSequenceConfig.TableSequenceEntry();
                     entry.setCode(code);
                     entry.setCurrentValue(Long.valueOf(curVal));
-                    entry.setNextPreview(Long.valueOf(nextValMode ? curVal : (curVal + 1L)));
+                    long nextPreview = nextValMode
+                            ? curVal
+                            : (curVal == Long.MAX_VALUE ? Long.MAX_VALUE : (curVal + 1L));
+                    entry.setNextPreview(Long.valueOf(nextPreview));
                     entries.add(entry);
                 }
             }
-            res.setValid(true);
             res.setEntries(entries);
             res.setTotalCount(entries.size());
+            res.setInvalidRowCount(invalidRowCount);
             res.setTruncated(truncated);
-            res.setMessage(entries.isEmpty()
-                    ? "连接成功，但序列表当前无任何记录（迁移前请先插入所需序列编码）"
-                    : ("连接成功，已读取 " + entries.size() + (truncated ? "+" : "") + " 个可用序列编码"));
+            if (entries.isEmpty() && invalidRowCount > 0) {
+                res.setValid(false);
+                res.setMessage("序列表内未读取到任何有效整数编码，已跳过 " + invalidRowCount
+                        + " 条非整数异常行（示例编码: " + String.join(", ", invalidSampleCodes)
+                        + "），请核对「当前值列」是否配置正确");
+            } else {
+                res.setValid(true);
+                String baseMsg = entries.isEmpty()
+                        ? "连接成功，但序列表当前无任何记录（迁移前请先插入所需序列编码）"
+                        : ("连接成功，已读取 " + entries.size() + (truncated ? "+" : "") + " 个可用序列编码");
+                if (invalidRowCount > 0) {
+                    baseMsg = baseMsg + "；已跳过 " + invalidRowCount + " 条非整数异常行（示例编码: "
+                            + String.join(", ", invalidSampleCodes) + "）";
+                }
+                res.setMessage(baseMsg);
+            }
             return res;
         } catch (BizException bizEx) {
             throw bizEx;

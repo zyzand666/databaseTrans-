@@ -2,6 +2,7 @@ package com.company.migrator.dto;
 
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
@@ -56,8 +57,17 @@ public class TableSequenceConfig {
         return MODE_LAST_USED;
     }
 
+    @JsonIgnore
     public boolean isNextValueMode() {
         return MODE_NEXT_VALUE.equals(normalizedValueMode());
+    }
+
+    public void validateValueMode() {
+        String mode = valueMode == null ? "" : valueMode.trim();
+        if (!mode.isEmpty() && !MODE_LAST_USED.equalsIgnoreCase(mode) && !MODE_NEXT_VALUE.equalsIgnoreCase(mode)) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "不支持的序列数值语义: " + valueMode + "（仅支持 LAST_USED 或 NEXT_VALUE）");
+        }
     }
 
     public void validateForUse() {
@@ -67,11 +77,7 @@ public class TableSequenceConfig {
         if (schema != null && !schema.trim().isEmpty()) {
             validateIdentifier(schema, "序列表 Schema", false);
         }
-        String mode = valueMode == null ? "" : valueMode.trim();
-        if (!mode.isEmpty() && !MODE_LAST_USED.equalsIgnoreCase(mode) && !MODE_NEXT_VALUE.equalsIgnoreCase(mode)) {
-            throw new BizException(ErrorCode.INVALID_PARAM,
-                    "不支持的序列数值语义: " + valueMode + "（仅支持 LAST_USED 或 NEXT_VALUE）");
-        }
+        validateValueMode();
     }
 
     public static void validateIdentifier(String raw, String label, boolean required) {
@@ -157,6 +163,7 @@ public class TableSequenceConfig {
         private String valueColumn;
         private String valueMode;
         private int totalCount;
+        private int invalidRowCount;
         private boolean truncated;
         private List<TableSequenceEntry> entries = new ArrayList<TableSequenceEntry>();
     }
