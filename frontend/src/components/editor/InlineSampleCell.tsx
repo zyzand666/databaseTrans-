@@ -787,7 +787,7 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
   }
 
   const explodedValues =
-    explodedRows && explodedRows.length > 1 && fm.targetCol
+    explodedRows && explodedRows.length > 1 && fm.targetCol?.trim()
       ? explodedRows.map((r) => {
           const hit = lookupRowValue(r, fm.targetCol);
           return hit.found ? (hit.value === null || hit.value === undefined ? 'NULL' : String(hit.value)) : '—';
@@ -879,6 +879,14 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
               )}
             </div>
           </Tooltip>
+        ) : ev.pendingTarget ? (
+          <Tooltip title="该行尚未指定新表目标列，试跑与正式迁移时将自动跳过，不写入目标表">
+            <div className="fm-sample-cell">
+              <StatusPill tone="amber" style={{ padding: '0 6px', fontSize: 'var(--fs-xs)' }}>
+                暂不落库（待评估）
+              </StatusPill>
+            </div>
+          </Tooltip>
         ) : (
           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
             {loading ? '计算中…' : '—'}
@@ -912,6 +920,18 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
           </Popover>
         )}
       </div>
+
+      {/* Pending target column badge when local preview is shown alongside */}
+      {ev.pendingTarget && ev.output && (
+        <Tooltip title="该行尚未指定新表目标列，当前仅本地预览来源值，试跑与正式迁移时将自动跳过，不写入目标表">
+          <StatusPill
+            tone="amber"
+            style={{ padding: '0 5px', fontSize: 'calc(var(--fs-xs) - 1px)', width: 'fit-content' }}
+          >
+            暂不落库（待评估）
+          </StatusPill>
+        </Tooltip>
+      )}
 
       {/* Diagnostic warning when dictCode only matched case-insensitively */}
       {ev.dictCaseWarning && (

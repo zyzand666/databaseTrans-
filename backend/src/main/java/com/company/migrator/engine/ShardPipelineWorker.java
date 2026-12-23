@@ -334,11 +334,12 @@ public class ShardPipelineWorker {
                 }
                 List<ColumnMeta> orderedCols = new ArrayList<ColumnMeta>();
                 List<String> pkCols = new ArrayList<String>();
-                for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                    ColumnMeta cm = colByName.get(fm.getTargetCol().toLowerCase());
+                for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                    String tgtColName = fm.getTargetCol().trim();
+                    ColumnMeta cm = colByName.get(tgtColName.toLowerCase());
                     if (cm == null) {
                         cm = new ColumnMeta();
-                        cm.setName(fm.getTargetCol());
+                        cm.setName(tgtColName);
                     }
                     orderedCols.add(cm);
                     if (cm.isPrimaryKey() && !pkCols.contains(cm.getName())) {
@@ -742,8 +743,8 @@ public class ShardPipelineWorker {
         }
         if (dsl != null && dsl.getTargets() != null) {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
-                if (ts != null && ts.getFieldMappings() != null) {
-                    maxCols = Math.max(maxCols, ts.getFieldMappings().size());
+                if (ts != null) {
+                    maxCols = Math.max(maxCols, MappingJobDsl.effectiveFieldMappings(ts).size());
                 }
             }
         }
@@ -762,16 +763,15 @@ public class ShardPipelineWorker {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                 String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
                 List<ColumnMeta> allCols = targetColMetasByTargetId.get(tKey);
-                if (allCols == null || ts.getFieldMappings() == null) continue;
+                List<MappingJobDsl.FieldMappingSpec> effMappings = MappingJobDsl.effectiveFieldMappings(ts);
+                if (allCols == null || effMappings.isEmpty()) continue;
                 Map<String, ColumnMeta> byLower = new HashMap<String, ColumnMeta>();
                 for (ColumnMeta c : allCols) {
                     byLower.put(c.getName().toLowerCase(), c);
                 }
-                for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                    if (fm != null && fm.getTargetCol() != null) {
-                        ColumnMeta cm = byLower.get(fm.getTargetCol().toLowerCase());
-                        if (isLobType(cm)) return true;
-                    }
+                for (MappingJobDsl.FieldMappingSpec fm : effMappings) {
+                    ColumnMeta cm = byLower.get(fm.getTargetCol().trim().toLowerCase());
+                    if (isLobType(cm)) return true;
                 }
             }
         }

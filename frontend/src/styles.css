@@ -6504,6 +6504,10 @@ button.shard-cell {
   background: var(--status-green);
 }
 
+.fm-role-dot.is-pending-tgt {
+  background: var(--status-amber);
+}
+
 .fm-row-status-dot {
   display: inline-flex;
   align-items: center;
@@ -6727,6 +6731,21 @@ button.shard-cell {
   border-left: 2.5px solid var(--status-green);
 }
 
+.fm-light-box.fm-light-tgt-pending {
+  border: 1px dashed var(--status-amber-border);
+  border-left: 2.5px dashed var(--status-amber);
+  background: var(--status-amber-soft);
+  box-shadow: none;
+}
+
+.fm-light-box.fm-light-tgt-pending:hover {
+  border-color: var(--brand-primary);
+  border-style: solid;
+  border-left: 2.5px solid var(--brand-primary);
+  background: var(--bg-surface);
+  box-shadow: 0 2px 6px rgba(79, 70, 229, 0.12);
+}
+
 .fm-light-box.fm-light-const {
   background: #ffffff;
   border-color: #c5cedd;
@@ -6777,6 +6796,12 @@ button.shard-cell {
 .fm-light-text.is-placeholder {
   color: var(--text-subtle);
   font-family: inherit;
+}
+
+.fm-light-text.is-pending-placeholder {
+  color: var(--status-amber-text);
+  font-family: inherit;
+  font-weight: 500;
 }
 
 .fm-light-action {

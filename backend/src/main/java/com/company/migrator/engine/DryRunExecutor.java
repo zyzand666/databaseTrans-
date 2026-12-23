@@ -180,8 +180,8 @@ public class DryRunExecutor {
             TargetPreview tp = new TargetPreview();
             tp.setTargetId(tKey);
             tp.setTableName(ts.getTable());
-            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                tp.getColumns().add(fm.getTargetCol());
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                tp.getColumns().add(fm.getTargetCol().trim());
             }
             result.getTargets().put(tKey, tp);
         }
@@ -312,7 +312,21 @@ public class DryRunExecutor {
             effectiveDsl.setTargets(dsl.getTargets());
             effectiveDsl.setContextVars(dsl.getContextVars());
             effectiveDsl.setIdMappingOutput(dsl.getIdMappingOutput());
-            boolean enablePruning = (properties == null || properties.isEnableColumnPruning()) && !applyOuterSniper;
+            // Disable column pruning in dry-run when pending placeholder rows exist so inline sample preview can display source values of unmapped legacy columns
+            boolean hasPlaceholderRows = false;
+            if (dsl.getTargets() != null) {
+                for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                    if (ts == null || ts.getFieldMappings() == null) continue;
+                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                        if (fm != null && !MappingJobDsl.hasTargetCol(fm)) {
+                            hasPlaceholderRows = true;
+                            break;
+                        }
+                    }
+                    if (hasPlaceholderRows) break;
+                }
+            }
+            boolean enablePruning = (properties == null || properties.isEnableColumnPruning()) && !applyOuterSniper && !hasPlaceholderRows;
             SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
                     effectiveDsl, project.getSourceSchema(), srcConn,
                     cachedSrcInspector, srcDialect.sqlQuoter(), transformEngine, enablePruning);
@@ -433,9 +447,9 @@ public class DryRunExecutor {
                     for (TargetRow targetRow : emitted) {
                         Map<String, Object> m = new LinkedHashMap<String, Object>();
                         Object[] vals = targetRow.getValues();
-                        List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
+                        List<MappingJobDsl.FieldMappingSpec> fms = MappingJobDsl.effectiveFieldMappings(ts);
                         for (int j = 0; j < fms.size() && j < vals.length; j++) {
-                            m.put(fms.get(j).getTargetCol(), vals[j]);
+                            m.put(fms.get(j).getTargetCol().trim(), vals[j]);
                         }
                         tp.getPreviewRows().add(m);
                         bucket.add(m);
@@ -463,7 +477,7 @@ public class DryRunExecutor {
                     for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                         if (tgtTbl.equalsIgnoreCase(ts.getTable())) {
                             err.setTargetId(ts.getTargetId() != null ? ts.getTargetId() : ts.getTable());
-                            err.setColumnName(inferColumnFromTransformError(errMsg, ts.getFieldMappings()));
+                            err.setColumnName(inferColumnFromTransformError(errMsg, MappingJobDsl.effectiveFieldMappings(ts)));
                             break;
                         }
                     }
@@ -504,8 +518,8 @@ public class DryRunExecutor {
                 if (envelopes == null || envelopes.isEmpty()) {
                     continue;
                 }
-                List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
-                if (fms == null || fms.isEmpty()) {
+                List<MappingJobDsl.FieldMappingSpec> fms = MappingJobDsl.effectiveFieldMappings(ts);
+                if (fms.isEmpty()) {
                     continue;
                 }
                 List<ColumnMeta> allTargetCols = targetColMetas.get(tKey);
@@ -521,7 +535,7 @@ public class DryRunExecutor {
                 StringBuilder phSql = new StringBuilder();
                 List<ColumnMeta> orderedMetas = new ArrayList<ColumnMeta>(fms.size());
                 for (int i = 0; i < fms.size(); i++) {
-                    String colName = fms.get(i).getTargetCol();
+                    String colName = fms.get(i).getTargetCol().trim();
                     if (i > 0) {
                         colsSql.append(", ");
                         phSql.append(", ");
@@ -688,8 +702,9 @@ public class DryRunExecutor {
         String upper = msg.toUpperCase();
         String best = null;
         for (MappingJobDsl.FieldMappingSpec fm : fms) {
-            String c = fm.getTargetCol();
-            if (c != null && c.length() >= 2 && upper.contains(c.toUpperCase())) {
+            if (!MappingJobDsl.hasTargetCol(fm)) continue;
+            String c = fm.getTargetCol().trim();
+            if (c.length() >= 2 && upper.contains(c.toUpperCase())) {
                 if (best == null || c.length() > best.length()) {
                     best = c;
                 }
@@ -889,11 +904,9 @@ public class DryRunExecutor {
     }
 
     private static boolean needsSequenceAllocator(MappingJobDsl dsl, MappingJobDsl.TargetTableSpec ts) {
-        if (ts != null && ts.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                if (fm != null && fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
-                    return true;
-                }
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+            if (fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
+                return true;
             }
         }
         if (dsl != null && dsl.getContextVars() != null) {
@@ -949,11 +962,9 @@ public class DryRunExecutor {
                 if (containsFunctionCall(ts.getRouteCondition(), "idLookup")) {
                     return true;
                 }
-                if (ts.getFieldMappings() != null) {
-                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                        if (fm != null && containsFunctionCall(fm.getExpr(), "idLookup")) {
-                            return true;
-                        }
+                for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                    if (containsFunctionCall(fm.getExpr(), "idLookup")) {
+                        return true;
                     }
                 }
             }

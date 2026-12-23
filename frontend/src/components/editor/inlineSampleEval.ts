@@ -20,6 +20,7 @@ export interface InlineSampleCell {
   dictCaseWarning?: string;
   byteTruncated?: boolean;
   errorMessage?: string;
+  pendingTarget?: boolean;
   origin: 'instant' | 'server' | 'pending' | 'error';
 }
 
@@ -601,7 +602,9 @@ export function evaluateInlineSampleRow(
   dictLookupMap: Map<string, Map<string, string>>,
   stripNul = true
 ): InlineSampleCell {
-  if (serverColError) {
+  const isPendingTarget = !fm.targetCol?.trim();
+
+  if (serverColError && !isPendingTarget) {
     const srcHit =
       fm.mode !== 'CONST' && fm.mode !== 'EXPR'
         ? lookupRowValue(sourceRow, fm.sourceCol)
@@ -628,11 +631,20 @@ export function evaluateInlineSampleRow(
       output: out,
       transformed: piped.value !== baseConst,
       byteTruncated: piped.byteTruncated,
+      pendingTarget: isPendingTarget || undefined,
       origin: 'instant',
     };
   }
 
   if (mode === 'EXPR') {
+    if (isPendingTarget) {
+      return {
+        hasSource: false,
+        transformed: false,
+        pendingTarget: true,
+        origin: 'pending',
+      };
+    }
     const serverHit = lookupRowValue(serverTargetRow, fm.targetCol);
     if (serverHit.found) {
       return {
@@ -653,17 +665,24 @@ export function evaluateInlineSampleRow(
   // DIRECT / TRANSFORM / DICT
   const srcHit = lookupRowValue(sourceRow, fm.sourceCol);
   if (!srcHit.found) {
-    const serverHit = lookupRowValue(serverTargetRow, fm.targetCol);
-    if (serverHit.found) {
-      return {
-        hasSource: false,
-        rawOutputValue: serverHit.value,
-        output: formatSampleValue(serverHit.value, 26),
-        transformed: false,
-        origin: 'server',
-      };
+    if (!isPendingTarget) {
+      const serverHit = lookupRowValue(serverTargetRow, fm.targetCol);
+      if (serverHit.found) {
+        return {
+          hasSource: false,
+          rawOutputValue: serverHit.value,
+          output: formatSampleValue(serverHit.value, 26),
+          transformed: false,
+          origin: 'server',
+        };
+      }
     }
-    return { hasSource: false, transformed: false, origin: 'pending' };
+    return {
+      hasSource: false,
+      transformed: false,
+      pendingTarget: isPendingTarget || undefined,
+      origin: 'pending',
+    };
   }
 
   const rawVal = srcHit.value;
@@ -737,6 +756,7 @@ export function evaluateInlineSampleRow(
       dictMissHint,
       dictCaseWarning,
       byteTruncated: piped.byteTruncated,
+      pendingTarget: isPendingTarget || undefined,
       origin: 'instant',
     };
   }
@@ -753,6 +773,7 @@ export function evaluateInlineSampleRow(
     output: outFmt,
     transformed: changed,
     byteTruncated: piped.byteTruncated,
+    pendingTarget: isPendingTarget || undefined,
     origin: 'instant',
   };
 }

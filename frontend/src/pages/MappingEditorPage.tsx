@@ -87,7 +87,10 @@ import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
 import EditorTopBar from '../components/editor/EditorTopBar';
 import type { ExpressionValidationReport } from '../components/editor/ExpressionEditor';
 import FieldMappingGrid, { type FieldMappingGridHandle } from '../components/editor/FieldMappingGrid';
-import { normalizeFieldReviewStatus } from '../components/editor/FieldReviewPopover';
+import {
+  normalizeFieldReviewStatus,
+  PENDING_TARGET_COL_DEFAULT_REMARK,
+} from '../components/editor/FieldReviewPopover';
 import { nowReviewTimestamp } from '../utils/reviewTime';
 import type { ExpressionCompletionContextData } from '../components/editor/expressionCompletions';
 import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
@@ -2967,6 +2970,7 @@ export default function MappingEditorPage() {
       let resolvedLoc: IssueLocation | null = null;
       let scopeLabel = entry.scopeLabel;
       let title = entry.title;
+      let effectiveSeverity = entry.severity;
 
       if (key.startsWith('fm:')) {
         const [, tIdxStr, rowUid] = key.split(':');
@@ -2977,15 +2981,21 @@ export default function MappingEditorPage() {
         if (rIdx < 0) return;
         const fm = tgt.fieldMappings[rIdx];
         if (fm.mode !== 'EXPR' || !fm.expr?.trim()) return;
+        const isPendingTarget = !fm.targetCol?.trim();
+        if (isPendingTarget && effectiveSeverity === 'error') {
+          effectiveSeverity = 'warning';
+        }
         const tScope = tgt.table?.trim() ? `目标表 ${tgt.table.trim()}` : `目标表 #${tIdx + 1}`;
         scopeLabel = `${tScope} · 第 ${rIdx + 1} 行`;
-        title = `目标列「${fm.targetCol || rIdx + 1}」Aviator 表达式${entry.severity === 'error' ? '语法错误' : '风险提醒'}`;
+        title = isPendingTarget
+          ? `第 ${rIdx + 1} 行（待评估）Aviator 表达式风险提醒`
+          : `目标列「${fm.targetCol}」Aviator 表达式${effectiveSeverity === 'error' ? '语法错误' : '风险提醒'}`;
         resolvedLoc = { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' };
-        // Deduplicate if static checker already raised FIELD_EXPR_SYNTAX error on this row
+        // Deduplicate if static checker already raised FIELD_EXPR_SYNTAX on this row
         const existingRowIssues = fieldIssuesByKey.get(`${tIdx}:${rIdx}`) || [];
         if (
           entry.severity === 'error' &&
-          existingRowIssues.some((x) => x.code === 'FIELD_EXPR_SYNTAX' && x.severity === 'error')
+          existingRowIssues.some((x) => x.code === 'FIELD_EXPR_SYNTAX')
         ) {
           return;
         }
@@ -3027,7 +3037,7 @@ export default function MappingEditorPage() {
       if (resolvedLoc) {
         pushMerged({
           id: `EXPR_LIVE_${key}`,
-          severity: entry.severity,
+          severity: effectiveSeverity,
           code: 'EXPR_LIVE_VALIDATION',
           scopeLabel,
           title,
@@ -4486,6 +4496,51 @@ export default function MappingEditorPage() {
     };
   }, []);
 
+  const handleAddFieldRow = useCallback(() => {
+    const tIdx = activeTargetIdx;
+    const curTgt = dslRef.current?.targets?.[tIdx];
+    if (!curTgt) return;
+    const existingTargetsLower = new Set(
+      (curTgt.fieldMappings || [])
+        .map((fm) => (fm.targetCol || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const nextUnmapped = currentTargetColMetas.find(
+      (c) => !existingTargetsLower.has(c.name.toLowerCase())
+    );
+    const isAllMappedPlaceholder = !nextUnmapped && currentTargetColMetas.length > 0;
+    const newRow: FieldMappingSpec = nextUnmapped
+      ? {
+          targetCol: nextUnmapped.name,
+          mode: 'DIRECT',
+          transforms: defaultTransformsForTargetCol(nextUnmapped),
+          onExceedLen: 'ERROR',
+        }
+      : {
+          targetCol: '',
+          mode: 'DIRECT',
+          transforms: [],
+          onExceedLen: 'ERROR',
+          ...(isAllMappedPlaceholder
+            ? {
+                reviewStatus: 'PENDING' as FieldReviewStatus,
+                remark: PENDING_TARGET_COL_DEFAULT_REMARK,
+                remarkUpdatedAt: nowReviewTimestamp(),
+              }
+            : {}),
+        };
+    const newUid = getRowUid(newRow);
+    setFieldSearch('');
+    setFieldFilterStatus('all');
+    updateDsl((d) => {
+      d.targets[tIdx]?.fieldMappings.push(newRow);
+      return d;
+    });
+    window.setTimeout(() => {
+      fieldGridRef.current?.focusCell(newUid, 'source');
+    }, 60);
+  }, [activeTargetIdx, currentTargetColMetas, updateDsl]);
+
   // Keep latest shortcut handlers/state in ref so keydown listener never suffers stale closures (fixes Alt+[ / Alt+])
   const shortcutCtxRef = useRef({
     allJobs,
@@ -4502,20 +4557,7 @@ export default function MappingEditorPage() {
   shortcutCtxRef.current.performSave = (auto: boolean) => {
     void performSave(auto);
   };
-  shortcutCtxRef.current.addFieldRow = () => {
-    const tIdx = activeTargetIdx;
-    const newRow: FieldMappingSpec = { mode: 'DIRECT', targetCol: '', transforms: [], onExceedLen: 'ERROR' };
-    const newUid = getRowUid(newRow);
-    updateDsl((d) => {
-      d.targets[tIdx]?.fieldMappings.push(newRow);
-      return d;
-    });
-    setFieldSearch('');
-    setFieldFilterStatus('all');
-    window.setTimeout(() => {
-      fieldGridRef.current?.focusCell(newUid, 'source');
-    }, 60);
-  };
+  shortcutCtxRef.current.addFieldRow = handleAddFieldRow;
 
   // Keyboard shortcuts: Ctrl+S (save), Ctrl+F (focus field search), Alt+N (add row), Ctrl+Z/Y (Undo/Redo), Alt+[/] (prev/next job)
   useEffect(() => {
@@ -5566,9 +5608,23 @@ export default function MappingEditorPage() {
   const handleGridChangeTargetCol = useCallback(
     (uid: string, val: string) => {
       updateFieldByUid(activeTargetIdx, uid, (row) => {
-        const nextRow = { ...row, targetCol: val };
+        const trimmedVal = (val || '').trim();
+        if (!trimmedVal) {
+          const nextRow: FieldMappingSpec = {
+            ...row,
+            targetCol: '',
+            reviewStatus: 'PENDING',
+            remarkUpdatedAt: nowReviewTimestamp(),
+          };
+          if (!(row.remark || '').trim()) {
+            nextRow.remark = PENDING_TARGET_COL_DEFAULT_REMARK;
+          }
+          return nextRow;
+        }
+        // Preserve existing reviewStatus & remark when re-selecting a target column; leave clearing to manual review
+        const nextRow: FieldMappingSpec = { ...row, targetCol: trimmedVal };
         const nextMeta = currentTargetColMetasRef.current.find(
-          (c) => c.name.toLowerCase() === (val || '').toLowerCase()
+          (c) => c.name.toLowerCase() === trimmedVal.toLowerCase()
         );
         if ((!nextRow.transforms || nextRow.transforms.length === 0) && nextRow.mode !== 'CONST' && nextRow.mode !== 'DICT') {
           const defs = defaultTransformsForTargetCol(nextMeta);
@@ -5819,6 +5875,13 @@ export default function MappingEditorPage() {
         targetCol: matchedTgt?.name || '',
         transforms: defaultTransformsForTargetCol(matchedTgt),
         onExceedLen: 'ERROR',
+        ...(!matchedTgt
+          ? {
+              reviewStatus: 'PENDING' as FieldReviewStatus,
+              remark: PENDING_TARGET_COL_DEFAULT_REMARK,
+              remarkUpdatedAt: nowReviewTimestamp(),
+            }
+          : {}),
       };
       const newUid = getRowUid(newRow);
       updateDsl((d) => {
@@ -5828,7 +5891,7 @@ export default function MappingEditorPage() {
       message.success(
         matchedTgt
           ? `已自动映射 ${effectiveSource} → ${matchedTgt.name}`
-          : `已添加源列 ${effectiveSource}，请选择目标列`
+          : `已添加源列 ${effectiveSource}（暂缺目标列，已标记待评估）`
       );
       window.setTimeout(() => {
         fieldGridRef.current?.focusCell(newUid, matchedTgt ? 'clean' : 'target');
@@ -5847,6 +5910,7 @@ export default function MappingEditorPage() {
         (curTgt?.fieldMappings || []).map((fm) => (fm.targetCol || '').trim().toLowerCase())
       );
       let autoMatched = 0;
+      const pendingTs = nowReviewTimestamp();
       updateDsl((d) => {
         const list = d.targets[activeTargetIdx]?.fieldMappings;
         if (!list) return d;
@@ -5866,11 +5930,23 @@ export default function MappingEditorPage() {
             targetCol: matchedTgt?.name || '',
             transforms: defaultTransformsForTargetCol(matchedTgt),
             onExceedLen: 'ERROR',
+            ...(!matchedTgt
+              ? {
+                  reviewStatus: 'PENDING' as FieldReviewStatus,
+                  remark: PENDING_TARGET_COL_DEFAULT_REMARK,
+                  remarkUpdatedAt: pendingTs,
+                }
+              : {}),
           });
         });
         return d;
       });
-      message.success(`已追加 ${sourceColNames.length} 个未用源列（其中 ${autoMatched} 列自动匹配同名目标列）`);
+      const pendingCount = sourceColNames.length - autoMatched;
+      message.success(
+        pendingCount > 0
+          ? `已追加 ${sourceColNames.length} 个未用源列（${autoMatched} 列自动匹配，${pendingCount} 列已标记待评估）`
+          : `已追加 ${sourceColNames.length} 个未用源列（全部自动匹配同名目标列）`
+      );
     },
     [activeTargetIdx, updateDsl]
   );
@@ -9611,31 +9687,7 @@ export default function MappingEditorPage() {
                             <Button
                               size="small"
                               icon={<Plus size={13} strokeWidth={2} />}
-                              onClick={() => {
-                                const nextUnmapped = currentTargetColMetas.find(
-                                  (c) => !mappedTargetColSet.has(c.name.toLowerCase())
-                                );
-                                if (!nextUnmapped && currentTargetColMetas.length > 0) {
-                                  message.info('目标表所有列均已配置映射，如需新增请先删除或修改已有行');
-                                  return;
-                                }
-                                setFieldSearch('');
-                                setFieldFilterStatus('all');
-                                const newRow: FieldMappingSpec = {
-                                  targetCol: nextUnmapped?.name || '',
-                                  mode: 'DIRECT',
-                                  transforms: defaultTransformsForTargetCol(nextUnmapped),
-                                  onExceedLen: 'ERROR',
-                                };
-                                const newUid = getRowUid(newRow);
-                                updateDsl((d) => {
-                                  d.targets[activeTargetIdx].fieldMappings.push(newRow);
-                                  return d;
-                                });
-                                window.setTimeout(() => {
-                                  fieldGridRef.current?.focusCell(newUid, 'source');
-                                }, 60);
-                              }}
+                              onClick={handleAddFieldRow}
                             >
                               新增
                             </Button>
@@ -9798,12 +9850,13 @@ export default function MappingEditorPage() {
                                       const before = d.targets[activeTargetIdx]?.fieldMappings || [];
                                       const kept = before.filter((row) => {
                                         const mode = (row.mode || 'DIRECT').toUpperCase();
-                                        const empty =
-                                          !row.targetCol?.trim() ||
-                                          ((mode === 'DIRECT' || mode === 'TRANSFORM') && !row.sourceCol?.trim()) ||
-                                          (mode === 'DICT' && !row.sourceCol?.trim() && !row.dictCode?.trim()) ||
-                                          (mode === 'EXPR' && !row.expr?.trim()) ||
-                                          (mode === 'CONST' && (row.constVal === undefined || row.constVal === ''));
+                                        const hasRemark = Boolean(row.remark?.trim());
+                                        const hasEffectiveSource =
+                                          ((mode === 'DIRECT' || mode === 'TRANSFORM') && Boolean(row.sourceCol?.trim())) ||
+                                          (mode === 'DICT' && (Boolean(row.sourceCol?.trim()) || Boolean(row.dictCode?.trim()))) ||
+                                          (mode === 'EXPR' && Boolean(row.expr?.trim())) ||
+                                          (mode === 'CONST' && row.constVal !== undefined && row.constVal !== '');
+                                        const empty = !hasRemark && !hasEffectiveSource;
                                         if (empty) removed += 1;
                                         return !empty;
                                       });
@@ -9812,7 +9865,7 @@ export default function MappingEditorPage() {
                                     });
                                     message.info(
                                       removed > 0
-                                        ? `已清理 ${removed} 条空白映射行（可按 Ctrl+Z 撤销）`
+                                        ? `已清理 ${removed} 条空白映射行（已保留带来源或备注的待评估行，可按 Ctrl+Z 撤销）`
                                         : '当前表没有空白未配置的映射行'
                                     );
                                     return;

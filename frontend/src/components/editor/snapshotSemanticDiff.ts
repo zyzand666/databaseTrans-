@@ -595,10 +595,10 @@ export function buildSemanticDslDiff(
     if (lt && !rt) {
       removedTargets++;
       const fDiffs: FieldSemanticDiff[] = (lt.fieldMappings || []).map((fm, fi) => ({
-        key: `${tk}::${fm.targetCol || fi}`,
+        key: `${tk}::${fm.targetCol?.trim() || `__row_${fi}`}`,
         targetTable: rawName,
         targetIdx: tIdx,
-        targetCol: fm.targetCol || `#${fi + 1}`,
+        targetCol: fm.targetCol?.trim() || `(待评估 #${fi + 1})`,
         status: 'removed',
         leftSpec: fm,
         attrChanges: [],
@@ -628,10 +628,10 @@ export function buildSemanticDslDiff(
     if (!lt && rt) {
       addedTargets++;
       const fDiffs: FieldSemanticDiff[] = (rt.fieldMappings || []).map((fm, fi) => ({
-        key: `${tk}::${fm.targetCol || fi}`,
+        key: `${tk}::${fm.targetCol?.trim() || `__row_${fi}`}`,
         targetTable: rawName,
         targetIdx: tIdx,
-        targetCol: fm.targetCol || `#${fi + 1}`,
+        targetCol: fm.targetCol?.trim() || `(待评估 #${fi + 1})`,
         status: 'added',
         rightSpec: fm,
         attrChanges: [],
@@ -708,8 +708,8 @@ export function buildSemanticDslDiff(
     // Field mappings diff
     const lFmMap = new Map<string, FieldMappingSpec>();
     const rFmMap = new Map<string, FieldMappingSpec>();
-    (lt.fieldMappings || []).forEach((f, fi) => lFmMap.set((f.targetCol || `__row_${fi}`).toLowerCase(), f));
-    (rt.fieldMappings || []).forEach((f, fi) => rFmMap.set((f.targetCol || `__row_${fi}`).toLowerCase(), f));
+    (lt.fieldMappings || []).forEach((f, fi) => lFmMap.set((f.targetCol?.trim() || `__row_${fi}`).toLowerCase(), f));
+    (rt.fieldMappings || []).forEach((f, fi) => rFmMap.set((f.targetCol?.trim() || `__row_${fi}`).toLowerCase(), f));
     const allColKeys = Array.from(new Set([...lFmMap.keys(), ...rFmMap.keys()]));
 
     const fieldDiffs: FieldSemanticDiff[] = [];
@@ -721,7 +721,33 @@ export function buildSemanticDslDiff(
     for (const ck of allColKeys) {
       const lf = lFmMap.get(ck);
       const rf = rFmMap.get(ck);
-      const colName = rf?.targetCol || lf?.targetCol || ck;
+      const isPendingKey = ck.startsWith('__row_');
+      const pendingIdx = isPendingKey ? Number(ck.slice(6)) : -1;
+      const colName =
+        rf?.targetCol?.trim() ||
+        lf?.targetCol?.trim() ||
+        (isPendingKey && Number.isFinite(pendingIdx) ? `(待评估 #${pendingIdx + 1})` : ck);
+
+      const findFieldIdxInDraft = (target: TargetTableSpec, matchSpec?: FieldMappingSpec): number => {
+        if (!isPendingKey) {
+          return target.fieldMappings.findIndex(
+            (x) => (x.targetCol || '').trim().toLowerCase() === colName.toLowerCase()
+          );
+        }
+        if (pendingIdx >= 0 && pendingIdx < target.fieldMappings.length && !(target.fieldMappings[pendingIdx]?.targetCol || '').trim()) {
+          return pendingIdx;
+        }
+        if (matchSpec) {
+          return target.fieldMappings.findIndex(
+            (x) =>
+              !(x.targetCol || '').trim() &&
+              (x.sourceCol || '') === (matchSpec.sourceCol || '') &&
+              (x.expr || '') === (matchSpec.expr || '') &&
+              (x.remark || '') === (matchSpec.remark || '')
+          );
+        }
+        return -1;
+      };
 
       if (lf && !rf) {
         gRemoved++;
@@ -737,9 +763,7 @@ export function buildSemanticDslDiff(
           applyLeftToDraft: (draft) => {
             const target = findTargetInDraft(draft);
             if (!target) return draft;
-            const existIdx = target.fieldMappings.findIndex(
-              (x) => (x.targetCol || '').toLowerCase() === colName.toLowerCase()
-            );
+            const existIdx = findFieldIdxInDraft(target, lf);
             if (existIdx >= 0) target.fieldMappings[existIdx] = deepClone(lf);
             else target.fieldMappings.push(deepClone(lf));
             return draft;
@@ -759,9 +783,16 @@ export function buildSemanticDslDiff(
           applyLeftToDraft: (draft) => {
             const target = findTargetInDraft(draft);
             if (!target) return draft;
-            target.fieldMappings = target.fieldMappings.filter(
-              (x) => (x.targetCol || '').toLowerCase() !== colName.toLowerCase()
-            );
+            if (!isPendingKey) {
+              target.fieldMappings = target.fieldMappings.filter(
+                (x) => (x.targetCol || '').trim().toLowerCase() !== colName.toLowerCase()
+              );
+            } else {
+              const existIdx = findFieldIdxInDraft(target, rf);
+              if (existIdx >= 0) {
+                target.fieldMappings.splice(existIdx, 1);
+              }
+            }
             return draft;
           },
         });
@@ -783,9 +814,7 @@ export function buildSemanticDslDiff(
             applyLeftToDraft: (draft) => {
               const target = findTargetInDraft(draft);
               if (!target) return draft;
-              const existIdx = target.fieldMappings.findIndex(
-                (x) => (x.targetCol || '').toLowerCase() === colName.toLowerCase()
-              );
+              const existIdx = findFieldIdxInDraft(target, rf);
               if (existIdx >= 0) target.fieldMappings[existIdx] = deepClone(lf);
               else target.fieldMappings.push(deepClone(lf));
               return draft;

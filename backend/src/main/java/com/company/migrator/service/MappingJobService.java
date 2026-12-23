@@ -408,11 +408,12 @@ public class MappingJobService {
                     targetTables.add(ts.getTable().trim());
                 }
                 List<MappingJobDsl.FieldMappingSpec> fms = ts.getFieldMappings();
-                int fmSize = fms != null ? fms.size() : 0;
-                mappedFieldCount += fmSize;
-                if (fmSize == 0) {
+                int validFmSize = MappingJobDsl.effectiveFieldMappings(ts).size();
+                mappedFieldCount += validFmSize;
+                if (validFmSize == 0) {
                     anyEmptyFields = true;
-                } else {
+                }
+                if (fms != null && !fms.isEmpty()) {
                     for (MappingJobDsl.FieldMappingSpec fm : fms) {
                         if (fm == null) continue;
                         String normStatus = normalizeFieldReviewStatus(fm.getReviewStatus());
@@ -2072,15 +2073,19 @@ public class MappingJobService {
 
             List<MappingJobDsl.FieldMappingSpec> fms = t.getFieldMappings();
             if (fms == null || fms.isEmpty()) {
-                throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」至少需要配置 1 条字段映射");
+                throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」至少需要配置 1 条已指定目标列的有效字段映射");
             }
             Map<String, Integer> seenTargetCols = new HashMap<String, Integer>();
+            int validTargetColCount = 0;
             for (int rIdx = 0; rIdx < fms.size(); rIdx++) {
                 MappingJobDsl.FieldMappingSpec fm = fms.get(rIdx);
                 int rowNum = rIdx + 1;
-                if (isBlank(fm.getTargetCol())) {
-                    throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」第 " + rowNum + " 行未选择目标列");
+                if (!MappingJobDsl.hasTargetCol(fm)) {
+                    // Placeholder row with blank targetCol (e.g. legacy source column pending evaluation):
+                    // skip strict blocking validation so it can be saved & annotated cleanly.
+                    continue;
                 }
+                validTargetColCount++;
                 String colKey = fm.getTargetCol().trim().toLowerCase();
                 Integer prevRow = seenTargetCols.put(colKey, rowNum);
                 if (prevRow != null) {
@@ -2130,6 +2135,9 @@ public class MappingJobService {
                         }
                     }
                 }
+            }
+            if (validTargetColCount == 0) {
+                throw new BizException(ErrorCode.DSL_INVALID, "目标表「" + tLabel + "」至少需要配置 1 条已指定目标列的有效字段映射");
             }
 
             // Validate UPSERT / SKIP_DUPLICATE targets have PK columns available

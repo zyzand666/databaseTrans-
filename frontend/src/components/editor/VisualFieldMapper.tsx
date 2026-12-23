@@ -328,8 +328,8 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
       }
 
       (tgt.fieldMappings || []).forEach((fm, rowIdx) => {
-        if (!fm.targetCol) return;
-        const targetNodeKey = `tgt:${tIdx}:${fm.targetCol.toLowerCase()}`;
+        if (!fm.targetCol?.trim()) return;
+        const targetNodeKey = `tgt:${tIdx}:${fm.targetCol.trim().toLowerCase()}`;
         const rawMode = fm.mode === 'TRANSFORM' ? 'DIRECT' : fm.mode || 'DIRECT';
         const kind: RenderedConnection['kind'] =
           rawMode === 'DICT' || rawMode === 'EXPR' || rawMode === 'CONST' ? rawMode : 'DIRECT';
@@ -555,7 +555,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
 
       physicalCols.forEach((cm) => pushCol(cm.name, cm));
       (tgt.fieldMappings || []).forEach((fm) => {
-        if (fm.targetCol) pushCol(fm.targetCol, undefined);
+        if (fm.targetCol?.trim()) pushCol(fm.targetCol.trim(), undefined);
       });
 
       return { tIdx, tgt, rows };
@@ -925,7 +925,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
       const tgt = dsl.targets[tIdx];
       if (!tgt) return;
       (tgt.fieldMappings || []).forEach((fm) => {
-        if (!fm.targetCol) return;
+        if (!fm.targetCol?.trim()) return;
         if (fm.reviewStatus === 'PENDING' || fm.reviewStatus === 'AI_DRAFT') {
           count++;
         }

@@ -947,11 +947,12 @@ public class DirtyRecordService {
                 }
                 List<ColumnMeta> writeCols = new ArrayList<ColumnMeta>();
                 StringBuilder sigSb = new StringBuilder();
-                for (MappingJobDsl.FieldMappingSpec fm : matchedTs.getFieldMappings()) {
-                    ColumnMeta cm = colByLower.get(fm.getTargetCol().toLowerCase());
+                for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(matchedTs)) {
+                    String tgtColName = fm.getTargetCol().trim();
+                    ColumnMeta cm = colByLower.get(tgtColName.toLowerCase());
                     if (cm == null) {
                         cm = new ColumnMeta();
-                        cm.setName(fm.getTargetCol());
+                        cm.setName(tgtColName);
                     }
                     writeCols.add(cm);
                     if (sigSb.length() > 0) sigSb.append(',');

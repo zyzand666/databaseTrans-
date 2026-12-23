@@ -26,7 +26,10 @@ export interface FieldReviewPopoverProps {
   onOpenChange?: (open: boolean) => void;
 }
 
+export const PENDING_TARGET_COL_DEFAULT_REMARK = '新表暂缺此列，待评估是否新增字段';
+
 export const QUICK_REVIEW_PHRASES = [
+  PENDING_TARGET_COL_DEFAULT_REMARK,
   '待业务确认口径',
   '待核对字典码值',
   '疑似废弃字段',

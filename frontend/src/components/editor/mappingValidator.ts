@@ -849,6 +849,22 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
     });
 
     const mappedTargetCols = new Set<string>();
+    const validTargetRowCount = fms.filter((fm) => Boolean((fm.targetCol || '').trim())).length;
+    if (validTargetRowCount === 0) {
+      push(
+        'error',
+        'TARGET_NO_VALID_MAPPINGS',
+        tScope,
+        '当前目标表没有已指定目标列的有效映射行',
+        '当前目标表没有已指定目标列的有效映射行，至少需要配置 1 条有效目标列映射。',
+        {
+          area: 'target',
+          targetIdx: tIdx,
+          field: 'table',
+        }
+      );
+    }
+
     let explodeAliasUsed = false;
     const explodeAliasWordRe = explodeAlias ? new RegExp(`\\b${explodeAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`) : null;
 
@@ -858,15 +874,49 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       const tcRaw = (fm.targetCol || '').trim();
       const tcLower = tcRaw.toLowerCase();
       const tgtMeta = tcLower ? tColMap.get(tcLower) : undefined;
+      const isPendingTarget = !tcRaw;
+      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
+      const hasRowPayload = Boolean(
+        fm.sourceCol?.trim() ||
+          fm.expr?.trim() ||
+          fm.dictCode?.trim() ||
+          (mode === 'CONST' && fm.constVal !== undefined && fm.constVal !== '') ||
+          fm.remark?.trim()
+      );
+      const rowLabel = tcRaw ? `目标列「${tcRaw}」` : `第 ${rowNum} 行（待评估）`;
+      const rowSeverity: 'error' | 'warning' = isPendingTarget ? 'warning' : 'error';
 
       // 3a. Target column checks
-      if (!tcRaw) {
-        push('error', 'FIELD_TARGET_COL_EMPTY', rowScope, '未选择目标列', '请为该映射行指定目标表列名，或删除多余空行。', {
-          area: 'field_mapping',
-          targetIdx: tIdx,
-          rowIdx: rIdx,
-          colField: 'targetCol',
-        });
+      if (isPendingTarget) {
+        if (hasRowPayload) {
+          push(
+            'warning',
+            'FIELD_TARGET_COL_PENDING',
+            rowScope,
+            '目标列暂空（待评估占位）',
+            '试跑与正式迁移时将自动跳过此行，不写入目标表；评估确认后可补选目标列或删除该行。',
+            {
+              area: 'field_mapping',
+              targetIdx: tIdx,
+              rowIdx: rIdx,
+              colField: 'targetCol',
+            }
+          );
+        } else {
+          push(
+            'warning',
+            'FIELD_TARGET_COL_EMPTY',
+            rowScope,
+            '未选择目标列（空行）',
+            '试跑与迁移时将自动跳过此空行，建议补全或删除。',
+            {
+              area: 'field_mapping',
+              targetIdx: tIdx,
+              rowIdx: rIdx,
+              colField: 'targetCol',
+            }
+          );
+        }
       } else {
         mappedTargetCols.add(tcLower);
         const dupRows = rowsByTargetCol.get(tcLower);
@@ -894,20 +944,28 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       }
 
       // 3b. Mode & source/formula/dict checks
-      const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT').toUpperCase();
       const srcMeta = fm.sourceCol ? srcColMap.get(fm.sourceCol.trim().toLowerCase()) : undefined;
 
       if (mode === 'DIRECT') {
         if (!fm.sourceCol?.trim()) {
-          push('error', 'FIELD_DIRECT_SOURCE_EMPTY', rowScope, `目标列「${tcRaw || rowNum}」未选择老表来源列`, '请选择源表列，或切换取值方式为固定常量 / 自定义公式。', {
-            area: 'field_mapping',
-            targetIdx: tIdx,
-            rowIdx: rIdx,
-            colField: 'source',
-          });
+          if (!isPendingTarget || hasRowPayload) {
+            push(
+              rowSeverity,
+              'FIELD_DIRECT_SOURCE_EMPTY',
+              rowScope,
+              `${rowLabel}未选择老表来源列`,
+              '请选择源表列，或切换取值方式为固定常量 / 自定义公式。',
+              {
+                area: 'field_mapping',
+                targetIdx: tIdx,
+                rowIdx: rIdx,
+                colField: 'source',
+              }
+            );
+          }
         } else if (srcColumns.length > 0 && !srcMeta) {
           push(
-            'error',
+            rowSeverity,
             'FIELD_SOURCE_COL_NOT_FOUND',
             rowScope,
             `来源列「${fm.sourceCol}」在当前源表中不存在`,
@@ -917,14 +975,14 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
         }
       } else if (mode === 'DICT') {
         if (!fm.sourceCol?.trim()) {
-          push('error', 'FIELD_DICT_SOURCE_EMPTY', rowScope, `目标列「${tcRaw || rowNum}」字典翻译未选择来源列`, '请选择需要按码表翻译的老表列。', {
+          push(rowSeverity, 'FIELD_DICT_SOURCE_EMPTY', rowScope, `${rowLabel}字典翻译未选择来源列`, '请选择需要按码表翻译的老表列。', {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,
             colField: 'source',
           });
         } else if (srcColumns.length > 0 && !srcMeta) {
-          push('error', 'FIELD_SOURCE_COL_NOT_FOUND', rowScope, `来源列「${fm.sourceCol}」在当前源表中不存在`, '请重新选择老表列。', {
+          push(rowSeverity, 'FIELD_SOURCE_COL_NOT_FOUND', rowScope, `来源列「${fm.sourceCol}」在当前源表中不存在`, '请重新选择老表列。', {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,
@@ -932,7 +990,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           });
         }
         if (!fm.dictCode?.trim()) {
-          push('error', 'FIELD_DICT_CODE_EMPTY', rowScope, `目标列「${tcRaw || rowNum}」未选择字典码表`, '请在「数据清洗 / 字典」列中选择项目字典。', {
+          push(rowSeverity, 'FIELD_DICT_CODE_EMPTY', rowScope, `${rowLabel}未选择字典码表`, '请在「数据清洗 / 字典」列中选择项目字典。', {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,
@@ -941,7 +999,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
         } else if (dicts.length > 0 && !dictCodeSet.has(fm.dictCode.trim())) {
           const ciMatch = dictByCodeLower.get(fm.dictCode.trim().toLowerCase());
           push(
-            'error',
+            rowSeverity,
             'FIELD_DICT_NOT_FOUND',
             rowScope,
             ciMatch
@@ -961,7 +1019,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       } else if (mode === 'EXPR') {
         const exprStr = (fm.expr || '').trim();
         if (!exprStr) {
-          push('error', 'FIELD_EXPR_EMPTY', rowScope, `目标列「${tcRaw || rowNum}」自定义公式为空`, '请填写 Aviator 公式，或切换其他取值方式。', {
+          push(rowSeverity, 'FIELD_EXPR_EMPTY', rowScope, `${rowLabel}自定义公式为空`, '请填写 Aviator 公式，或切换其他取值方式。', {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,
@@ -970,7 +1028,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
         } else {
           const synErr = quickCheckAviatorSyntax(exprStr, 'expr');
           if (synErr) {
-            push('error', 'FIELD_EXPR_SYNTAX', rowScope, `目标列「${tcRaw || rowNum}」公式语法错误`, synErr, {
+            push(rowSeverity, 'FIELD_EXPR_SYNTAX', rowScope, `${rowLabel}公式语法错误`, synErr, {
               area: 'field_mapping',
               targetIdx: tIdx,
               rowIdx: rIdx,
@@ -980,10 +1038,10 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           for (const refName of extractCtxVarRefs(exprStr)) {
             if (!ctxVarIndexByLower.has(refName.toLowerCase())) {
               push(
-                'error',
+                rowSeverity,
                 'CTX_VAR_UNDECLARED_REF',
                 rowScope,
-                `目标列「${tcRaw || rowNum}」公式引用了未声明的临时变量「$ctx.${refName}」`,
+                `${rowLabel}公式引用了未声明的临时变量「$ctx.${refName}」`,
                 `请先在左侧「公共临时变量」中声明 ${refName}，或检查变量名拼写。`,
                 { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
               );
@@ -1032,10 +1090,10 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       const unknownTransforms = trs.filter((x) => x && x.trim() && !isKnownTransformOp(x));
       if (unknownTransforms.length > 0) {
         push(
-          'error',
+          rowSeverity,
           'FIELD_TRANSFORM_UNKNOWN',
           rowScope,
-          `目标列「${tcRaw || rowNum}」包含未知清洗算子：${unknownTransforms.join('、')}`,
+          `${rowLabel}包含未知清洗算子：${unknownTransforms.join('、')}`,
           '请检查是否存在拼写错误（例如 TRM 应为 TRIM），仅支持内置清洗算子及 TO_DECIMAL(n) / FORMAT_DATE(pattern)。',
           { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'clean' }
         );
@@ -1043,7 +1101,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       const trSet = new Set(trs.map((x) => x.trim().toUpperCase()));
       for (const [a, b, msg] of CONFLICTING_TRANSFORM_PAIRS) {
         if (trSet.has(a) && trSet.has(b)) {
-          push('warning', 'FIELD_TRANSFORM_CONFLICT', rowScope, `目标列「${tcRaw || rowNum}」清洗规则互相冲突`, msg, {
+          push('warning', 'FIELD_TRANSFORM_CONFLICT', rowScope, `${rowLabel}清洗规则互相冲突`, msg, {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,

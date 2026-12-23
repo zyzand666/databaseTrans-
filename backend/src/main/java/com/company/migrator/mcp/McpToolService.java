@@ -2871,8 +2871,9 @@ public class McpToolService {
         }
         List<MappingJobDsl.FieldMappingSpec> kept = new ArrayList<MappingJobDsl.FieldMappingSpec>();
         for (MappingJobDsl.FieldMappingSpec fm : tgt.getFieldMappings()) {
+            if (fm == null) continue;
             String tc = fm.getTargetCol() != null ? fm.getTargetCol().trim().toLowerCase(Locale.ROOT) : "";
-            if (!remLower.contains(tc)) {
+            if (tc.isEmpty() || !remLower.contains(tc)) {
                 kept.add(fm);
             }
         }
@@ -3075,8 +3076,8 @@ public class McpToolService {
             if (tgt.getFieldMappings() == null) tgt.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>());
 
             Set<String> mappedCols = new HashSet<String>();
-            for (MappingJobDsl.FieldMappingSpec fm : tgt.getFieldMappings()) {
-                if (fm.getTargetCol() != null) mappedCols.add(fm.getTargetCol().trim().toLowerCase(Locale.ROOT));
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(tgt)) {
+                mappedCols.add(fm.getTargetCol().trim().toLowerCase(Locale.ROOT));
             }
 
             List<MappingJobService.ColBrief> unmappedTargets = new ArrayList<MappingJobService.ColBrief>();
@@ -3330,6 +3331,7 @@ public class McpToolService {
                     List<Map<String, Object>> fms = new ArrayList<Map<String, Object>>();
                     if (t.getFieldMappings() != null) {
                         for (MappingJobDsl.FieldMappingSpec fm : t.getFieldMappings()) {
+                            if (fm == null) continue;
                             if (nonDirectOnly && isPlainDirectField(fm)) {
                                 continue;
                             }

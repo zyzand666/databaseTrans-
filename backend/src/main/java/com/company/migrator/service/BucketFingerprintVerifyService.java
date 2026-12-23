@@ -702,7 +702,7 @@ public class BucketFingerprintVerifyService {
         allPks.addAll(seen);
         sortPkStrings(allPks, ctx.pkIsNumeric);
 
-        List<MappingJobDsl.FieldMappingSpec> mappings = ctx.targetSpec.getFieldMappings();
+        List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(ctx.targetSpec);
         for (String pk : allPks) {
             if (result.getDiffRows().size() >= state.maxDiffRows) {
                 state.truncated = true;
@@ -729,8 +729,8 @@ public class BucketFingerprintVerifyService {
             } else if (exp != null && act != null) {
                 List<ColumnDiffItem> colDiffs = new ArrayList<ColumnDiffItem>();
                 for (MappingJobDsl.FieldMappingSpec fm : mappings) {
-                    if (fm == null || fm.getTargetCol() == null) continue;
-                    String colName = fm.getTargetCol();
+                    if (!MappingJobDsl.hasTargetCol(fm)) continue;
+                    String colName = fm.getTargetCol().trim();
                     if (ctx.nonDeterministicColsLower.contains(colName.toLowerCase())) {
                         continue;
                     }
@@ -1060,9 +1060,8 @@ public class BucketFingerprintVerifyService {
 
         // Locate DIRECT mapping for target PK
         String srcPkAlias = null;
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-            if (fm == null || fm.getTargetCol() == null) continue;
-            if (fm.getTargetCol().equalsIgnoreCase(tgtPkCol)) {
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+            if (fm.getTargetCol().trim().equalsIgnoreCase(tgtPkCol)) {
                 String mode = fm.getMode() != null ? fm.getMode().trim().toUpperCase() : "DIRECT";
                 boolean hasTransforms = fm.getTransforms() != null && !fm.getTransforms().isEmpty();
                 if ("DIRECT".equals(mode) && !hasTransforms) {
@@ -1080,9 +1079,8 @@ public class BucketFingerprintVerifyService {
         ctx.pkIsNumeric = isIntegralOrNumericPk(ctx.tgtPkColMeta, ctx.srcPkColMeta);
 
         // Select comparable direct columns (numeric + text) & mark transformed / non-deterministic columns
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-            if (fm == null || fm.getTargetCol() == null) continue;
-            String targetCol = fm.getTargetCol();
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+            String targetCol = fm.getTargetCol().trim();
             String mode = fm.getMode() != null ? fm.getMode().trim().toUpperCase() : "DIRECT";
             boolean hasTransforms = fm.getTransforms() != null && !fm.getTransforms().isEmpty();
 
@@ -1662,10 +1660,10 @@ public class BucketFingerprintVerifyService {
         TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
                 seqAlloc.newShardSequenceView(), state.projectDicts, state.idMapStore, state.lookupCache);
 
-        List<MappingJobDsl.FieldMappingSpec> mappings = ctx.targetSpec.getFieldMappings();
+        List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(ctx.targetSpec);
         int tgtPkMappingIdx = -1;
         for (int i = 0; i < mappings.size(); i++) {
-            if (mappings.get(i).getTargetCol().equalsIgnoreCase(ctx.tgtPkCol)) {
+            if (mappings.get(i).getTargetCol().trim().equalsIgnoreCase(ctx.tgtPkCol)) {
                 tgtPkMappingIdx = i;
                 break;
             }
@@ -1684,7 +1682,7 @@ public class BucketFingerprintVerifyService {
                 Map<String, String> rowMap = new LinkedHashMap<String, String>();
                 String pkStr = row.getSourcePk();
                 for (int i = 0; i < mappings.size() && i < vals.length; i++) {
-                    String col = mappings.get(i).getTargetCol();
+                    String col = mappings.get(i).getTargetCol().trim();
                     Object v = vals[i];
                     if (i == tgtPkMappingIdx && v != null) {
                         pkStr = formatPkValue(v, ctx.pkIsNumeric);
@@ -1708,11 +1706,11 @@ public class BucketFingerprintVerifyService {
 
     private Map<String, Map<String, String>> loadActualTargetRowsInRange(
             Connection tgtConn, ResolvedTableContext ctx, BucketInterval range, BisectState state) throws Exception {
-        List<MappingJobDsl.FieldMappingSpec> mappings = ctx.targetSpec.getFieldMappings();
+        List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(ctx.targetSpec);
         StringBuilder colsSql = new StringBuilder();
         for (int i = 0; i < mappings.size(); i++) {
             if (i > 0) colsSql.append(", ");
-            colsSql.append(ctx.tgtDialect.sqlQuoter().quoteIdentifier(mappings.get(i).getTargetCol()));
+            colsSql.append(ctx.tgtDialect.sqlQuoter().quoteIdentifier(mappings.get(i).getTargetCol().trim()));
         }
         String qTgtPk = ctx.tgtDialect.sqlQuoter().quoteIdentifier(ctx.tgtPkCol);
         String opLo = range.minInclusive ? " >= ? " : " > ? ";
@@ -1737,7 +1735,7 @@ public class BucketFingerprintVerifyService {
                     Map<String, String> rowMap = new LinkedHashMap<String, String>();
                     String pkStr = null;
                     for (int i = 0; i < mappings.size(); i++) {
-                        String col = mappings.get(i).getTargetCol();
+                        String col = mappings.get(i).getTargetCol().trim();
                         Object v = readCellValue(rs, i + 1);
                         if (col.equalsIgnoreCase(ctx.tgtPkCol)) {
                             pkStr = formatPkValue(v, ctx.pkIsNumeric);
@@ -2122,12 +2120,14 @@ public class BucketFingerprintVerifyService {
         for (ColumnMeta c : tm.getColumns()) {
             byLower.put(c.getName().toLowerCase(), c);
         }
-        List<ColumnMeta> ordered = new ArrayList<ColumnMeta>(ts.getFieldMappings().size());
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-            ColumnMeta cm = byLower.get(fm.getTargetCol().toLowerCase());
+        List<MappingJobDsl.FieldMappingSpec> effMappings = MappingJobDsl.effectiveFieldMappings(ts);
+        List<ColumnMeta> ordered = new ArrayList<ColumnMeta>(effMappings.size());
+        for (MappingJobDsl.FieldMappingSpec fm : effMappings) {
+            String tgtColName = fm.getTargetCol().trim();
+            ColumnMeta cm = byLower.get(tgtColName.toLowerCase());
             if (cm == null) {
                 cm = new ColumnMeta();
-                cm.setName(fm.getTargetCol());
+                cm.setName(tgtColName);
             }
             ordered.add(cm);
         }

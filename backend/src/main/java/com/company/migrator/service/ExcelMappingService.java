@@ -1257,9 +1257,7 @@ public class ExcelMappingService {
                         if (!isBlank(ts.getTable())) {
                             targetTableNames.add(ts.getTable().trim());
                         }
-                        if (ts.getFieldMappings() != null) {
-                            totalFields += ts.getFieldMappings().size();
-                        }
+                        totalFields += MappingJobDsl.effectiveFieldMappings(ts).size();
                     }
                 }
                 item.setTargetTables(targetTableNames);
@@ -1890,7 +1888,8 @@ public class ExcelMappingService {
             String rawReviewStatus = getCellText(row, colReviewStatus, fmt);
             String rawRemark = getCellText(row, colRemark, fmt);
 
-            if (tgtCol.isEmpty() && srcCol.isEmpty() && exprOrConstTrimmed.isEmpty() && rawMode.isEmpty()) {
+            if (tgtCol.isEmpty() && srcCol.isEmpty() && exprOrConstTrimmed.isEmpty() && rawMode.isEmpty()
+                    && rawRemark.isEmpty() && rawReviewStatus.isEmpty()) {
                 if (!formulaErrs.isEmpty()) {
                     ParsedJobDraft fDraft = resolveDraftForRow(jobCode, draftByCodeUpper, singleJobShorthand);
                     if (fDraft != null) {
@@ -2773,14 +2772,21 @@ public class ExcelMappingService {
             }
 
             Map<String, Integer> seenTgtCols = new HashMap<String, Integer>();
+            int validTargetColCount = 0;
 
             for (MappingJobDsl.FieldMappingSpec fm : fms) {
                 Integer fRow = d.fieldRowMap.get(fm);
                 String tgtCol = safeStr(fm.getTargetCol());
                 if (tgtCol.isEmpty()) {
-                    d.issues.add(issue("ERROR", SHEET_FIELDS, fRow, "目标字段名", "目标字段名不能为空"));
+                    // Placeholder mapping row with blank targetCol: emit mild WARN (not blocking ERROR)
+                    // so pending-evaluation legacy columns with remarks/reviewStatus can round-trip cleanly.
+                    String srcCol = safeStr(fm.getSourceCol());
+                    String hint = !srcCol.isEmpty() ? "来源字段「" + srcCol + "」" : "该行";
+                    d.issues.add(issue("WARN", SHEET_FIELDS, fRow, "目标字段名",
+                            "目标表「" + ts.getTable() + "」" + hint + "未填写目标字段名，将作为待评估占位行保留（试跑与迁移时自动跳过）"));
                     continue;
                 }
+                validTargetColCount++;
                 // Align target column casing against live DB metadata
                 if (!tgtColByLower.isEmpty()) {
                     ColumnMeta cm = tgtColByLower.get(tgtCol.toLowerCase(Locale.ROOT));
@@ -2852,6 +2858,10 @@ public class ExcelMappingService {
                         checkTargetLookupSqlInExpr(fm.getExpr(), SHEET_FIELDS, fRow, "公式或常量值", d.issues);
                     }
                 }
+            }
+            if (validTargetColCount == 0) {
+                d.issues.add(issue("ERROR", SHEET_JOBS, d.excelRow, "目标表清单",
+                        "目标表「" + ts.getTable() + "」至少需要配置 1 条已指定目标字段名的有效映射"));
             }
 
             // UPSERT / SKIP_DUPLICATE PK parity check with MappingJobService.validateDslStrict

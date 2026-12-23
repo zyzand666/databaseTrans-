@@ -428,20 +428,15 @@ public class SourceSqlBuilder {
                     return plan;
                 }
             }
-            if (ts.getFieldMappings() != null) {
-                for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                    if (fm == null) {
-                        continue;
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                String m = fm.getMode() != null ? fm.getMode().trim().toUpperCase() : "DIRECT";
+                if ("EXPR".equals(m)) {
+                    if (!collectExprVars(fm.getExpr(), transformEngine, knownAliases, ignoredVars, plan)) {
+                        plan.fallbackAll = true;
+                        return plan;
                     }
-                    String m = fm.getMode() != null ? fm.getMode().trim().toUpperCase() : "DIRECT";
-                    if ("EXPR".equals(m)) {
-                        if (!collectExprVars(fm.getExpr(), transformEngine, knownAliases, ignoredVars, plan)) {
-                            plan.fallbackAll = true;
-                            return plan;
-                        }
-                    } else if (!"CONST".equals(m) && fm.getSourceCol() != null && !fm.getSourceCol().trim().isEmpty()) {
-                        plan.addColRef(fm.getSourceCol(), knownAliases);
-                    }
+                } else if (!"CONST".equals(m) && fm.getSourceCol() != null && !fm.getSourceCol().trim().isEmpty()) {
+                    plan.addColRef(fm.getSourceCol(), knownAliases);
                 }
             }
         }

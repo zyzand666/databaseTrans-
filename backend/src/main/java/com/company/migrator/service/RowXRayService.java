@@ -216,7 +216,7 @@ public class RowXRayService {
                 opt.setHasRouteCondition(hasRc);
                 opt.setRouteCondition(hasRc ? rc.trim() : null);
                 opt.setRowExplodeEnabled(ts.getRowExplode() != null && ts.getRowExplode().isEnabled());
-                opt.setFieldCount(ts.getFieldMappings() != null ? ts.getFieldMappings().size() : 0);
+                opt.setFieldCount(MappingJobDsl.effectiveFieldMappings(ts).size());
                 targets.add(opt);
             }
         }
@@ -586,19 +586,14 @@ public class RowXRayService {
                 }
             }
 
-            // Step-by-step trace every FieldMappingSpec
+            // Step-by-step trace every effective FieldMappingSpec
             boolean stripNul = dsl.getRuntimePolicy() == null || dsl.getRuntimePolicy().isStripNul();
-            if (targetSpec.getFieldMappings() != null) {
-                for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                    if (fm == null || fm.getTargetCol() == null) {
-                        continue;
-                    }
-                    ColumnMeta targetCm = targetColMetaMap.get(fm.getTargetCol().toLowerCase(Locale.ROOT));
-                    FieldTraceInternal fti = traceSingleField(
-                            fm, sourceOutcome.row, sourceOutcome.schema, env, dicts,
-                            targetCm, tgtDialect.typeMapper(), stripNul, dynamicCtxVarNames, idTrace, idMapCtxVarName);
-                    tracedFields.add(fti);
-                }
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                ColumnMeta targetCm = targetColMetaMap.get(fm.getTargetCol().trim().toLowerCase(Locale.ROOT));
+                FieldTraceInternal fti = traceSingleField(
+                        fm, sourceOutcome.row, sourceOutcome.schema, env, dicts,
+                        targetCm, tgtDialect.typeMapper(), stripNul, dynamicCtxVarNames, idTrace, idMapCtxVarName);
+                tracedFields.add(fti);
             }
 
             // If lookupBy == SOURCE_PK, now resolve and fetch actual target row(s)
@@ -629,24 +624,20 @@ public class RowXRayService {
         } else {
             // Source row not found: still emit target field skeleton so UI shows actual target values cleanly
             res.setRouteMatched(false);
-            if (targetSpec.getFieldMappings() != null) {
-                for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                    if (fm == null || fm.getTargetCol() == null) {
-                        continue;
-                    }
-                    ColumnMeta targetCm = targetColMetaMap.get(fm.getTargetCol().toLowerCase(Locale.ROOT));
-                    FieldTraceInternal fti = new FieldTraceInternal();
-                    fti.item = new FieldTraceItem();
-                    fti.item.setTargetCol(fm.getTargetCol());
-                    fti.item.setTargetType(formatColType(targetCm));
-                    fti.item.setMode(normalizeMode(fm.getMode()));
-                    fti.item.setSourceCol(fm.getSourceCol());
-                    fti.item.setDictCode(fm.getDictCode());
-                    fti.item.setExpr(fm.getExpr());
-                    fti.item.setConstVal(fm.getConstVal());
-                    fti.item.setDefaultVal(fm.getDefaultVal());
-                    tracedFields.add(fti);
-                }
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                String tgtColName = fm.getTargetCol().trim();
+                ColumnMeta targetCm = targetColMetaMap.get(tgtColName.toLowerCase(Locale.ROOT));
+                FieldTraceInternal fti = new FieldTraceInternal();
+                fti.item = new FieldTraceItem();
+                fti.item.setTargetCol(tgtColName);
+                fti.item.setTargetType(formatColType(targetCm));
+                fti.item.setMode(normalizeMode(fm.getMode()));
+                fti.item.setSourceCol(fm.getSourceCol());
+                fti.item.setDictCode(fm.getDictCode());
+                fti.item.setExpr(fm.getExpr());
+                fti.item.setConstVal(fm.getConstVal());
+                fti.item.setDefaultVal(fm.getDefaultVal());
+                tracedFields.add(fti);
             }
         }
 
@@ -766,7 +757,7 @@ public class RowXRayService {
         out.item = item;
 
         String mode = normalizeMode(fm.getMode());
-        item.setTargetCol(fm.getTargetCol());
+        item.setTargetCol(fm.getTargetCol().trim());
         item.setTargetType(formatColType(targetCm));
         item.setMode(mode);
         item.setSourceCol(fm.getSourceCol());
@@ -1186,15 +1177,15 @@ public class RowXRayService {
         String idMapCtxVar = idMapEnabled ? extractCtxVarName(idOut.getNewKeyExpr()) : null;
 
         // 1. Direct column mapping in actualTargetRow that carries sourcePkCol (e.g. legacy_cust_id <- u.CUST_ID or id <- o.ORDER_ID)
-        if (actualTargetRow != null && sourcePkCol != null && targetSpec.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                if (fm == null || fm.getSourceCol() == null || fm.getTargetCol() == null) {
+        if (actualTargetRow != null && sourcePkCol != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                if (fm.getSourceCol() == null) {
                     continue;
                 }
                 String mode = normalizeMode(fm.getMode());
                 if (("DIRECT".equals(mode) || "TRANSFORM".equals(mode))
                         && columnMatchesSourcePk(fm.getSourceCol(), sourcePkCol)) {
-                    Object directVal = getMapValueIgnoreCase(actualTargetRow, fm.getTargetCol());
+                    Object directVal = getMapValueIgnoreCase(actualTargetRow, fm.getTargetCol().trim());
                     if (directVal != null) {
                         String oldKey = stringifyScalar(directVal);
                         // Also populate idTrace forward if available
@@ -1216,15 +1207,15 @@ public class RowXRayService {
         if (idMapEnabled && idMapStore != null) {
             String lookupNewVal = targetPkValue;
             // If another column (e.g. user_id in 1:N child table) holds $ctx.newUid instead of targetPkCol
-            if (actualTargetRow != null && idMapCtxVar != null && targetSpec.getFieldMappings() != null) {
+            if (actualTargetRow != null && idMapCtxVar != null) {
                 MappingJobDsl.FieldMappingSpec pkFm = findFieldMapping(targetSpec, targetPkCol);
                 boolean pkMapsToCtx = pkFm != null && "EXPR".equalsIgnoreCase(pkFm.getMode())
                         && idMapCtxVar.equals(extractCtxVarName(pkFm.getExpr()));
                 if (!pkMapsToCtx) {
-                    for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                        if (fm != null && "EXPR".equalsIgnoreCase(fm.getMode())
+                    for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                        if ("EXPR".equalsIgnoreCase(fm.getMode())
                                 && idMapCtxVar.equals(extractCtxVarName(fm.getExpr()))) {
-                            Object fkVal = getMapValueIgnoreCase(actualTargetRow, fm.getTargetCol());
+                            Object fkVal = getMapValueIgnoreCase(actualTargetRow, fm.getTargetCol().trim());
                             if (fkVal != null) {
                                 lookupNewVal = stringifyScalar(fkVal);
                                 break;
@@ -1273,28 +1264,28 @@ public class RowXRayService {
         }
 
         // 2. If another column holds $ctx.<idMapCtxVarName> (e.g. sys_user_profile.user_id / sys_user_tag.user_id)
-        if (idTrace != null && idTrace.isHit() && idTrace.getNewKey() != null && idMapCtxVarName != null
-                && targetSpec.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                if (fm != null && "EXPR".equalsIgnoreCase(fm.getMode())
+        if (idTrace != null && idTrace.isHit() && idTrace.getNewKey() != null && idMapCtxVarName != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                if ("EXPR".equalsIgnoreCase(fm.getMode())
                         && idMapCtxVarName.equals(extractCtxVarName(fm.getExpr()))) {
-                    return new TargetLookupPlan(fm.getTargetCol(), idTrace.getNewKey());
+                    return new TargetLookupPlan(fm.getTargetCol().trim(), idTrace.getNewKey());
                 }
             }
         }
 
         // 3. If a DIRECT column maps from sourcePkCol (e.g. legacy_cust_id <- u.CUST_ID)
-        if (sourcePkCol != null && resolvedSourcePk != null && targetSpec.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                if (fm != null && fm.getSourceCol() != null
+        if (sourcePkCol != null && resolvedSourcePk != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+                if (fm.getSourceCol() != null
                         && ("DIRECT".equalsIgnoreCase(fm.getMode()) || "TRANSFORM".equalsIgnoreCase(fm.getMode()))
                         && columnMatchesSourcePk(fm.getSourceCol(), sourcePkCol)) {
+                    String tgtColName = fm.getTargetCol().trim();
                     for (FieldTraceInternal fti : tracedFields) {
-                        if (fti.item.getTargetCol().equalsIgnoreCase(fm.getTargetCol()) && fti.expectedRaw != null) {
-                            return new TargetLookupPlan(fm.getTargetCol(), stringifyScalar(fti.expectedRaw));
+                        if (fti.item.getTargetCol().equalsIgnoreCase(tgtColName) && fti.expectedRaw != null) {
+                            return new TargetLookupPlan(tgtColName, stringifyScalar(fti.expectedRaw));
                         }
                     }
-                    return new TargetLookupPlan(fm.getTargetCol(), resolvedSourcePk);
+                    return new TargetLookupPlan(tgtColName, resolvedSourcePk);
                 }
             }
         }
@@ -1534,8 +1525,9 @@ public class RowXRayService {
                 }
             }
         }
-        if (ts.getFieldMappings() != null && !ts.getFieldMappings().isEmpty()) {
-            return ts.getFieldMappings().get(0).getTargetCol();
+        List<MappingJobDsl.FieldMappingSpec> effMappings = MappingJobDsl.effectiveFieldMappings(ts);
+        if (!effMappings.isEmpty()) {
+            return effMappings.get(0).getTargetCol().trim();
         }
         return "id";
     }
@@ -1809,13 +1801,11 @@ public class RowXRayService {
         String alias = targetSpec.getRowExplode().getItemAlias();
         String itemAlias = (alias != null && !alias.trim().isEmpty()) ? alias.trim() : "item";
         MappingJobDsl.FieldMappingSpec itemField = null;
-        if (targetSpec.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : targetSpec.getFieldMappings()) {
-                if (fm != null && "EXPR".equalsIgnoreCase(fm.getMode())
-                        && fm.getExpr() != null && fm.getExpr().contains(itemAlias)) {
-                    itemField = fm;
-                    break;
-                }
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(targetSpec)) {
+            if ("EXPR".equalsIgnoreCase(fm.getMode())
+                    && fm.getExpr() != null && fm.getExpr().contains(itemAlias)) {
+                itemField = fm;
+                break;
             }
         }
         if (itemField == null) {
@@ -2128,9 +2118,9 @@ public class RowXRayService {
     }
 
     private static MappingJobDsl.FieldMappingSpec findFieldMapping(MappingJobDsl.TargetTableSpec ts, String targetCol) {
-        if (ts == null || ts.getFieldMappings() == null || targetCol == null) return null;
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-            if (fm != null && targetCol.equalsIgnoreCase(fm.getTargetCol())) {
+        if (ts == null || targetCol == null) return null;
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+            if (targetCol.equalsIgnoreCase(fm.getTargetCol().trim())) {
                 return fm;
             }
         }
@@ -2189,10 +2179,8 @@ public class RowXRayService {
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                 if (ts == null) continue;
                 if (exprUsesTargetLookup(ts.getRouteCondition())) return true;
-                if (ts.getFieldMappings() != null) {
-                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                        if (fm != null && exprUsesTargetLookup(fm.getExpr())) return true;
-                    }
+                for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                    if (exprUsesTargetLookup(fm.getExpr())) return true;
                 }
             }
         }

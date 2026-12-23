@@ -747,11 +747,11 @@ public class VerifyService {
 
         List<ColumnMeta> targetNumCols = new ArrayList<ColumnMeta>();
         List<String> sourceAliases = new ArrayList<String>();
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
             if (targetNumCols.size() >= MAX_L2_NUMERIC_COLS) break;
             if (!"DIRECT".equalsIgnoreCase(fm.getMode())) continue;
             if (fm.getTransforms() != null && !fm.getTransforms().isEmpty()) continue;
-            ColumnMeta tgtCol = tgtByLower.get(fm.getTargetCol().toLowerCase());
+            ColumnMeta tgtCol = tgtByLower.get(fm.getTargetCol().trim().toLowerCase());
             if (tgtCol == null || tgtCol.isPrimaryKey()) continue;
             CanonicalType ct = tgtCol.getCanonicalType();
             if (ct != CanonicalType.INT && ct != CanonicalType.BIGINT && ct != CanonicalType.DECIMAL) continue;
@@ -882,16 +882,17 @@ public class VerifyService {
         String srcPkAlias = null;
         List<MappingJobDsl.FieldMappingSpec> directFields = new ArrayList<MappingJobDsl.FieldMappingSpec>();
         Map<String, String> targetToSrcAlias = new LinkedHashMap<String, String>();
-        for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
             if (!"DIRECT".equalsIgnoreCase(fm.getMode())) continue;
             if (fm.getTransforms() != null && !fm.getTransforms().isEmpty()) continue;
             String sa = resolveSourceAlias(fm.getSourceCol(), srcAliasByLower);
             if (sa == null) continue;
-            if (fm.getTargetCol().equalsIgnoreCase(pkCol)) {
+            String tgtColName = fm.getTargetCol().trim();
+            if (tgtColName.equalsIgnoreCase(pkCol)) {
                 srcPkAlias = sa;
             }
             directFields.add(fm);
-            targetToSrcAlias.put(fm.getTargetCol(), sa);
+            targetToSrcAlias.put(tgtColName, sa);
         }
         if (srcPkAlias == null || directFields.isEmpty()) {
             return;
@@ -902,7 +903,7 @@ public class VerifyService {
             StringBuilder tgtCols = new StringBuilder();
             for (int i = 0; i < directFields.size(); i++) {
                 if (i > 0) tgtCols.append(", ");
-                tgtCols.append(tgtDialect.sqlQuoter().quoteIdentifier(directFields.get(i).getTargetCol()));
+                tgtCols.append(tgtDialect.sqlQuoter().quoteIdentifier(directFields.get(i).getTargetCol().trim()));
             }
             String qTgtPk = tgtDialect.sqlQuoter().quoteIdentifier(pkCol);
             String baseTgtSql = "SELECT " + tgtCols + " FROM " + qualifiedTgt + " ORDER BY " + qTgtPk;
@@ -917,7 +918,7 @@ public class VerifyService {
                         Map<String, String> rowMap = new LinkedHashMap<String, String>();
                         Object pkObj = null;
                         for (int i = 0; i < directFields.size(); i++) {
-                            String col = directFields.get(i).getTargetCol();
+                            String col = directFields.get(i).getTargetCol().trim();
                             Object v = readSampleCellValue(rs, i + 1);
                             if (col.equalsIgnoreCase(pkCol)) {
                                 pkObj = v;
@@ -939,7 +940,7 @@ public class VerifyService {
             StringBuilder srcCols = new StringBuilder();
             for (int i = 0; i < directFields.size(); i++) {
                 if (i > 0) srcCols.append(", ");
-                String sa = targetToSrcAlias.get(directFields.get(i).getTargetCol());
+                String sa = targetToSrcAlias.get(directFields.get(i).getTargetCol().trim());
                 srcCols.append(srcDialect.sqlQuoter().quoteIdentifier(sa));
             }
             StringBuilder inClause = new StringBuilder();
@@ -961,7 +962,7 @@ public class VerifyService {
                         Map<String, String> rowMap = new LinkedHashMap<String, String>();
                         String pkKey = null;
                         for (int i = 0; i < directFields.size(); i++) {
-                            String col = directFields.get(i).getTargetCol();
+                            String col = directFields.get(i).getTargetCol().trim();
                             Object v = readSampleCellValue(rs, i + 1);
                             String norm = normalizeCellValue(v);
                             if (col.equalsIgnoreCase(pkCol)) {
@@ -1001,7 +1002,7 @@ public class VerifyService {
                 }
                 boolean rowOk = true;
                 for (MappingJobDsl.FieldMappingSpec fm : directFields) {
-                    String col = fm.getTargetCol();
+                    String col = fm.getTargetCol().trim();
                     String sv = sRow.get(col);
                     String tv = tRow.get(col);
                     if (!equalsCell(sv, tv)) {

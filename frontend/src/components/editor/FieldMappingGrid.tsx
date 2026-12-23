@@ -567,6 +567,16 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   const trimmedRemark = (fm.remark || '').trim();
   const hasRemark = trimmedRemark.length > 0;
   const showInlineReviewChip = reviewStatus === 'PENDING' || reviewStatus === 'AI_DRAFT' || hasRemark;
+  const hasTargetCol = Boolean(fm.targetCol?.trim());
+  const hasRowPayloadOrRemark = Boolean(
+    fm.sourceCol?.trim() ||
+      fm.expr?.trim() ||
+      fm.dictCode?.trim() ||
+      (normalizedMode === 'CONST' && fm.constVal !== undefined && fm.constVal !== '') ||
+      hasRemark ||
+      reviewStatus === 'PENDING'
+  );
+  const isPendingTargetPlaceholder = !hasTargetCol && hasRowPayloadOrRemark;
 
   const reviewTooltipTitle = (
     <div style={{ maxWidth: 280 }}>
@@ -890,6 +900,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
             <Select
               size="small"
               showSearch
+              allowClear
               autoFocus
               defaultOpen
               status={targetStatus}
@@ -898,25 +909,53 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               popupMatchSelectWidth={false}
               styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
               style={{ width: '100%' }}
-              value={fm.targetCol}
-              placeholder="选择新表目标列"
+              value={fm.targetCol || undefined}
+              placeholder="选择新表目标列（可清空待评估）"
               options={targetColumnOptions as never}
               onBlur={onDeactivateCell}
-              onChange={(v) => {
-                onChangeTargetCol(uid, v);
+              onChange={(v: string | undefined) => {
+                onChangeTargetCol(uid, v ?? '');
                 onDeactivateCell();
               }}
             />
           ) : (
             <div
-              className={`fm-light-box${!targetStatus ? ' fm-light-tgt' : ''}${targetStatus ? ` is-${targetStatus}` : ''}`}
+              className={`fm-light-box${
+                isPendingTargetPlaceholder
+                  ? ' fm-light-tgt-pending'
+                  : !targetStatus
+                    ? ' fm-light-tgt'
+                    : ` is-${targetStatus}`
+              }`}
               style={focusedRingStyle('target')}
               onClick={() => onActivateCell(uid, 'target')}
-              title={fm.targetCol ? `新表列：${fm.targetCol}${tgtMeta?.comment ? ` · ${tgtMeta.comment}` : ''}` : '点击选择新表目标列'}
+              title={
+                hasTargetCol
+                  ? `新表列：${fm.targetCol}${tgtMeta?.comment ? ` · ${tgtMeta.comment}` : ''}`
+                  : isPendingTargetPlaceholder
+                    ? '暂未指定新表目标列（试跑与迁移时将自动跳过此行；点击可补选目标列）'
+                    : '点击选择新表目标列'
+              }
             >
-              {!targetStatus && <span className="fm-role-dot is-tgt" />}
-              <span className={`mono fm-light-text${fm.targetCol ? '' : ' is-placeholder'}`}>
-                {fm.targetCol || '选择目标列...'}
+              {isPendingTargetPlaceholder ? (
+                <span className="fm-role-dot is-pending-tgt" />
+              ) : (
+                !targetStatus && <span className="fm-role-dot is-tgt" />
+              )}
+              <span
+                className={`mono fm-light-text${
+                  hasTargetCol
+                    ? ''
+                    : isPendingTargetPlaceholder
+                      ? ' is-pending-placeholder'
+                      : ' is-placeholder'
+                }`}
+              >
+                {hasTargetCol
+                  ? fm.targetCol
+                  : isPendingTargetPlaceholder
+                    ? '暂未指定（待评估）'
+                    : '选择目标列...'}
               </span>
             </div>
           )}
@@ -1759,8 +1798,8 @@ const FieldMappingGrid = React.memo(
                 const srcMeta = fm.sourceCol
                   ? srcColMetaMap.get(fm.sourceCol.toLowerCase())
                   : undefined;
-                const tgtMeta = fm.targetCol
-                  ? targetColMetaMap.get(fm.targetCol.toLowerCase())
+                const tgtMeta = fm.targetCol?.trim()
+                  ? targetColMetaMap.get(fm.targetCol.trim().toLowerCase())
                   : undefined;
                 const srcProfile = fm.sourceCol
                   ? sourceProfileByCol.get(fm.sourceCol.toLowerCase()) ||
@@ -1771,8 +1810,8 @@ const FieldMappingGrid = React.memo(
                       ).toLowerCase()
                     )
                   : undefined;
-                const serverColError = fm.targetCol
-                  ? activeSampleColErrorMap.get(fm.targetCol.toLowerCase())
+                const serverColError = fm.targetCol?.trim()
+                  ? activeSampleColErrorMap.get(fm.targetCol.trim().toLowerCase())
                   : undefined;
 
                 return (

@@ -804,11 +804,12 @@ public class BatchOrchestrator {
                     for (ColumnMeta c : tm.getColumns()) {
                         byLower.put(c.getName().toLowerCase(), c);
                     }
-                    for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                        ColumnMeta c = byLower.get(fm.getTargetCol().toLowerCase());
+                    for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+                        String tgtColName = fm.getTargetCol().trim();
+                        ColumnMeta c = byLower.get(tgtColName.toLowerCase());
                         if (c == null) {
                             c = new ColumnMeta();
-                            c.setName(fm.getTargetCol());
+                            c.setName(tgtColName);
                         }
                         mappedCols.add(c);
                     }
@@ -1648,11 +1649,9 @@ public class BatchOrchestrator {
     }
 
     private boolean needsSequenceAllocator(MappingJobDsl dsl, MappingJobDsl.TargetTableSpec ts) {
-        if (ts.getFieldMappings() != null) {
-            for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
-                if (fm != null && fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
-                    return true;
-                }
+        for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
+            if (fm.getExpr() != null && fm.getExpr().contains("seqNext")) {
+                return true;
             }
         }
         if (dsl != null && dsl.getContextVars() != null) {

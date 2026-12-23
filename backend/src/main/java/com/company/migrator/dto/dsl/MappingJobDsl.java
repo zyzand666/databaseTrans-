@@ -1,6 +1,7 @@
 package com.company.migrator.dto.dsl;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import lombok.Data;
 
@@ -14,6 +15,33 @@ public class MappingJobDsl {
     private IdMappingOutputSpec idMappingOutput;
     private List<TargetTableSpec> targets = new ArrayList<TargetTableSpec>();
     private RuntimePolicySpec runtimePolicy = new RuntimePolicySpec();
+
+    /**
+     * Returns true when a field mapping row specifies a non-blank target column.
+     * Rows with blank/null targetCol are treated as pending-evaluation placeholder rows
+     * that can be saved/annotated in the DSL but are automatically skipped during execution.
+     */
+    public static boolean hasTargetCol(FieldMappingSpec fm) {
+        return fm != null && fm.getTargetCol() != null && !fm.getTargetCol().trim().isEmpty();
+    }
+
+    /**
+     * Returns only the effective field mappings (with non-blank targetCol) for a target table,
+     * preserving original declaration order so TransformEngine output arrays and writer column lists stay 1:1 aligned.
+     */
+    public static List<FieldMappingSpec> effectiveFieldMappings(TargetTableSpec ts) {
+        if (ts == null || ts.getFieldMappings() == null || ts.getFieldMappings().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<FieldMappingSpec> raw = ts.getFieldMappings();
+        List<FieldMappingSpec> effective = new ArrayList<FieldMappingSpec>(raw.size());
+        for (FieldMappingSpec fm : raw) {
+            if (hasTargetCol(fm)) {
+                effective.add(fm);
+            }
+        }
+        return effective;
+    }
 
     @Data
     public static class SourceSpec {

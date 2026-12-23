@@ -1444,7 +1444,7 @@ public class TransformEngine {
                     colMetaMap.put(c.getName().toLowerCase(), c);
                 }
             }
-            List<MappingJobDsl.FieldMappingSpec> mappings = tSpec.getFieldMappings();
+            List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(tSpec);
             CompiledFieldPlan[] fieldPlans = new CompiledFieldPlan[mappings.size()];
             for (int i = 0; i < mappings.size(); i++) {
                 MappingJobDsl.FieldMappingSpec fm = mappings.get(i);
@@ -1462,7 +1462,7 @@ public class TransformEngine {
                         needsAviatorEnv = true;
                     }
                 }
-                ColumnMeta cm = colMetaMap.get(fm.getTargetCol().toLowerCase());
+                ColumnMeta cm = colMetaMap.get(fm.getTargetCol().trim().toLowerCase());
                 ConvertOptions opt = new ConvertOptions();
                 opt.setStripNul(stripNul);
                 opt.setOnExceedLen(fm.getOnExceedLen());
