@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  AutoComplete,
   Button,
   Checkbox,
   Col,
@@ -63,6 +64,7 @@ import {
 } from './sourceIntentCodec';
 
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
+const SqlCodeEditor = lazy(() => import('./SqlCodeEditor'));
 
 type PickerTab = 'DIRECT' | 'PARENT_PK' | 'TARGET_LOOKUP' | 'SOURCE_LOOKUP' | 'ID_GEN' | 'CONST_EXPR';
 
@@ -239,6 +241,8 @@ export default function SmartSourcePicker({
   const [parentAutoDep, setParentAutoDep] = useState(true);
   const [enablingParent, setEnablingParent] = useState(false);
   const [enableOldKeyOverride, setEnableOldKeyOverride] = useState('');
+  const [parentSrcCols, setParentSrcCols] = useState<ExprSourceColumn[]>([]);
+  const [parentSrcColsLoading, setParentSrcColsLoading] = useState(false);
 
   // LOOKUP (target & source) state
   const [lkpVisualOrSql, setLkpVisualOrSql] = useState<'VISUAL' | 'SQL'>('VISUAL');
@@ -253,10 +257,11 @@ export default function SmartSourcePicker({
   const [lkpDefaultVal, setLkpDefaultVal] = useState('');
   const [lkpAutoDep, setLkpAutoDep] = useState(true);
   const [lkpSqlText, setLkpSqlText] = useState('');
-  const [lkpSqlArgsText, setLkpSqlArgsText] = useState('');
+  const [lkpSqlArgs, setLkpSqlArgs] = useState<string[]>([]);
   const [lkpSqlIsRow, setLkpSqlIsRow] = useState(true);
   const [lkpCols, setLkpCols] = useState<ExprSourceColumn[]>([]);
   const [lkpColsLoading, setLkpColsLoading] = useState(false);
+  const [sqlTableCols, setSqlTableCols] = useState<ExprSourceColumn[]>([]);
   const [sharedEditScope, setSharedEditScope] = useState<'SELF_ONLY' | 'ALL_SHARED'>('SELF_ONLY');
 
   // ID_GEN state
@@ -330,14 +335,14 @@ export default function SmartSourcePicker({
       setLkpReturnCol(it.returnCol || '');
       setLkpDefaultVal(it.defaultVal || '');
       setLkpSqlText('');
-      setLkpSqlArgsText('');
+      setLkpSqlArgs([]);
       setLkpSqlIsRow(true);
     } else if (it.kind === 'TARGET_LOOKUP_SQL' || it.kind === 'SOURCE_LOOKUP_SQL') {
       setLkpVisualOrSql('SQL');
       setLkpTable(it.tableHint || '');
       setLkpSchema('');
       setLkpSqlText(it.sql || '');
-      setLkpSqlArgsText((it.args || []).join(', '));
+      setLkpSqlArgs((it.args || []).map((a) => a.trim()).filter(Boolean));
       setLkpSqlIsRow(it.isRowMode);
       setLkpReturnCol(it.returnCol || '');
       setLkpDefaultVal(it.defaultVal || '');
@@ -354,7 +359,7 @@ export default function SmartSourcePicker({
       setLkpReturnCol('');
       setLkpDefaultVal('');
       setLkpSqlText('');
-      setLkpSqlArgsText('');
+      setLkpSqlArgs([]);
       setLkpSqlIsRow(true);
     }
 
@@ -433,6 +438,63 @@ export default function SmartSourcePicker({
     () => otherProviders.find((x) => x.provider.jobId === parentJobId)?.provider || null,
     [otherProviders, parentJobId]
   );
+
+  // Lazily load columns of selected parent job's source table so "主表老主键" has full fuzzy dropdown
+  useEffect(() => {
+    if (!open || tab !== 'PARENT_PK') return;
+    const tbl = selectedParentProvider?.sourceTable?.trim();
+    if (!tbl || selectedParentProvider?.idMappingEnabled || !loadSourceTableColumns) {
+      setParentSrcCols([]);
+      return;
+    }
+    let cancelled = false;
+    setParentSrcColsLoading(true);
+    loadSourceTableColumns(tbl, sourceSchema)
+      .then((cols) => {
+        if (!cancelled) setParentSrcCols(cols || []);
+      })
+      .catch(() => {
+        if (!cancelled) setParentSrcCols([]);
+      })
+      .finally(() => {
+        if (!cancelled) setParentSrcColsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, selectedParentProvider, sourceSchema, loadSourceTableColumns]);
+
+  // Lazily load columns of table referenced in SQL mode's FROM clause for "取结果中的哪一列" autocomplete
+  useEffect(() => {
+    if (!open || (tab !== 'TARGET_LOOKUP' && tab !== 'SOURCE_LOOKUP') || lkpVisualOrSql !== 'SQL') {
+      return;
+    }
+    const m = /\bFROM\s+([`"\[\]A-Za-z0-9_.$]+)/i.exec(lkpSqlText || '');
+    if (!m) {
+      setSqlTableCols([]);
+      return;
+    }
+    const cleaned = m[1].replace(/[`"\[\]]/g, '');
+    const parts = cleaned.split('.');
+    const tbl = parts[parts.length - 1];
+    const sch = parts.length >= 2 ? parts[0] : undefined;
+    const loader = tab === 'TARGET_LOOKUP' ? loadTargetTableColumns : loadSourceTableColumns;
+    if (!tbl || !loader) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      loader(tbl, sch)
+        .then((cols) => {
+          if (!cancelled) setSqlTableCols(cols || []);
+        })
+        .catch(() => {
+          if (!cancelled) setSqlTableCols([]);
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, tab, lkpVisualOrSql, lkpSqlText, loadTargetTableColumns, loadSourceTableColumns]);
 
   const detectedUpstreamTargetJob = useMemo(() => {
     if (tab !== 'TARGET_LOOKUP' || !lkpTable.trim()) return null;
@@ -560,6 +622,114 @@ export default function SmartSourcePicker({
     [otherProviders]
   );
 
+  const parentSrcColDualOptions = useMemo<DualSelectOption[]>(
+    () => {
+      const base = buildColumnSelectOptions(
+        parentSrcCols.map((c) => ({
+          value: c.name,
+          displayName: c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: c.comment,
+        }))
+      );
+      const pkFallback = selectedParentProvider?.sourcePkCols?.[0];
+      if (pkFallback && !base.some((o) => o.value.toLowerCase() === pkFallback.toLowerCase())) {
+        base.unshift({
+          value: pkFallback,
+          label: pkFallback,
+          primaryKey: true,
+          searchText: pkFallback.toLowerCase(),
+        });
+      }
+      return base;
+    },
+    [parentSrcCols, selectedParentProvider]
+  );
+
+  const parentSrcColLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    parentSrcCols.forEach((c) => {
+      if (c.name && c.comment) map[c.name.toLowerCase()] = c.comment;
+    });
+    return createTableLabelRender(map);
+  }, [parentSrcCols]);
+
+  const seqDualOptions = useMemo<DualSelectOption[]>(
+    () =>
+      sortedSeqEntries.map((e, idx) => {
+        const isRec = idx === 0 && scoreNameSimilarity(targetTableName, e.code) >= 30;
+        const preview = e.formattedNextPreview || String(e.nextPreview ?? '');
+        return {
+          value: e.code,
+          label: e.code,
+          metaType: `${isRec ? '★ 推荐 · ' : ''}下号 ${preview}`,
+          comment: `当前值 ${e.currentValue}${e.prefix ? ` · 前缀 ${e.prefix}` : ''}${e.codeLength ? ` · ${e.codeLength}位补零` : ''}`,
+          searchText: `${e.code} ${preview} ${e.prefix || ''}`.toLowerCase(),
+        };
+      }),
+    [sortedSeqEntries, targetTableName]
+  );
+
+  const sqlReturnColOptions = useMemo(() => {
+    const colMetaByLower = new Map<string, ExprSourceColumn>();
+    sqlTableCols.forEach((c) => colMetaByLower.set(c.name.toLowerCase(), c));
+
+    const orderedNames: string[] = [];
+    const seen = new Set<string>();
+    const addName = (raw: string) => {
+      const cleaned = raw.trim().replace(/[`"\[\]]/g, '');
+      if (!cleaned || cleaned === '*' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleaned)) return;
+      if (seen.has(cleaned.toLowerCase())) return;
+      seen.add(cleaned.toLowerCase());
+      orderedNames.push(cleaned);
+    };
+
+    // 1. Parse aliases / column names directly from SELECT ... FROM
+    const selMatch = /^\s*SELECT\s+(?:DISTINCT\s+)?([\s\S]+?)\s+FROM\b/i.exec(lkpSqlText || '');
+    if (selMatch) {
+      selMatch[1].split(',').forEach((seg) => {
+        const s = seg.trim();
+        const asMatch = /\bAS\s+([`"\[\]A-Za-z0-9_]+)\s*$/i.exec(s);
+        if (asMatch) {
+          addName(asMatch[1]);
+        } else {
+          const tail = s.split(/\s+/).pop() || '';
+          const colOnly = tail.includes('.') ? tail.slice(tail.lastIndexOf('.') + 1) : tail;
+          addName(colOnly);
+        }
+      });
+    }
+    // 2. Append loaded table columns
+    sqlTableCols.forEach((c) => addName(c.name));
+
+    return orderedNames.map((name) => {
+      const meta = colMetaByLower.get(name.toLowerCase());
+      const fullType = formatColumnType(meta);
+      return {
+        value: name,
+        searchText: `${name} ${meta?.comment || ''} ${fullType}`.toLowerCase(),
+        label: (
+          <div className="dual-option">
+            <div className="dual-option-top">
+              <span className="dual-option-primary">{name}</span>
+              <span className="dual-option-meta">
+                {meta?.primaryKey && <span className="dual-option-badge-pk">PK</span>}
+                {fullType && <span>{fullType}</span>}
+              </span>
+            </div>
+            {meta?.comment && <div className="dual-option-secondary">{meta.comment}</div>}
+          </div>
+        ),
+      };
+    });
+  }, [lkpSqlText, sqlTableCols]);
+
   const currentDirectSrcCol =
     initialIntent.kind === 'DIRECT' ? initialIntent.sourceCol : field.sourceCol?.trim() || '';
 
@@ -668,10 +838,7 @@ export default function SmartSourcePicker({
           message.warning('请填写要取结果中的哪一列');
           return;
         }
-        const args = lkpSqlArgsText
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const args = lkpSqlArgs.map((s) => s.trim()).filter(Boolean);
         onApply(
           {
             kind: isTgt ? 'TARGET_LOOKUP_SQL' : 'SOURCE_LOOKUP_SQL',
@@ -1074,26 +1241,40 @@ export default function SmartSourcePicker({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-              复杂查询（如多表 JOIN、LIKE）可直接写 SELECT，用 ? 表示参数。
+              复杂查询（如多表 JOIN、LIKE）可直接写 SELECT，支持表名/字段自动补全，用 ? 表示参数。
             </div>
             <div>
               <div className="ssp-field-label">查询 SQL *</div>
-              <Input.TextArea
-                rows={3}
-                className="mono"
-                placeholder={`SELECT COL_A, COL_B FROM ${isTgt ? targetSchema || 'SCHEMA' : sourceSchema || 'SCHEMA'}.表名 WHERE KEY_COL = ?`}
-                value={lkpSqlText}
-                onChange={(e) => setLkpSqlText(e.target.value)}
-              />
+              <Suspense fallback={<Input.TextArea rows={4} disabled placeholder="加载 SQL 编辑器..." />}>
+                <SqlCodeEditor
+                  mode="query"
+                  value={lkpSqlText}
+                  onChange={setLkpSqlText}
+                  tables={isTgt ? targetTables : sourceTables}
+                  defaultSchema={isTgt ? targetSchema : sourceSchema}
+                  loadTableColumns={isTgt ? loadTargetTableColumns : loadSourceTableColumns}
+                  minHeight={132}
+                  maxHeight={200}
+                  placeholder={`SELECT COL_A, COL_B FROM ${isTgt ? targetSchema || 'SCHEMA' : sourceSchema || 'SCHEMA'}.表名 WHERE KEY_COL = ?`}
+                />
+              </Suspense>
             </div>
             <Row gutter={12}>
               <Col span={12}>
-                <div className="ssp-field-label">? 对应的参数（逗号分隔）</div>
-                <Input
-                  className="mono"
-                  placeholder="如 CLTNO, '1'"
-                  value={lkpSqlArgsText}
-                  onChange={(e) => setLkpSqlArgsText(e.target.value)}
+                <div className="ssp-field-label">? 对应的参数（可搜老表字段或直接输入常量）</div>
+                <Select
+                  mode="tags"
+                  showSearch
+                  allowClear
+                  style={{ width: '100%' }}
+                  placeholder="搜老表列，或输 '常量' 后回车"
+                  value={lkpSqlArgs}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                  options={srcColDualOptions}
+                  onChange={(vals) => setLkpSqlArgs(vals.map((v) => v.trim()).filter(Boolean))}
                 />
               </Col>
               <Col span={6}>
@@ -1121,11 +1302,18 @@ export default function SmartSourcePicker({
             {lkpSqlIsRow && (
               <div>
                 <div className="ssp-field-label">取结果中的哪一列 *</div>
-                <Input
+                <AutoComplete
+                  style={{ width: '100%' }}
                   className="mono"
-                  placeholder="填写 SELECT 里的列名，如 RATING_NBR"
                   value={lkpReturnCol}
-                  onChange={(e) => setLkpReturnCol(e.target.value)}
+                  options={sqlReturnColOptions}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
+                  filterOption={(input, opt) =>
+                    matchesFuzzyFields([String(opt?.value || ''), (opt as { searchText?: string })?.searchText], input)
+                  }
+                  placeholder="搜索 SELECT 里的列名/注释，或直接输入别名"
+                  onChange={(v) => setLkpReturnCol(v)}
                 />
               </div>
             )}
@@ -1384,15 +1572,25 @@ export default function SmartSourcePicker({
                       <div style={{ fontSize: 'var(--fs-xs)' }}>
                         不用切回主表，点下方按钮直接帮它开启（会自动保存主表，可随时回滚）。
                       </div>
-                      <Space size={8} wrap>
-                        <Input
+                      <Space size={8} wrap align="center">
+                        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+                          主表老主键：
+                        </span>
+                        <Select
                           size="small"
-                          className="mono"
-                          style={{ width: 210 }}
-                          addonBefore="主表老主键"
-                          placeholder={selectedParentProvider.sourcePkCols?.[0] || '自动识别'}
-                          value={enableOldKeyOverride}
-                          onChange={(e) => setEnableOldKeyOverride(e.target.value)}
+                          showSearch
+                          allowClear
+                          loading={parentSrcColsLoading}
+                          style={{ width: 220 }}
+                          placeholder={selectedParentProvider.sourcePkCols?.[0] || '自动识别（可搜主表列）'}
+                          value={enableOldKeyOverride || undefined}
+                          filterOption={filterDualOption}
+                          optionRender={renderDualOption}
+                          labelRender={parentSrcColLabelRender}
+                          popupMatchSelectWidth={false}
+                          styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                          options={parentSrcColDualOptions}
+                          onChange={(v) => setEnableOldKeyOverride(v || '')}
                         />
                         <Button
                           type="primary"
@@ -1498,16 +1696,13 @@ export default function SmartSourcePicker({
                     <Select
                       showSearch
                       style={{ width: '100%' }}
-                      placeholder="搜索或选择序列编码"
+                      placeholder="搜索序列编码或前缀"
                       value={genSeqCode || undefined}
-                      optionFilterProp="label"
-                      options={sortedSeqEntries.map((e, idx) => {
-                        const isRec = idx === 0 && scoreNameSimilarity(targetTableName, e.code) >= 30;
-                        return {
-                          value: e.code,
-                          label: `${isRec ? '【推荐】' : ''}${e.code} · 当前 ${e.currentValue} → 下一个号：${e.formattedNextPreview || e.nextPreview}`,
-                        };
-                      })}
+                      filterOption={filterDualOption}
+                      optionRender={renderDualOption}
+                      popupMatchSelectWidth={false}
+                      styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                      options={seqDualOptions}
                       onChange={(v) => setGenSeqCode(v || '')}
                     />
                     {(() => {
@@ -1546,11 +1741,19 @@ export default function SmartSourcePicker({
               ) : genType === 'SEQ_NEXT' ? (
                 <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                   <div className="ssp-field-label">目标表名</div>
-                  <Input
-                    className="mono"
-                    value={genSeqTargetTable}
-                    placeholder={targetTableName}
-                    onChange={(e) => setGenSeqTargetTable(e.target.value)}
+                  <Select
+                    showSearch
+                    allowClear
+                    style={{ width: '100%' }}
+                    placeholder={`搜索目标表名或注释（默认 ${targetTableName}）`}
+                    value={genSeqTargetTable || undefined}
+                    filterOption={filterDualOption}
+                    optionRender={renderDualOption}
+                    labelRender={targetTableLabelRender}
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                    options={targetTableDualOptions}
+                    onChange={(v) => setGenSeqTargetTable(v || '')}
                   />
                 </div>
               ) : (
