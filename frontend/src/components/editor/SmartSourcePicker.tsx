@@ -42,6 +42,16 @@ import type {
   TableSummary,
 } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
+import {
+  buildColumnSelectOptions,
+  buildTableSelectOptions,
+  createTableLabelRender,
+  filterDualOption,
+  formatColumnType,
+  matchesFuzzyFields,
+  renderDualOption,
+  type DualSelectOption,
+} from '../ui/MetaSelectOptions';
 import type { ExpressionCompletionContextData, ExprSourceColumn } from './expressionCompletions';
 import {
   decodeFieldIntent,
@@ -447,15 +457,108 @@ export default function SmartSourcePicker({
   }, [tab, initialIntent]);
 
   const filteredSrcCols = useMemo(() => {
-    const q = colSearch.trim().toLowerCase();
+    const q = colSearch.trim();
     if (!q) return srcColumns;
-    return srcColumns.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        (c.comment || '').toLowerCase().includes(q) ||
-        (c.nativeType || c.canonicalType || '').toLowerCase().includes(q)
+    return srcColumns.filter((c) =>
+      matchesFuzzyFields([c.name, c.comment, formatColumnType(c)], q)
     );
   }, [srcColumns, colSearch]);
+
+  const srcColDualOptions = useMemo<DualSelectOption[]>(
+    () =>
+      buildColumnSelectOptions(
+        srcColumns.map((c) => ({
+          value: c.name,
+          displayName: c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: c.comment,
+        }))
+      ),
+    [srcColumns]
+  );
+
+  const lkpColDualOptions = useMemo<DualSelectOption[]>(
+    () =>
+      buildColumnSelectOptions(
+        lkpCols.map((c) => ({
+          value: c.name,
+          displayName: c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: c.comment,
+        }))
+      ),
+    [lkpCols]
+  );
+
+  const targetTableDualOptions = useMemo(
+    () => buildTableSelectOptions(targetTables),
+    [targetTables]
+  );
+  const sourceTableDualOptions = useMemo(
+    () => buildTableSelectOptions(sourceTables),
+    [sourceTables]
+  );
+
+  const targetTableLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    targetTables.forEach((t) => {
+      if (t.tableName && t.comment) map[t.tableName.toLowerCase()] = t.comment;
+    });
+    return createTableLabelRender(map);
+  }, [targetTables]);
+
+  const sourceTableLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    sourceTables.forEach((t) => {
+      if (t.tableName && t.comment) map[t.tableName.toLowerCase()] = t.comment;
+    });
+    return createTableLabelRender(map);
+  }, [sourceTables]);
+
+  const srcColLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    srcColumns.forEach((c) => {
+      if (c.name && c.comment) map[c.name.toLowerCase()] = c.comment;
+    });
+    return createTableLabelRender(map);
+  }, [srcColumns]);
+
+  const lkpColLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    lkpCols.forEach((c) => {
+      if (c.name && c.comment) map[c.name.toLowerCase()] = c.comment;
+    });
+    return createTableLabelRender(map);
+  }, [lkpCols]);
+
+  const parentProviderDualOptions = useMemo<DualSelectOption[]>(
+    () =>
+      otherProviders.map(({ provider, score }) => {
+        const badge = provider.idMappingEnabled ? '已就绪' : '未开启(可一键开启)';
+        const recPrefix = score >= 50 ? '★ 推荐 · ' : '';
+        return {
+          value: provider.jobId,
+          label: provider.jobName,
+          plainFont: true,
+          metaType: `${recPrefix}${badge}`,
+          comment: `${provider.sourceTable || '-'} → ${provider.primaryTargetTable || '-'}`,
+          searchText: `${provider.jobName} ${provider.jobCode} ${provider.sourceTable || ''} ${provider.primaryTargetTable || ''}`.toLowerCase(),
+        };
+      }),
+    [otherProviders]
+  );
 
   const currentDirectSrcCol =
     initialIntent.kind === 'DIRECT' ? initialIntent.sourceCol : field.sourceCol?.trim() || '';
@@ -669,7 +772,8 @@ export default function SmartSourcePicker({
   };
 
   const renderLookupForm = (isTgt: boolean) => {
-    const tables = isTgt ? targetTables : sourceTables;
+    const tableDualOptions = isTgt ? targetTableDualOptions : sourceTableDualOptions;
+    const tableLabelRender = isTgt ? targetTableLabelRender : sourceTableLabelRender;
     const reusables = isTgt ? reusableTargetLookups : reusableSourceLookups;
     const dbLabel = isTgt ? '新库' : '老库';
 
@@ -749,11 +853,12 @@ export default function SmartSourcePicker({
                   style={{ width: '100%' }}
                   placeholder={`搜索${dbLabel}表名或注释`}
                   value={lkpTable || undefined}
-                  optionFilterProp="label"
-                  options={tables.map((t) => ({
-                    value: t.tableName,
-                    label: t.comment ? `${t.tableName} (${t.comment})` : t.tableName,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  labelRender={tableLabelRender}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                  options={tableDualOptions}
                   onChange={(v) => {
                     const nextTbl = v || '';
                     setLkpTable(nextTbl);
@@ -775,13 +880,14 @@ export default function SmartSourcePicker({
                   showSearch
                   allowClear
                   style={{ width: '100%' }}
-                  placeholder={lkpTable ? '选择要取的列' : '请先选表'}
+                  placeholder={lkpTable ? '按列名/注释/类型搜索' : '请先选表'}
                   value={lkpReturnCol || undefined}
-                  optionFilterProp="label"
-                  options={lkpCols.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  labelRender={lkpColLabelRender}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                  options={lkpColDualOptions}
                   onChange={(v) => setLkpReturnCol(v || '')}
                 />
               </Col>
@@ -818,13 +924,14 @@ export default function SmartSourcePicker({
                       size="small"
                       showSearch
                       style={{ flex: 1, minWidth: 130 }}
-                      placeholder="被查表的列"
+                      placeholder="被查表的列（列名/注释/类型）"
                       value={cond.col || undefined}
-                      optionFilterProp="label"
-                      options={lkpCols.map((c) => ({
-                        value: c.name,
-                        label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                      }))}
+                      filterOption={filterDualOption}
+                      optionRender={renderDualOption}
+                      labelRender={lkpColLabelRender}
+                      popupMatchSelectWidth={false}
+                      styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                      options={lkpColDualOptions}
                       onChange={(v) =>
                         setLkpConditions((prev) =>
                           prev.map((item, i) => (i === idx ? { ...item, col: v || '' } : item))
@@ -861,13 +968,14 @@ export default function SmartSourcePicker({
                         size="small"
                         showSearch
                         style={{ flex: 1, minWidth: 130 }}
-                        placeholder="选老表字段"
+                        placeholder="选老表字段（列名/注释/类型）"
                         value={cond.val || undefined}
-                        optionFilterProp="label"
-                        options={srcColumns.map((c) => ({
-                          value: c.name,
-                          label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                        }))}
+                        filterOption={filterDualOption}
+                        optionRender={renderDualOption}
+                        labelRender={srcColLabelRender}
+                        popupMatchSelectWidth={false}
+                        styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                        options={srcColDualOptions}
                         onChange={(v) =>
                           setLkpConditions((prev) =>
                             prev.map((item, i) => (i === idx ? { ...item, val: v || '' } : item))
@@ -913,11 +1021,12 @@ export default function SmartSourcePicker({
                   style={{ width: '100%' }}
                   placeholder="默认取第 1 条"
                   value={lkpOrderByCol || undefined}
-                  optionFilterProp="label"
-                  options={lkpCols.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  labelRender={lkpColLabelRender}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                  options={lkpColDualOptions}
                   onChange={(v) => setLkpOrderByCol(v || '')}
                 />
               </Col>
@@ -1166,6 +1275,7 @@ export default function SmartSourcePicker({
                 ) : (
                   filteredSrcCols.map((col) => {
                     const isSelected = currentDirectSrcCol.toLowerCase() === col.name.toLowerCase();
+                    const fullType = formatColumnType(col);
                     return (
                       <button
                         key={col.name}
@@ -1176,20 +1286,23 @@ export default function SmartSourcePicker({
                           onClose();
                         }}
                       >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <span className="mono" style={{ fontWeight: 600 }}>
-                            {col.name}
-                          </span>
-                          {col.comment && (
-                            <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>{col.comment}</span>
-                          )}
+                        <div className="dual-option" style={{ width: '100%' }}>
+                          <div className="dual-option-top">
+                            <span className="dual-option-primary" title={col.name}>
+                              {col.name}
+                            </span>
+                            <span className="dual-option-meta">
+                              {col.primaryKey && <span className="dual-option-badge-pk">PK</span>}
+                              {col.nullable === false && (
+                                <span className="dual-option-badge-req" title="必填 (NOT NULL)">
+                                  *
+                                </span>
+                              )}
+                              {fullType && <span>{fullType}</span>}
+                            </span>
+                          </div>
+                          {col.comment && <div className="dual-option-secondary">{col.comment}</div>}
                         </div>
-                        <Space size={6} style={{ flexShrink: 0 }}>
-                          {col.primaryKey && <StatusPill tone="amber" mono>PK</StatusPill>}
-                          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
-                            {col.nativeType || col.canonicalType || ''}
-                          </span>
-                        </Space>
                       </button>
                     );
                   })
@@ -1244,15 +1357,11 @@ export default function SmartSourcePicker({
                   style={{ width: '100%' }}
                   placeholder="搜索主表任务名或表名"
                   value={parentJobId || undefined}
-                  optionFilterProp="label"
-                  options={otherProviders.map(({ provider, score }) => {
-                    const badge = provider.idMappingEnabled ? '已就绪' : '未开启（可一键开启）';
-                    const rec = score >= 50 ? '【推荐】' : '';
-                    return {
-                      value: provider.jobId,
-                      label: `${rec}${provider.jobName} (${provider.sourceTable || '-'} → ${provider.primaryTargetTable || '-'}) · ${badge}`,
-                    };
-                  })}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 360, maxWidth: 480 } } }}
+                  options={parentProviderDualOptions}
                   onChange={(v) => {
                     setParentJobId(v || '');
                     const hit = otherProviders.find((x) => x.provider.jobId === v)?.provider;
@@ -1319,13 +1428,14 @@ export default function SmartSourcePicker({
                   <Select
                     showSearch
                     style={{ width: '100%' }}
-                    placeholder="选老表里的外键列"
+                    placeholder="按列名/注释/类型搜索老表外键列"
                     value={parentLocalCol || undefined}
-                    optionFilterProp="label"
-                    options={srcColumns.map((c) => ({
-                      value: c.name,
-                      label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                    }))}
+                    filterOption={filterDualOption}
+                    optionRender={renderDualOption}
+                    labelRender={srcColLabelRender}
+                    popupMatchSelectWidth={false}
+                    styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                    options={srcColDualOptions}
                     onChange={(v) => setParentLocalCol(v || '')}
                   />
                 </Col>
@@ -1468,11 +1578,12 @@ export default function SmartSourcePicker({
                         showSearch
                         style={{ width: '100%' }}
                         value={genOldKeyCol || undefined}
-                        optionFilterProp="label"
-                        options={srcColumns.map((c) => ({
-                          value: c.name,
-                          label: c.comment ? `${c.name} (${c.comment})` : c.name,
-                        }))}
+                        filterOption={filterDualOption}
+                        optionRender={renderDualOption}
+                        labelRender={srcColLabelRender}
+                        popupMatchSelectWidth={false}
+                        styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                        options={srcColDualOptions}
                         onChange={(v) => setGenOldKeyCol(v || '')}
                       />
                     </Col>
