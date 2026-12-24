@@ -123,6 +123,25 @@ public class MappingJobController {
         return Result.ok(mappingJobService.listIdMappingDomains(projectId));
     }
 
+    @GetMapping("/api/projects/{projectId}/jobs/id-map-providers")
+    public Result<List<MappingJobService.IdMapProviderDto>> listIdMapProviders(@PathVariable Long projectId) {
+        return Result.ok(mappingJobService.listIdMapProviders(projectId));
+    }
+
+    @PostMapping("/api/jobs/{jobId}/enable-id-mapping")
+    public Result<MappingJobService.IdMapProviderDto> enableJobIdMapping(
+            @PathVariable Long jobId,
+            @RequestBody(required = false) MappingJobService.EnableIdMappingReq req) {
+        MappingJobService.IdMapProviderDto res = mappingJobService.enableJobIdMapping(jobId, req);
+        try {
+            MigMappingJob summary = mappingJobService.getSummaryById(jobId);
+            auditLogService.recordSuccess("JOB", "ENABLE_ID_MAPPING", summary.getJobCode(), summary.getProjectId(),
+                    "一键开启跨任务主键对照（分组 " + res.getDomain() + "：" + res.getOldKeyExpr() + " → " + res.getNewKeyExpr() + "）");
+        } catch (Exception ignored) {
+        }
+        return Result.ok(res);
+    }
+
     @GetMapping("/api/projects/{projectId}/field-reviews")
     public Result<MappingJobService.ProjectFieldReviewResponse> listProjectFieldReviews(
             @PathVariable Long projectId,

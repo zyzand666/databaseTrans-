@@ -85,6 +85,8 @@ import type {
   TruncateTargetHit,
   UnionColumnSpec,
   WidenDdlResult,
+  EnableIdMappingReq,
+  IdMapProviderVo,
 } from '../types/migrator';
 import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
 import EditorTopBar from '../components/editor/EditorTopBar';
@@ -102,6 +104,12 @@ import InlineSampleCell from '../components/editor/InlineSampleCell';
 import type { QuickDictSeedItem } from '../components/editor/QuickDictCreateModal';
 import SourceProfileBadge from '../components/editor/SourceProfileBadge';
 import SqlClauseInput, { type SqlClauseTableContext } from '../components/editor/SqlClauseInput';
+import {
+  applyFieldIntent,
+  classifyContextVars,
+  type ApplyFieldIntentOptions,
+  type SourceIntent,
+} from '../components/editor/sourceIntentCodec';
 
 const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
 const ExpressionEditor = lazy(() => import('../components/editor/ExpressionEditor'));
@@ -109,6 +117,7 @@ const JsonCodeEditor = lazy(() => import('../components/editor/JsonCodeEditor'))
 const PostSqlSection = lazy(() => import('../components/editor/PostSqlSection'));
 const QuickDictCreateModal = lazy(() => import('../components/editor/QuickDictCreateModal'));
 const RouteConditionInput = lazy(() => import('../components/editor/RouteConditionInput'));
+const SmartSourcePicker = lazy(() => import('../components/editor/SmartSourcePicker'));
 const SnapshotHistoryDrawer = lazy(() => import('../components/editor/SnapshotHistoryDrawer'));
 const SqlCodeEditor = lazy(() => import('../components/editor/SqlCodeEditor'));
 const UnionAlignModal = lazy(() => import('../components/editor/UnionAlignModal'));
@@ -922,6 +931,10 @@ export default function MappingEditorPage() {
   const [job, setJob] = useState<MigMappingJob | null>(null);
   const [allJobs, setAllJobs] = useState<MigMappingJob[]>([]);
   const [projectIdDomains, setProjectIdDomains] = useState<string[]>([]);
+  const [idMapProviders, setIdMapProviders] = useState<IdMapProviderVo[]>([]);
+  const [smartPickerUid, setSmartPickerUid] = useState<string | null>(null);
+  const [managedCtxExpanded, setManagedCtxExpanded] = useState(false);
+  const [managedCtxEditMode, setManagedCtxEditMode] = useState(false);
   const [tableSeqOpen, setTableSeqOpen] = useState(false);
   const [tableSeqEnabled, setTableSeqEnabled] = useState(false);
   const [tableSeqEntries, setTableSeqEntries] = useState<TableSequenceEntry[]>([]);
@@ -1579,12 +1592,14 @@ export default function MappingEditorPage() {
       api.listIdMappingDomains(projectId).catch(() => []),
       api.listDicts(projectId),
       api.listDatasources().catch(() => []),
+      api.listIdMapProviders(projectId).catch(() => []),
     ])
-      .then(([p, j, jobsList, domainList, dList, dsList]) => {
+      .then(([p, j, jobsList, domainList, dList, dsList, providerList]) => {
         setProject(p);
         setJob(j);
         setAllJobs(jobsList);
         setProjectIdDomains(domainList);
+        setIdMapProviders(providerList);
         setDicts(dList);
         try {
           const gCfg = p.globalConfigJson ? (JSON.parse(p.globalConfigJson) as { tableSequence?: TableSequenceConfig }) : null;
@@ -5692,6 +5707,90 @@ export default function MappingEditorPage() {
     [activeTargetIdx, updateFieldByUid]
   );
 
+  const handleOpenSmartSourcePicker = useCallback((uid: string) => {
+    setSmartPickerUid(uid);
+  }, []);
+
+  const handleEnableParentIdMapping = useCallback(
+    async (parentJobId: string, req: EnableIdMappingReq): Promise<IdMapProviderVo | null> => {
+      try {
+        const updated = await api.enableJobIdMapping(parentJobId, req);
+        setIdMapProviders((prev) => {
+          const hit = prev.some((p) => p.jobId === updated.jobId);
+          return hit ? prev.map((p) => (p.jobId === updated.jobId ? updated : p)) : [...prev, updated];
+        });
+        if (updated.domain) {
+          setProjectIdDomains((prev) =>
+            prev.some((d) => d.toLowerCase() === updated.domain!.toLowerCase())
+              ? prev
+              : [...prev, updated.domain!]
+          );
+        }
+        return updated;
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '开启主表 ID 对照失败');
+        return null;
+      }
+    },
+    []
+  );
+
+  const handleApplyFieldIntent = useCallback(
+    (intent: SourceIntent, opts: ApplyFieldIntentOptions) => {
+      if (!smartPickerUid) return;
+      const targetUid = smartPickerUid;
+      let outcome: ReturnType<typeof applyFieldIntent> = {};
+      updateDsl((d) => {
+        const tgt = d.targets?.[activeTargetIdx];
+        if (!tgt) return d;
+        const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === targetUid);
+        if (fIdx < 0) return d;
+        outcome = applyFieldIntent(d, activeTargetIdx, fIdx, intent, opts);
+        return d;
+      });
+      const key = `fm:${activeTargetIdx}:${targetUid}`;
+      setExprValidations((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const notes: string[] = [];
+      if (outcome.addedDependsOn) {
+        const depJob = allJobs.find((j) => j.jobCode.toLowerCase() === outcome.addedDependsOn!.toLowerCase());
+        notes.push(`已自动添加前置依赖「${depJob?.jobName || outcome.addedDependsOn}」`);
+      }
+      if (outcome.autoSyncedPkStrategy) {
+        notes.push('已自动同步主键策略为「公式生成」');
+      }
+      if (outcome.splitFromSharedCtx) {
+        notes.push('已自动拆出独立查询，不影响其他共享列');
+      } else if (outcome.mergedIntoCtxVar) {
+        notes.push(`已自动托管至共享变量 $ctx.${outcome.mergedIntoCtxVar}`);
+      }
+      if (notes.length > 0) {
+        message.success(notes.join('；'));
+      }
+    },
+    [smartPickerUid, activeTargetIdx, updateDsl, allJobs]
+  );
+
+  const handleSwitchToDictFromPicker = useCallback(
+    (sourceCol?: string) => {
+      if (!smartPickerUid) return;
+      const uid = smartPickerUid;
+      updateFieldByUid(activeTargetIdx, uid, (row) => ({
+        ...row,
+        mode: 'DICT',
+        sourceCol: sourceCol || row.sourceCol,
+      }));
+      window.setTimeout(() => {
+        fieldGridRef.current?.focusCell(uid, 'clean');
+      }, 60);
+    },
+    [smartPickerUid, activeTargetIdx, updateFieldByUid]
+  );
+
   const handleGridChangeExpr = useCallback(
     (uid: string, val: string) => {
       updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, expr: val }), {
@@ -8322,11 +8421,73 @@ export default function MappingEditorPage() {
                     </div>
                     {dsl.contextVars.length === 0 ? (
                       <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
-                        未配置（1:1 保留老主键时无需填写；拆表共享新 ID 或复用公式时可点上方「怎么用？」一键套用）
+                        未配置（常规迁移与查库/主外键均已由来源列拾取器自动托管，仅复杂自定义计算时才需手动添加）
                       </div>
-                    ) : (
-                      <div className="ctx-var-list">
-                        {dsl.contextVars.map((cv, idx) => {
+                    ) : (() => {
+                      const classifiedVars = classifyContextVars(dsl);
+                      const managedVars = classifiedVars.filter((v) => v.category !== 'CUSTOM');
+                      const visibleEditIndices = new Set<number>(
+                        (managedCtxEditMode ? classifiedVars : classifiedVars.filter((v) => v.category === 'CUSTOM')).map((v) => v.index)
+                      );
+                      return (
+                        <div>
+                          {managedVars.length > 0 && (
+                            <div className="ctx-managed-summary">
+                              <div
+                                className="ctx-managed-summary-head"
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => setManagedCtxExpanded((prev) => !prev)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setManagedCtxExpanded((prev) => !prev);
+                                  }
+                                }}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                  {managedCtxExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                  <Sparkles size={12} strokeWidth={2} />
+                                  <span>系统自动托管变量 ({managedVars.length})</span>
+                                </span>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setManagedCtxEditMode((prev) => !prev);
+                                    if (!managedCtxEditMode) setManagedCtxExpanded(true);
+                                  }}
+                                >
+                                  {managedCtxEditMode ? '收起源码编辑' : '展开源码编辑'}
+                                </Button>
+                              </div>
+                              {managedCtxExpanded && !managedCtxEditMode && (
+                                <div>
+                                  {managedVars.map((mv) => (
+                                    <div key={mv.index} className="ctx-managed-item">
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                        <span className="code-inline">$ctx.{mv.name}</span>
+                                        <span style={{ color: 'var(--text-muted)' }}>{mv.summary}</span>
+                                      </div>
+                                      {mv.consumers.length > 0 && (
+                                        <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-subtle)' }}>
+                                          引用：<span className="mono">{mv.consumers.join('、')}</span>
+                                        </div>
+                                      )}
+                                      <div className="mono" style={{ marginTop: 3, fontSize: 11, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
+                                        {mv.expr}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div className="ctx-var-list">
+                            {dsl.contextVars.map((cv, idx) => {
+                              if (!visibleEditIndices.has(idx)) return null;
                         const trimmedName = (cv.name || '').trim();
                         let nameError: string | null = null;
                         if (!trimmedName) {
@@ -8471,8 +8632,10 @@ export default function MappingEditorPage() {
                           </div>
                         );
                       })}
-                      </div>
-                    )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
@@ -11152,6 +11315,10 @@ export default function MappingEditorPage() {
                           rows={filteredFieldRows}
                           totalCount={currentTarget.fieldMappings.length}
                           activeTargetIdx={activeTargetIdx}
+                          dsl={dsl}
+                          idMapProviders={idMapProviders}
+                          tableSeqEntries={tableSeqEntries}
+                          onOpenSmartSourcePicker={handleOpenSmartSourcePicker}
                           sourceTableLabel={
                             dsl.source.mode === 'CUSTOM_SQL'
                               ? '自定义 SQL'
@@ -11856,6 +12023,49 @@ export default function MappingEditorPage() {
           </Space>
         )}
       </Modal>
+      {smartPickerUid && dsl && currentTarget && (() => {
+        const pickerFieldIdx = currentTarget.fieldMappings.findIndex(
+          (f) => getRowUid(f) === smartPickerUid
+        );
+        if (pickerFieldIdx < 0) return null;
+        const pickerField = currentTarget.fieldMappings[pickerFieldIdx];
+        const pickerTgtMeta = pickerField.targetCol?.trim()
+          ? currentTargetColMetaMap.get(pickerField.targetCol.trim().toLowerCase())
+          : undefined;
+        return (
+          <Suspense fallback={null}>
+            <SmartSourcePicker
+              open
+              dsl={dsl}
+              targetIdx={activeTargetIdx}
+              fieldIdx={pickerFieldIdx}
+              field={pickerField}
+              currentJobCode={job?.jobCode}
+              currentJobName={job?.jobName}
+              targetSchema={currentTarget.schema || project?.targetSchema}
+              sourceSchema={dsl.source?.baseTable?.schema || project?.sourceSchema}
+              targetTableName={currentTarget.table || ''}
+              targetColMeta={pickerTgtMeta}
+              srcColumns={srcColumns}
+              targetTables={tgtTables}
+              sourceTables={srcTables}
+              idMapProviders={idMapProviders}
+              tableSeqEnabled={tableSeqEnabled}
+              tableSeqEntries={tableSeqEntries}
+              exprContextData={targetExprContextData}
+              exprSampleRows={exprSampleRowsMemo}
+              projectId={project?.id}
+              loadTargetTableColumns={loadTargetTableColumns}
+              loadSourceTableColumns={loadSourceTableColumns}
+              onOpenTableSeqModal={() => setTableSeqOpen(true)}
+              onEnableParentIdMapping={handleEnableParentIdMapping}
+              onSwitchToDict={handleSwitchToDictFromPicker}
+              onApply={handleApplyFieldIntent}
+              onClose={() => setSmartPickerUid(null)}
+            />
+          </Suspense>
+        );
+      })()}
       <TableSequenceModal
         open={tableSeqOpen}
         project={project}

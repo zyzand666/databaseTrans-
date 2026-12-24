@@ -1819,3 +1819,31 @@ export interface FieldReviewResolveResult {
   remarkedFieldCount: number;
   version: number;
 }
+
+export interface IdMapProviderVo {
+  jobId: string;
+  jobCode: string;
+  jobName: string;
+  enabled: number;
+  sourceTable?: string;
+  sourceMode?: string;
+  sourceBaseAlias?: string;
+  sourcePkCols: string[];
+  targetTables: string[];
+  primaryTargetTable?: string;
+  targetPkCol?: string;
+  pkGenExpr?: string;
+  idMappingEnabled: boolean;
+  domain?: string;
+  oldKeyExpr?: string;
+  newKeyExpr?: string;
+  canAutoEnable: boolean;
+}
+
+export interface EnableIdMappingReq {
+  oldKeyExpr?: string;
+  domain?: string;
+  trimOldKey?: boolean;
+  targetTable?: string;
+  triggeredByJobName?: string;
+}

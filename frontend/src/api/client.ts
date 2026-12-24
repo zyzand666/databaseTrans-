@@ -30,6 +30,7 @@ import type {
   DirtyPageResult,
   DriverListPayload,
   DryRunResult,
+  EnableIdMappingReq,
   EngineTuningConfig,
   EngineTuningUpdateResult,
   EngineTuningView,
@@ -40,6 +41,7 @@ import type {
   ExcelImportPreviewResult,
   FieldReviewResolveItemReq,
   FieldReviewResolveResult,
+  IdMapProviderVo,
   ImportJobsReq,
   ImportJobsResult,
   JobExportBundle,
@@ -576,6 +578,10 @@ export const api = {
   ) => unwrap<JobPageResult>(http.get(`/projects/${projectId}/jobs/page`, { params })),
   listIdMappingDomains: (projectId: string) =>
     unwrap<string[]>(http.get(`/projects/${projectId}/jobs/id-domains`)),
+  listIdMapProviders: (projectId: string) =>
+    unwrap<IdMapProviderVo[]>(http.get(`/projects/${projectId}/jobs/id-map-providers`)),
+  enableJobIdMapping: (jobId: string, req?: EnableIdMappingReq) =>
+    unwrap<IdMapProviderVo>(http.post(`/jobs/${jobId}/enable-id-mapping`, req || {})),
   checkTruncateTargets: (projectId: string, jobIds?: string[]) =>
     unwrap<TruncateTargetHit[]>(
       http.post(`/projects/${projectId}/jobs/truncate-check`, jobIds ? { jobIds } : {})

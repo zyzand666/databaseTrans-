@@ -33,7 +33,10 @@ import type {
   DictGroupVo,
   FieldMappingSpec,
   FieldReviewStatus,
+  IdMapProviderVo,
+  MappingJobDsl,
   SourceColumnProfile,
+  TableSequenceEntry,
 } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
 import {
@@ -44,6 +47,11 @@ import {
 } from '../ui/MetaSelectOptions';
 import type { ExpressionValidationReport } from './ExpressionEditor';
 import type { ExpressionCompletionContextData } from './expressionCompletions';
+import { decodeFieldIntent } from './sourceIntentCodec';
+import SourceIntentPill, {
+  getSemanticBridgeDisplay,
+  isRichVisualIntent,
+} from './SourceIntentPill';
 
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
 import FieldReviewPopover, {
@@ -89,6 +97,10 @@ export interface FieldMappingGridProps {
   rows: FieldMappingGridRowItem[];
   totalCount: number;
   activeTargetIdx: number;
+  dsl?: MappingJobDsl;
+  idMapProviders?: IdMapProviderVo[];
+  tableSeqEntries?: TableSequenceEntry[];
+  onOpenSmartSourcePicker?: (uid: string) => void;
   sourceTableLabel?: string;
   targetTableLabel?: string;
   selectedUidSet: Set<string>;
@@ -245,6 +257,10 @@ interface FieldMappingRowProps {
   origIdx: number;
   uid: string;
   activeTargetIdx: number;
+  dsl?: MappingJobDsl;
+  idMapProviders?: IdMapProviderVo[];
+  tableSeqEntries?: TableSequenceEntry[];
+  onOpenSmartSourcePicker?: (uid: string) => void;
   isSelected: boolean;
   isFlashing: boolean;
   isNewlyMatched: boolean;
@@ -332,6 +348,11 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   fm,
   origIdx,
   uid,
+  activeTargetIdx,
+  dsl,
+  idMapProviders,
+  tableSeqEntries,
+  onOpenSmartSourcePicker,
   isSelected,
   isFlashing,
   isNewlyMatched,
@@ -476,7 +497,12 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
 
   const srcFormattedType = formatColumnType(srcMeta);
   const tgtFormattedType = formatColumnType(tgtMeta);
-  const modeDisplay = MODE_DISPLAY[normalizedMode] || MODE_DISPLAY.DIRECT;
+  const decodedIntent = useMemo(
+    () => decodeFieldIntent(dsl, activeTargetIdx, origIdx, fm, idMapProviders),
+    [dsl, activeTargetIdx, origIdx, fm, idMapProviders]
+  );
+  const showRichVisualIntent = Boolean(onOpenSmartSourcePicker && isRichVisualIntent(decodedIntent));
+  const modeDisplay = getSemanticBridgeDisplay(decodedIntent, normalizedMode);
 
   // Stable row-scoped callbacks for memoized children (InlineSampleCell, SourceProfileBadge, InlineDictControl, ExpressionEditor)
   const handleFlashFillApply = useCallback(
@@ -704,7 +730,19 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
 
       {/* 3. Source / Expr / Const (Click-to-Edit · Neutral Slate Source Zone) */}
       <div className="fm-vcell fm-vcell-src">
-        {normalizedMode === 'EXPR' ? (
+        {showRichVisualIntent ? (
+          <div style={{ width: '100%' }}>
+            <SourceIntentPill
+              intent={decodedIntent}
+              rawExpr={fm.expr}
+              tableSeqEntries={tableSeqEntries}
+              status={sourceStatus}
+              focusedStyle={focusedRingStyle('source')}
+              onClick={() => onOpenSmartSourcePicker?.(uid)}
+            />
+            {renderCompactCellMessages(sourceIssues, onQuickFixIssue, resolveQuickFixMeta)}
+          </div>
+        ) : normalizedMode === 'EXPR' ? (
           <div style={{ width: '100%' }}>
             {activeCol === 'source' ? (
               <Suspense
@@ -745,6 +783,19 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 <span className={`mono fm-light-text${fm.expr?.trim() ? '' : ' is-placeholder'}`}>
                   {fm.expr?.trim() || '点击编写公式（空框即提示，也可输入 @ 或点 fx）'}
                 </span>
+                {onOpenSmartSourcePicker && (
+                  <button
+                    type="button"
+                    className="fm-light-action"
+                    title="打开可视化数据来源拾取器（主表新ID / 查新库 / 查老库 / 自动发号）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSmartSourcePicker(uid);
+                    }}
+                  >
+                    <Sparkles size={11} strokeWidth={2} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="fm-light-action"
@@ -790,6 +841,19 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 <span className={`mono fm-light-text${fm.constVal ? '' : ' is-placeholder'}`}>
                   {fm.constVal !== undefined && fm.constVal !== '' ? fm.constVal : '点击填写固定值'}
                 </span>
+                {onOpenSmartSourcePicker && (
+                  <button
+                    type="button"
+                    className="fm-light-action"
+                    title="打开可视化数据来源拾取器"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSmartSourcePicker(uid);
+                    }}
+                  >
+                    <Sparkles size={11} strokeWidth={2} />
+                  </button>
+                )}
               </div>
             )}
             {renderCompactCellMessages(sourceIssues, onQuickFixIssue, resolveQuickFixMeta)}
@@ -822,13 +886,28 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               <div
                 className={`fm-light-box${!sourceStatus ? ' fm-light-src' : ''}${sourceStatus ? ` is-${sourceStatus}` : ''}`}
                 style={focusedRingStyle('source')}
-                onClick={() => onActivateCell(uid, 'source')}
-                title={fm.sourceCol ? `老表列：${fm.sourceCol}${srcMeta?.comment ? ` · ${srcMeta.comment}` : ''}` : '点击选择老表来源列'}
+                onClick={() => {
+                  if (onOpenSmartSourcePicker) {
+                    onOpenSmartSourcePicker(uid);
+                  } else {
+                    onActivateCell(uid, 'source');
+                  }
+                }}
+                title={
+                  fm.sourceCol
+                    ? `老表列：${fm.sourceCol}${srcMeta?.comment ? ` · ${srcMeta.comment}` : ''}（点击可选老列，或一键换算主表新ID / 查新库 / 查老库）`
+                    : '点击选择老表列、主表新ID、查新库/老库或自动发号'
+                }
               >
                 {!sourceStatus && <span className="fm-role-dot is-src" />}
                 <span className={`mono fm-light-text${fm.sourceCol ? '' : ' is-placeholder'}`}>
-                  {fm.sourceCol || '选择老表列...'}
+                  {fm.sourceCol || '点击选老列 / 查库 / 发号...'}
                 </span>
+                {onOpenSmartSourcePicker && (
+                  <span className="fm-light-spark-hint" aria-hidden="true">
+                    <Sparkles size={11} strokeWidth={1.9} />
+                  </span>
+                )}
               </div>
             )}
             {srcMeta && (srcMeta.comment || srcFormattedType || srcMeta.primaryKey) && (
@@ -1350,6 +1429,10 @@ const FieldMappingGrid = React.memo(
     rows,
     totalCount,
     activeTargetIdx,
+    dsl,
+    idMapProviders,
+    tableSeqEntries,
+    onOpenSmartSourcePicker,
     sourceTableLabel,
     targetTableLabel,
     selectedUidSet,
@@ -1832,6 +1915,10 @@ const FieldMappingGrid = React.memo(
                       origIdx={item.origIdx}
                       uid={item.uid}
                       activeTargetIdx={activeTargetIdx}
+                      dsl={dsl}
+                      idMapProviders={idMapProviders}
+                      tableSeqEntries={tableSeqEntries}
+                      onOpenSmartSourcePicker={onOpenSmartSourcePicker}
                       isSelected={selectedUidSet.has(uid)}
                       isFlashing={flashingRowKey === `${activeTargetIdx}:${uid}`}
                       isNewlyMatched={newlyMatchedUids.has(uid)}
