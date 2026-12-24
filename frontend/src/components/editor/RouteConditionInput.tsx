@@ -21,6 +21,7 @@ export type RouteConditionSourceCol = ExprSourceColumn;
 export interface RouteConditionInputProps {
   value?: string;
   onChange: (next: string) => void;
+  onBlur?: () => void;
   sourceColumns: RouteConditionSourceCol[];
   sourceMode?: string;
   contextVars?: ExprContextVar[];
@@ -93,6 +94,7 @@ function pickSampleColumns(cols: RouteConditionSourceCol[], isJoin: boolean) {
 export default function RouteConditionInput({
   value,
   onChange,
+  onBlur,
   sourceColumns,
   sourceMode = 'SINGLE',
   contextVars,
@@ -393,6 +395,7 @@ export default function RouteConditionInput({
         ref={editorRef}
         value={value ?? ''}
         onChange={handleEditorChange}
+        onBlur={onBlur}
         onValidationChange={onValidationChange}
         contextData={editorContextData}
         projectId={projectId}

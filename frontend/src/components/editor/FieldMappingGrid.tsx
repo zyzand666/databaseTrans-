@@ -47,7 +47,7 @@ import {
 } from '../ui/MetaSelectOptions';
 import type { ExpressionValidationReport } from './ExpressionEditor';
 import type { ExpressionCompletionContextData } from './expressionCompletions';
-import { decodeFieldIntent, type SourceIntent } from './sourceIntentCodec';
+import { buildDslCtxIndex, decodeFieldIntent, type SourceIntent } from './sourceIntentCodec';
 import SourceIntentPill, {
   getSemanticBridgeDisplay,
   isRichVisualIntent,
@@ -1555,6 +1555,8 @@ const FieldMappingGrid = React.memo(
 
   const globalCtxSig = `${contextVarsSig}\u001d${idMappingOutputSummary}\u001d${ctxUsageSig}`;
 
+  const dslCtxIndex = useMemo(() => buildDslCtxIndex(dsl), [dsl]);
+
   const decodedIntentByUid = useMemo(() => {
     const cache = intentCacheRef.current;
     const nextMap = new Map<string, SourceIntent>();
@@ -1572,7 +1574,7 @@ const FieldMappingGrid = React.memo(
         nextMap.set(uid, cached.intent);
         continue;
       }
-      const decoded = decodeFieldIntent(dsl, activeTargetIdx, origIdx, fm, idMapProviders);
+      const decoded = decodeFieldIntent(dsl, activeTargetIdx, origIdx, fm, idMapProviders, dslCtxIndex);
       const jsonSig = JSON.stringify(decoded);
       if (cached && cached.jsonSig === jsonSig) {
         cached.fm = fm;
@@ -1591,7 +1593,7 @@ const FieldMappingGrid = React.memo(
       }
     }
     return nextMap;
-  }, [rows, dsl, activeTargetIdx, globalCtxSig, providersSig, idMapProviders]);
+  }, [rows, dsl, activeTargetIdx, globalCtxSig, providersSig, idMapProviders, dslCtxIndex]);
 
   const [draggingUid, setDraggingUid] = useState<string | null>(null);
   const [dragOverInfo, setDragOverInfo] = useState<{ uid: string; pos: 'top' | 'bottom' } | null>(null);

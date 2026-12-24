@@ -485,7 +485,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
               <span>
                 <StatusPill tone="violet" mono style={{ padding: '1px 7px' }}>
                   <Sparkles size={10} strokeWidth={2} />
-                  后置SQL ×{postSqlCount}
+                  迁后SQL ×{postSqlCount}
                 </StatusPill>
               </span>
             </Tooltip>
@@ -3587,7 +3587,7 @@ export default function DagOrchestrationTab({
                         <span>
                           <StatusPill tone="violet" mono>
                             <Sparkles size={10} strokeWidth={2} />
-                            后置SQL ×{postSqlCount}
+                            迁后SQL ×{postSqlCount}
                           </StatusPill>
                         </span>
                       </Tooltip>

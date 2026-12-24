@@ -64,6 +64,7 @@ import {
   type ExprSourceColumn,
 } from './expressionCompletions';
 import {
+  buildDslCtxIndex,
   decodeFieldIntent,
   discoverReusableLookups,
   discoverShareableSplitFields,
@@ -269,25 +270,31 @@ export default function SmartSourcePicker({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const userClearedParentRef = useRef(false);
 
+  const dslCtxIndex = useMemo(() => (open ? buildDslCtxIndex(dsl) : undefined), [open, dsl]);
+
   const initialIntent = useMemo(
-    () => decodeFieldIntent(dsl, targetIdx, fieldIdx, field, idMapProviders),
-    [dsl, targetIdx, fieldIdx, field, idMapProviders]
+    () => decodeFieldIntent(dsl, targetIdx, fieldIdx, field, idMapProviders, dslCtxIndex),
+    [dsl, targetIdx, fieldIdx, field, idMapProviders, dslCtxIndex]
   );
 
   const isSplitJob = (dsl.targets?.length || 0) > 1;
+  const isCurrentTargetRowExplode = Boolean(dsl.targets?.[targetIdx]?.rowExplode?.enabled);
 
   // Discover all shareable fields across sibling non-exploded target tables (supports 1:2, 1:3+, ID_GEN & formulas)
   const splitDiscovery = useMemo(
     () =>
-      discoverShareableSplitFields(
-        dsl,
-        targetIdx,
-        fieldIdx,
-        targetColsMap,
-        idMapProviders,
-        field.targetCol
-      ),
-    [dsl, targetIdx, fieldIdx, targetColsMap, idMapProviders, field.targetCol]
+      open
+        ? discoverShareableSplitFields(
+            dsl,
+            targetIdx,
+            fieldIdx,
+            targetColsMap,
+            idMapProviders,
+            field.targetCol,
+            dslCtxIndex
+          )
+        : { candidates: [], excludedExplodeTables: [] },
+    [open, dsl, targetIdx, fieldIdx, targetColsMap, idMapProviders, field.targetCol, dslCtxIndex]
   );
 
   const shareableSplitFields = splitDiscovery.candidates;
@@ -331,12 +338,12 @@ export default function SmartSourcePicker({
   }, [tableSeqEntries, targetTableName]);
 
   const reusableTargetLookups = useMemo(
-    () => discoverReusableLookups(dsl, 'TARGET_LOOKUP', targetIdx, fieldIdx),
-    [dsl, targetIdx, fieldIdx]
+    () => (open ? discoverReusableLookups(dsl, 'TARGET_LOOKUP', targetIdx, fieldIdx, dslCtxIndex) : []),
+    [open, dsl, targetIdx, fieldIdx, dslCtxIndex]
   );
   const reusableSourceLookups = useMemo(
-    () => discoverReusableLookups(dsl, 'SOURCE_LOOKUP', targetIdx, fieldIdx),
-    [dsl, targetIdx, fieldIdx]
+    () => (open ? discoverReusableLookups(dsl, 'SOURCE_LOOKUP', targetIdx, fieldIdx, dslCtxIndex) : []),
+    [open, dsl, targetIdx, fieldIdx, dslCtxIndex]
   );
 
   // Picker local form state
@@ -412,7 +419,7 @@ export default function SmartSourcePicker({
     else if (it.kind === 'ID_GEN') setTab('ID_GEN');
     else setTab('CONST_EXPR');
 
-    // Init PARENT_PK — NEVER overwrite unmatched manual domain with otherProviders[0]
+    // Init PARENT_PK — NEVER overwrite unmatched manual domain or SHARED_SPLIT_PK with otherProviders[0]
     if (it.kind === 'PARENT_PK') {
       const domLower = (it.domain || '').trim().toLowerCase();
       const matchedEnabled = domLower
@@ -429,6 +436,13 @@ export default function SmartSourcePicker({
       setParentTrimKey(Boolean(it.trimKey));
       setParentDefaultVal(it.defaultVal ?? '');
       setParentDefaultValIsNumeric(it.defaultValIsNumeric);
+    } else if (it.kind === 'SHARED_SPLIT_PK') {
+      setParentJobId('');
+      setParentDomainManual('');
+      setParentLocalCol(fallbackSrcCol);
+      setParentTrimKey(false);
+      setParentDefaultVal('');
+      setParentDefaultValIsNumeric(undefined);
     } else {
       setParentJobId(otherProviders[0]?.provider.jobId || '');
       setParentDomainManual('');
@@ -532,7 +546,7 @@ export default function SmartSourcePicker({
       setGenSeqCode(it.seqCode || bestSeq);
       setGenPadWidth(it.padWidth && it.padWidth > 0 ? it.padWidth : null);
       setGenSeqTargetTable(it.seqTargetTable || targetTableName);
-      setGenExpose(it.exposeForChildren);
+      setGenExpose(isCurrentTargetRowExplode ? false : it.exposeForChildren);
       setGenOldKeyCol(it.oldKeyCol || defaultSourcePk);
       setGenTrimOldKey(Boolean(it.trimOldKey));
       setGenDomain(it.domain || dsl.idMappingOutput?.domain || '');
@@ -1124,6 +1138,15 @@ export default function SmartSourcePicker({
     }
 
     if (tab === 'PARENT_PK') {
+      // Viewing an existing SHARED_SPLIT_PK without picking a cross-job parent -> keep original config & close cleanly
+      if (
+        initialIntent.kind === 'SHARED_SPLIT_PK' &&
+        !selectedParentProvider &&
+        !parentDomainManual.trim()
+      ) {
+        onClose();
+        return;
+      }
       if (selectedParentProvider && !selectedParentProvider.idMappingEnabled) {
         message.warning('所选主表尚未开启主键对照，请先点击「一键帮主表开启」，或清空主表选择以保留原自定义分组');
         return;
@@ -1264,6 +1287,7 @@ export default function SmartSourcePicker({
           return;
         }
       }
+      const effectiveExpose = isCurrentTargetRowExplode ? false : genExpose;
       onApply(
         {
           kind: 'ID_GEN',
@@ -1274,10 +1298,10 @@ export default function SmartSourcePicker({
               ? Math.floor(genPadWidth)
               : undefined,
           seqTargetTable: genType === 'SEQ_NEXT' ? (genSeqTargetTable.trim() || targetTableName) : undefined,
-          exposeForChildren: genExpose,
-          oldKeyCol: genExpose ? (genOldKeyCol.trim() || defaultSourcePk) : undefined,
-          trimOldKey: genExpose ? genTrimOldKey : false,
-          domain: genExpose ? (genDomain.trim() || undefined) : undefined,
+          exposeForChildren: effectiveExpose,
+          oldKeyCol: effectiveExpose ? (genOldKeyCol.trim() || defaultSourcePk) : undefined,
+          trimOldKey: effectiveExpose ? genTrimOldKey : false,
+          domain: effectiveExpose ? (genDomain.trim() || undefined) : undefined,
         },
         {
           currentJobCode,
@@ -2270,9 +2294,7 @@ export default function SmartSourcePicker({
                               initialIntent.ctxVarName?.toLowerCase() === cand.ctxVarName.toLowerCase()) ||
                               (initialIntent.primaryTargetIdx === cand.targetIdx &&
                                 initialIntent.primaryFieldIdx === cand.fieldIdx));
-                          const showGuardTag =
-                            cand.hasRouteCondition &&
-                            (cand.category === 'ID_GEN' || /\b(tableSeq|seqNext)\s*\(/i.test(cand.rawExpr));
+                          const showGuardTag = Boolean(cand.willRouteGuard);
                           return (
                             <div
                               key={`${cand.targetIdx}_${cand.fieldIdx}`}
@@ -2667,17 +2689,23 @@ export default function SmartSourcePicker({
 
               <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <Checkbox checked={genExpose} onChange={(e) => setGenExpose(e.target.checked)}>
+                  <Checkbox
+                    checked={isCurrentTargetRowExplode ? false : genExpose}
+                    disabled={isCurrentTargetRowExplode}
+                    onChange={(e) => setGenExpose(e.target.checked)}
+                  >
                     <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
                       让其他子表能关联这个新主键
                     </span>
                   </Checkbox>
                   <PickerHelpIcon helpKey="GEN_EXPOSE_CHILD" size={12} placement="topLeft" />
                 </div>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', paddingLeft: 24, marginTop: 3 }}>
-                  勾选后，子表可以直接按老主键找到这里生成的新主键。
+                <div style={{ fontSize: 'var(--fs-xs)', color: isCurrentTargetRowExplode ? 'var(--status-amber-text)' : 'var(--text-muted)', paddingLeft: 24, marginTop: 3 }}>
+                  {isCurrentTargetRowExplode
+                    ? '当前目标表已开启「行炸裂（一列拆多行）」，每条源记录会产出多行数据，主键必须每行独立生成，禁止提升为行级共享变量（避免多行主键重复冲突）。'
+                    : '勾选后，子表可以直接按老主键找到这里生成的新主键。'}
                 </div>
-                {genExpose && (
+                {!isCurrentTargetRowExplode && genExpose && (
                   <Row gutter={12} style={{ marginTop: 10, paddingLeft: 24 }}>
                     <Col span={13}>
                       <div className="ssp-field-label">老表主键列（子表按此列匹配）</div>

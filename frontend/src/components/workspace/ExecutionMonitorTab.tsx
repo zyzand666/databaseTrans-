@@ -1535,7 +1535,7 @@ export default function ExecutionMonitorTab({
                             ? `清洗SQL(前${preCount}·后${postCount})`
                             : preCount > 0
                               ? '迁前清洗'
-                              : '后置清洗';
+                              : '迁后清洗';
                         let summaryText: string;
                         if (totalCount > 0) {
                           if ((jr.postSqlStatus || '').toUpperCase() === 'SKIPPED' || skipCount === totalCount) {
@@ -1683,7 +1683,7 @@ export default function ExecutionMonitorTab({
                       status={progressStatus}
                     />
                   )}
-                  {jr.errorMsg && (
+                  {jr.errorMsg && jr.status !== 'SUCCESS' && (
                     <Alert type="error" message={jr.errorMsg} style={{ marginTop: 10 }} showIcon />
                   )}
                   <div

@@ -76,6 +76,7 @@ export default function SourceIntentPill({
   let mainText = '';
   let subText = '';
   let extraBadge = '';
+  let subBadge = '';
 
   if (intent.kind === 'PARENT_PK') {
     toneClass = 'is-blue';
@@ -103,7 +104,7 @@ export default function SourceIntentPill({
         : '与拆表共用同一个新ID';
     }
     if (intent.routeGuarded) {
-      extraBadge = '分流守卫';
+      subBadge = '分流守卫';
     }
   } else if (intent.kind === 'RAW_EXPR' && intent.backedByCtxVar) {
     toneClass = 'is-violet';
@@ -114,8 +115,9 @@ export default function SourceIntentPill({
     subText = '拆表共用此计算结果 · 点击可同步修改或单独编辑';
     if ((intent.sharedPeerCount || 0) > 0) {
       extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
-    } else if (intent.routeGuarded) {
-      extraBadge = '分流守卫';
+    }
+    if (intent.routeGuarded) {
+      subBadge = '分流守卫';
     }
   } else if (intent.kind === 'TARGET_LOOKUP') {
     toneClass = 'is-green';
@@ -272,7 +274,12 @@ export default function SourceIntentPill({
           <span className="mono fm-intent-pill-main">{mainText}</span>
           {extraBadge && <span className="mono fm-intent-pill-badge">{extraBadge}</span>}
         </div>
-        {subText && <div className="fm-intent-pill-sub">{subText}</div>}
+        {(subText || subBadge) && (
+          <div className="fm-intent-pill-sub-row">
+            {subText && <span className="fm-intent-pill-sub">{subText}</span>}
+            {subBadge && <span className="mono fm-intent-pill-badge is-guard">{subBadge}</span>}
+          </div>
+        )}
       </div>
     </Tooltip>
   );

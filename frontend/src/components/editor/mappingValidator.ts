@@ -1400,6 +1400,26 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       }
 
       // 3e. Primary key strategy consistency check
+      const isRowPkCol = Boolean(tgtMeta?.primaryKey || (tCols.length === 0 && tcLower === 'id'));
+      if (t.rowExplode?.enabled && isRowPkCol && mode === 'EXPR' && fm.expr?.trim()) {
+        const pkExpr = fm.expr.trim();
+        const pkCtxRefs = extractCtxVarRefs(pkExpr);
+        const usesPerExplodeRowVariance = Boolean(
+          (explodeAliasWordRe && explodeAliasWordRe.test(pkExpr)) ||
+            /\$(explodeIdx|explodeCol)\b/.test(pkExpr) ||
+            /\b(tableSeq|seqNext|snowflake|uuid|uuid32)\s*\(/i.test(pkExpr)
+        );
+        if (pkCtxRefs.length > 0 && !usesPerExplodeRowVariance) {
+          push(
+            'error',
+            'ROW_EXPLODE_PK_CTX_REF',
+            rowScope,
+            `行炸裂表主键列「${tcRaw}」引用了行级变量「$ctx.${pkCtxRefs[0]}」`,
+            `已开启「一列多值拆成多行（行炸裂）」的目标表每条源记录会拆出多行，主键直接引用行级 $ctx 变量会导致所有拆出行产出完全相同的主键，必然触发数据库唯一主键冲突（UNIQUE_CONFLICT）。请改为字段级独立生成（如 seqNext('${tName}') / tableSeq(...) / snowflake() / uuid32()），或在公式中拼接 $explodeIdx / 拆行别名${explodeAlias ? ` ${explodeAlias}` : ''}。`,
+            { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
+          );
+        }
+      }
       if (tgtMeta?.primaryKey) {
         const pkMode = t.pkStrategy?.mode || 'KEEP_SOURCE';
         if (pkMode === 'ALLOC_AUTO_INC' && mode === 'DIRECT') {

@@ -129,6 +129,10 @@ public class PostSqlExecutor {
      * Pure static security and syntax validation (safe to call from DSL save / batch pre-check / lint without DB).
      */
     public static PostSqlValidateResult validateStatic(String rawSql) {
+        return validateStaticInternal(rawSql, true);
+    }
+
+    private static PostSqlValidateResult validateStaticInternal(String rawSql, boolean allowTrailingSemicolon) {
         PostSqlValidateResult res = new PostSqlValidateResult();
         if (rawSql == null || rawSql.trim().isEmpty()) {
             res.setValid(false);
@@ -153,7 +157,7 @@ public class PostSqlExecutor {
         }
 
         // Allow at most ONE trailing semicolon; reject any semicolon inside the statement or multiple semicolons
-        if (trimmedStripped.endsWith(";")) {
+        if (allowTrailingSemicolon && trimmedStripped.endsWith(";")) {
             trimmedStripped = trimmedStripped.substring(0, trimmedStripped.length() - 1).trim();
         }
         if (trimmedStripped.isEmpty()) {
@@ -283,7 +287,7 @@ public class PostSqlExecutor {
 
         res.setValid(true);
         res.setStatementType(effectiveStmtType);
-        res.setRenderedSql(stripTrailingSemicolon(rawSql));
+        res.setRenderedSql(allowTrailingSemicolon ? stripTrailingSemicolon(rawSql) : rawSql);
         return res;
     }
 
@@ -317,28 +321,24 @@ public class PostSqlExecutor {
      */
     public PostSqlValidateResult validate(MigDatasource ds, DbDialect dialect,
                                           String defaultSchema, String targetTable, String sql) {
-        PostSqlValidateResult res = validateStatic(sql);
-        if (!res.isValid()) {
-            return res;
+        if (sql == null || sql.trim().isEmpty()) {
+            return validateStaticInternal(sql, true);
         }
         String rendered;
         try {
             rendered = renderPlaceholders(sql, defaultSchema, targetTable, "PREVIEW_BATCH");
         } catch (BizException ex) {
-            res.setValid(false);
-            res.setError(ex.getMessage());
-            return res;
+            PostSqlValidateResult err = new PostSqlValidateResult();
+            err.setValid(false);
+            err.setError(ex.getMessage());
+            return err;
         }
-        res.setRenderedSql(rendered);
 
-        // Re-validate after placeholder substitution as a defense-in-depth safeguard
-        PostSqlValidateResult afterRender = validateStatic(rendered);
-        if (!afterRender.isValid()) {
-            res.setValid(false);
-            res.setError(afterRender.getError());
+        PostSqlValidateResult res = validateStaticInternal(rendered, false);
+        res.setRenderedSql(rendered);
+        if (!res.isValid()) {
             return res;
         }
-        mergeWarnings(res.getWarnings(), afterRender.getWarnings());
 
         if (ds == null) {
             return res;
@@ -418,12 +418,10 @@ public class PostSqlExecutor {
         PostSqlRunResult out = new PostSqlRunResult();
         long startMs = System.currentTimeMillis();
 
-        PostSqlValidateResult check = validateStatic(sql);
-        out.setWarnings(new ArrayList<String>(check.getWarnings()));
-        out.setStatementType(check.getStatementType());
-        if (!check.isValid()) {
+        if (sql == null || sql.trim().isEmpty()) {
+            PostSqlValidateResult emptyCheck = validateStaticInternal(sql, true);
             out.setSuccess(false);
-            out.setError(check.getError());
+            out.setError(emptyCheck.getError());
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
@@ -440,19 +438,20 @@ public class PostSqlExecutor {
         }
         out.setRenderedSql(rendered);
 
-        PostSqlValidateResult afterRender = validateStatic(rendered);
-        if (!afterRender.isValid()) {
+        PostSqlValidateResult check = validateStaticInternal(rendered, false);
+        out.setWarnings(new ArrayList<String>(check.getWarnings()));
+        out.setStatementType(check.getStatementType());
+        if (!check.isValid()) {
             out.setSuccess(false);
-            out.setError(afterRender.getError());
+            out.setError(check.getError());
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
-        mergeWarnings(out.getWarnings(), afterRender.getWarnings());
 
         String dbType = resolveDbType(ds, dialect);
         try (Connection conn = dsManager.getConnection(ds)) {
             return executeOnConnection(conn, dbType, defaultSchema, rendered,
-                    check.getStatementType(), out.getWarnings(), timeoutSec, null, null, null);
+                    check.getStatementType(), out.getWarnings(), timeoutSec, "清洗 SQL", null, null, null);
         } catch (Exception ex) {
             out.setSuccess(false);
             out.setError(ex.getMessage() != null ? ex.getMessage() : ex.toString());
@@ -462,9 +461,66 @@ public class PostSqlExecutor {
     }
 
     /**
-     * Runtime execution for BatchOrchestrator with batchNo rendering, cancel signal and active statement hook.
+     * Reusable per-connection session that captures & restores session schema and autoCommit once
+     * across multiple sequential Pre-SQL or Post-SQL steps on the same connection.
      */
-    public PostSqlRunResult executeInBatch(Connection conn, String dbType,
+    public static final class BatchSession implements AutoCloseable {
+        private final Connection conn;
+        private final String dbType;
+        private final SchemaRestoreState restoreState;
+        private final boolean prevAutoCommit;
+        private String currentAppliedSchema;
+        private boolean closed;
+
+        BatchSession(Connection conn, String dbType) throws SQLException {
+            this.conn = conn;
+            this.dbType = dbType;
+            this.restoreState = captureSessionSchema(conn, dbType);
+            this.prevAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+        }
+
+        void ensureSchema(String targetSchema) {
+            String normalized = targetSchema != null ? targetSchema.trim() : "";
+            if (normalized.isEmpty()) {
+                if (currentAppliedSchema != null) {
+                    restoreSessionSchema(conn, dbType, restoreState);
+                    currentAppliedSchema = null;
+                }
+                return;
+            }
+            if (!normalized.equals(currentAppliedSchema)) {
+                SourceSqlBuilder.applySessionSchema(conn, dbType, normalized);
+                currentAppliedSchema = normalized;
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                restoreSessionSchema(conn, dbType, restoreState);
+            } catch (Throwable ignored) {
+            }
+            try {
+                conn.setAutoCommit(prevAutoCommit);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public BatchSession openBatchSession(Connection conn, String dbType) throws SQLException {
+        return new BatchSession(conn, dbType);
+    }
+
+    /**
+     * Runtime execution for BatchOrchestrator reusing a shared BatchSession across multiple steps
+     * on the same connection (single schema capture/restore + single static validation).
+     */
+    public PostSqlRunResult executeInBatch(BatchSession session,
                                            String targetSchema, String targetTable,
                                            String batchNo, MappingJobDsl.PostSqlSpec spec,
                                            AtomicBoolean cancelled,
@@ -474,12 +530,10 @@ public class PostSqlExecutor {
         long startMs = System.currentTimeMillis();
 
         String rawSql = spec != null ? spec.getSql() : null;
-        PostSqlValidateResult check = validateStatic(rawSql);
-        out.setWarnings(new ArrayList<String>(check.getWarnings()));
-        out.setStatementType(check.getStatementType());
-        if (!check.isValid()) {
+        if (rawSql == null || rawSql.trim().isEmpty()) {
+            PostSqlValidateResult emptyCheck = validateStaticInternal(rawSql, true);
             out.setSuccess(false);
-            out.setError(check.getError());
+            out.setError(emptyCheck.getError());
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
@@ -495,27 +549,141 @@ public class PostSqlExecutor {
         }
         out.setRenderedSql(rendered);
 
-        PostSqlValidateResult afterRender = validateStatic(rendered);
-        if (!afterRender.isValid()) {
+        PostSqlValidateResult check = validateStaticInternal(rendered, false);
+        out.setWarnings(new ArrayList<String>(check.getWarnings()));
+        out.setStatementType(check.getStatementType());
+        if (!check.isValid()) {
             out.setSuccess(false);
-            out.setError(afterRender.getError());
+            out.setError(check.getError());
             out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
             return out;
         }
-        mergeWarnings(out.getWarnings(), afterRender.getWarnings());
 
         int timeoutSec = (spec != null && spec.getTimeoutSec() > 0) ? spec.getTimeoutSec() : DEFAULT_TIMEOUT_SEC;
-        return executeOnConnection(conn, dbType, targetSchema, rendered,
-                check.getStatementType(), out.getWarnings(), timeoutSec,
+        String phaseLabel = resolveCancelPhaseLabel(spec);
+        if (cancelled != null && cancelled.get()) {
+            out.setSuccess(false);
+            out.setError("批次已取消，跳过执行" + phaseLabel);
+            out.setElapsedMs(0L);
+            return out;
+        }
+        session.ensureSchema(targetSchema);
+        return executeOnPreparedConnection(session.conn, rendered,
+                check.getStatementType(), out.getWarnings(), timeoutSec, phaseLabel,
                 cancelled, onStmtStart, onStmtEnd);
+    }
+
+    /**
+     * Runtime execution for BatchOrchestrator with batchNo rendering, cancel signal and active statement hook.
+     */
+    public PostSqlRunResult executeInBatch(Connection conn, String dbType,
+                                           String targetSchema, String targetTable,
+                                           String batchNo, MappingJobDsl.PostSqlSpec spec,
+                                           AtomicBoolean cancelled,
+                                           Consumer<Statement> onStmtStart,
+                                           Consumer<Statement> onStmtEnd) {
+        PostSqlRunResult out = new PostSqlRunResult();
+        long startMs = System.currentTimeMillis();
+
+        String rawSql = spec != null ? spec.getSql() : null;
+        if (rawSql == null || rawSql.trim().isEmpty()) {
+            PostSqlValidateResult emptyCheck = validateStaticInternal(rawSql, true);
+            out.setSuccess(false);
+            out.setError(emptyCheck.getError());
+            out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
+            return out;
+        }
+
+        String rendered;
+        try {
+            rendered = renderPlaceholders(rawSql, targetSchema, targetTable, batchNo);
+        } catch (BizException ex) {
+            out.setSuccess(false);
+            out.setError(ex.getMessage());
+            out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
+            return out;
+        }
+        out.setRenderedSql(rendered);
+
+        PostSqlValidateResult check = validateStaticInternal(rendered, false);
+        out.setWarnings(new ArrayList<String>(check.getWarnings()));
+        out.setStatementType(check.getStatementType());
+        if (!check.isValid()) {
+            out.setSuccess(false);
+            out.setError(check.getError());
+            out.setElapsedMs(Math.max(0L, System.currentTimeMillis() - startMs));
+            return out;
+        }
+
+        int timeoutSec = (spec != null && spec.getTimeoutSec() > 0) ? spec.getTimeoutSec() : DEFAULT_TIMEOUT_SEC;
+        String phaseLabel = resolveCancelPhaseLabel(spec);
+        return executeOnConnection(conn, dbType, targetSchema, rendered,
+                check.getStatementType(), out.getWarnings(), timeoutSec, phaseLabel,
+                cancelled, onStmtStart, onStmtEnd);
+    }
+
+    private static String resolveCancelPhaseLabel(MappingJobDsl.PostSqlSpec spec) {
+        if (spec == null) {
+            return "清洗 SQL";
+        }
+        return "PRE".equals(MappingJobDsl.normalizePostSqlPhase(spec.getPhase()))
+                ? "迁前清洗 SQL" : "迁后清洗 SQL";
     }
 
     private PostSqlRunResult executeOnConnection(Connection conn, String dbType,
                                                  String targetSchema, String renderedSql,
                                                  String statementType, List<String> warnings,
-                                                 int timeoutSec, AtomicBoolean cancelled,
+                                                 int timeoutSec, String phaseLabel,
+                                                 AtomicBoolean cancelled,
                                                  Consumer<Statement> onStmtStart,
                                                  Consumer<Statement> onStmtEnd) {
+        if (cancelled != null && cancelled.get()) {
+            PostSqlRunResult out = new PostSqlRunResult();
+            out.setStatementType(statementType);
+            out.setRenderedSql(renderedSql);
+            if (warnings != null) {
+                out.setWarnings(new ArrayList<String>(warnings));
+            }
+            out.setSuccess(false);
+            out.setError("批次已取消，跳过执行" + phaseLabel);
+            out.setElapsedMs(0L);
+            return out;
+        }
+
+        SchemaRestoreState restoreState = captureSessionSchema(conn, dbType);
+        boolean prevAutoCommit = true;
+        try {
+            prevAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            SourceSqlBuilder.applySessionSchema(conn, dbType, targetSchema);
+            return executeOnPreparedConnection(conn, renderedSql, statementType, warnings,
+                    timeoutSec, phaseLabel, cancelled, onStmtStart, onStmtEnd);
+        } catch (Exception ex) {
+            PostSqlRunResult out = new PostSqlRunResult();
+            out.setStatementType(statementType);
+            out.setRenderedSql(renderedSql);
+            if (warnings != null) {
+                out.setWarnings(new ArrayList<String>(warnings));
+            }
+            out.setSuccess(false);
+            out.setError(ex.getMessage() != null ? ex.getMessage().trim() : ex.toString());
+            out.setElapsedMs(1L);
+            return out;
+        } finally {
+            restoreSessionSchema(conn, dbType, restoreState);
+            try {
+                conn.setAutoCommit(prevAutoCommit);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private PostSqlRunResult executeOnPreparedConnection(Connection conn, String renderedSql,
+                                                         String statementType, List<String> warnings,
+                                                         int timeoutSec, String phaseLabel,
+                                                         AtomicBoolean cancelled,
+                                                         Consumer<Statement> onStmtStart,
+                                                         Consumer<Statement> onStmtEnd) {
         PostSqlRunResult out = new PostSqlRunResult();
         out.setStatementType(statementType);
         out.setRenderedSql(renderedSql);
@@ -526,21 +694,15 @@ public class PostSqlExecutor {
 
         if (cancelled != null && cancelled.get()) {
             out.setSuccess(false);
-            out.setError("批次已取消，跳过执行后置清洗 SQL");
+            out.setError("批次已取消，跳过执行" + phaseLabel);
             out.setElapsedMs(0L);
             return out;
         }
 
         int effectiveTimeout = timeoutSec > 0 ? Math.min(timeoutSec, MAX_TIMEOUT_SEC) : DEFAULT_TIMEOUT_SEC;
-        SchemaRestoreState restoreState = captureSessionSchema(conn, dbType);
-        boolean prevAutoCommit = true;
         boolean committed = false;
 
         try {
-            prevAutoCommit = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            SourceSqlBuilder.applySessionSchema(conn, dbType, targetSchema);
-
             try (Statement st = conn.createStatement()) {
                 try {
                     st.setQueryTimeout(effectiveTimeout);
@@ -555,7 +717,7 @@ public class PostSqlExecutor {
                             st.cancel();
                         } catch (Throwable ignored) {
                         }
-                        throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
+                        throw new SQLException("批次已取消，" + phaseLabel + "已中止并回滚");
                     }
                     boolean currentIsRs = st.execute(renderedSql);
                     long totalRsRows = 0L;
@@ -567,7 +729,7 @@ public class PostSqlExecutor {
                                 if (rs != null) {
                                     while (rs.next()) {
                                         if (cancelled != null && cancelled.get()) {
-                                            throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
+                                            throw new SQLException("批次已取消，" + phaseLabel + "已中止并回滚");
                                         }
                                         totalRsRows++;
                                     }
@@ -589,7 +751,7 @@ public class PostSqlExecutor {
                     long affected = totalUpdateCount > 0L ? totalUpdateCount : totalRsRows;
 
                     if (cancelled != null && cancelled.get()) {
-                        throw new SQLException("批次已取消，后置清洗 SQL 已中止并回滚");
+                        throw new SQLException("批次已取消，" + phaseLabel + "已中止并回滚");
                     }
 
                     conn.commit();
@@ -614,7 +776,7 @@ public class PostSqlExecutor {
             }
             out.setSuccess(false);
             if (cancelled != null && cancelled.get()) {
-                out.setError("批次已取消，后置清洗 SQL 已中止并回滚");
+                out.setError("批次已取消，" + phaseLabel + "已中止并回滚");
             } else {
                 out.setError(ex.getMessage() != null ? ex.getMessage().trim() : ex.toString());
             }
@@ -626,11 +788,6 @@ public class PostSqlExecutor {
                     conn.rollback();
                 } catch (Throwable ignored) {
                 }
-            }
-            restoreSessionSchema(conn, dbType, restoreState);
-            try {
-                conn.setAutoCommit(prevAutoCommit);
-            } catch (Throwable ignored) {
             }
         }
     }
@@ -829,6 +986,10 @@ public class PostSqlExecutor {
             if (!allowed) {
                 throw new BizException(ErrorCode.INVALID_PARAM,
                         "安全拦截：占位符 " + placeholderName + " 包含非法标识符字符「" + ch + "」");
+            }
+            if (ch == '#' && (i == 0 || i == trimmed.length() - 1)) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "安全拦截：占位符 " + placeholderName + " 不允许以 '#' 开头或结尾");
             }
         }
         return trimmed;
@@ -1051,7 +1212,8 @@ public class PostSqlExecutor {
             if (Character.isLetter(c) || c == '_' || Character.isDigit(c) || c == '$') {
                 int start = i++;
                 while (i < len && (Character.isLetterOrDigit(strippedSql.charAt(i))
-                        || strippedSql.charAt(i) == '_' || strippedSql.charAt(i) == '$')) {
+                        || strippedSql.charAt(i) == '_' || strippedSql.charAt(i) == '$'
+                        || strippedSql.charAt(i) == '#')) {
                     i++;
                 }
                 out.add(new SimpleToken(strippedSql.substring(start, i), depth, false, false));

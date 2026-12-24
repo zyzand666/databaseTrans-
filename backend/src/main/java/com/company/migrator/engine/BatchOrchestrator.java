@@ -1,6 +1,7 @@
 package com.company.migrator.engine;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
@@ -789,11 +790,13 @@ public class BatchOrchestrator {
         jr.setStatus("RUNNING");
         if (jr.getStartTime() == null) jr.setStartTime(LocalDateTime.now());
         jr.setErrorMsg(null);
-        if (!isResume) {
+        boolean clearPostSqlAtStart = !isResume;
+        if (clearPostSqlAtStart) {
             jr.setPostSqlStatus(null);
             jr.setPostSqlReportJson(null);
         }
         jobRunMapper.updateById(jr);
+        clearJobRunNullableColumns(jr.getId(), true, clearPostSqlAtStart);
 
         Set<String> jobTableSeqCodes = TableSequenceManager.extractTableSeqCodes(dsl);
         final TableSequenceManager.JobScopedSequenceView jobTableSeqView = tableSequenceManager != null
@@ -839,23 +842,34 @@ public class BatchOrchestrator {
                     jr.setDirtyRows(0L);
                     jr.setAvgTps(0.0);
                     jr.setSeqSyncStatus("SKIPPED");
+                    boolean skipPreSqlOnResume = isResume
+                            && shouldSkipPreSqlOnResume(prevPreItems, hasCompletedShardsBeforeRun);
                     boolean preSqlOk = executePreSqlsForJobRun(
                             batch, project, targetDs, tgtDialect, jr, dsl,
-                            true, false, prevPreItems, accumulatedCleanReport, handle);
+                            true, isResume, skipPreSqlOnResume, hasCompletedShardsBeforeRun,
+                            prevPreItems, accumulatedCleanReport, handle);
                     boolean cleanOk = preSqlOk;
-                    if (preSqlOk && !handle.cancelled.get()) {
+                    if (preSqlOk && !handle.cancelled.get() && !handle.paused.get()) {
                         cleanOk = executePostSqlsForJobRun(
                                 batch, project, targetDs, tgtDialect, jr, dsl, 0L,
                                 Collections.<String, Long>emptyMap(), accumulatedCleanReport, handle);
                     }
                     if (handle.cancelled.get()) {
                         jr.setStatus("CANCELLED");
+                    } else if (handle.paused.get()) {
+                        jr.setStatus("PAUSED");
                     } else {
                         jr.setStatus(cleanOk ? "SUCCESS" : "FAILED");
                     }
+                    if ("SUCCESS".equals(jr.getStatus())) {
+                        jr.setErrorMsg(null);
+                    }
                     jr.setEndTime(LocalDateTime.now());
                     jobRunMapper.updateById(jr);
-                    return cleanOk && !handle.cancelled.get();
+                    if ("SUCCESS".equals(jr.getStatus())) {
+                        clearJobRunNullableColumns(jr.getId(), true, false);
+                    }
+                    return cleanOk && !handle.cancelled.get() && !handle.paused.get();
                 }
             }
 
@@ -887,9 +901,11 @@ public class BatchOrchestrator {
             boolean skipPreSqlOnResume = isResume && shouldSkipPreSqlOnResume(prevPreItems, hasCompletedShardsBeforeRun);
             boolean preSqlOk = executePreSqlsForJobRun(
                     batch, project, targetDs, tgtDialect, jr, dsl,
-                    false, skipPreSqlOnResume, prevPreItems, accumulatedCleanReport, handle);
-            if (!preSqlOk || handle.cancelled.get()) {
-                jr.setStatus(handle.cancelled.get() ? "CANCELLED" : "FAILED");
+                    false, isResume, skipPreSqlOnResume, hasCompletedShardsBeforeRun,
+                    prevPreItems, accumulatedCleanReport, handle);
+            if (!preSqlOk || handle.cancelled.get() || handle.paused.get()) {
+                jr.setStatus(handle.cancelled.get() ? "CANCELLED"
+                        : (handle.paused.get() ? "PAUSED" : "FAILED"));
                 jr.setEndTime(LocalDateTime.now());
                 jobRunMapper.updateById(jr);
                 return false;
@@ -1404,7 +1420,13 @@ public class BatchOrchestrator {
             } else {
                 jr.setStatus(allShardsOk ? "SUCCESS" : "FAILED");
             }
+            if ("SUCCESS".equals(jr.getStatus())) {
+                jr.setErrorMsg(null);
+            }
             jobRunMapper.updateById(jr);
+            if ("SUCCESS".equals(jr.getStatus())) {
+                clearJobRunNullableColumns(jr.getId(), true, false);
+            }
             return allShardsOk;
         } catch (Exception e) {
             log.error("Job run failed jobRunId={}", jr.getId(), e);
@@ -2218,16 +2240,35 @@ public class BatchOrchestrator {
         return enabledSteps;
     }
 
+    private void clearJobRunNullableColumns(Long jobRunId, boolean clearErrorMsg, boolean clearPostSql) {
+        if (jobRunId == null || (!clearErrorMsg && !clearPostSql)) {
+            return;
+        }
+        LambdaUpdateWrapper<MigExecJobRun> uw = new LambdaUpdateWrapper<MigExecJobRun>()
+                .eq(MigExecJobRun::getId, jobRunId);
+        if (clearErrorMsg) {
+            uw.set(MigExecJobRun::getErrorMsg, null);
+        }
+        if (clearPostSql) {
+            uw.set(MigExecJobRun::getPostSqlStatus, null)
+                    .set(MigExecJobRun::getPostSqlReportJson, null);
+        }
+        jobRunMapper.update(null, uw);
+    }
+
     /**
      * Executes all enabled target-table Pre-SQL steps (phase == "PRE") in target order BEFORE shard writes.
-     * Enforces resume idempotency (skips when shards already completed or previous PRE phase succeeded)
+     * Enforces resume idempotency (skips when shards already completed or previous PRE phase succeeded,
+     * and skips already-COMMITTED leading steps on partial-failure/paused resume), pause responsiveness,
      * and incremental empty-run guard (skips unless runWhenZeroRows is enabled).
      */
     private boolean executePreSqlsForJobRun(
             MigExecBatch batch, MigProject project, MigDatasource targetDs, DbDialect tgtDialect,
             MigExecJobRun jr, MappingJobDsl dsl,
             boolean incrementalNoNewData,
+            boolean isResume,
             boolean skipOnResume,
+            boolean hasCompletedShards,
             List<PostSqlExecutor.PostSqlExecItem> prevPreItems,
             List<PostSqlExecutor.PostSqlExecItem> accumulatedReport,
             RunningBatchHandle handle) {
@@ -2236,14 +2277,21 @@ public class BatchOrchestrator {
             if (skipOnResume && prevPreItems != null && !prevPreItems.isEmpty()) {
                 accumulatedReport.addAll(prevPreItems);
                 persistCleanSqlReport(jr, accumulatedReport, handle.cancelled.get());
-            } else if (!skipOnResume) {
+            } else {
                 jr.setPostSqlStatus(null);
                 jr.setPostSqlReportJson(null);
+                clearJobRunNullableColumns(jr.getId(), false, true);
             }
             return true;
         }
 
-        if (skipOnResume) {
+        // If the previous run paused mid-way through multi-step Pre-SQL (no completed shards yet and
+        // fewer prevPreItems than enabledSteps), do NOT wholesale-skip the remaining unexecuted steps;
+        // let the per-step prefix resume logic below preserve already-COMMITTED steps and run the rest.
+        boolean effectiveSkipAll = skipOnResume
+                && (hasCompletedShards || (prevPreItems != null && prevPreItems.size() >= enabledSteps.size()));
+
+        if (effectiveSkipAll) {
             if (prevPreItems != null && !prevPreItems.isEmpty()) {
                 accumulatedReport.addAll(prevPreItems);
             } else {
@@ -2269,12 +2317,35 @@ public class BatchOrchestrator {
             return true;
         }
 
+        // On RESUME after partial Pre-SQL failure or pause (e.g. step 1 COMMITTED, step 2 FAILED/PAUSED),
+        // preserve already-COMMITTED leading SUCCESS steps and resume from the first non-SUCCESS step.
+        int resumeStartIdx = 0;
+        if (isResume && prevPreItems != null && !prevPreItems.isEmpty()) {
+            while (resumeStartIdx < enabledSteps.size()) {
+                PostSqlExecutor.PostSqlExecItem prevOk = findPreviousSucceededPreItem(
+                        enabledSteps.get(resumeStartIdx), resumeStartIdx, prevPreItems);
+                if (prevOk == null) {
+                    break;
+                }
+                accumulatedReport.add(prevOk);
+                log.info("Pre-SQL step already COMMITTED in previous run, skipping on RESUME: job={}, step={}",
+                        jr.getJobCode(), enabledSteps.get(resumeStartIdx).stepName);
+                resumeStartIdx++;
+            }
+        }
+        if (resumeStartIdx >= enabledSteps.size()) {
+            persistCleanSqlReport(jr, accumulatedReport, handle.cancelled.get());
+            return !handle.cancelled.get() && !handle.paused.get();
+        }
+
         boolean anyFailed = false;
+        boolean pausedDuringPre = false;
         String fatalErrorMsg = null;
 
         boolean needDbConnection = false;
         PostSqlTaskRef firstRunnableRef = null;
-        for (PostSqlTaskRef ref : enabledSteps) {
+        for (int idx = resumeStartIdx; idx < enabledSteps.size(); idx++) {
+            PostSqlTaskRef ref = enabledSteps.get(idx);
             if (!incrementalNoNewData || ref.spec.isRunWhenZeroRows()) {
                 needDbConnection = true;
                 if (firstRunnableRef == null) {
@@ -2287,12 +2358,15 @@ public class BatchOrchestrator {
                 ? tgtDialect.dbType() : targetDs.getDbType();
 
         Connection tgtConn = null;
-        PostSqlTaskRef currentStepRef = firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(0);
+        PostSqlExecutor.BatchSession sqlSession = null;
+        PostSqlTaskRef currentStepRef = firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(resumeStartIdx);
         try {
-            if (needDbConnection) {
+            if (needDbConnection && !handle.cancelled.get() && !handle.paused.get()) {
                 tgtConn = borrowConnectionWithRetry(targetDs, handle);
+                sqlSession = postSqlExecutor.openBatchSession(tgtConn, dbType);
             }
-            for (PostSqlTaskRef ref : enabledSteps) {
+            for (int idx = resumeStartIdx; idx < enabledSteps.size(); idx++) {
+                PostSqlTaskRef ref = enabledSteps.get(idx);
                 MappingJobDsl.PostSqlSpec spec = ref.spec;
                 String renderedPreview = buildSafePostSqlPreview(spec.getSql(), ref.targetSchema, ref.targetTable, batch.getBatchNo());
 
@@ -2309,6 +2383,12 @@ public class BatchOrchestrator {
                     item.setSqlPreview(renderedPreview);
                     accumulatedReport.add(item);
                     anyFailed = true;
+                    break;
+                }
+
+                if (handle.paused.get()) {
+                    pausedDuringPre = true;
+                    log.info("Batch paused before Pre-SQL step: job={}, step={}", jr.getJobCode(), ref.stepName);
                     break;
                 }
 
@@ -2331,7 +2411,7 @@ public class BatchOrchestrator {
 
                 currentStepRef = ref;
                 PostSqlExecutor.PostSqlRunResult runRes = postSqlExecutor.executeInBatch(
-                        tgtConn, dbType, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
+                        sqlSession, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
                         handle.cancelled, handle::registerActiveStatement, handle::unregisterActiveStatement);
 
                 PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
@@ -2378,7 +2458,7 @@ public class BatchOrchestrator {
             String err = ex.getMessage() != null ? ex.getMessage() : ex.toString();
             PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
             PostSqlTaskRef failedRef = currentStepRef != null ? currentStepRef
-                    : (firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(0));
+                    : (firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(resumeStartIdx));
             item.setId(failedRef.spec.getId());
             item.setName(failedRef.stepName);
             item.setPhase("PRE");
@@ -2395,6 +2475,12 @@ public class BatchOrchestrator {
             log.error("Pre-SQL connection/setup failed job={}, step={}: {}",
                     jr.getJobCode(), failedRef.stepName, err, ex);
         } finally {
+            if (sqlSession != null) {
+                try {
+                    sqlSession.close();
+                } catch (Exception ignored) {
+                }
+            }
             if (tgtConn != null) {
                 try {
                     tgtConn.close();
@@ -2407,7 +2493,33 @@ public class BatchOrchestrator {
         if (fatalErrorMsg != null && !handle.cancelled.get()) {
             jr.setErrorMsg(fatalErrorMsg);
         }
-        return !anyFailed && !handle.cancelled.get();
+        return !anyFailed && !pausedDuringPre && !handle.cancelled.get() && !handle.paused.get();
+    }
+
+    private static PostSqlExecutor.PostSqlExecItem findPreviousSucceededPreItem(
+            PostSqlTaskRef ref, int stepIndex, List<PostSqlExecutor.PostSqlExecItem> prevPreItems) {
+        if (prevPreItems == null || prevPreItems.isEmpty() || ref == null) {
+            return null;
+        }
+        String stepId = (ref.spec != null && ref.spec.getId() != null && !ref.spec.getId().trim().isEmpty())
+                ? ref.spec.getId().trim() : null;
+        if (stepId != null) {
+            for (PostSqlExecutor.PostSqlExecItem prev : prevPreItems) {
+                if (prev != null && prev.getId() != null && stepId.equals(prev.getId().trim())) {
+                    return "SUCCESS".equalsIgnoreCase(prev.getStatus()) ? prev : null;
+                }
+            }
+        }
+        if (stepIndex >= 0 && stepIndex < prevPreItems.size()) {
+            PostSqlExecutor.PostSqlExecItem byPos = prevPreItems.get(stepIndex);
+            if (byPos != null && "SUCCESS".equalsIgnoreCase(byPos.getStatus())) {
+                String prevId = byPos.getId() != null ? byPos.getId().trim() : "";
+                if (stepId == null || prevId.isEmpty() || stepId.equals(prevId)) {
+                    return byPos;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -2451,10 +2563,12 @@ public class BatchOrchestrator {
                 ? tgtDialect.dbType() : targetDs.getDbType();
 
         Connection tgtConn = null;
+        PostSqlExecutor.BatchSession sqlSession = null;
         PostSqlTaskRef currentStepRef = firstRunnableRef != null ? firstRunnableRef : enabledSteps.get(0);
         try {
             if (needDbConnection) {
                 tgtConn = borrowConnectionWithRetry(targetDs, handle);
+                sqlSession = postSqlExecutor.openBatchSession(tgtConn, dbType);
             }
             for (PostSqlTaskRef ref : enabledSteps) {
                 MappingJobDsl.PostSqlSpec spec = ref.spec;
@@ -2496,7 +2610,7 @@ public class BatchOrchestrator {
 
                 currentStepRef = ref;
                 PostSqlExecutor.PostSqlRunResult runRes = postSqlExecutor.executeInBatch(
-                        tgtConn, dbType, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
+                        sqlSession, ref.targetSchema, ref.targetTable, batch.getBatchNo(), spec,
                         handle.cancelled, handle::registerActiveStatement, handle::unregisterActiveStatement);
 
                 PostSqlExecutor.PostSqlExecItem item = new PostSqlExecutor.PostSqlExecItem();
@@ -2560,6 +2674,12 @@ public class BatchOrchestrator {
             log.error("Post-SQL connection/setup failed job={}, step={}: {}",
                     jr.getJobCode(), failedRef.stepName, err, ex);
         } finally {
+            if (sqlSession != null) {
+                try {
+                    sqlSession.close();
+                } catch (Exception ignored) {
+                }
+            }
             if (tgtConn != null) {
                 try {
                     tgtConn.close();
@@ -2627,12 +2747,20 @@ public class BatchOrchestrator {
         if (prevPreItems == null || prevPreItems.isEmpty()) {
             return false;
         }
+        boolean anyExecuted = false;
         for (PostSqlExecutor.PostSqlExecItem it : prevPreItems) {
-            if (it != null && "FAILED".equalsIgnoreCase(it.getStatus())) {
+            if (it == null || it.getStatus() == null) {
+                continue;
+            }
+            if ("FAILED".equalsIgnoreCase(it.getStatus())) {
                 return false;
             }
+            if ("SUCCESS".equalsIgnoreCase(it.getStatus())
+                    || "WARN_FAILED".equalsIgnoreCase(it.getStatus())) {
+                anyExecuted = true;
+            }
         }
-        return true;
+        return anyExecuted;
     }
 
     static List<PostSqlExecutor.PostSqlExecItem> extractPreSqlItems(

@@ -1,5 +1,6 @@
 import type { ColumnMeta, MappingJobDsl } from '../../types/migrator';
 import type { MappingValidationIssue } from './mappingValidator';
+import { syncRouteGuardForTarget } from './sourceIntentCodec';
 
 export interface QuickFixAction {
   label: string;
@@ -175,9 +176,11 @@ export function getQuickFixForIssue(
         apply: (draft) => {
           const tgt = draft.targets[loc.targetIdx];
           if (!tgt || !tgt.routeCondition) return false;
+          const prevRc = tgt.routeCondition;
           const next = autoFixSqlHabitsToAviator(tgt.routeCondition, 'condition');
           if (next === tgt.routeCondition) return false;
           tgt.routeCondition = next;
+          syncRouteGuardForTarget(draft, loc.targetIdx, next, prevRc);
           return true;
         },
       };

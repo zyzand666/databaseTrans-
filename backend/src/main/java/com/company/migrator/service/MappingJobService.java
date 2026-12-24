@@ -1105,7 +1105,7 @@ public class MappingJobService {
         return trimmed;
     }
 
-    private static MappingJobDsl.FieldMappingSpec locatePrimaryPkField(
+    static MappingJobDsl.FieldMappingSpec locatePrimaryPkField(
             MappingJobDsl.TargetTableSpec target, List<MappingJobDsl.ContextVarSpec> ctxVars) {
         if (target == null || target.getFieldMappings() == null) return null;
         List<MappingJobDsl.FieldMappingSpec> effective = MappingJobDsl.effectiveFieldMappings(target);
@@ -1166,14 +1166,277 @@ public class MappingJobService {
         return expr;
     }
 
-    private static boolean looksLikePkGenerator(String expr) {
+    static boolean looksLikePkGenerator(String expr) {
         if (expr == null) return false;
-        String lower = expr.trim().toLowerCase(Locale.ROOT);
-        return lower.startsWith("tableseq(")
-                || lower.startsWith("seqnext(")
-                || lower.startsWith("snowflake(")
-                || lower.startsWith("uuid(")
-                || lower.startsWith("uuid32(");
+        String unwrapped = stripLeadingReturn(unwrapRouteGuardForPkCheck(expr.trim(), 0));
+        if (unwrapped.isEmpty()) return false;
+        if (startsWithPkGeneratorCall(unwrapped)) {
+            return true;
+        }
+        // Handle multi-statement block bodies (e.g., "let a = 1; tableSeq('ORD')" or "let a = 1; return uuid32();")
+        String lastStmt = extractLastTopLevelStatement(unwrapped);
+        if (!lastStmt.isEmpty() && !lastStmt.equals(unwrapped)) {
+            String lastUnwrapped = stripLeadingReturn(unwrapRouteGuardForPkCheck(lastStmt, 0));
+            return startsWithPkGeneratorCall(lastUnwrapped);
+        }
+        return false;
+    }
+
+    private static String stripLeadingReturn(String s) {
+        if (s == null) return "";
+        String trimmed = s.trim();
+        if (trimmed.length() > 7
+                && trimmed.regionMatches(true, 0, "return", 0, 6)
+                && Character.isWhitespace(trimmed.charAt(6))) {
+            return stripOuterBalancedParens(trimmed.substring(6).trim());
+        }
+        return trimmed;
+    }
+
+    private static boolean startsWithPkGeneratorCall(String expr) {
+        if (expr == null) return false;
+        String trimmed = stripOuterBalancedParens(expr.trim());
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        return matchesCallPrefix(lower, "tableseq")
+                || matchesCallPrefix(lower, "seqnext")
+                || matchesCallPrefix(lower, "snowflake")
+                || matchesCallPrefix(lower, "uuid")
+                || matchesCallPrefix(lower, "uuid32");
+    }
+
+    private static boolean matchesCallPrefix(String lowerExpr, String fnName) {
+        if (!lowerExpr.startsWith(fnName)) {
+            return false;
+        }
+        int idx = fnName.length();
+        while (idx < lowerExpr.length() && Character.isWhitespace(lowerExpr.charAt(idx))) {
+            idx++;
+        }
+        return idx < lowerExpr.length() && lowerExpr.charAt(idx) == '(';
+    }
+
+    private static String unwrapRouteGuardForPkCheck(String expr, int depth) {
+        if (expr == null || depth > 6) {
+            return expr == null ? "" : expr.trim();
+        }
+        String s = stripOuterBalancedParens(expr.trim());
+        if (s.endsWith(";")) {
+            s = stripOuterBalancedParens(s.substring(0, s.length() - 1).trim());
+        }
+        if (s.isEmpty()) {
+            return "";
+        }
+        // 1. Check "if (<cond>) { <thenBody> } else { nil }"
+        String fromIf = unwrapIfNilGuard(s);
+        if (fromIf != null) {
+            return unwrapRouteGuardForPkCheck(fromIf, depth + 1);
+        }
+        // 2. Check "<cond> ? <thenExpr> : nil"
+        String fromTernary = unwrapTernaryNilGuard(s);
+        if (fromTernary != null) {
+            return unwrapRouteGuardForPkCheck(fromTernary, depth + 1);
+        }
+        return s;
+    }
+
+    private static String unwrapIfNilGuard(String s) {
+        int len = s.length();
+        if (len < 12 || !s.regionMatches(true, 0, "if", 0, 2)) {
+            return null;
+        }
+        int p = 2;
+        if (p < len && (Character.isLetterOrDigit(s.charAt(p)) || s.charAt(p) == '_')) {
+            return null;
+        }
+        p = skipSpaces(s, p);
+        if (p >= len || s.charAt(p) != '(') {
+            return null;
+        }
+        int condEnd = findMatchingClose(s, p, '(', ')');
+        if (condEnd < 0) {
+            return null;
+        }
+        p = skipSpaces(s, condEnd + 1);
+        if (p >= len || s.charAt(p) != '{') {
+            return null;
+        }
+        int thenEnd = findMatchingClose(s, p, '{', '}');
+        if (thenEnd < 0) {
+            return null;
+        }
+        String thenBody = s.substring(p + 1, thenEnd).trim();
+        p = skipSpaces(s, thenEnd + 1);
+        if (p + 4 > len || !s.regionMatches(true, p, "else", 0, 4)) {
+            return null;
+        }
+        p += 4;
+        if (p < len && (Character.isLetterOrDigit(s.charAt(p)) || s.charAt(p) == '_')) {
+            return null;
+        }
+        p = skipSpaces(s, p);
+        if (p >= len || s.charAt(p) != '{') {
+            return null;
+        }
+        int elseEnd = findMatchingClose(s, p, '{', '}');
+        if (elseEnd < 0) {
+            return null;
+        }
+        String elseBody = s.substring(p + 1, elseEnd).trim();
+        if (elseBody.endsWith(";")) {
+            elseBody = elseBody.substring(0, elseBody.length() - 1).trim();
+        }
+        if (!"nil".equalsIgnoreCase(elseBody) && !"null".equalsIgnoreCase(elseBody)) {
+            return null;
+        }
+        int tail = skipSpaces(s, elseEnd + 1);
+        if (tail < len && s.charAt(tail) == ';') {
+            tail = skipSpaces(s, tail + 1);
+        }
+        return tail == len ? thenBody : null;
+    }
+
+    private static String unwrapTernaryNilGuard(String s) {
+        int len = s.length();
+        int paren = 0;
+        int bracket = 0;
+        int brace = 0;
+        char quote = 0;
+        int qIdx = -1;
+        int nestedQ = 0;
+        int colonIdx = -1;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                continue;
+            }
+            if (c == '(') paren++;
+            else if (c == ')') paren--;
+            else if (c == '[') bracket++;
+            else if (c == ']') bracket--;
+            else if (c == '{') brace++;
+            else if (c == '}') brace--;
+            else if (paren == 0 && bracket == 0 && brace == 0) {
+                if (c == '?') {
+                    if (qIdx < 0) {
+                        qIdx = i;
+                    } else {
+                        nestedQ++;
+                    }
+                } else if (c == ':' && qIdx >= 0) {
+                    if (nestedQ == 0) {
+                        colonIdx = i;
+                        break;
+                    } else {
+                        nestedQ--;
+                    }
+                }
+            }
+        }
+        if (qIdx < 0 || colonIdx < 0) {
+            return null;
+        }
+        String elseBranch = stripOuterBalancedParens(s.substring(colonIdx + 1).trim());
+        if (!"nil".equalsIgnoreCase(elseBranch) && !"null".equalsIgnoreCase(elseBranch)) {
+            return null;
+        }
+        return s.substring(qIdx + 1, colonIdx).trim();
+    }
+
+    private static String stripOuterBalancedParens(String s) {
+        String cur = s;
+        while (cur.length() >= 2 && cur.charAt(0) == '(' && cur.charAt(cur.length() - 1) == ')') {
+            if (findMatchingClose(cur, 0, '(', ')') == cur.length() - 1) {
+                cur = cur.substring(1, cur.length() - 1).trim();
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    private static String extractLastTopLevelStatement(String s) {
+        int len = s.length();
+        int paren = 0;
+        int bracket = 0;
+        int brace = 0;
+        char quote = 0;
+        int lastStart = 0;
+        String lastNonEmpty = "";
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                continue;
+            }
+            if (c == '(') paren++;
+            else if (c == ')') paren--;
+            else if (c == '[') bracket++;
+            else if (c == ']') bracket--;
+            else if (c == '{') brace++;
+            else if (c == '}') brace--;
+            else if (c == ';' && paren == 0 && bracket == 0 && brace == 0) {
+                String seg = s.substring(lastStart, i).trim();
+                if (!seg.isEmpty()) {
+                    lastNonEmpty = seg;
+                }
+                lastStart = i + 1;
+            }
+        }
+        String tail = s.substring(lastStart).trim();
+        return !tail.isEmpty() ? tail : lastNonEmpty;
+    }
+
+    private static int findMatchingClose(String s, int openIdx, char openCh, char closeCh) {
+        int depth = 0;
+        char quote = 0;
+        for (int i = openIdx; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                continue;
+            }
+            if (c == openCh) {
+                depth++;
+            } else if (c == closeCh) {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int skipSpaces(String s, int idx) {
+        while (idx < s.length() && Character.isWhitespace(s.charAt(idx))) {
+            idx++;
+        }
+        return idx;
     }
 
     private static String resolvePkDisplayExpr(MappingJobDsl.FieldMappingSpec fm,

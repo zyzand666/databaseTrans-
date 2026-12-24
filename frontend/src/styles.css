@@ -7579,7 +7579,26 @@ button.shard-cell {
   opacity: 0.9;
 }
 
+.fm-intent-pill-badge.is-guard {
+  font-size: max(10px, calc(var(--fs-2xs) - 1px));
+  padding: 0 4px;
+  line-height: 1.35;
+  background: var(--status-amber-soft);
+  border-color: var(--status-amber-border);
+  color: var(--status-amber-text);
+  opacity: 1;
+}
+
+.fm-intent-pill-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .fm-intent-pill-sub {
+  flex: 1;
+  min-width: 0;
   font-size: var(--fs-2xs);
   line-height: 1.3;
   opacity: 0.82;

@@ -2840,6 +2840,9 @@ export default function MappingEditorPage() {
         return true;
       });
       d.targets[activeTargetIdx].fieldMappings = kept;
+      if (removed > 0) {
+        cleanupManagedContextVarsAfterTargetRemoval(d);
+      }
       return d;
     });
     setSelectedFieldUids((prev) => prev.filter((u) => !selSet.has(u)));
@@ -5800,6 +5803,8 @@ export default function MappingEditorPage() {
   );
 
   const handleOpenSmartSourcePicker = useCallback((uid: string) => {
+    setOpenStrategyPopover(null);
+    setDeleteTargetPopOpen(false);
     setSmartPickerUid(uid);
   }, []);
 
@@ -6105,11 +6110,22 @@ export default function MappingEditorPage() {
 
   const handleGridDeleteRow = useCallback(
     (uid: string) => {
-      updateFieldByUid(activeTargetIdx, uid, () => null);
+      updateDsl((d) => {
+        const list = d.targets[activeTargetIdx]?.fieldMappings;
+        if (!list) return d;
+        const idx = list.findIndex((fm) => getRowUid(fm) === uid);
+        if (idx < 0) return d;
+        list.splice(idx, 1);
+        cleanupManagedContextVarsAfterTargetRemoval(d);
+        return d;
+      });
       setSelectedFieldUids((prev) => (prev.includes(uid) ? prev.filter((x) => x !== uid) : prev));
     },
-    [activeTargetIdx, updateFieldByUid]
+    [activeTargetIdx, updateDsl]
   );
+
+  const routeCondDirtyRef = useRef(false);
+  const classifiedContextVars = useMemo(() => classifyContextVars(dsl), [dsl]);
 
   const handleAutoMatchRef = useRef(handleAutoMatch);
   handleAutoMatchRef.current = handleAutoMatch;
@@ -8589,7 +8605,7 @@ export default function MappingEditorPage() {
                         常规的查表、主外键、序列表直接点来源列配置即可，无需在此填写
                       </div>
                     ) : (() => {
-                      const classifiedVars = classifyContextVars(dsl);
+                      const classifiedVars = classifiedContextVars;
                       const managedVars = classifiedVars.filter((v) => v.category !== 'CUSTOM');
                       const visibleEditIndices = new Set<number>(
                         (managedCtxEditMode ? classifiedVars : classifiedVars.filter((v) => v.category === 'CUSTOM')).map((v) => v.index)
@@ -9683,9 +9699,15 @@ export default function MappingEditorPage() {
                                           ? '清洗SQL'
                                           : currentTargetEnabledPreSqlCount > 0
                                             ? '迁前清洗'
-                                            : '后置清洗'}
+                                            : '迁后清洗'}
                                       </span>
-                                      <span className="editor-micro-badge is-violet mono">
+                                      <span
+                                        className={`editor-micro-badge ${
+                                          currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount === 0
+                                            ? 'is-amber'
+                                            : 'is-violet'
+                                        } mono`}
+                                      >
                                         {currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount > 0
                                           ? `前${currentTargetEnabledPreSqlCount}·后${currentTargetEnabledPostSqlCount}`
                                           : currentTargetEnabledCleanSqlTotal}
@@ -9760,16 +9782,30 @@ export default function MappingEditorPage() {
                                       rep
                                     )
                                   }
-                                  onChange={(nextVal) =>
+                                  onChange={(nextVal) => {
+                                    routeCondDirtyRef.current = true;
                                     updateDsl(
                                       (d) => {
+                                        const prevRc = d.targets[activeTargetIdx].routeCondition;
                                         d.targets[activeTargetIdx].routeCondition = nextVal;
-                                        syncRouteGuardForTarget(d, activeTargetIdx, nextVal);
+                                        syncRouteGuardForTarget(d, activeTargetIdx, nextVal, prevRc);
                                         return d;
                                       },
                                       { groupKey: `routeCond_${activeTargetIdx}` }
-                                    )
-                                  }
+                                    );
+                                  }}
+                                  onBlur={() => {
+                                    if (!routeCondDirtyRef.current) return;
+                                    routeCondDirtyRef.current = false;
+                                    updateDsl(
+                                      (d) => {
+                                        const curRc = d.targets[activeTargetIdx]?.routeCondition;
+                                        syncRouteGuardForTarget(d, activeTargetIdx, curRc);
+                                        return d;
+                                      },
+                                      { groupKey: `routeCond_${activeTargetIdx}`, recordHistory: false }
+                                    );
+                                  }}
                                 />
                               </Suspense>
                             </div>

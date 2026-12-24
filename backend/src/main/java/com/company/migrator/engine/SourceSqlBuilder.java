@@ -1072,8 +1072,13 @@ public class SourceSqlBuilder {
                 continue;
             }
             if (c == '#') {
-                throw new BizException(ErrorCode.DSL_INVALID,
-                        fieldName + " does not allow '#' line comment syntax");
+                if (!isHashInsideIdentifier(sql, i)) {
+                    throw new BizException(ErrorCode.DSL_INVALID,
+                            fieldName + " does not allow '#' line comment syntax");
+                }
+                out.append(c);
+                i++;
+                continue;
             }
             if (c == '$') {
                 if (i + 1 < len && sql.charAt(i + 1) == '$') {
@@ -1136,6 +1141,28 @@ public class SourceSqlBuilder {
 
     private static boolean isSqlIdentPart(char c) {
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    }
+
+    private static boolean isHashInsideIdentifier(String sql, int hashIdx) {
+        int len = sql.length();
+        if (hashIdx <= 0 || hashIdx + 1 >= len) {
+            return false;
+        }
+        char prev = sql.charAt(hashIdx - 1);
+        char next = sql.charAt(hashIdx + 1);
+        if (!isSqlIdentPart(prev) || !isSqlIdentPart(next)) {
+            return false;
+        }
+        int p = hashIdx - 1;
+        while (p > 0) {
+            char ch = sql.charAt(p - 1);
+            if (isSqlIdentPart(ch) || ch == '$' || ch == '#') {
+                p--;
+            } else {
+                break;
+            }
+        }
+        return isDollarTagStart(sql.charAt(p));
     }
 
     private static boolean isDollarTagStart(char c) {

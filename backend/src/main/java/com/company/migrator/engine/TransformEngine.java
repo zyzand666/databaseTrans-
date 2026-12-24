@@ -536,6 +536,12 @@ public class TransformEngine {
                 return AviatorBoolean.valueOf(!isBlankValue(a1.getValue(env)));
             }
         });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "isTruthy"; }
+            @Override public AviatorObject call(Map<String, Object> env, AviatorObject a1) {
+                return AviatorBoolean.valueOf(isTruthyValue(a1.getValue(env)));
+            }
+        });
 
         // --- Null-Safe String Utilities & Masking / Hashing ---
         aviator.addFunction(new AbstractFunction() {
@@ -913,7 +919,11 @@ public class TransformEngine {
     private static boolean isTruthyValue(Object v) {
         if (v == null) return false;
         if (v instanceof Boolean) return (Boolean) v;
-        if (v instanceof Number) return ((Number) v).doubleValue() != 0.0d;
+        if (v instanceof BigDecimal) return ((BigDecimal) v).compareTo(BigDecimal.ZERO) != 0;
+        if (v instanceof Number) {
+            double d = ((Number) v).doubleValue();
+            return !Double.isNaN(d) && d != 0.0d;
+        }
         String s = String.valueOf(v).trim();
         return !s.isEmpty() && !"false".equalsIgnoreCase(s) && !"0".equals(s);
     }

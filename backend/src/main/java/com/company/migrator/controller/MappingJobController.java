@@ -906,7 +906,8 @@ public class MappingJobController {
                 tgtDs, tgtDialect, resolvedSchema, req.getTargetTable(), req.getSql());
         String resource = (req.getTargetTable() != null && !req.getTargetTable().trim().isEmpty())
                 ? req.getTargetTable().trim() : ("project#" + project.getId());
-        String phaseLabel = "PRE".equalsIgnoreCase(req.getPhase()) ? "迁前清洗 SQL" : "迁后清洗 SQL";
+        String phaseLabel = "PRE".equals(MappingJobDsl.normalizePostSqlPhase(req.getPhase()))
+                ? "迁前清洗 SQL" : "迁后清洗 SQL";
         if (res.isValid()) {
             auditLogService.recordSuccess("JOB", "POST_SQL_VALIDATE", resource, project.getId(),
                     phaseLabel + "预检通过 (" + (res.getStatementType() != null ? res.getStatementType() : "SQL")
@@ -936,7 +937,8 @@ public class MappingJobController {
                 ? (req.getTargetTable().trim() + " / " + stepName) : stepName;
         String sqlBrief = PostSqlExecutor.truncateSqlPreview(
                 res.getRenderedSql() != null && !res.getRenderedSql().isEmpty() ? res.getRenderedSql() : req.getSql());
-        String phaseLabel = "PRE".equalsIgnoreCase(req.getPhase()) ? "迁前清洗 SQL" : "迁后清洗 SQL";
+        String phaseLabel = "PRE".equals(MappingJobDsl.normalizePostSqlPhase(req.getPhase()))
+                ? "迁前清洗 SQL" : "迁后清洗 SQL";
         if (res.isSuccess()) {
             auditLogService.recordSuccess("JOB", "POST_SQL_EXECUTE", resource, project.getId(),
                     String.format("单独试跑%s成功 (%s, 影响 %d 行, 耗时 %d ms) | SQL: %s",
