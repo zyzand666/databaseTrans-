@@ -158,8 +158,10 @@ public class ProjectController {
         TableSequenceConfig saved = tableSequenceService.saveConfig(id, req);
         auditLogService.recordSuccess("PROJECT", "UPDATE_TABLE_SEQ", "project#" + id, id,
                 saved.isEnabled()
-                        ? String.format("配置业务序列表 %s (%s / %s, mode=%s, autoSync=%s)",
+                        ? String.format("配置业务序列表 %s (%s / %s%s%s, mode=%s, autoSync=%s)",
                         saved.getTableName(), saved.getCodeColumn(), saved.getValueColumn(),
+                        saved.hasPrefixColumn() ? ", prefix=" + saved.getPrefixColumn() : "",
+                        saved.hasLengthColumn() ? ", len=" + saved.getLengthColumn() : "",
                         saved.normalizedValueMode(), saved.isAutoSync())
                         : "关闭项目业务序列表配置");
         return Result.ok(saved);

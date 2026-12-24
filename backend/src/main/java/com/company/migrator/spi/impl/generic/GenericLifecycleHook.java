@@ -22,9 +22,26 @@ public class GenericLifecycleHook implements LifecycleHook {
             String qualified = q.qualifyTable(schema, table);
             long maxId = 0L;
             try (Statement st = conn.createStatement();
-                 ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(" + q.quoteIdentifier(pkCol) + "), 0) FROM " + qualified)) {
+                 ResultSet rs = st.executeQuery("SELECT MAX(" + q.quoteIdentifier(pkCol) + ") FROM " + qualified)) {
                 if (rs.next()) {
-                    maxId = rs.getLong(1);
+                    Object raw = rs.getObject(1);
+                    if (raw == null) {
+                        return;
+                    }
+                    if (raw instanceof Number) {
+                        maxId = ((Number) raw).longValue();
+                    } else {
+                        String s = String.valueOf(raw).trim();
+                        if (s.isEmpty()) {
+                            return;
+                        }
+                        try {
+                            maxId = Long.parseLong(s);
+                        } catch (NumberFormatException nonNumeric) {
+                            // Non-numeric primary key (e.g. prefixed string code 'ORD000001'): no auto-increment sequence to sync
+                            return;
+                        }
+                    }
                 }
             }
             try (Statement st = conn.createStatement()) {

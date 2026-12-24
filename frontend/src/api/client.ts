@@ -991,7 +991,7 @@ export const api = {
   previewTableSequence: (projectId: string, draftConfig?: TableSequenceConfig) => {
     const fetcher = () =>
       unwrap<TableSequencePreviewRes>(
-        http.post(`/projects/${projectId}/table-sequence/preview`, draftConfig ?? null)
+        http.post(`/projects/${projectId}/table-sequence/preview`, draftConfig ?? {})
       );
     if (!draftConfig) {
       return dedupedGet(`project:${projectId}:table-seq-preview`, 30000, fetcher);

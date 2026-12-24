@@ -29,6 +29,7 @@ import com.company.migrator.service.MappingJobService;
 import com.company.migrator.service.MetadataService;
 import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
+import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.SequenceMeta;
 import com.company.migrator.spi.model.ShardSpec;
@@ -1215,10 +1216,11 @@ public class BatchOrchestrator {
                 allShardsOk = false;
             }
 
-            // 4. Sync auto-increment sequences on target tables after all shards complete
+            // 4. Sync auto-increment sequences & project table sequences on target tables after all shards complete
             if (allShardsOk && !handle.cancelled.get() && finalFinishedShards == shards.size()) {
+                boolean anySynced = false;
+                boolean anyFailed = false;
                 try (Connection tgtConn = dsManager.getConnection(targetDs)) {
-                    boolean anySynced = false;
                     for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                         boolean autoSync = ts.getPkStrategy() == null || ts.getPkStrategy().isAutoSyncSeq();
                         if (!autoSync) {
@@ -1227,27 +1229,41 @@ public class BatchOrchestrator {
                         String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
                         String resolvedPkCol = targetPkCols.get(tKey);
                         String explicitSeq = ts.getPkStrategy() != null ? ts.getPkStrategy().getSequenceName() : null;
-                        if (resolvedPkCol != null && !resolvedPkCol.trim().isEmpty()) {
+                        boolean hasExplicitSeq = explicitSeq != null && !explicitSeq.trim().isEmpty();
+                        if (resolvedPkCol != null && !resolvedPkCol.trim().isEmpty()
+                                && (hasExplicitSeq || isNumericPkColumn(targetColMetas.get(tKey), resolvedPkCol))) {
                             String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
                                     ? ts.getSchema().trim() : project.getTargetSchema();
-                            tgtDialect.lifecycleHook().syncAutoIncrementSequence(
-                                    tgtConn, tSchema, ts.getTable(), resolvedPkCol, explicitSeq);
-                            anySynced = true;
+                            try {
+                                tgtDialect.lifecycleHook().syncAutoIncrementSequence(
+                                        tgtConn, tSchema, ts.getTable(), resolvedPkCol, explicitSeq);
+                                anySynced = true;
+                            } catch (Exception autoSeqEx) {
+                                anyFailed = true;
+                                log.warn("Auto-increment sequence sync warning for job {} table {}.{}: {}",
+                                        jr.getJobCode(), tSchema, ts.getTable(), autoSeqEx.getMessage());
+                            }
                         }
                     }
                     if (tableSequenceManager != null && tableSequenceManager.isAutoSyncEnabled()
                             && (TableSequenceManager.dslUsesTableSeq(dsl)
                             || !jobTableSeqCodes.isEmpty()
                             || !tableSequenceManager.snapshotIssuedCounts().isEmpty())) {
-                        List<TableSequenceManager.SyncItemResult> syncedItems =
-                                tableSequenceManager.syncToTarget(tgtConn, null);
-                        if (!syncedItems.isEmpty()) {
-                            anySynced = true;
-                            log.info("Job {} table sequence synced: {}",
-                                    jr.getJobCode(), TableSequenceManager.formatSyncSummary(syncedItems));
+                        try {
+                            List<TableSequenceManager.SyncItemResult> syncedItems =
+                                    tableSequenceManager.syncToTarget(tgtConn, null);
+                            if (!syncedItems.isEmpty()) {
+                                anySynced = true;
+                                log.info("Job {} table sequence synced: {}",
+                                        jr.getJobCode(), TableSequenceManager.formatSyncSummary(syncedItems));
+                            }
+                        } catch (Exception tableSeqEx) {
+                            anyFailed = true;
+                            log.warn("Table sequence sync warning for job {}: {}",
+                                    jr.getJobCode(), tableSeqEx.getMessage());
                         }
                     }
-                    jr.setSeqSyncStatus(anySynced ? "SUCCESS" : "SKIPPED");
+                    jr.setSeqSyncStatus(anyFailed ? "FAILED" : (anySynced ? "SUCCESS" : "SKIPPED"));
                 } catch (Exception seqEx) {
                     log.warn("Sequence sync warning for job {}: {}", jr.getJobCode(), seqEx.getMessage());
                     jr.setSeqSyncStatus("FAILED");
@@ -1356,6 +1372,27 @@ public class BatchOrchestrator {
                 jr.setSeqSyncStatus("FAILED");
             }
         }
+    }
+
+    private static boolean isNumericPkColumn(List<ColumnMeta> cols, String pkCol) {
+        if (cols == null || cols.isEmpty() || pkCol == null || pkCol.trim().isEmpty()) {
+            return true;
+        }
+        for (ColumnMeta c : cols) {
+            if (c != null && c.getName() != null && c.getName().equalsIgnoreCase(pkCol.trim())) {
+                if (c.isAutoIncrement()) {
+                    return true;
+                }
+                CanonicalType ct = c.getCanonicalType();
+                if (ct == null) {
+                    return true;
+                }
+                return ct == CanonicalType.INT
+                        || ct == CanonicalType.BIGINT
+                        || ct == CanonicalType.DECIMAL;
+            }
+        }
+        return true;
     }
 
     private int resolveJvmMaxConcurrentShards() {

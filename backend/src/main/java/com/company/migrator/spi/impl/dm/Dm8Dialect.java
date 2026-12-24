@@ -1022,10 +1022,26 @@ public class Dm8Dialect implements DbDialect {
             }
             String qualified = quoter.qualifyTable(schema, table);
             long maxId = 0L;
-            String maxSql = "SELECT COALESCE(MAX(" + quoter.quoteIdentifier(pkCol) + "), 0) FROM " + qualified;
+            String maxSql = "SELECT MAX(" + quoter.quoteIdentifier(pkCol) + ") FROM " + qualified;
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(maxSql)) {
                 if (rs.next()) {
-                    maxId = rs.getLong(1);
+                    Object raw = rs.getObject(1);
+                    if (raw == null) {
+                        return;
+                    }
+                    if (raw instanceof Number) {
+                        maxId = ((Number) raw).longValue();
+                    } else {
+                        String s = String.valueOf(raw).trim();
+                        if (s.isEmpty()) {
+                            return;
+                        }
+                        try {
+                            maxId = Long.parseLong(s);
+                        } catch (NumberFormatException nonNumeric) {
+                            return;
+                        }
+                    }
                 }
             }
             if (maxId <= 0L) {

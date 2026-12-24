@@ -97,7 +97,15 @@ public class TableSequenceService {
      */
     public TableSequenceConfig.TableSequencePreviewRes previewEntries(Long projectId, TableSequenceConfig draftConfig) {
         MigProject project = projectService.getById(projectId);
-        TableSequenceConfig cfg = (draftConfig != null)
+        boolean hasDraftOverride = draftConfig != null && (
+                (draftConfig.getTableName() != null && !draftConfig.getTableName().trim().isEmpty())
+                        || (draftConfig.getCodeColumn() != null && !draftConfig.getCodeColumn().trim().isEmpty())
+                        || (draftConfig.getValueColumn() != null && !draftConfig.getValueColumn().trim().isEmpty())
+                        || (draftConfig.getPrefixColumn() != null && !draftConfig.getPrefixColumn().trim().isEmpty())
+                        || (draftConfig.getLengthColumn() != null && !draftConfig.getLengthColumn().trim().isEmpty())
+                        || (draftConfig.getSchema() != null && !draftConfig.getSchema().trim().isEmpty())
+        );
+        TableSequenceConfig cfg = hasDraftOverride
                 ? draftConfig
                 : TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), objectMapper);
 

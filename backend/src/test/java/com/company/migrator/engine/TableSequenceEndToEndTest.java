@@ -1083,6 +1083,15 @@ public class TableSequenceEndToEndTest {
         assertEquals("000002", byCode.get("ONLY_LEN").getFormattedNextPreview());
         // ONLY_PREFIX was synced to 10 -> next preview is HT-11
         assertEquals("HT-11", byCode.get("ONLY_PREFIX").getFormattedNextPreview());
+
+        // 11) Empty draft object ({}) falls back to saved project globalConfigJson cleanly
+        project.setGlobalConfigJson(TableSequenceConfig.mergeIntoGlobalConfigJson("{}", restored, OM));
+        TableSequenceConfig.TableSequencePreviewRes fallbackPreview =
+                service.previewEntries(9L, new TableSequenceConfig());
+        assertTrue(fallbackPreview.isValid());
+        assertEquals(6, fallbackPreview.getEntries().size());
+        assertEquals("SEQ_PREFIX", fallbackPreview.getPrefixColumn());
+        assertEquals("SEQ_LEN", fallbackPreview.getLengthColumn());
     }
 
     private DynamicDataSourceManager createH2DsManager(final String jdbcUrl) {
