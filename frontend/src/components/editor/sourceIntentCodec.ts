@@ -1,4 +1,5 @@
 import type {
+  ColumnMeta,
   FieldMappingSpec,
   IdMapProviderVo,
   MappingJobDsl,
@@ -32,8 +33,13 @@ export type SourceIntent =
       kind: 'SHARED_SPLIT_PK';
       ctxVarName?: string;
       primaryTable?: string;
+      primaryTargetIdx?: number;
       primaryTargetCol?: string;
+      primaryFieldIdx?: number;
       genSummary?: string;
+      sourceKind?: 'ID_GEN' | 'FORMULA' | 'CTX_VAR';
+      isPkShare?: boolean;
+      routeGuarded?: boolean;
     }
   | {
       kind: 'TARGET_LOOKUP';
@@ -96,19 +102,49 @@ export type SourceIntent =
       trimOldKey?: boolean;
       domain?: string;
       backedByCtxVar?: string;
+      routeGuarded?: boolean;
     }
   | {
       kind: 'RAW_EXPR';
       expr: string;
+      backedByCtxVar?: string;
+      sharedPeerCount?: number;
+      routeGuarded?: boolean;
     };
 
 export interface ClassifiedContextVar {
   index: number;
   name: string;
   expr: string;
-  category: 'MANAGED_GEN' | 'MANAGED_TARGET_LOOKUP' | 'MANAGED_SOURCE_LOOKUP' | 'CUSTOM';
+  category:
+    | 'MANAGED_GEN'
+    | 'MANAGED_SHARED_FIELD'
+    | 'MANAGED_TARGET_LOOKUP'
+    | 'MANAGED_SOURCE_LOOKUP'
+    | 'CUSTOM';
   summary: string;
   consumers: string[];
+}
+
+export interface ShareableSplitField {
+  targetIdx: number;
+  fieldIdx: number;
+  table: string;
+  targetCol: string;
+  targetColComment?: string;
+  isTargetPk: boolean;
+  category: 'ID_GEN' | 'FORMULA' | 'CTX_VAR';
+  summary: string;
+  rawExpr: string;
+  ctxVarName?: string;
+  hasRouteCondition: boolean;
+  routeCondition?: string;
+  priority: number;
+}
+
+export interface ShareableSplitDiscovery {
+  candidates: ShareableSplitField[];
+  excludedExplodeTables: Array<{ targetIdx: number; table: string }>;
 }
 
 export interface ReusableLookupCandidate {
@@ -137,6 +173,8 @@ export interface ApplyFieldIntentOutcome {
   autoSyncedPkStrategy?: boolean;
   mergedIntoCtxVar?: string;
   splitFromSharedCtx?: boolean;
+  routeGuarded?: boolean;
+  sharedFormulaUpdatedAll?: boolean;
 }
 
 // =========================================================================
@@ -588,13 +626,82 @@ function parseLookupCall(raw: string): ParsedLookupCall | null {
   };
 }
 
+function stripOuterParens(raw: string): string {
+  let s = raw.trim();
+  while (s.length >= 2 && s[0] === '(' && s[s.length - 1] === ')') {
+    let depth = 0;
+    let quote: "'" | '"' | null = null;
+    let escaped = false;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (wrapsWhole && depth === 0) {
+      s = s.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+function hasActiveRouteCondition(rc?: string): boolean {
+  const s = (rc || '').trim();
+  return Boolean(s && s.toLowerCase() !== 'true');
+}
+
+function isSeqConsumingExpr(expr: string): boolean {
+  return /\b(tableSeq|seqNext)\s*\(/i.test(expr || '');
+}
+
+function wrapRouteGuard(routeCondition: string, innerExpr: string): string {
+  const cond = stripOuterParens(routeCondition.trim());
+  const inner = stripOuterParens(innerExpr.trim());
+  return `(${cond}) ? (${inner}) : nil`;
+}
+
+function unwrapRouteGuard(raw: string): { cond: string; expr: string } | null {
+  const tern = splitTopLevelTernary(raw.trim());
+  if (!tern || tern.whenFalse.trim() !== 'nil') return null;
+  const cond = stripOuterParens(tern.cond);
+  const expr = stripOuterParens(tern.whenTrue);
+  if (!cond || !expr) return null;
+  return { cond, expr };
+}
+
+function summarizeFormulaExpr(expr: string): string {
+  const compact = (expr || '').replace(/\s+/g, ' ').trim();
+  if (!compact) return '公式';
+  return compact.length > 36 ? `${compact.slice(0, 36)}…` : compact;
+}
+
 interface ParsedCtxDef {
   name: string;
   expr: string;
   index: number;
-  kind: 'GEN' | 'LOOKUP' | 'CUSTOM';
+  kind: 'GEN' | 'SHARED_FORMULA' | 'LOOKUP' | 'CUSTOM';
   gen?: ReturnType<typeof parseGeneratorCall>;
   lookup?: ParsedLookupCall;
+  rawFormula?: string;
+  routeGuard?: string;
 }
 
 function parseAllContextVars(dsl: MappingJobDsl | null | undefined): Map<string, ParsedCtxDef> {
@@ -608,9 +715,36 @@ function parseAllContextVars(dsl: MappingJobDsl | null | undefined): Map<string,
       map.set(name.toLowerCase(), { name, expr, index, kind: 'GEN', gen });
       return;
     }
+    const guarded = unwrapRouteGuard(expr);
+    if (guarded) {
+      const guardedGen = parseGeneratorCall(guarded.expr);
+      if (guardedGen) {
+        map.set(name.toLowerCase(), {
+          name,
+          expr,
+          index,
+          kind: 'GEN',
+          gen: guardedGen,
+          routeGuard: guarded.cond,
+        });
+        return;
+      }
+    }
     const lookup = parseLookupCall(expr);
     if (lookup) {
       map.set(name.toLowerCase(), { name, expr, index, kind: 'LOOKUP', lookup });
+      return;
+    }
+    if (/^_share_/i.test(name)) {
+      const formulaGuarded = guarded && isSeqConsumingExpr(guarded.expr) ? guarded : null;
+      map.set(name.toLowerCase(), {
+        name,
+        expr,
+        index,
+        kind: 'SHARED_FORMULA',
+        rawFormula: formulaGuarded ? formulaGuarded.expr : expr,
+        routeGuard: formulaGuarded ? formulaGuarded.cond : undefined,
+      });
       return;
     }
     map.set(name.toLowerCase(), { name, expr, index, kind: 'CUSTOM' });
@@ -803,6 +937,35 @@ export function summarizeGenExpr(genType: IdGenType, seqCode?: string, seqTarget
   return 'UUID';
 }
 
+function findCtxOwnerRef(
+  dsl: MappingJobDsl | null | undefined,
+  varName: string,
+  allRefs: Array<{ targetIdx: number; fieldIdx: number; table: string; targetCol: string }>
+): { targetIdx: number; fieldIdx: number; table: string; targetCol: string } | undefined {
+  if (allRefs.length === 0) return undefined;
+  const varLower = varName.trim().toLowerCase();
+  if (
+    dsl?.idMappingOutput?.enabled &&
+    dsl.idMappingOutput.newKeyExpr?.trim().toLowerCase() === `$ctx.${varLower}`
+  ) {
+    const t0Ref = allRefs.find((r) => r.targetIdx === 0);
+    if (t0Ref) return t0Ref;
+  }
+  if (varLower.startsWith('_share_')) {
+    const stem = varLower.slice('_share_'.length).replace(/_\d+$/, '');
+    const exactMatch = allRefs.find(
+      (r) => `${sanitizeVarPart(r.table)}_${sanitizeVarPart(r.targetCol)}` === stem
+    );
+    if (exactMatch) return exactMatch;
+  }
+  if (varLower.startsWith('_pk_')) {
+    const stem = varLower.slice('_pk_'.length).replace(/_\d+$/, '');
+    const tblMatch = allRefs.find((r) => sanitizeVarPart(r.table) === stem);
+    if (tblMatch) return tblMatch;
+  }
+  return allRefs[0];
+}
+
 // =========================================================================
 // 1. Reverse Decoder: Standard DSL -> Visual SourceIntent (100% legacy compat)
 // =========================================================================
@@ -835,19 +998,25 @@ export function decodeFieldIntent(
   if (ctxRef) {
     const def = ctxMap.get(ctxRef.varName.toLowerCase());
     if (def && def.kind === 'GEN' && def.gen && !ctxRef.propCol && ctxRef.defaultVal === undefined) {
-      // Determine whether this field is the owner (primary PK) or a secondary 1:N consumer
+      // Determine whether this field is the owner or a split-table consumer (supports ANY target index!)
       const allRefs = dsl ? countCtxFieldRefs(dsl, def.name.toLowerCase()) : [];
-      const firstRef = allRefs[0];
-      const isSecondarySplitConsumer =
-        targetIdx > 0 && firstRef && firstRef.targetIdx === 0;
+      const ownerRef = findCtxOwnerRef(dsl, def.name, allRefs);
+      const isConsumer = Boolean(
+        ownerRef && (ownerRef.targetIdx !== targetIdx || ownerRef.fieldIdx !== fieldIdx)
+      );
 
-      if (isSecondarySplitConsumer) {
+      if (isConsumer && ownerRef) {
         return {
           kind: 'SHARED_SPLIT_PK',
           ctxVarName: def.name,
-          primaryTable: firstRef.table,
-          primaryTargetCol: firstRef.targetCol,
+          primaryTable: ownerRef.table,
+          primaryTargetIdx: ownerRef.targetIdx,
+          primaryTargetCol: ownerRef.targetCol,
+          primaryFieldIdx: ownerRef.fieldIdx,
           genSummary: summarizeGenExpr(def.gen.genType, def.gen.seqCode, def.gen.seqTargetTable),
+          sourceKind: 'ID_GEN',
+          isPkShare: true,
+          routeGuarded: Boolean(def.routeGuard),
         };
       }
 
@@ -869,7 +1038,58 @@ export function decodeFieldIntent(
         trimOldKey: Boolean(oldUnwrapped?.trimmed),
         domain: exposes ? idOut?.domain?.trim() : undefined,
         backedByCtxVar: def.name,
+        routeGuarded: Boolean(def.routeGuard),
       };
+    }
+
+    if (def && def.kind === 'SHARED_FORMULA' && !ctxRef.propCol && ctxRef.defaultVal === undefined) {
+      const allRefs = dsl ? countCtxFieldRefs(dsl, def.name.toLowerCase()) : [];
+      const ownerRef = findCtxOwnerRef(dsl, def.name, allRefs);
+      const isConsumer = Boolean(
+        ownerRef && (ownerRef.targetIdx !== targetIdx || ownerRef.fieldIdx !== fieldIdx)
+      );
+      const formulaBody = def.rawFormula ?? def.expr;
+      if (isConsumer && ownerRef) {
+        return {
+          kind: 'SHARED_SPLIT_PK',
+          ctxVarName: def.name,
+          primaryTable: ownerRef.table,
+          primaryTargetIdx: ownerRef.targetIdx,
+          primaryTargetCol: ownerRef.targetCol,
+          primaryFieldIdx: ownerRef.fieldIdx,
+          genSummary: summarizeFormulaExpr(formulaBody),
+          sourceKind: 'FORMULA',
+          isPkShare: false,
+          routeGuarded: Boolean(def.routeGuard),
+        };
+      }
+      const peers = dsl ? countCtxFieldRefs(dsl, def.name.toLowerCase(), targetIdx, fieldIdx) : [];
+      return {
+        kind: 'RAW_EXPR',
+        expr: formulaBody,
+        backedByCtxVar: def.name,
+        sharedPeerCount: peers.length,
+        routeGuarded: Boolean(def.routeGuard),
+      };
+    }
+
+    if (def && def.kind === 'CUSTOM' && !ctxRef.propCol && ctxRef.defaultVal === undefined) {
+      const allRefs = dsl ? countCtxFieldRefs(dsl, def.name.toLowerCase()) : [];
+      const ownerRef = findCtxOwnerRef(dsl, def.name, allRefs);
+      // Only decode as split share when another target table references the same custom $ctx var
+      if (ownerRef && ownerRef.targetIdx !== targetIdx) {
+        return {
+          kind: 'SHARED_SPLIT_PK',
+          ctxVarName: def.name,
+          primaryTable: ownerRef.table,
+          primaryTargetIdx: ownerRef.targetIdx,
+          primaryTargetCol: ownerRef.targetCol,
+          primaryFieldIdx: ownerRef.fieldIdx,
+          genSummary: `$ctx.${def.name}`,
+          sourceKind: 'CTX_VAR',
+          isPkShare: false,
+        };
+      }
     }
 
     if (def && def.kind === 'LOOKUP' && def.lookup) {
@@ -1077,7 +1297,16 @@ export function classifyContextVars(dsl: MappingJobDsl | null | undefined): Clas
         name,
         expr,
         category: 'MANAGED_GEN',
-        summary: `共用主键 · ${summarizeGenExpr(def.gen.genType, def.gen.seqCode, def.gen.seqTargetTable)}`,
+        summary: `共用主键 · ${summarizeGenExpr(def.gen.genType, def.gen.seqCode, def.gen.seqTargetTable)}${def.routeGuard ? '（分流守卫）' : ''}`,
+        consumers,
+      });
+    } else if (def?.kind === 'SHARED_FORMULA') {
+      out.push({
+        index,
+        name,
+        expr,
+        category: 'MANAGED_SHARED_FIELD',
+        summary: `拆表共用公式 · ${summarizeFormulaExpr(def.rawFormula ?? expr)}${def.routeGuard ? '（分流守卫）' : ''}`,
         consumers,
       });
     } else if (def?.kind === 'LOOKUP' && def.lookup) {
@@ -1136,6 +1365,220 @@ export function discoverReusableLookups(
   });
 
   return Array.from(seen.values());
+}
+
+/**
+ * Discovers all shareable fields from sibling target tables in a 1:N split task.
+ * - Supports any target table (not only targets[0]), including 1:3+ chained splits.
+ * - Supports both ID_GEN fields (PK or business numbers) and RAW_EXPR / custom $ctx formulas.
+ * - Automatically excludes targets with rowExplode enabled (cannot hoist 1-to-many rows to row-level $ctx).
+ * - Deduplicates penetrating shares and prevents self/circular references.
+ */
+export function discoverShareableSplitFields(
+  dsl: MappingJobDsl | null | undefined,
+  currentTargetIdx: number,
+  currentFieldIdx: number,
+  targetColsMap?: Record<string, ColumnMeta[]>,
+  providers: IdMapProviderVo[] = [],
+  currentTargetColHint?: string
+): ShareableSplitDiscovery {
+  const empty: ShareableSplitDiscovery = { candidates: [], excludedExplodeTables: [] };
+  if (!dsl || !dsl.targets || dsl.targets.length <= 1) return empty;
+
+  const ctxMap = parseAllContextVars(dsl);
+  // Check if current field itself owns a $ctx var so we never suggest circular references back to itself
+  const curFm = dsl.targets[currentTargetIdx]?.fieldMappings?.[currentFieldIdx];
+  const curIntent = curFm ? decodeFieldIntent(dsl, currentTargetIdx, currentFieldIdx, curFm, providers) : null;
+  const currentOwnedCtxLower =
+    curIntent && 'backedByCtxVar' in curIntent && curIntent.backedByCtxVar
+      ? curIntent.backedByCtxVar.toLowerCase()
+      : undefined;
+
+  const candidates: ShareableSplitField[] = [];
+  const excludedExplodeTables: Array<{ targetIdx: number; table: string }> = [];
+  const seenCtxVars = new Set<string>();
+  const hintLower = (currentTargetColHint || curFm?.targetCol || '').trim().toLowerCase();
+
+  dsl.targets.forEach((tgt, tIdx) => {
+    if (tIdx === currentTargetIdx) return;
+    if (tgt.rowExplode?.enabled) {
+      excludedExplodeTables.push({ targetIdx: tIdx, table: tgt.table || `目标表 ${tIdx + 1}` });
+      return;
+    }
+
+    const colMetas = (tgt.table && targetColsMap?.[tgt.table]) || [];
+    const colMetaMap = new Map<string, ColumnMeta>();
+    colMetas.forEach((c) => colMetaMap.set(c.name.toLowerCase(), c));
+
+    const hasRc = hasActiveRouteCondition(tgt.routeCondition);
+    const isEarlier = tIdx < currentTargetIdx;
+
+    (tgt.fieldMappings || []).forEach((fm, fIdx) => {
+      const colName = (fm.targetCol || '').trim();
+      if (!colName) return;
+      const meta = colMetaMap.get(colName.toLowerCase());
+      const isTargetPk = Boolean(meta?.primaryKey);
+      const dec = decodeFieldIntent(dsl, tIdx, fIdx, fm, providers);
+
+      // Skip consumers that already point to another table's $ctx (root owner is listed directly)
+      if (dec.kind === 'SHARED_SPLIT_PK') {
+        return;
+      }
+
+      if (dec.kind === 'ID_GEN') {
+        const ctxLower = dec.backedByCtxVar?.toLowerCase();
+        if (ctxLower && ctxLower === currentOwnedCtxLower) return;
+        if (ctxLower) {
+          if (seenCtxVars.has(ctxLower)) return;
+          seenCtxVars.add(ctxLower);
+        }
+        const nameBonus =
+          hintLower && (hintLower === colName.toLowerCase() || hintLower.endsWith('_id') || hintLower === 'id')
+            ? 15
+            : 0;
+        candidates.push({
+          targetIdx: tIdx,
+          fieldIdx: fIdx,
+          table: tgt.table || `目标表 ${tIdx + 1}`,
+          targetCol: colName,
+          targetColComment: meta?.comment,
+          isTargetPk,
+          category: 'ID_GEN',
+          summary: summarizeGenExpr(dec.genType, dec.seqCode, dec.seqTargetTable),
+          rawExpr: fm.expr || '',
+          ctxVarName: dec.backedByCtxVar,
+          hasRouteCondition: hasRc,
+          routeCondition: hasRc ? tgt.routeCondition : undefined,
+          priority: (isEarlier ? 120 : 70) + (isTargetPk ? 45 : 20) + nameBonus,
+        });
+        return;
+      }
+
+      if (dec.kind === 'RAW_EXPR') {
+        const formulaText = (dec.expr || '').trim();
+        if (!formulaText) return;
+        // Skip expressions referencing explode-only runtime variables
+        if (/(\$explodeIdx|\$explodeCol)\b/.test(formulaText)) return;
+
+        // Check if it's a direct custom $ctx var reference
+        const directCtx = parseDirectCtxAccess(formulaText);
+        if (directCtx && !directCtx.propCol) {
+          const ctxDef = ctxMap.get(directCtx.varName.toLowerCase());
+          if (!ctxDef || ctxDef.kind === 'LOOKUP') return;
+          const ctxLower = ctxDef.name.toLowerCase();
+          if (ctxLower === currentOwnedCtxLower) return;
+          if (seenCtxVars.has(ctxLower)) return;
+          seenCtxVars.add(ctxLower);
+          candidates.push({
+            targetIdx: tIdx,
+            fieldIdx: fIdx,
+            table: tgt.table || `目标表 ${tIdx + 1}`,
+            targetCol: colName,
+            targetColComment: meta?.comment,
+            isTargetPk,
+            category: 'CTX_VAR',
+            summary: `$ctx.${ctxDef.name}`,
+            rawExpr: ctxDef.expr,
+            ctxVarName: ctxDef.name,
+            hasRouteCondition: hasRc,
+            routeCondition: hasRc ? tgt.routeCondition : undefined,
+            priority: (isEarlier ? 55 : 25) + (isTargetPk ? 25 : 0),
+          });
+          return;
+        }
+
+        const ctxLower = dec.backedByCtxVar?.toLowerCase();
+        if (ctxLower && ctxLower === currentOwnedCtxLower) return;
+        if (ctxLower) {
+          if (seenCtxVars.has(ctxLower)) return;
+          seenCtxVars.add(ctxLower);
+        }
+        const seqBonus = isSeqConsumingExpr(formulaText) ? 20 : 0;
+        candidates.push({
+          targetIdx: tIdx,
+          fieldIdx: fIdx,
+          table: tgt.table || `目标表 ${tIdx + 1}`,
+          targetCol: colName,
+          targetColComment: meta?.comment,
+          isTargetPk,
+          category: 'FORMULA',
+          summary: summarizeFormulaExpr(formulaText),
+          rawExpr: formulaText,
+          ctxVarName: dec.backedByCtxVar,
+          hasRouteCondition: hasRc,
+          routeCondition: hasRc ? tgt.routeCondition : undefined,
+          priority: (isEarlier ? 45 : 20) + (isTargetPk ? 25 : 0) + seqBonus,
+        });
+      }
+    });
+  });
+
+  candidates.sort(
+    (a, b) => b.priority - a.priority || a.targetIdx - b.targetIdx || a.fieldIdx - b.fieldIdx
+  );
+  return { candidates, excludedExplodeTables };
+}
+
+/**
+ * Keeps route-condition guards on managed sequence-consuming contextVars owned by `targetIdx`
+ * synchronized whenever the user edits that target's `routeCondition`.
+ */
+export function syncRouteGuardForTarget(
+  dsl: MappingJobDsl,
+  targetIdx: number,
+  nextRouteCondition?: string
+): void {
+  if (!dsl.contextVars || dsl.contextVars.length === 0) return;
+  const parsed = parseAllContextVars(dsl);
+  const activeRc = hasActiveRouteCondition(nextRouteCondition);
+
+  dsl.contextVars.forEach((cv) => {
+    const name = (cv.name || '').trim();
+    if (!name || !/^_(pk|share)_/i.test(name)) return;
+    const def = parsed.get(name.toLowerCase());
+    if (!def || (def.kind !== 'GEN' && def.kind !== 'SHARED_FORMULA')) return;
+
+    const refs = countCtxFieldRefs(dsl, name.toLowerCase());
+    const owner = findCtxOwnerRef(dsl, name, refs);
+    if (!owner || owner.targetIdx !== targetIdx) return;
+
+    const innerExpr =
+      def.kind === 'GEN' && def.gen
+        ? buildGenExpr(
+            {
+              kind: 'ID_GEN',
+              genType: def.gen.genType,
+              seqCode: def.gen.seqCode,
+              padWidth: def.gen.padWidth,
+              seqTargetTable: def.gen.seqTargetTable,
+              exposeForChildren: false,
+            },
+            owner.table
+          )
+        : (def.rawFormula ?? def.expr);
+
+    if (!isSeqConsumingExpr(innerExpr)) return;
+
+    cv.expr = activeRc ? wrapRouteGuard(nextRouteCondition!.trim(), innerExpr) : innerExpr;
+  });
+}
+
+/**
+ * Cleans up orphaned managed $ctx variables and dangling idMappingOutput pointers after deleting a target table.
+ */
+export function cleanupManagedContextVarsAfterTargetRemoval(dsl: MappingJobDsl): void {
+  if (!dsl.contextVars) return;
+  gcUnusedManagedContextVars(dsl, []);
+  if (dsl.idMappingOutput?.enabled && dsl.idMappingOutput.newKeyExpr) {
+    const direct = parseDirectCtxAccess(dsl.idMappingOutput.newKeyExpr);
+    if (direct && /^_(pk|share)_/i.test(direct.varName)) {
+      const refs = countCtxFieldRefs(dsl, direct.varName.toLowerCase());
+      if (refs.length === 0) {
+        dsl.idMappingOutput.enabled = false;
+        gcUnusedManagedContextVars(dsl, [direct.varName]);
+      }
+    }
+  }
 }
 
 // =========================================================================
@@ -1233,7 +1676,7 @@ function gcUnusedManagedContextVars(dsl: MappingJobDsl, candidateVarNames: strin
     // Never auto-delete user custom variables
     if (!def || def.kind === 'CUSTOM') return true;
     // Only GC variables that were touched OR follow managed naming convention and have zero refs
-    const isManaged = candidateSet.has(name.toLowerCase()) || /^_(pk|lkp|src)_/i.test(name);
+    const isManaged = candidateSet.has(name.toLowerCase()) || /^_(pk|lkp|src|share)_/i.test(name);
     if (!isManaged) return true;
     return isCtxVarReferencedAnywhere(dsl, name);
   });
@@ -1299,10 +1742,38 @@ export function applyFieldIntent(
     fm.sourceCol = undefined;
     fm.expr = undefined;
   } else if (intent.kind === 'RAW_EXPR') {
-    fm.mode = 'EXPR';
-    fm.expr = intent.expr;
-    fm.sourceCol = undefined;
-    fm.constVal = undefined;
+    const prevSharedFormulaCtx =
+      prevIntent.kind === 'RAW_EXPR' && prevIntent.backedByCtxVar ? prevIntent.backedByCtxVar : undefined;
+    const prevPeers = prevSharedFormulaCtx
+      ? countCtxFieldRefs(dsl, prevSharedFormulaCtx.toLowerCase(), targetIdx, fieldIdx)
+      : [];
+    const scope = opts.sharedEditScope || 'SELF_ONLY';
+
+    if (prevSharedFormulaCtx && prevPeers.length > 0 && scope === 'ALL_SHARED') {
+      const existingCv = dsl.contextVars.find(
+        (c) => c.name.trim().toLowerCase() === prevSharedFormulaCtx.toLowerCase()
+      );
+      if (existingCv) {
+        const nextRaw = intent.expr.trim();
+        const useGuard = hasActiveRouteCondition(target.routeCondition) && isSeqConsumingExpr(nextRaw);
+        existingCv.expr = useGuard ? wrapRouteGuard(target.routeCondition!, nextRaw) : nextRaw;
+        if (useGuard) outcome.routeGuarded = true;
+      }
+      fm.mode = 'EXPR';
+      fm.expr = `$ctx.${prevSharedFormulaCtx}`;
+      fm.sourceCol = undefined;
+      fm.constVal = undefined;
+      outcome.mergedIntoCtxVar = prevSharedFormulaCtx;
+      outcome.sharedFormulaUpdatedAll = true;
+    } else {
+      if (prevSharedFormulaCtx && prevPeers.length > 0 && scope === 'SELF_ONLY') {
+        outcome.splitFromSharedCtx = true;
+      }
+      fm.mode = 'EXPR';
+      fm.expr = intent.expr;
+      fm.sourceCol = undefined;
+      fm.constVal = undefined;
+    }
   } else if (intent.kind === 'PARENT_PK') {
     const keyExpr = intent.trimKey ? `trim(${intent.localCol.trim()})` : intent.localCol.trim();
     const call = `idLookup(${quoteSingle(intent.domain.trim())}, ${keyExpr})`;
@@ -1313,33 +1784,90 @@ export function applyFieldIntent(
     fm.constVal = undefined;
     maybeAddDependsOn();
   } else if (intent.kind === 'SHARED_SPLIT_PK') {
-    // Reuse primary target's PK generator via $ctx (auto-hoisting primary PK if needed)
-    const primaryTarget = dsl.targets[0];
+    // Reuse ANY sibling non-exploded target's ID_GEN / RAW_EXPR / $ctx field via row-level $ctx
     let varName = intent.ctxVarName?.trim();
-    if (!varName && primaryTarget) {
-      // Find primary PK field
-      const primaryPkIdx = primaryTarget.fieldMappings.findIndex((f, i) => {
-        const dec = decodeFieldIntent(dsl, 0, i, f);
-        return dec.kind === 'ID_GEN';
-      });
-      if (primaryPkIdx >= 0) {
-        const pkFm = primaryTarget.fieldMappings[primaryPkIdx];
-        const pkDec = decodeFieldIntent(dsl, 0, primaryPkIdx, pkFm);
-        if (pkDec.kind === 'ID_GEN') {
-          if (pkDec.backedByCtxVar) {
-            varName = pkDec.backedByCtxVar;
-          } else {
-            varName = allocateUniqueCtxName(dsl, `_pk_${sanitizeVarPart(primaryTarget.table)}`);
-            dsl.contextVars.push({ name: varName, expr: buildGenExpr(pkDec, primaryTarget.table) });
-            pkFm.mode = 'EXPR';
-            pkFm.expr = `$ctx.${varName}`;
-            if (primaryTarget.pkStrategy?.mode === 'KEEP_SOURCE') {
-              primaryTarget.pkStrategy.mode = 'EXPR';
+    const hasExistingCtx = Boolean(
+      varName &&
+        dsl.contextVars.some((c) => c.name.trim().toLowerCase() === varName!.toLowerCase())
+    );
+
+    if (!hasExistingCtx) {
+      const srcTIdx =
+        typeof intent.primaryTargetIdx === 'number' &&
+        intent.primaryTargetIdx >= 0 &&
+        intent.primaryTargetIdx < dsl.targets.length
+          ? intent.primaryTargetIdx
+          : 0;
+      const srcTarget = dsl.targets[srcTIdx];
+      if (srcTarget && !srcTarget.rowExplode?.enabled) {
+        let srcFIdx =
+          typeof intent.primaryFieldIdx === 'number' &&
+          intent.primaryFieldIdx >= 0 &&
+          intent.primaryFieldIdx < srcTarget.fieldMappings.length
+            ? intent.primaryFieldIdx
+            : -1;
+        if (srcFIdx < 0 && intent.primaryTargetCol) {
+          srcFIdx = srcTarget.fieldMappings.findIndex(
+            (f) => f.targetCol?.toLowerCase() === intent.primaryTargetCol!.toLowerCase()
+          );
+        }
+        if (srcFIdx < 0) {
+          srcFIdx = srcTarget.fieldMappings.findIndex((f, i) => {
+            const dec = decodeFieldIntent(dsl, srcTIdx, i, f);
+            return dec.kind === 'ID_GEN';
+          });
+        }
+
+        if (srcFIdx >= 0) {
+          const srcFm = srcTarget.fieldMappings[srcFIdx];
+          const srcDec = decodeFieldIntent(dsl, srcTIdx, srcFIdx, srcFm);
+          const hasRc = hasActiveRouteCondition(srcTarget.routeCondition);
+
+          if (srcDec.kind === 'ID_GEN') {
+            if (srcDec.backedByCtxVar) {
+              varName = srcDec.backedByCtxVar;
+            } else {
+              varName = allocateUniqueCtxName(dsl, `_pk_${sanitizeVarPart(srcTarget.table)}`);
+              const rawGen = buildGenExpr(srcDec, srcTarget.table);
+              const needsGuard = hasRc && (srcDec.genType === 'TABLE_SEQ' || srcDec.genType === 'SEQ_NEXT');
+              const finalCtxExpr = needsGuard ? wrapRouteGuard(srcTarget.routeCondition!, rawGen) : rawGen;
+              if (needsGuard) outcome.routeGuarded = true;
+              dsl.contextVars.push({ name: varName, expr: finalCtxExpr });
+              srcFm.mode = 'EXPR';
+              srcFm.expr = `$ctx.${varName}`;
+              if (srcTarget.pkStrategy?.mode === 'KEEP_SOURCE') {
+                srcTarget.pkStrategy.mode = 'EXPR';
+              }
+            }
+          } else if (srcDec.kind === 'SHARED_SPLIT_PK' && srcDec.ctxVarName) {
+            // Penetrating share: reuse the underlying root $ctx var directly
+            varName = srcDec.ctxVarName;
+          } else if (srcDec.kind === 'RAW_EXPR' && srcDec.expr.trim()) {
+            const directCtx = parseDirectCtxAccess(srcDec.expr.trim());
+            if (directCtx && !directCtx.propCol) {
+              varName = directCtx.varName;
+            } else if (srcDec.backedByCtxVar) {
+              varName = srcDec.backedByCtxVar;
+            } else {
+              varName = allocateUniqueCtxName(
+                dsl,
+                `_share_${sanitizeVarPart(srcTarget.table)}_${sanitizeVarPart(srcFm.targetCol)}`
+              );
+              const rawFormula = srcDec.expr.trim();
+              const needsGuard = hasRc && isSeqConsumingExpr(rawFormula);
+              const finalCtxExpr = needsGuard
+                ? wrapRouteGuard(srcTarget.routeCondition!, rawFormula)
+                : rawFormula;
+              if (needsGuard) outcome.routeGuarded = true;
+              dsl.contextVars.push({ name: varName, expr: finalCtxExpr });
+              srcFm.mode = 'EXPR';
+              srcFm.expr = `$ctx.${varName}`;
             }
           }
         }
       }
     }
+
     varName = varName || '_pk_primary';
     fm.mode = 'EXPR';
     fm.expr = `$ctx.${varName}`;
@@ -1357,17 +1885,23 @@ export function applyFieldIntent(
     const needHoist = intent.exposeForChildren || otherRefsOnPrev.length > 0;
 
     if (needHoist) {
+      const needsGuard =
+        hasActiveRouteCondition(target.routeCondition) &&
+        (intent.genType === 'TABLE_SEQ' || intent.genType === 'SEQ_NEXT');
+      const hoistedExpr = needsGuard ? wrapRouteGuard(target.routeCondition!, rawGenExpr) : rawGenExpr;
+      if (needsGuard) outcome.routeGuarded = true;
+
       let varName = keepCtxVar;
       if (varName) {
         const existingCv = dsl.contextVars.find((c) => c.name.trim().toLowerCase() === varName!.toLowerCase());
         if (existingCv) {
-          existingCv.expr = rawGenExpr;
+          existingCv.expr = hoistedExpr;
         } else {
-          dsl.contextVars.push({ name: varName, expr: rawGenExpr });
+          dsl.contextVars.push({ name: varName, expr: hoistedExpr });
         }
       } else {
         varName = allocateUniqueCtxName(dsl, `_pk_${sanitizeVarPart(target.table)}`);
-        dsl.contextVars.push({ name: varName, expr: rawGenExpr });
+        dsl.contextVars.push({ name: varName, expr: hoistedExpr });
       }
       fm.mode = 'EXPR';
       fm.expr = `$ctx.${varName}`;

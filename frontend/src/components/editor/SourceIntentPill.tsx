@@ -23,7 +23,9 @@ export function getSemanticBridgeDisplay(
   if (normalizedMode === 'DICT') return { label: '字典翻译', tone: 'blue' };
   if (normalizedMode === 'CONST' || intent.kind === 'CONST') return { label: '固定值', tone: 'slate' };
   if (intent.kind === 'PARENT_PK') return { label: '关联主表', tone: 'blue' };
-  if (intent.kind === 'SHARED_SPLIT_PK') return { label: '共用主键', tone: 'blue' };
+  if (intent.kind === 'SHARED_SPLIT_PK') {
+    return { label: intent.isPkShare === false ? '引用拆表' : '共用主键', tone: 'blue' };
+  }
   if (intent.kind === 'TARGET_LOOKUP' || intent.kind === 'TARGET_LOOKUP_SQL') {
     return { label: '查新库', tone: 'green' };
   }
@@ -31,6 +33,9 @@ export function getSemanticBridgeDisplay(
     return { label: '查老库', tone: 'amber' };
   }
   if (intent.kind === 'ID_GEN') return { label: '生成ID', tone: 'violet' };
+  if (intent.kind === 'RAW_EXPR' && intent.backedByCtxVar) {
+    return { label: '共享公式', tone: 'violet' };
+  }
   if (normalizedMode === 'EXPR' || intent.kind === 'RAW_EXPR') return { label: '公式', tone: 'violet' };
   return { label: '直连', tone: 'neutral' };
 }
@@ -43,7 +48,8 @@ export function isRichVisualIntent(intent: SourceIntent): boolean {
     intent.kind === 'TARGET_LOOKUP_SQL' ||
     intent.kind === 'SOURCE_LOOKUP' ||
     intent.kind === 'SOURCE_LOOKUP_SQL' ||
-    intent.kind === 'ID_GEN'
+    intent.kind === 'ID_GEN' ||
+    (intent.kind === 'RAW_EXPR' && Boolean(intent.backedByCtxVar))
   );
 }
 
@@ -80,11 +86,37 @@ export default function SourceIntentPill({
   } else if (intent.kind === 'SHARED_SPLIT_PK') {
     toneClass = 'is-blue';
     icon = <Link2 size={12} strokeWidth={2} />;
-    tag = '共用主键';
+    const isFormulaShare = intent.sourceKind === 'FORMULA' || intent.sourceKind === 'CTX_VAR';
+    tag = intent.isPkShare === false ? '引用拆表' : '共用主键';
+    const tablePrefix =
+      typeof intent.primaryTargetIdx === 'number' ? `表${intent.primaryTargetIdx + 1} ` : '';
     mainText = intent.primaryTable
-      ? `${intent.primaryTable}.${intent.primaryTargetCol || 'ID'}`
+      ? `${tablePrefix}${intent.primaryTable}.${intent.primaryTargetCol || 'ID'}`
       : `$ctx.${intent.ctxVarName || 'newId'}`;
-    subText = intent.genSummary ? `与主表共用 ${intent.genSummary}` : '与主表共用同一个新ID';
+    if (isFormulaShare) {
+      subText = intent.genSummary
+        ? `与拆表共用公式：${intent.genSummary}`
+        : '与拆表共用同一公式计算结果';
+    } else {
+      subText = intent.genSummary
+        ? `与拆表共用 ${intent.genSummary}`
+        : '与拆表共用同一个新ID';
+    }
+    if (intent.routeGuarded) {
+      extraBadge = '分流守卫';
+    }
+  } else if (intent.kind === 'RAW_EXPR' && intent.backedByCtxVar) {
+    toneClass = 'is-violet';
+    icon = <Code2 size={12} strokeWidth={2} />;
+    tag = '共享公式';
+    const compactExpr = intent.expr.replace(/\s+/g, ' ').trim();
+    mainText = compactExpr.length > 40 ? `${compactExpr.slice(0, 40)}…` : compactExpr;
+    subText = '拆表共用此计算结果 · 点击可同步修改或单独编辑';
+    if ((intent.sharedPeerCount || 0) > 0) {
+      extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
+    } else if (intent.routeGuarded) {
+      extraBadge = '分流守卫';
+    }
   } else if (intent.kind === 'TARGET_LOOKUP') {
     toneClass = 'is-green';
     icon = <Search size={12} strokeWidth={2} />;

@@ -66,9 +66,11 @@ import {
 import {
   decodeFieldIntent,
   discoverReusableLookups,
+  discoverShareableSplitFields,
   type ApplyFieldIntentOptions,
   type IdGenType,
   type LookupCondition,
+  type ShareableSplitField,
   type SourceIntent,
 } from './sourceIntentCodec';
 import {
@@ -98,6 +100,7 @@ export interface SmartSourcePickerProps {
   srcColumns: ExprSourceColumn[];
   targetTables: TableSummary[];
   sourceTables: TableSummary[];
+  targetColsMap?: Record<string, ColumnMeta[]>;
   idMapProviders: IdMapProviderVo[];
   tableSeqEnabled: boolean;
   tableSeqEntries: TableSequenceEntry[];
@@ -248,6 +251,7 @@ export default function SmartSourcePicker({
   srcColumns,
   targetTables,
   sourceTables,
+  targetColsMap,
   idMapProviders,
   tableSeqEnabled,
   tableSeqEntries,
@@ -270,24 +274,39 @@ export default function SmartSourcePicker({
     [dsl, targetIdx, fieldIdx, field, idMapProviders]
   );
 
-  // Detect whether current task is 1:N and primary target has a PK generator we can share
-  const primarySplitPkInfo = useMemo(() => {
-    if (targetIdx <= 0 || !dsl.targets?.[0]) return null;
-    const primary = dsl.targets[0];
-    for (let i = 0; i < (primary.fieldMappings || []).length; i++) {
-      const dec = decodeFieldIntent(dsl, 0, i, primary.fieldMappings[i], idMapProviders);
-      if (dec.kind === 'ID_GEN') {
-        return {
-          primaryTable: primary.table,
-          primaryTargetCol: primary.fieldMappings[i].targetCol,
-          ctxVarName: dec.backedByCtxVar,
-          genType: dec.genType,
-          seqCode: dec.seqCode,
-        };
-      }
-    }
-    return null;
-  }, [dsl, targetIdx, idMapProviders]);
+  const isSplitJob = (dsl.targets?.length || 0) > 1;
+
+  // Discover all shareable fields across sibling non-exploded target tables (supports 1:2, 1:3+, ID_GEN & formulas)
+  const splitDiscovery = useMemo(
+    () =>
+      discoverShareableSplitFields(
+        dsl,
+        targetIdx,
+        fieldIdx,
+        targetColsMap,
+        idMapProviders,
+        field.targetCol
+      ),
+    [dsl, targetIdx, fieldIdx, targetColsMap, idMapProviders, field.targetCol]
+  );
+
+  const shareableSplitFields = splitDiscovery.candidates;
+  const excludedExplodeTables = splitDiscovery.excludedExplodeTables;
+
+  const genShareCandidates = useMemo(
+    () => shareableSplitFields.filter((c) => c.category === 'ID_GEN'),
+    [shareableSplitFields]
+  );
+  const formulaShareCandidates = useMemo(
+    () => shareableSplitFields.filter((c) => c.category !== 'ID_GEN'),
+    [shareableSplitFields]
+  );
+  const quickShareCandidates = useMemo(
+    () => (genShareCandidates.length > 0 ? genShareCandidates : shareableSplitFields).slice(0, 3),
+    [genShareCandidates, shareableSplitFields]
+  );
+
+  const [showFormulaSplitCandidates, setShowFormulaSplitCandidates] = useState(false);
 
   const otherProviders = useMemo(() => {
     const colHint = field.sourceCol || field.targetCol || '';
@@ -372,6 +391,10 @@ export default function SmartSourcePicker({
     setSharedEditScope('SELF_ONLY');
     setParentAutoDep(true);
     userClearedParentRef.current = false;
+    setShowFormulaSplitCandidates(
+      genShareCandidates.length === 0 ||
+        (initialIntent.kind === 'SHARED_SPLIT_PK' && initialIntent.sourceKind !== 'ID_GEN')
+    );
 
     const it = initialIntent;
     const fallbackSrcCol =
@@ -529,6 +552,10 @@ export default function SmartSourcePicker({
       setConstOrExpr('CONST');
       setConstVal(it.constVal ?? '');
       setRawExpr('');
+    } else if (it.kind === 'RAW_EXPR') {
+      setConstOrExpr('EXPR');
+      setConstVal(field.constVal ?? '');
+      setRawExpr(it.expr ?? '');
     } else {
       setConstOrExpr('EXPR');
       setConstVal(field.constVal ?? '');
@@ -753,7 +780,8 @@ export default function SmartSourcePicker({
   const sharedPeerCount = useMemo(() => {
     if (
       (tab === 'TARGET_LOOKUP' && (initialIntent.kind === 'TARGET_LOOKUP' || initialIntent.kind === 'TARGET_LOOKUP_SQL')) ||
-      (tab === 'SOURCE_LOOKUP' && (initialIntent.kind === 'SOURCE_LOOKUP' || initialIntent.kind === 'SOURCE_LOOKUP_SQL'))
+      (tab === 'SOURCE_LOOKUP' && (initialIntent.kind === 'SOURCE_LOOKUP' || initialIntent.kind === 'SOURCE_LOOKUP_SQL')) ||
+      (tab === 'CONST_EXPR' && initialIntent.kind === 'RAW_EXPR')
     ) {
       return initialIntent.sharedPeerCount || 0;
     }
@@ -1053,9 +1081,33 @@ export default function SmartSourcePicker({
     }
   };
 
+  const handleApplySplitShare = (candidate: ShareableSplitField) => {
+    onApply(
+      {
+        kind: 'SHARED_SPLIT_PK',
+        ctxVarName: candidate.ctxVarName,
+        primaryTable: candidate.table,
+        primaryTargetIdx: candidate.targetIdx,
+        primaryTargetCol: candidate.targetCol,
+        primaryFieldIdx: candidate.fieldIdx,
+        genSummary: candidate.summary,
+        sourceKind: candidate.category,
+        isPkShare: candidate.category === 'ID_GEN' || candidate.isTargetPk,
+      },
+      { currentJobCode, isTargetPkCol: Boolean(targetColMeta?.primaryKey) }
+    );
+    onClose();
+  };
+
   const handleSwitchToFormulaEscape = () => {
     setConstOrExpr('EXPR');
-    setRawExpr(field.mode === 'EXPR' && field.expr ? field.expr : currentDirectSrcCol);
+    if (initialIntent.kind === 'RAW_EXPR') {
+      setRawExpr(initialIntent.expr || '');
+    } else if (initialIntent.kind === 'SHARED_SPLIT_PK' && initialIntent.ctxVarName) {
+      setRawExpr(`$ctx.${initialIntent.ctxVarName}`);
+    } else {
+      setRawExpr(field.mode === 'EXPR' && field.expr ? field.expr : currentDirectSrcCol);
+    }
     setTab('CONST_EXPR');
   };
 
@@ -1241,7 +1293,10 @@ export default function SmartSourcePicker({
     if (constOrExpr === 'CONST') {
       onApply({ kind: 'CONST', constVal }, { currentJobCode });
     } else {
-      onApply({ kind: 'RAW_EXPR', expr: rawExpr }, { currentJobCode });
+      onApply(
+        { kind: 'RAW_EXPR', expr: rawExpr },
+        { currentJobCode, sharedEditScope }
+      );
     }
     onClose();
   };
@@ -1965,6 +2020,8 @@ export default function SmartSourcePicker({
         <div className="ssp-sidebar">
           {TAB_ITEMS.map((item) => {
             const active = tab === item.id;
+            const descText =
+              item.id === 'PARENT_PK' && isSplitJob ? '拆表共用 / 跨表关联' : item.desc;
             return (
               <div key={item.id} className={`ssp-nav-item-wrap${active ? ' is-active' : ''}`}>
                 <button
@@ -1975,7 +2032,7 @@ export default function SmartSourcePicker({
                   <span className="ssp-nav-icon">{item.icon}</span>
                   <span className="ssp-nav-text">
                     <span className="ssp-nav-label">{item.label}</span>
-                    <span className="ssp-nav-desc">{item.desc}</span>
+                    <span className="ssp-nav-desc">{descText}</span>
                   </span>
                 </button>
                 <span className="ssp-nav-help-slot">
@@ -2010,6 +2067,50 @@ export default function SmartSourcePicker({
 
           {tab === 'DIRECT' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {isSplitJob && quickShareCandidates.length > 0 && (
+                <div className="ssp-split-quick-bar">
+                  <div className="ssp-split-quick-head">
+                    <span className="ssp-split-quick-title">
+                      <Link2 size={13} strokeWidth={2.1} />
+                      <span>本任务 1 拆多表快捷共用（点一下直接复用）：</span>
+                      <PickerHelpIcon helpKey="SPLIT_SHARED_PK" size={12} placement="bottomLeft" />
+                    </span>
+                    {shareableSplitFields.length > quickShareCandidates.length || formulaShareCandidates.length > 0 ? (
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-2xs)' }}
+                        onClick={() => {
+                          if (formulaShareCandidates.length > 0 && shareableSplitFields.length > genShareCandidates.length) {
+                            setShowFormulaSplitCandidates(true);
+                          }
+                          setTab('PARENT_PK');
+                        }}
+                      >
+                        查看全部 ({shareableSplitFields.length})
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div className="ssp-split-quick-chips">
+                    {quickShareCandidates.map((cand) => (
+                      <Button
+                        key={`${cand.targetIdx}_${cand.fieldIdx}`}
+                        size="small"
+                        onClick={() => handleApplySplitShare(cand)}
+                      >
+                        <span style={{ fontWeight: 600 }}>表{cand.targetIdx + 1}</span>
+                        <span className="mono" style={{ marginLeft: 4 }}>
+                          {cand.table}.{cand.targetCol}
+                        </span>
+                        <span style={{ color: 'var(--text-muted)', marginLeft: 4, fontSize: 'var(--fs-2xs)' }}>
+                          ({cand.category === 'ID_GEN' ? cand.summary : '公式'})
+                        </span>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {currentDirectSrcCol && (
                 <div className="ssp-upgrade-bar">
                   <div className="ssp-upgrade-title">
@@ -2126,41 +2227,113 @@ export default function SmartSourcePicker({
 
           {tab === 'PARENT_PK' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {primarySplitPkInfo && (
-                <div className="ssp-split-pk-card">
-                  <div style={{ flex: 1, minWidth: 0 }}>
+              {isSplitJob && (shareableSplitFields.length > 0 || excludedExplodeTables.length > 0) && (
+                <div className="ssp-split-pk-card is-multi">
+                  <div className="ssp-split-card-header">
                     <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                       <Link2 size={14} strokeWidth={2.1} />
-                      <span>同一张老表拆出的子表，可直接共用主表新主键</span>
+                      <span>复用本任务其他拆表字段（同源行共用，不会错位）</span>
                       <PickerHelpIcon helpKey="SPLIT_SHARED_PK" size={12} placement="bottomLeft" />
                     </div>
-                    <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginTop: 3 }}>
-                      与主表 <span className="mono">{primarySplitPkInfo.primaryTable}.{primarySplitPkInfo.primaryTargetCol}</span> 使用同一个新ID，不会错位
-                    </div>
+                    {formulaShareCandidates.length > 0 && (
+                      <Checkbox
+                        checked={showFormulaSplitCandidates}
+                        onChange={(e) => setShowFormulaSplitCandidates(e.target.checked)}
+                      >
+                        <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)' }}>
+                          含公式字段 ({formulaShareCandidates.length})
+                        </span>
+                      </Checkbox>
+                    )}
                   </div>
-                  <Button
-                    type="primary"
-                    size="small"
-                    onClick={() => {
-                      onApply(
-                        {
-                          kind: 'SHARED_SPLIT_PK',
-                          ctxVarName: primarySplitPkInfo.ctxVarName,
-                          primaryTable: primarySplitPkInfo.primaryTable,
-                          primaryTargetCol: primarySplitPkInfo.primaryTargetCol,
-                        },
-                        { currentJobCode, isTargetPkCol: Boolean(targetColMeta?.primaryKey) }
+
+                  {(() => {
+                    const visibleList = showFormulaSplitCandidates
+                      ? shareableSplitFields
+                      : genShareCandidates;
+                    if (visibleList.length === 0) {
+                      return (
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+                          其他拆表暂未配置「自动生成 ID」字段
+                          {formulaShareCandidates.length > 0
+                            ? '，可勾选右上角「含公式字段」复用手写公式列。'
+                            : '（先在对应拆表配好新主键后即可在此一键共用）。'}
+                        </div>
                       );
-                      onClose();
-                    }}
-                  >
-                    直接共用主表主键
-                  </Button>
+                    }
+                    return (
+                      <div className="ssp-split-candidate-list">
+                        {visibleList.map((cand) => {
+                          const isCurrentShare =
+                            initialIntent.kind === 'SHARED_SPLIT_PK' &&
+                            ((cand.ctxVarName &&
+                              initialIntent.ctxVarName?.toLowerCase() === cand.ctxVarName.toLowerCase()) ||
+                              (initialIntent.primaryTargetIdx === cand.targetIdx &&
+                                initialIntent.primaryFieldIdx === cand.fieldIdx));
+                          const showGuardTag =
+                            cand.hasRouteCondition &&
+                            (cand.category === 'ID_GEN' || /\b(tableSeq|seqNext)\s*\(/i.test(cand.rawExpr));
+                          return (
+                            <div
+                              key={`${cand.targetIdx}_${cand.fieldIdx}`}
+                              className={`ssp-split-candidate-row${isCurrentShare ? ' is-current' : ''}`}
+                            >
+                              <div className="ssp-split-candidate-info">
+                                <div className="ssp-split-candidate-top">
+                                  <StatusPill tone="blue" style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px', lineHeight: 1.5 }}>
+                                    表{cand.targetIdx + 1}
+                                  </StatusPill>
+                                  <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                    {cand.table}.{cand.targetCol}
+                                  </span>
+                                  {cand.isTargetPk && <span className="dual-option-badge-pk">PK</span>}
+                                  <StatusPill
+                                    tone={cand.category === 'ID_GEN' ? 'violet' : 'neutral'}
+                                    style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px', lineHeight: 1.5 }}
+                                  >
+                                    {cand.category === 'ID_GEN' ? '生成ID' : cand.category === 'CTX_VAR' ? '上下文变量' : '公式'}
+                                  </StatusPill>
+                                  {showGuardTag && (
+                                    <Tooltip title={`源表配有分流条件，共用时自动加分流守卫避免跳号：${cand.routeCondition}`}>
+                                      <span>
+                                        <StatusPill tone="amber" style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px', lineHeight: 1.5 }}>
+                                          分流防跳号
+                                        </StatusPill>
+                                      </span>
+                                    </Tooltip>
+                                  )}
+                                </div>
+                                <div className="ssp-split-candidate-sub">
+                                  {cand.targetColComment ? `${cand.targetColComment} · ` : ''}
+                                  <span className="mono">{cand.summary}</span>
+                                </div>
+                              </div>
+                              <Button
+                                type={isCurrentShare ? 'default' : 'primary'}
+                                size="small"
+                                onClick={() => handleApplySplitShare(cand)}
+                              >
+                                {isCurrentShare ? '当前已用' : '直接共用'}
+                              </Button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {excludedExplodeTables.length > 0 && (
+                    <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                      注：已开启「行炸裂」的拆表（
+                      {excludedExplodeTables.map((x) => `表${x.targetIdx + 1} ${x.table}`).join('、')}
+                      ）每行产出多条记录，不能作为单值共享源头（但可引用非炸裂主表的主键）。
+                    </div>
+                  )}
                 </div>
               )}
 
               <div className="form-section-title" style={{ marginBottom: 0 }}>
-                按老外键找到主表的新主键
+                {isSplitJob ? '跨任务关联其他主表（按老外键换主表新主键）' : '按老外键找到主表的新主键'}
               </div>
 
               <div>
@@ -2331,6 +2504,40 @@ export default function SmartSourcePicker({
 
           {tab === 'ID_GEN' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {isSplitJob && genShareCandidates.length > 0 && initialIntent.kind !== 'ID_GEN' && (
+                <Alert
+                  type="info"
+                  showIcon
+                  message={
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 'var(--fs-xs)' }}>
+                        本任务 <strong>表{genShareCandidates[0].targetIdx + 1}</strong>{' '}
+                        <span className="mono">{genShareCandidates[0].table}.{genShareCandidates[0].targetCol}</span>{' '}
+                        已配置「{genShareCandidates[0].summary}」。如本列需共用同一 ID，请直接复用，避免重复发号导致主子表错位。
+                      </span>
+                      <Space size={6}>
+                        <Button
+                          type="primary"
+                          size="small"
+                          icon={<Link2 size={12} />}
+                          onClick={() => handleApplySplitShare(genShareCandidates[0])}
+                        >
+                          一键共用
+                        </Button>
+                        {genShareCandidates.length > 1 && (
+                          <Button
+                            size="small"
+                            onClick={() => setTab('PARENT_PK')}
+                          >
+                            选其他拆表
+                          </Button>
+                        )}
+                      </Space>
+                    </div>
+                  }
+                />
+              )}
+
               <div className="ssp-gen-grid">
                 {GEN_MODE_CARDS.map((card) => (
                   <div key={card.id} className={`ssp-gen-card-wrap${genType === card.id ? ' is-selected' : ''}`}>
@@ -2537,23 +2744,49 @@ export default function SmartSourcePicker({
                   />
                 </div>
               ) : (
-                <div>
-                  <div className="ssp-field-label">
-                    <span>自定义公式（支持自动补全与沙盒试算）</span>
-                    <PickerHelpIcon helpKey="CUSTOM_EXPR" size={12} placement="topLeft" />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {sharedPeerCount > 0 && (
+                    <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
+                        还有 {sharedPeerCount} 个拆表字段正在共用这个公式
+                      </div>
+                      <Radio.Group
+                        value={sharedEditScope}
+                        onChange={(e) => setSharedEditScope(e.target.value)}
+                      >
+                        <Space direction="vertical" size={4}>
+                          <Radio value="SELF_ONLY">
+                            <span style={{ fontSize: 'var(--fs-xs)' }}>
+                              <strong>只改这一列</strong>（断开共享，不影响其他拆表）
+                            </span>
+                          </Radio>
+                          <Radio value="ALL_SHARED">
+                            <span style={{ fontSize: 'var(--fs-xs)' }}>
+                              <strong>同时更新所有共用此公式的列</strong>（共 {sharedPeerCount + 1} 列）
+                            </span>
+                          </Radio>
+                        </Space>
+                      </Radio.Group>
+                    </div>
+                  )}
+                  <div>
+                    <div className="ssp-field-label">
+                      <span>自定义公式（支持自动补全与沙盒试算）</span>
+                      <PickerHelpIcon helpKey="CUSTOM_EXPR" size={12} placement="topLeft" />
+                    </div>
+                    <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
+                      <ExpressionEditor
+                        value={rawExpr}
+                        contextData={exprContextData}
+                        sampleRows={exprSampleRows}
+                        projectId={projectId}
+                        allowClear
+                        showInlineMessage
+                        placeholder="输入函数或字段，如 concat(A, '-', B)、now()"
+                        onChange={setRawExpr}
+                      />
+                    </Suspense>
                   </div>
-                  <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
-                    <ExpressionEditor
-                      value={rawExpr}
-                      contextData={exprContextData}
-                      sampleRows={exprSampleRows}
-                      projectId={projectId}
-                      allowClear
-                      showInlineMessage
-                      placeholder="输入函数或字段，如 concat(A, '-', B)、now()"
-                      onChange={setRawExpr}
-                    />
-                  </Suspense>
                 </div>
               )}
             </div>
