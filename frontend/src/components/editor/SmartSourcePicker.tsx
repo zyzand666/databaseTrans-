@@ -87,19 +87,19 @@ export interface SmartSourcePickerProps {
 }
 
 const TAB_ITEMS: Array<{ id: PickerTab; label: string; desc: string; icon: React.ReactNode }> = [
-  { id: 'DIRECT', label: '老表字段', desc: '直接取老列', icon: <Columns3 size={14} strokeWidth={1.9} /> },
-  { id: 'PARENT_PK', label: '主表新ID', desc: '主外键关联', icon: <KeyRound size={14} strokeWidth={1.9} /> },
-  { id: 'TARGET_LOOKUP', label: '查新库表', desc: '跨库查目标表', icon: <Search size={14} strokeWidth={1.9} /> },
-  { id: 'SOURCE_LOOKUP', label: '查老库表', desc: '老库独立表', icon: <Database size={14} strokeWidth={1.9} /> },
-  { id: 'ID_GEN', label: '自动发号', desc: '业务序号 / ID', icon: <Hash size={14} strokeWidth={1.9} /> },
-  { id: 'CONST_EXPR', label: '常量 / 公式', desc: '固定值与源码', icon: <Code2 size={14} strokeWidth={1.9} /> },
+  { id: 'DIRECT', label: '老表字段', desc: '直接取老表列', icon: <Columns3 size={14} strokeWidth={1.9} /> },
+  { id: 'PARENT_PK', label: '关联主表ID', desc: '取主表新主键', icon: <KeyRound size={14} strokeWidth={1.9} /> },
+  { id: 'TARGET_LOOKUP', label: '查新库表', desc: '从新库查值', icon: <Search size={14} strokeWidth={1.9} /> },
+  { id: 'SOURCE_LOOKUP', label: '查老库表', desc: '从老库查值', icon: <Database size={14} strokeWidth={1.9} /> },
+  { id: 'ID_GEN', label: '自动生成ID', desc: '序列表 / 自增', icon: <Hash size={14} strokeWidth={1.9} /> },
+  { id: 'CONST_EXPR', label: '固定值 / 公式', desc: '常量与自定义', icon: <Code2 size={14} strokeWidth={1.9} /> },
 ];
 
 const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string }> = [
-  { id: 'TABLE_SEQ', title: '业务序列表', desc: '前缀 + 补零 + 自动回写' },
-  { id: 'SEQ_NEXT', title: '目标表自增', desc: '纯数字高速递增' },
-  { id: 'SNOWFLAKE', title: '雪花 ID', desc: '64位全局唯一' },
-  { id: 'UUID32', title: 'UUID (32位)', desc: '无横杠随机串' },
+  { id: 'TABLE_SEQ', title: '业务序列表', desc: '带前缀补零，迁完自动更新' },
+  { id: 'SEQ_NEXT', title: '纯数字自增', desc: '按表连续递增' },
+  { id: 'SNOWFLAKE', title: '雪花 ID', desc: '全局唯一长数字' },
+  { id: 'UUID32', title: 'UUID', desc: '32位随机字符' },
 ];
 
 function scoreNameSimilarity(a?: string, b?: string): number {
@@ -483,7 +483,7 @@ export default function SmartSourcePicker({
         })
         .catch(() => {});
     }
-    message.success(`已复用 ${item.table} 的查询条件，请选择本列要取回的字段后点击应用`);
+    message.success(`已填入 ${item.table} 的查表条件，选好要取的列后点确定即可`);
   };
 
   const handleOneClickEnableParent = async () => {
@@ -496,7 +496,7 @@ export default function SmartSourcePicker({
       });
       if (updated?.domain) {
         setParentDomainManual(updated.domain);
-        message.success(`已自动为主表「${updated.jobName}」开启 ID 对照（分组 ${updated.domain}）`);
+        message.success(`已帮主表「${updated.jobName}」开启主键关联`);
       }
     } finally {
       setEnablingParent(false);
@@ -526,11 +526,11 @@ export default function SmartSourcePicker({
         ? selectedParentProvider.domain || ''
         : parentDomainManual.trim();
       if (!resolvedDomain) {
-        message.warning('请先为主表开启 ID 对照（点上方「一键为主表开启 ID 对照」），或选择已开对照的主表');
+        message.warning('请先点上方「一键帮主表开启」，或换一张已就绪的主表');
         return;
       }
       if (!parentLocalCol.trim()) {
-        message.warning('请选择本表用于关联主表的老表列');
+        message.warning('请选择本表对应的老外键列');
         return;
       }
       onApply(
@@ -562,7 +562,7 @@ export default function SmartSourcePicker({
           return;
         }
         if (lkpSqlIsRow && !lkpReturnCol.trim()) {
-          message.warning('单行查库模式请指定要取回的列名');
+          message.warning('请填写要取结果中的哪一列');
           return;
         }
         const args = lkpSqlArgsText
@@ -592,16 +592,16 @@ export default function SmartSourcePicker({
       }
 
       if (!lkpTable.trim()) {
-        message.warning(`请选择要查询的${isTgt ? '新库' : '老库'}表`);
+        message.warning(`请选择要查的${isTgt ? '新库' : '老库'}表`);
         return;
       }
       const validConds = lkpConditions.filter((c) => c.col.trim() && c.val.trim());
       if (validConds.length === 0) {
-        message.warning('请至少填写 1 条完整的匹配条件');
+        message.warning('请至少填写 1 条匹配条件');
         return;
       }
       if (!lkpReturnCol.trim()) {
-        message.warning('请选择要取回的目标列名');
+        message.warning('请选择要取哪一列的值');
         return;
       }
       onApply(
@@ -630,11 +630,11 @@ export default function SmartSourcePicker({
     if (tab === 'ID_GEN') {
       if (genType === 'TABLE_SEQ') {
         if (!tableSeqEnabled) {
-          message.warning('请先点击上方按钮关联新库业务序列表');
+          message.warning('请先点上方按钮配置业务序列表');
           return;
         }
         if (!genSeqCode.trim()) {
-          message.warning('请选择一个业务序列编码');
+          message.warning('请选择序列编码');
           return;
         }
       }
@@ -671,14 +671,14 @@ export default function SmartSourcePicker({
   const renderLookupForm = (isTgt: boolean) => {
     const tables = isTgt ? targetTables : sourceTables;
     const reusables = isTgt ? reusableTargetLookups : reusableSourceLookups;
-    const dbLabel = isTgt ? '新库（目标库）' : '老库（源库）';
+    const dbLabel = isTgt ? '新库' : '老库';
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {sharedPeerCount > 0 && (
           <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
             <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
-              当前查询正与本任务其他 {sharedPeerCount} 个字段共享（合并为 1 次查库）
+              还有 {sharedPeerCount} 个字段也在用这个查表条件
             </div>
             <Radio.Group
               value={sharedEditScope}
@@ -687,12 +687,12 @@ export default function SmartSourcePicker({
               <Space direction="vertical" size={4}>
                 <Radio value="SELF_ONLY">
                   <span style={{ fontSize: 'var(--fs-xs)' }}>
-                    <strong>仅修改当前列</strong>（若改动条件/排序将自动拆出独立查询，不影响其他列）
+                    <strong>只改这一列</strong>（不影响其他字段）
                   </span>
                 </Radio>
                 <Radio value="ALL_SHARED">
                   <span style={{ fontSize: 'var(--fs-xs)' }}>
-                    <strong>同步更新全部共享此查询的 {sharedPeerCount + 1} 列</strong>
+                    <strong>同时更新所有共用此查表的字段</strong>（共 {sharedPeerCount + 1} 列）
                   </span>
                 </Radio>
               </Space>
@@ -704,7 +704,7 @@ export default function SmartSourcePicker({
           <div className="ssp-reuse-banner">
             <div className="ssp-reuse-banner-title">
               <Zap size={13} strokeWidth={2.1} />
-              <span>复用本任务已建查询（自动合并为 1 次查库，共享 5 万条缓存）：</span>
+              <span>本表已查过这些表，点一下直接复用（只查一次库）：</span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
               {reusables.map((item, idx) => (
@@ -715,7 +715,7 @@ export default function SmartSourcePicker({
                 >
                   <span className="mono">{item.table}</span>
                   <span style={{ color: 'var(--text-muted)', marginLeft: 4 }}>
-                    (已在 {item.sampleFieldLabel} 使用)
+                    ({item.sampleFieldLabel} 在用)
                   </span>
                 </Button>
               ))}
@@ -725,15 +725,15 @@ export default function SmartSourcePicker({
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 550 }}>
-            {dbLabel}查询方式
+            查{dbLabel}方式
           </span>
           <Segmented
             size="small"
             value={lkpVisualOrSql}
             onChange={(v) => setLkpVisualOrSql(v as 'VISUAL' | 'SQL')}
             options={[
-              { label: '可视化选表（推荐）', value: 'VISUAL' },
-              { label: 'SQL 专家视图', value: 'SQL' },
+              { label: '表单选表', value: 'VISUAL' },
+              { label: '手写 SQL', value: 'SQL' },
             ]}
           />
         </div>
@@ -742,12 +742,12 @@ export default function SmartSourcePicker({
           <>
             <Row gutter={12}>
               <Col span={13}>
-                <div className="ssp-field-label">1. 查询哪张{dbLabel}表 *</div>
+                <div className="ssp-field-label">1. 查{dbLabel}哪张表 *</div>
                 <Select
                   showSearch
                   allowClear
                   style={{ width: '100%' }}
-                  placeholder={`搜索${dbLabel}表名或中文注释`}
+                  placeholder={`搜索${dbLabel}表名或注释`}
                   value={lkpTable || undefined}
                   optionFilterProp="label"
                   options={tables.map((t) => ({
@@ -769,13 +769,13 @@ export default function SmartSourcePicker({
               </Col>
               <Col span={11}>
                 <div className="ssp-field-label">
-                  4. 返回哪一列 * {lkpColsLoading && <Spin size="small" style={{ marginLeft: 4 }} />}
+                  2. 取哪一列的值 * {lkpColsLoading && <Spin size="small" style={{ marginLeft: 4 }} />}
                 </div>
                 <Select
                   showSearch
                   allowClear
                   style={{ width: '100%' }}
-                  placeholder={lkpTable ? '选择要取回的列' : '请先选表'}
+                  placeholder={lkpTable ? '选择要取的列' : '请先选表'}
                   value={lkpReturnCol || undefined}
                   optionFilterProp="label"
                   options={lkpCols.map((c) => ({
@@ -797,7 +797,7 @@ export default function SmartSourcePicker({
                 }}
               >
                 <span className="ssp-field-label" style={{ marginBottom: 0 }}>
-                  2. 匹配条件（自动参数化防注入 + 5 万条 LRU 缓存） *
+                  3. 匹配条件 *
                 </span>
                 <Button
                   type="link"
@@ -818,7 +818,7 @@ export default function SmartSourcePicker({
                       size="small"
                       showSearch
                       style={{ flex: 1, minWidth: 130 }}
-                      placeholder="该表匹配列"
+                      placeholder="被查表的列"
                       value={cond.col || undefined}
                       optionFilterProp="label"
                       options={lkpCols.map((c) => ({
@@ -836,10 +836,10 @@ export default function SmartSourcePicker({
                     </span>
                     <Select
                       size="small"
-                      style={{ width: 112 }}
+                      style={{ width: 96 }}
                       value={cond.valType}
                       options={[
-                        { value: 'SOURCE_COL', label: '当前行老列' },
+                        { value: 'SOURCE_COL', label: '老表字段' },
                         { value: 'CONST', label: '固定值' },
                       ]}
                       onChange={(v) =>
@@ -861,7 +861,7 @@ export default function SmartSourcePicker({
                         size="small"
                         showSearch
                         style={{ flex: 1, minWidth: 130 }}
-                        placeholder="选择当前行老表列"
+                        placeholder="选老表字段"
                         value={cond.val || undefined}
                         optionFilterProp="label"
                         options={srcColumns.map((c) => ({
@@ -879,7 +879,7 @@ export default function SmartSourcePicker({
                         size="small"
                         className="mono"
                         style={{ flex: 1, minWidth: 130 }}
-                        placeholder="输入固定值，如 1 或 DEFAULT_CODE"
+                        placeholder="输入固定值，如 1"
                         value={cond.val}
                         onChange={(e) =>
                           setLkpConditions((prev) =>
@@ -906,12 +906,12 @@ export default function SmartSourcePicker({
 
             <Row gutter={12}>
               <Col span={9}>
-                <div className="ssp-field-label">3. 多条时按哪列排序（选填）</div>
+                <div className="ssp-field-label">4. 多条时按哪列排（选填）</div>
                 <Select
                   showSearch
                   allowClear
                   style={{ width: '100%' }}
-                  placeholder="不排序（默认第1条）"
+                  placeholder="默认取第 1 条"
                   value={lkpOrderByCol || undefined}
                   optionFilterProp="label"
                   options={lkpCols.map((c) => ({
@@ -922,23 +922,23 @@ export default function SmartSourcePicker({
                 />
               </Col>
               <Col span={7}>
-                <div className="ssp-field-label">排序方向</div>
+                <div className="ssp-field-label">排序方式</div>
                 <Select
                   style={{ width: '100%' }}
                   disabled={!lkpOrderByCol}
                   value={lkpOrderDir}
                   options={[
-                    { value: 'DESC', label: '倒序（最新/最大）' },
-                    { value: 'ASC', label: '升序（最早/最小）' },
+                    { value: 'DESC', label: '倒序（取最新/最大）' },
+                    { value: 'ASC', label: '升序（取最早/最小）' },
                   ]}
                   onChange={(v) => setLkpOrderDir(v)}
                 />
               </Col>
               <Col span={8}>
-                <div className="ssp-field-label">5. 查不到兜底（选填）</div>
+                <div className="ssp-field-label">5. 查不到默认值（选填）</div>
                 <Input
                   className="mono"
-                  placeholder="留空返回 NULL"
+                  placeholder="留空为 NULL"
                   value={lkpDefaultVal}
                   onChange={(e) => setLkpDefaultVal(e.target.value)}
                 />
@@ -952,10 +952,10 @@ export default function SmartSourcePicker({
                 message={
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
-                      检测到新库表 <span className="mono">{lkpTable}</span> 由任务「{detectedUpstreamTargetJob.jobName}」迁入
+                      表 <span className="mono">{lkpTable}</span> 由「{detectedUpstreamTargetJob.jobName}」迁入
                     </span>
                     <Checkbox checked={lkpAutoDep} onChange={(e) => setLkpAutoDep(e.target.checked)}>
-                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动设为前置依赖</span>
+                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
                     </Checkbox>
                   </div>
                 }
@@ -965,10 +965,10 @@ export default function SmartSourcePicker({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-              适用于含 JOIN / LIKE / 子查询的复杂只读 SELECT 语句（历史复杂查库配置自动以此视图无损回显）。
+              复杂查询（如多表 JOIN、LIKE）可直接写 SELECT，用 ? 表示参数。
             </div>
             <div>
-              <div className="ssp-field-label">只读查询 SQL（支持 ? 参数占位符） *</div>
+              <div className="ssp-field-label">查询 SQL *</div>
               <Input.TextArea
                 rows={3}
                 className="mono"
@@ -979,7 +979,7 @@ export default function SmartSourcePicker({
             </div>
             <Row gutter={12}>
               <Col span={12}>
-                <div className="ssp-field-label">绑定参数（多个用逗号分隔，对应 ?）</div>
+                <div className="ssp-field-label">? 对应的参数（逗号分隔）</div>
                 <Input
                   className="mono"
                   placeholder="如 CLTNO, '1'"
@@ -988,19 +988,19 @@ export default function SmartSourcePicker({
                 />
               </Col>
               <Col span={6}>
-                <div className="ssp-field-label">返回模式</div>
+                <div className="ssp-field-label">查回方式</div>
                 <Select
                   style={{ width: '100%' }}
                   value={lkpSqlIsRow ? 'ROW' : 'SCALAR'}
                   options={[
-                    { value: 'ROW', label: '多列行 (Row)' },
-                    { value: 'SCALAR', label: '单列值 (Sql)' },
+                    { value: 'ROW', label: '查整行多列' },
+                    { value: 'SCALAR', label: '只查单个值' },
                   ]}
                   onChange={(v) => setLkpSqlIsRow(v === 'ROW')}
                 />
               </Col>
               <Col span={6}>
-                <div className="ssp-field-label">兜底值（选填）</div>
+                <div className="ssp-field-label">查不到默认值</div>
                 <Input
                   className="mono"
                   placeholder="留空为 NULL"
@@ -1011,10 +1011,10 @@ export default function SmartSourcePicker({
             </Row>
             {lkpSqlIsRow && (
               <div>
-                <div className="ssp-field-label">本字段取返回行的哪一列 *</div>
+                <div className="ssp-field-label">取结果中的哪一列 *</div>
                 <Input
                   className="mono"
-                  placeholder="输入 SELECT 中的列名，如 RATING_NBR"
+                  placeholder="填写 SELECT 里的列名，如 RATING_NBR"
                   value={lkpReturnCol}
                   onChange={(e) => setLkpReturnCol(e.target.value)}
                 />
@@ -1036,7 +1036,7 @@ export default function SmartSourcePicker({
       title={
         <Space size={8} wrap>
           <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" />
-          <span>配置字段数据来源</span>
+          <span>设置字段取值来源</span>
           {field.targetCol && (
             <StatusPill tone="green" mono>
               {targetTableName}.{field.targetCol}
@@ -1055,13 +1055,13 @@ export default function SmartSourcePicker({
             icon={<Code2 size={13} strokeWidth={1.9} />}
             onClick={handleSwitchToFormulaEscape}
           >
-            查看 / 转为自定义公式源码
+            切换为手写公式
           </Button>
           <Space size={8}>
             <Button onClick={onClose}>取消</Button>
             {tab !== 'DIRECT' && (
               <Button type="primary" onClick={handleSubmit}>
-                应用到该字段
+                确定
               </Button>
             )}
           </Space>
@@ -1100,7 +1100,7 @@ export default function SmartSourcePicker({
                   <div className="ssp-upgrade-title">
                     <Zap size={13} strokeWidth={2.1} />
                     <span>
-                      拿当前已选列 <span className="mono">{currentDirectSrcCol}</span> 快速加工（自动预填为关联键）：
+                      用 <span className="mono">{currentDirectSrcCol}</span> 做进一步转换：
                     </span>
                   </div>
                   <Space size={6} wrap style={{ marginTop: 6 }}>
@@ -1112,7 +1112,7 @@ export default function SmartSourcePicker({
                         setTab('PARENT_PK');
                       }}
                     >
-                      换算为主表新ID
+                      转成主表新ID
                     </Button>
                     <Button
                       size="small"
@@ -1123,7 +1123,7 @@ export default function SmartSourcePicker({
                         setTab('TARGET_LOOKUP');
                       }}
                     >
-                      去新库查
+                      去新库查值
                     </Button>
                     <Button
                       size="small"
@@ -1134,7 +1134,7 @@ export default function SmartSourcePicker({
                         setTab('SOURCE_LOOKUP');
                       }}
                     >
-                      去老库查
+                      去老库查值
                     </Button>
                     <Button
                       size="small"
@@ -1155,7 +1155,7 @@ export default function SmartSourcePicker({
                   searchInputRef.current = node?.input || null;
                 }}
                 allowClear
-                placeholder="搜索老表字段（按列名、中文注释或数据类型，点选即生效）..."
+                placeholder="搜索老表列名或注释，点击即选中..."
                 value={colSearch}
                 onChange={(e) => setColSearch(e.target.value)}
               />
@@ -1205,10 +1205,10 @@ export default function SmartSourcePicker({
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                       <Link2 size={14} strokeWidth={2.1} />
-                      <span>检测到 1:N 拆表子表，推荐直接复用主表新主键</span>
+                      <span>同一张老表拆出的子表，可直接共用主表新主键</span>
                     </div>
                     <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginTop: 3 }}>
-                      与主表 <span className="mono">{primarySplitPkInfo.primaryTable}.{primarySplitPkInfo.primaryTargetCol}</span> 共享同一个新发号（系统自动托管变量，绝不错位）
+                      与主表 <span className="mono">{primarySplitPkInfo.primaryTable}.{primarySplitPkInfo.primaryTargetCol}</span> 使用同一个新ID，不会错位
                     </div>
                   </div>
                   <Button
@@ -1227,26 +1227,26 @@ export default function SmartSourcePicker({
                       onClose();
                     }}
                   >
-                    一键复用主表新主键
+                    直接共用主表主键
                   </Button>
                 </div>
               )}
 
               <div className="form-section-title" style={{ marginBottom: 0 }}>
-                跨任务主外键换算（老外键 → 主表新主键）
+                按老外键找到主表的新主键
               </div>
 
               <div>
-                <div className="ssp-field-label">1. 选择关联的父表（主表任务） *</div>
+                <div className="ssp-field-label">1. 关联哪张主表 *</div>
                 <Select
                   showSearch
                   allowClear
                   style={{ width: '100%' }}
-                  placeholder="搜索主表任务名、源表或目标表"
+                  placeholder="搜索主表任务名或表名"
                   value={parentJobId || undefined}
                   optionFilterProp="label"
                   options={otherProviders.map(({ provider, score }) => {
-                    const badge = provider.idMappingEnabled ? '已开ID对照' : '未开对照(可一键补开)';
+                    const badge = provider.idMappingEnabled ? '已就绪' : '未开启（可一键开启）';
                     const rec = score >= 50 ? '【推荐】' : '';
                     return {
                       value: provider.jobId,
@@ -1269,19 +1269,19 @@ export default function SmartSourcePicker({
                   type="warning"
                   showIcon
                   icon={<AlertTriangle size={15} />}
-                  message={`主表「${selectedParentProvider.jobName}」尚未开启跨任务 ID 对照`}
+                  message={`主表「${selectedParentProvider.jobName}」还未开启主键关联记录`}
                   description={
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
                       <div style={{ fontSize: 'var(--fs-xs)' }}>
-                        不用退出当前页面切回主表：点下方按钮将自动托管主表发号变量、开启新旧主键对照并保存一条可回滚的版本快照。
+                        不用切回主表，点下方按钮直接帮它开启（会自动保存主表，可随时回滚）。
                       </div>
                       <Space size={8} wrap>
                         <Input
                           size="small"
                           className="mono"
                           style={{ width: 210 }}
-                          addonBefore="主表老键"
-                          placeholder={selectedParentProvider.sourcePkCols?.[0] || '自动探测老主键'}
+                          addonBefore="主表老主键"
+                          placeholder={selectedParentProvider.sourcePkCols?.[0] || '自动识别'}
                           value={enableOldKeyOverride}
                           onChange={(e) => setEnableOldKeyOverride(e.target.value)}
                         />
@@ -1292,7 +1292,7 @@ export default function SmartSourcePicker({
                           icon={<Zap size={12} />}
                           onClick={handleOneClickEnableParent}
                         >
-                          一键为主表开启 ID 对照
+                          一键帮主表开启
                         </Button>
                       </Space>
                     </div>
@@ -1307,7 +1307,7 @@ export default function SmartSourcePicker({
                   icon={<CheckCircle2 size={15} />}
                   message={
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
-                      主表对照已就绪：按老键 <span className="mono">{selectedParentProvider.oldKeyExpr}</span> → 新主键（分组 <span className="mono">{selectedParentProvider.domain}</span>）
+                      主表已就绪：按老表 <span className="mono">{selectedParentProvider.oldKeyExpr}</span> 自动换成新主键
                     </span>
                   }
                 />
@@ -1315,11 +1315,11 @@ export default function SmartSourcePicker({
 
               <Row gutter={12}>
                 <Col span={14}>
-                  <div className="ssp-field-label">2. 本表用哪一列去匹配老主表？ *</div>
+                  <div className="ssp-field-label">2. 本表对应的老外键列 *</div>
                   <Select
                     showSearch
                     style={{ width: '100%' }}
-                    placeholder="选择本表外键列"
+                    placeholder="选老表里的外键列"
                     value={parentLocalCol || undefined}
                     optionFilterProp="label"
                     options={srcColumns.map((c) => ({
@@ -1330,10 +1330,10 @@ export default function SmartSourcePicker({
                   />
                 </Col>
                 <Col span={10}>
-                  <div className="ssp-field-label">3. 查不到兜底值（选填）</div>
+                  <div className="ssp-field-label">3. 找不到时的默认值（选填）</div>
                   <Input
                     className="mono"
-                    placeholder="留空返回 NULL"
+                    placeholder="留空为 NULL"
                     value={parentDefaultVal}
                     onChange={(e) => setParentDefaultVal(e.target.value)}
                   />
@@ -1342,14 +1342,12 @@ export default function SmartSourcePicker({
 
               <Space size={16} wrap>
                 <Checkbox checked={parentTrimKey} onChange={(e) => setParentTrimKey(e.target.checked)}>
-                  <span style={{ fontSize: 'var(--fs-xs)' }}>
-                    匹配前自动去首尾空格（<span className="mono">trim</span>）
-                  </span>
+                  <span style={{ fontSize: 'var(--fs-xs)' }}>匹配前去首尾空格</span>
                 </Checkbox>
                 {selectedParentProvider && (
                   <Checkbox checked={parentAutoDep} onChange={(e) => setParentAutoDep(e.target.checked)}>
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
-                      自动将主表「{selectedParentProvider.jobName}」设为前置依赖
+                      自动先跑主表「{selectedParentProvider.jobName}」，再跑本表
                     </span>
                   </Checkbox>
                 )}
@@ -1381,7 +1379,7 @@ export default function SmartSourcePicker({
                   <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                       <span className="ssp-field-label" style={{ marginBottom: 0 }}>
-                        选择业务序列编码（自动按表名置顶推荐） *
+                        选择序列编码 *
                       </span>
                       <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={onOpenTableSeqModal}>
                         管理序列表
@@ -1390,14 +1388,14 @@ export default function SmartSourcePicker({
                     <Select
                       showSearch
                       style={{ width: '100%' }}
-                      placeholder="搜索或选择序列表编码"
+                      placeholder="搜索或选择序列编码"
                       value={genSeqCode || undefined}
                       optionFilterProp="label"
                       options={sortedSeqEntries.map((e, idx) => {
                         const isRec = idx === 0 && scoreNameSimilarity(targetTableName, e.code) >= 30;
                         return {
                           value: e.code,
-                          label: `${isRec ? '【推荐】' : ''}${e.code} · 当前 ${e.currentValue} → 下一号预览：${e.formattedNextPreview || e.nextPreview}`,
+                          label: `${isRec ? '【推荐】' : ''}${e.code} · 当前 ${e.currentValue} → 下一个号：${e.formattedNextPreview || e.nextPreview}`,
                         };
                       })}
                       onChange={(v) => setGenSeqCode(v || '')}
@@ -1407,11 +1405,11 @@ export default function SmartSourcePicker({
                       if (!entry) return null;
                       return (
                         <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                          <span>下一号预览：</span>
+                          <span>下一个号：</span>
                           <StatusPill tone="violet" mono>
                             {entry.formattedNextPreview || String(entry.nextPreview)}
                           </StatusPill>
-                          <span>（迁完自动回写最新数字序号，Dry-Run 试跑绝不回写）</span>
+                          <span>（迁完自动更新序号，试跑不影响）</span>
                         </div>
                       );
                     })()}
@@ -1420,15 +1418,15 @@ export default function SmartSourcePicker({
                   <Alert
                     type="warning"
                     showIcon
-                    message="当前项目尚未关联新库业务序列表"
+                    message="还没配置业务序列表"
                     description={
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
                         <span style={{ fontSize: 'var(--fs-xs)' }}>
-                          无需退出当前映射编辑器，点击下方按钮原地配置新库公共序列表，保存后立即可选编码：
+                          点下方按钮直接选定新库序列表，配完马上就能选编码：
                         </span>
                         <div>
                           <Button type="primary" size="small" icon={<Hash size={12} />} onClick={onOpenTableSeqModal}>
-                            30 秒关联新库业务序列表
+                            去配置业务序列表
                           </Button>
                         </div>
                       </div>
@@ -1437,7 +1435,7 @@ export default function SmartSourcePicker({
                 )
               ) : genType === 'SEQ_NEXT' ? (
                 <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
-                  <div className="ssp-field-label">自增归属目标表名</div>
+                  <div className="ssp-field-label">目标表名</div>
                   <Input
                     className="mono"
                     value={genSeqTargetTable}
@@ -1448,24 +1446,24 @@ export default function SmartSourcePicker({
               ) : (
                 <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
                   {genType === 'SNOWFLAKE'
-                    ? '每行自动生成 1 个全局唯一的 64 位长整型雪花分布式主键，不依赖数据库序列。'
-                    : '每行自动生成 1 个 32 位无连字符 UUID 字符串主键。'}
+                    ? '每行自动生成唯一的 64 位长数字 ID。'
+                    : '每行自动生成 32 位随机字符 ID。'}
                 </div>
               )}
 
               <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                 <Checkbox checked={genExpose} onChange={(e) => setGenExpose(e.target.checked)}>
                   <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                    允许其他子表通过老主键关联此新主键（自动托管共享变量 + 跨任务对照）
+                    让其他子表能关联这个新主键
                   </span>
                 </Checkbox>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', paddingLeft: 24, marginTop: 3 }}>
-                  勾选后，下游子表在「主表新ID」下拉里可直接选到本表，且保证落库新主键与对照表 100% 一致。
+                  勾选后，子表可以直接按老主键找到这里生成的新主键。
                 </div>
                 {genExpose && (
                   <Row gutter={12} style={{ marginTop: 10, paddingLeft: 24 }}>
                     <Col span={13}>
-                      <div className="ssp-field-label">老表唯一识别列（供子表按此键反查）</div>
+                      <div className="ssp-field-label">老表主键列（子表按此列匹配）</div>
                       <Select
                         showSearch
                         style={{ width: '100%' }}
@@ -1480,8 +1478,8 @@ export default function SmartSourcePicker({
                     </Col>
                     <Col span={11}>
                       <div className="ssp-field-label">
-                        对照分组名（留空自动生成）
-                        <Tooltip title="历史已有分组名会自动保留，以免影响已配置好的下游子表">
+                        关联标识（留空自动生成）
+                        <Tooltip title="已配置过的标识会自动保留，不影响现有子表">
                           <span style={{ marginLeft: 4, color: 'var(--text-subtle)' }}>ⓘ</span>
                         </Tooltip>
                       </div>
@@ -1494,9 +1492,7 @@ export default function SmartSourcePicker({
                     </Col>
                     <Col span={24} style={{ marginTop: 8 }}>
                       <Checkbox checked={genTrimOldKey} onChange={(e) => setGenTrimOldKey(e.target.checked)}>
-                        <span style={{ fontSize: 'var(--fs-xs)' }}>
-                          老键自动去首尾空格（<span className="mono">trim</span>，适合 CHAR 定长老键）
-                        </span>
+                        <span style={{ fontSize: 'var(--fs-xs)' }}>老主键去首尾空格</span>
                       </Checkbox>
                     </Col>
                   </Row>
@@ -1511,13 +1507,13 @@ export default function SmartSourcePicker({
                 value={constOrExpr}
                 onChange={(v) => setConstOrExpr(v as 'CONST' | 'EXPR')}
                 options={[
-                  { label: '固定常量', value: 'CONST' },
-                  { label: '自定义 Aviator 公式（专家模式）', value: 'EXPR' },
+                  { label: '固定值', value: 'CONST' },
+                  { label: '手写公式', value: 'EXPR' },
                 ]}
               />
               {constOrExpr === 'CONST' ? (
                 <div>
-                  <div className="ssp-field-label">固定常量值（每行写入相同值）</div>
+                  <div className="ssp-field-label">固定值（每行写入相同内容）</div>
                   <Input
                     className="mono"
                     placeholder="如 0、MIGRATION、CNY"
@@ -1527,7 +1523,7 @@ export default function SmartSourcePicker({
                 </div>
               ) : (
                 <div>
-                  <div className="ssp-field-label">Aviator 公式源码（支持函数、源列、$ctx 自动补全与多行沙盒）</div>
+                  <div className="ssp-field-label">自定义公式（支持自动补全与沙盒试算）</div>
                   <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
                     <ExpressionEditor
                       value={rawExpr}

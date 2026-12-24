@@ -904,7 +904,7 @@ export function classifyContextVars(dsl: MappingJobDsl | null | undefined): Clas
         name,
         expr,
         category: 'MANAGED_GEN',
-        summary: `共享发号 · ${summarizeGenExpr(def.gen.genType, def.gen.seqCode, def.gen.seqTargetTable)}`,
+        summary: `共用主键 · ${summarizeGenExpr(def.gen.genType, def.gen.seqCode, def.gen.seqTargetTable)}`,
         consumers,
       });
     } else if (def?.kind === 'LOOKUP' && def.lookup) {
@@ -914,7 +914,7 @@ export function classifyContextVars(dsl: MappingJobDsl | null | undefined): Clas
         name,
         expr,
         category: isTgt ? 'MANAGED_TARGET_LOOKUP' : 'MANAGED_SOURCE_LOOKUP',
-        summary: `${isTgt ? '查新库缓存' : '查老库缓存'} · ${def.lookup.tableHint || '自定义 SQL'}`,
+        summary: `${isTgt ? '查新库复用' : '查老库复用'} · ${def.lookup.tableHint || '自定义 SQL'}`,
         consumers,
       });
     } else {

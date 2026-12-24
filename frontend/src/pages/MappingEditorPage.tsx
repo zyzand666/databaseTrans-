@@ -5758,15 +5758,13 @@ export default function MappingEditorPage() {
       const notes: string[] = [];
       if (outcome.addedDependsOn) {
         const depJob = allJobs.find((j) => j.jobCode.toLowerCase() === outcome.addedDependsOn!.toLowerCase());
-        notes.push(`已自动添加前置依赖「${depJob?.jobName || outcome.addedDependsOn}」`);
+        notes.push(`已自动设置先跑「${depJob?.jobName || outcome.addedDependsOn}」再跑本表`);
       }
       if (outcome.autoSyncedPkStrategy) {
-        notes.push('已自动同步主键策略为「公式生成」');
+        notes.push('已自动同步主键策略为公式生成');
       }
       if (outcome.splitFromSharedCtx) {
-        notes.push('已自动拆出独立查询，不影响其他共享列');
-      } else if (outcome.mergedIntoCtxVar) {
-        notes.push(`已自动托管至共享变量 $ctx.${outcome.mergedIntoCtxVar}`);
+        notes.push('已单独修改这一列，不影响其他字段');
       }
       if (notes.length > 0) {
         message.success(notes.join('；'));
@@ -8421,7 +8419,7 @@ export default function MappingEditorPage() {
                     </div>
                     {dsl.contextVars.length === 0 ? (
                       <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
-                        未配置（常规迁移与查库/主外键均已由来源列拾取器自动托管，仅复杂自定义计算时才需手动添加）
+                        常规的查表、主外键、序列表直接点来源列配置即可，无需在此填写
                       </div>
                     ) : (() => {
                       const classifiedVars = classifyContextVars(dsl);
@@ -8448,7 +8446,7 @@ export default function MappingEditorPage() {
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                                   {managedCtxExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                                   <Sparkles size={12} strokeWidth={2} />
-                                  <span>系统自动托管变量 ({managedVars.length})</span>
+                                  <span>系统自动生成的共享变量 ({managedVars.length})</span>
                                 </span>
                                 <Button
                                   size="small"
@@ -8460,7 +8458,7 @@ export default function MappingEditorPage() {
                                     if (!managedCtxEditMode) setManagedCtxExpanded(true);
                                   }}
                                 >
-                                  {managedCtxEditMode ? '收起源码编辑' : '展开源码编辑'}
+                                  {managedCtxEditMode ? '收起编辑' : '手动编辑'}
                                 </Button>
                               </div>
                               {managedCtxExpanded && !managedCtxEditMode && (

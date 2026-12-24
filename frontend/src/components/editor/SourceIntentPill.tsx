@@ -21,18 +21,18 @@ export function getSemanticBridgeDisplay(
   normalizedMode: string
 ): SemanticBridgeDisplay {
   if (normalizedMode === 'DICT') return { label: '字典翻译', tone: 'blue' };
-  if (normalizedMode === 'CONST' || intent.kind === 'CONST') return { label: '固定常量', tone: 'slate' };
-  if (intent.kind === 'PARENT_PK') return { label: '主外键', tone: 'blue' };
-  if (intent.kind === 'SHARED_SPLIT_PK') return { label: '共享主键', tone: 'blue' };
+  if (normalizedMode === 'CONST' || intent.kind === 'CONST') return { label: '固定值', tone: 'slate' };
+  if (intent.kind === 'PARENT_PK') return { label: '关联主表', tone: 'blue' };
+  if (intent.kind === 'SHARED_SPLIT_PK') return { label: '共用主键', tone: 'blue' };
   if (intent.kind === 'TARGET_LOOKUP' || intent.kind === 'TARGET_LOOKUP_SQL') {
     return { label: '查新库', tone: 'green' };
   }
   if (intent.kind === 'SOURCE_LOOKUP' || intent.kind === 'SOURCE_LOOKUP_SQL') {
     return { label: '查老库', tone: 'amber' };
   }
-  if (intent.kind === 'ID_GEN') return { label: '自动发号', tone: 'violet' };
-  if (normalizedMode === 'EXPR' || intent.kind === 'RAW_EXPR') return { label: '公式计算', tone: 'violet' };
-  return { label: '字段映射', tone: 'neutral' };
+  if (intent.kind === 'ID_GEN') return { label: '生成ID', tone: 'violet' };
+  if (normalizedMode === 'EXPR' || intent.kind === 'RAW_EXPR') return { label: '公式', tone: 'violet' };
+  return { label: '直连', tone: 'neutral' };
 }
 
 export function isRichVisualIntent(intent: SourceIntent): boolean {
@@ -74,17 +74,17 @@ export default function SourceIntentPill({
   if (intent.kind === 'PARENT_PK') {
     toneClass = 'is-blue';
     icon = <KeyRound size={12} strokeWidth={2} />;
-    tag = '主表新ID';
+    tag = '主表ID';
     mainText = intent.parentTargetTable || intent.parentJobName || intent.domain;
-    subText = `按 ${intent.localCol}${intent.trimKey ? ' (去空格)' : ''} 换算${intent.defaultVal ? ` · 兜底:${intent.defaultVal}` : ''}`;
+    subText = `按 ${intent.localCol}${intent.trimKey ? ' (去空格)' : ''} 匹配${intent.defaultVal ? ` · 默认:${intent.defaultVal}` : ''}`;
   } else if (intent.kind === 'SHARED_SPLIT_PK') {
     toneClass = 'is-blue';
     icon = <Link2 size={12} strokeWidth={2} />;
-    tag = '共享主表主键';
+    tag = '共用主键';
     mainText = intent.primaryTable
       ? `${intent.primaryTable}.${intent.primaryTargetCol || 'ID'}`
       : `$ctx.${intent.ctxVarName || 'newId'}`;
-    subText = intent.genSummary ? `与主表共用 ${intent.genSummary}` : '与主表共用同一新发号';
+    subText = intent.genSummary ? `与主表共用 ${intent.genSummary}` : '与主表共用同一个新ID';
   } else if (intent.kind === 'TARGET_LOOKUP') {
     toneClass = 'is-green';
     icon = <Search size={12} strokeWidth={2} />;
@@ -92,13 +92,13 @@ export default function SourceIntentPill({
     mainText = `${intent.table}.${intent.returnCol}`;
     const condDesc = intent.conditions
       .map((c) => `${c.col}=${c.valType === 'SOURCE_COL' ? c.val : `'${c.val}'`}`)
-      .join(' & ');
+      .join(' 且 ');
     const orderDesc = intent.orderByCol
-      ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '最新'}`
+      ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '取最新'}`
       : '';
-    subText = `${condDesc || '条件查库'}${orderDesc}`;
+    subText = `${condDesc || '按条件查表'}${orderDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
-      extraBadge = `合并×${(intent.sharedPeerCount || 0) + 1}列`;
+      extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
   } else if (intent.kind === 'TARGET_LOOKUP_SQL') {
     toneClass = 'is-green';
@@ -109,7 +109,7 @@ export default function SourceIntentPill({
       : intent.tableHint || '自定义查询';
     subText = intent.sql.length > 48 ? `${intent.sql.slice(0, 48)}…` : intent.sql;
     if ((intent.sharedPeerCount || 0) > 0) {
-      extraBadge = `合并×${(intent.sharedPeerCount || 0) + 1}列`;
+      extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
   } else if (intent.kind === 'SOURCE_LOOKUP') {
     toneClass = 'is-amber';
@@ -118,13 +118,13 @@ export default function SourceIntentPill({
     mainText = `${intent.table}.${intent.returnCol}`;
     const condDesc = intent.conditions
       .map((c) => `${c.col}=${c.valType === 'SOURCE_COL' ? c.val : `'${c.val}'`}`)
-      .join(' & ');
+      .join(' 且 ');
     const orderDesc = intent.orderByCol
-      ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '最新'}`
+      ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '取最新'}`
       : '';
-    subText = `${condDesc || '老库独立表'}${orderDesc}`;
+    subText = `${condDesc || '按条件查表'}${orderDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
-      extraBadge = `合并×${(intent.sharedPeerCount || 0) + 1}列`;
+      extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
   } else if (intent.kind === 'SOURCE_LOOKUP_SQL') {
     toneClass = 'is-amber';
@@ -135,33 +135,33 @@ export default function SourceIntentPill({
       : intent.tableHint || '自定义查询';
     subText = intent.sql.length > 48 ? `${intent.sql.slice(0, 48)}…` : intent.sql;
     if ((intent.sharedPeerCount || 0) > 0) {
-      extraBadge = `合并×${(intent.sharedPeerCount || 0) + 1}列`;
+      extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
   } else if (intent.kind === 'ID_GEN') {
     toneClass = 'is-violet';
     icon = <Hash size={12} strokeWidth={2} />;
     if (intent.genType === 'TABLE_SEQ') {
-      tag = '业务序号';
+      tag = '序列表';
       mainText = intent.seqCode || '未选编码';
       const entry = tableSeqEntries?.find(
         (e) => e.code.toLowerCase() === (intent.seqCode || '').toLowerCase()
       );
       if (entry?.formattedNextPreview) {
-        extraBadge = `预览 ${entry.formattedNextPreview}`;
+        extraBadge = `下号 ${entry.formattedNextPreview}`;
       }
     } else if (intent.genType === 'SEQ_NEXT') {
-      tag = '目标自增';
-      mainText = intent.seqTargetTable || '自动递增';
+      tag = '数字自增';
+      mainText = intent.seqTargetTable || '连续递增';
     } else if (intent.genType === 'SNOWFLAKE') {
       tag = '雪花 ID';
-      mainText = '64位全局唯一';
+      mainText = '全局唯一数字';
     } else {
-      tag = intent.genType === 'UUID32' ? 'UUID32' : 'UUID';
-      mainText = intent.genType === 'UUID32' ? '32位无横杠' : '36位标准串';
+      tag = 'UUID';
+      mainText = intent.genType === 'UUID32' ? '32位随机字符' : '36位随机字符';
     }
     subText = intent.exposeForChildren
-      ? `已开启跨任务对照（老键 ${intent.oldKeyCol || 'PK'}）`
-      : '点击可修改发号方式或开启子表关联';
+      ? `可供子表关联（按 ${intent.oldKeyCol || 'PK'}）`
+      : '点击修改，或开启子表关联';
   }
 
   const tooltipContent = (
@@ -185,7 +185,7 @@ export default function SourceIntentPill({
         </div>
       )}
       <div style={{ marginTop: 4, opacity: 0.72, fontSize: 11 }}>
-        点击打开可视化表单编辑（支持随时转为源码公式）
+        点击修改配置
       </div>
     </div>
   );

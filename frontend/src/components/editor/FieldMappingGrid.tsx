@@ -787,7 +787,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                   <button
                     type="button"
                     className="fm-light-action"
-                    title="打开可视化数据来源拾取器（主表新ID / 查新库 / 查老库 / 自动发号）"
+                    title="改为选老列 / 关联主表 / 查表 / 生成ID"
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpenSmartSourcePicker(uid);
@@ -845,7 +845,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                   <button
                     type="button"
                     className="fm-light-action"
-                    title="打开可视化数据来源拾取器"
+                    title="切换取值方式"
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpenSmartSourcePicker(uid);
@@ -895,13 +895,13 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 }}
                 title={
                   fm.sourceCol
-                    ? `老表列：${fm.sourceCol}${srcMeta?.comment ? ` · ${srcMeta.comment}` : ''}（点击可选老列，或一键换算主表新ID / 查新库 / 查老库）`
-                    : '点击选择老表列、主表新ID、查新库/老库或自动发号'
+                    ? `老表列：${fm.sourceCol}${srcMeta?.comment ? ` · ${srcMeta.comment}` : ''}（点击更换，或转为主表ID / 查新库 / 查老库）`
+                    : '点击选老列、关联主表、查表或生成ID'
                 }
               >
                 {!sourceStatus && <span className="fm-role-dot is-src" />}
                 <span className={`mono fm-light-text${fm.sourceCol ? '' : ' is-placeholder'}`}>
-                  {fm.sourceCol || '点击选老列 / 查库 / 发号...'}
+                  {fm.sourceCol || '点击选老列 / 查表 / 生成ID...'}
                 </span>
                 {onOpenSmartSourcePicker && (
                   <span className="fm-light-spark-hint" aria-hidden="true">
