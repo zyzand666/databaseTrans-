@@ -71,6 +71,12 @@ import {
   type LookupCondition,
   type SourceIntent,
 } from './sourceIntentCodec';
+import {
+  PickerHelpIcon,
+  PickerSelectionGuideTrigger,
+  getGenCardHelpKey,
+  getTabHelpKey,
+} from './SmartSourcePickerHelp';
 
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
 const SqlCodeEditor = lazy(() => import('./SqlCodeEditor'));
@@ -1321,6 +1327,7 @@ export default function SmartSourcePicker({
             <div className="ssp-reuse-banner-title">
               <Zap size={13} strokeWidth={2.1} />
               <span>本表已查过这些表，点一下直接复用（只查一次库）：</span>
+              <PickerHelpIcon helpKey="LOOKUP_REUSE" size={12} placement="bottomLeft" />
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
               {reusables.map((item, idx) => (
@@ -1340,8 +1347,9 @@ export default function SmartSourcePicker({
         )}
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 550 }}>
-            查{dbLabel}方式
+          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 550, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>查{dbLabel}方式</span>
+            <PickerHelpIcon helpKey="LOOKUP_MODE_SWITCH" size={12} placement="bottomLeft" />
           </span>
           <Segmented
             size="small"
@@ -1358,7 +1366,10 @@ export default function SmartSourcePicker({
           <>
             <Row gutter={12}>
               <Col span={13}>
-                <div className="ssp-field-label">1. 查{dbLabel}哪张表 *</div>
+                <div className="ssp-field-label">
+                  <span>1. 查{dbLabel}哪张表 *</span>
+                  <PickerHelpIcon helpKey="LOOKUP_TABLE_AND_COL" size={12} placement="topLeft" />
+                </div>
                 <Select
                   showSearch
                   allowClear
@@ -1418,7 +1429,8 @@ export default function SmartSourcePicker({
                 }}
               >
                 <span className="ssp-field-label" style={{ marginBottom: 0 }}>
-                  3. 匹配条件 *
+                  <span>3. 匹配条件 *</span>
+                  <PickerHelpIcon helpKey="LOOKUP_CONDITIONS" size={12} placement="topLeft" />
                 </span>
                 <Button
                   type="link"
@@ -1556,7 +1568,10 @@ export default function SmartSourcePicker({
 
             <Row gutter={12}>
               <Col span={9}>
-                <div className="ssp-field-label">4. 多条时按哪列排（选填）</div>
+                <div className="ssp-field-label">
+                  <span>4. 多条时按哪列排（选填）</span>
+                  <PickerHelpIcon helpKey="LOOKUP_ORDER" size={12} placement="topLeft" />
+                </div>
                 <Select
                   showSearch
                   allowClear
@@ -1586,7 +1601,10 @@ export default function SmartSourcePicker({
                 />
               </Col>
               <Col span={8}>
-                <div className="ssp-field-label">5. 查不到默认值（选填）</div>
+                <div className="ssp-field-label">
+                  <span>5. 查不到默认值（选填）</span>
+                  <PickerHelpIcon helpKey="LOOKUP_DEFAULT" size={12} placement="topRight" />
+                </div>
                 <Input
                   className="mono"
                   placeholder="留空为 NULL"
@@ -1611,12 +1629,15 @@ export default function SmartSourcePicker({
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
                       表 <span className="mono">{draft.table}</span> 由「{detectedUpstreamTargetJob.jobName}」迁入
                     </span>
-                    <Checkbox
-                      checked={draft.autoDep}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
-                    >
-                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
-                    </Checkbox>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Checkbox
+                        checked={draft.autoDep}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
+                      >
+                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
+                      </Checkbox>
+                      <PickerHelpIcon helpKey="LOOKUP_AUTO_DEP" size={12} placement="topRight" />
+                    </span>
                   </div>
                 }
               />
@@ -1628,7 +1649,10 @@ export default function SmartSourcePicker({
               复杂查询（如多表 JOIN、LIKE、WITH CTE）可直接写 SELECT，支持表名/字段自动补全，用 ? 表示按顺序绑定的参数。
             </div>
             <div>
-              <div className="ssp-field-label">查询 SQL *</div>
+              <div className="ssp-field-label">
+                <span>查询 SQL *</span>
+                <PickerHelpIcon helpKey="LOOKUP_SQL_EDITOR" size={12} placement="topLeft" />
+              </div>
               <Suspense fallback={<Input.TextArea rows={4} disabled placeholder="加载 SQL 编辑器..." />}>
                 <SqlCodeEditor
                   mode="query"
@@ -1655,7 +1679,8 @@ export default function SmartSourcePicker({
                 }}
               >
                 <span className="ssp-field-label" style={{ marginBottom: 0 }}>
-                  ? 绑定参数（有序，支持同一老表字段绑定多个 ? · 检测到 {placeholderCount} 个 ?）
+                  <span>? 绑定参数（有序，支持同一老表字段绑定多个 ? · 检测到 {placeholderCount} 个 ?）</span>
+                  <PickerHelpIcon helpKey="LOOKUP_SQL_ARGS" size={12} placement="topLeft" />
                 </span>
                 <Button
                   type="link"
@@ -1782,7 +1807,10 @@ export default function SmartSourcePicker({
 
             <Row gutter={12}>
               <Col span={10}>
-                <div className="ssp-field-label">查回方式</div>
+                <div className="ssp-field-label">
+                  <span>查回方式</span>
+                  <PickerHelpIcon helpKey="LOOKUP_SQL_RETURN_MODE" size={12} placement="topLeft" />
+                </div>
                 <Select
                   style={{ width: '100%' }}
                   value={draft.sqlIsRow ? 'ROW' : 'SCALAR'}
@@ -1794,7 +1822,10 @@ export default function SmartSourcePicker({
                 />
               </Col>
               <Col span={14}>
-                <div className="ssp-field-label">查不到默认值（选填）</div>
+                <div className="ssp-field-label">
+                  <span>查不到默认值（选填）</span>
+                  <PickerHelpIcon helpKey="LOOKUP_DEFAULT" size={12} placement="topRight" />
+                </div>
                 <Input
                   className="mono"
                   placeholder="留空为 NULL"
@@ -1811,7 +1842,10 @@ export default function SmartSourcePicker({
             </Row>
             {draft.sqlIsRow && (
               <div>
-                <div className="ssp-field-label">取结果中的哪一列 *</div>
+                <div className="ssp-field-label">
+                  <span>取结果中的哪一列 *</span>
+                  <PickerHelpIcon helpKey="LOOKUP_SQL_RETURN_MODE" size={12} placement="topLeft" />
+                </div>
                 <AutoComplete
                   style={{ width: '100%' }}
                   className="mono"
@@ -1837,12 +1871,15 @@ export default function SmartSourcePicker({
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
                       SQL 引用的表由「{detectedUpstreamTargetJob.jobName}」迁入
                     </span>
-                    <Checkbox
-                      checked={draft.autoDep}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
-                    >
-                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
-                    </Checkbox>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Checkbox
+                        checked={draft.autoDep}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
+                      >
+                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
+                      </Checkbox>
+                      <PickerHelpIcon helpKey="LOOKUP_AUTO_DEP" size={12} placement="topRight" />
+                    </span>
                   </div>
                 }
               />
@@ -1861,17 +1898,20 @@ export default function SmartSourcePicker({
       width="min(800px, 94vw)"
       destroyOnClose={false}
       title={
-        <Space size={8} wrap>
-          <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" />
-          <span>设置字段取值来源</span>
-          {field.targetCol && (
-            <StatusPill tone="green" mono>
-              {targetTableName}.{field.targetCol}
-              {targetColMeta?.comment ? ` (${targetColMeta.comment})` : ''}
-            </StatusPill>
-          )}
-          {targetColMeta?.primaryKey && <StatusPill tone="blue" mono>PK</StatusPill>}
-        </Space>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingRight: 26, flexWrap: 'wrap' }}>
+          <Space size={8} wrap>
+            <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" />
+            <span>设置字段取值来源</span>
+            {field.targetCol && (
+              <StatusPill tone="green" mono>
+                {targetTableName}.{field.targetCol}
+                {targetColMeta?.comment ? ` (${targetColMeta.comment})` : ''}
+              </StatusPill>
+            )}
+            {targetColMeta?.primaryKey && <StatusPill tone="blue" mono>PK</StatusPill>}
+          </Space>
+          <PickerSelectionGuideTrigger activeTab={tab} onPickTab={setTab} />
+        </div>
       }
       footer={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -1926,24 +1966,48 @@ export default function SmartSourcePicker({
           {TAB_ITEMS.map((item) => {
             const active = tab === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                className={`ssp-nav-item${active ? ' is-active' : ''}`}
-                onClick={() => setTab(item.id)}
-              >
-                <span className="ssp-nav-icon">{item.icon}</span>
-                <span className="ssp-nav-text">
-                  <span className="ssp-nav-label">{item.label}</span>
-                  <span className="ssp-nav-desc">{item.desc}</span>
+              <div key={item.id} className={`ssp-nav-item-wrap${active ? ' is-active' : ''}`}>
+                <button
+                  type="button"
+                  className={`ssp-nav-item${active ? ' is-active' : ''}`}
+                  onClick={() => setTab(item.id)}
+                >
+                  <span className="ssp-nav-icon">{item.icon}</span>
+                  <span className="ssp-nav-text">
+                    <span className="ssp-nav-label">{item.label}</span>
+                    <span className="ssp-nav-desc">{item.desc}</span>
+                  </span>
+                </button>
+                <span className="ssp-nav-help-slot">
+                  <PickerHelpIcon helpKey={getTabHelpKey(item.id)} size={13} placement="rightTop" />
                 </span>
-              </button>
+              </div>
             );
           })}
         </div>
 
         {/* Right Form Panel */}
         <div className="ssp-body">
+          {(() => {
+            const activeTabItem = TAB_ITEMS.find((t) => t.id === tab);
+            if (!activeTabItem) return null;
+            return (
+              <div className="ssp-mode-header">
+                <div className="ssp-mode-header-left">
+                  <span className="ssp-mode-header-icon">{activeTabItem.icon}</span>
+                  <span className="ssp-mode-header-title">{activeTabItem.label}</span>
+                  <span className="ssp-mode-header-desc">{activeTabItem.desc}</span>
+                </div>
+                <PickerHelpIcon
+                  helpKey={getTabHelpKey(tab)}
+                  size={12}
+                  label="详细说明"
+                  placement="bottomRight"
+                />
+              </div>
+            );
+          })()}
+
           {tab === 'DIRECT' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {currentDirectSrcCol && (
@@ -1953,6 +2017,7 @@ export default function SmartSourcePicker({
                     <span>
                       用 <span className="mono">{currentDirectSrcCol}</span> 做进一步转换：
                     </span>
+                    <PickerHelpIcon helpKey="DIRECT_UPGRADE" size={12} placement="bottomLeft" />
                   </div>
                   <Space size={6} wrap style={{ marginTop: 6 }}>
                     <Button
@@ -2067,6 +2132,7 @@ export default function SmartSourcePicker({
                     <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                       <Link2 size={14} strokeWidth={2.1} />
                       <span>同一张老表拆出的子表，可直接共用主表新主键</span>
+                      <PickerHelpIcon helpKey="SPLIT_SHARED_PK" size={12} placement="bottomLeft" />
                     </div>
                     <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginTop: 3 }}>
                       与主表 <span className="mono">{primarySplitPkInfo.primaryTable}.{primarySplitPkInfo.primaryTargetCol}</span> 使用同一个新ID，不会错位
@@ -2098,7 +2164,10 @@ export default function SmartSourcePicker({
               </div>
 
               <div>
-                <div className="ssp-field-label">1. 关联哪张主表 *</div>
+                <div className="ssp-field-label">
+                  <span>1. 关联哪张主表 *</span>
+                  <PickerHelpIcon helpKey="PARENT_SELECT_JOB" size={12} placement="topLeft" />
+                </div>
                 <Select
                   showSearch
                   allowClear
@@ -2201,7 +2270,10 @@ export default function SmartSourcePicker({
 
               <Row gutter={12}>
                 <Col span={14}>
-                  <div className="ssp-field-label">2. 本表对应的老外键列 *</div>
+                  <div className="ssp-field-label">
+                    <span>2. 本表对应的老外键列 *</span>
+                    <PickerHelpIcon helpKey="PARENT_LOCAL_COL" size={12} placement="topLeft" />
+                  </div>
                   <Select
                     showSearch
                     style={{ width: '100%' }}
@@ -2217,7 +2289,10 @@ export default function SmartSourcePicker({
                   />
                 </Col>
                 <Col span={10}>
-                  <div className="ssp-field-label">3. 找不到时的默认值（选填）</div>
+                  <div className="ssp-field-label">
+                    <span>3. 找不到时的默认值（选填）</span>
+                    <PickerHelpIcon helpKey="PARENT_DEFAULT_VAL" size={12} placement="topRight" />
+                  </div>
                   <Input
                     className="mono"
                     placeholder="留空为 NULL"
@@ -2231,15 +2306,21 @@ export default function SmartSourcePicker({
               </Row>
 
               <Space size={16} wrap>
-                <Checkbox checked={parentTrimKey} onChange={(e) => setParentTrimKey(e.target.checked)}>
-                  <span style={{ fontSize: 'var(--fs-xs)' }}>匹配前去首尾空格</span>
-                </Checkbox>
-                {selectedParentProvider && (
-                  <Checkbox checked={parentAutoDep} onChange={(e) => setParentAutoDep(e.target.checked)}>
-                    <span style={{ fontSize: 'var(--fs-xs)' }}>
-                      自动先跑主表「{selectedParentProvider.jobName}」，再跑本表
-                    </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Checkbox checked={parentTrimKey} onChange={(e) => setParentTrimKey(e.target.checked)}>
+                    <span style={{ fontSize: 'var(--fs-xs)' }}>匹配前去首尾空格</span>
                   </Checkbox>
+                  <PickerHelpIcon helpKey="PARENT_TRIM" size={12} placement="topLeft" />
+                </span>
+                {selectedParentProvider && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <Checkbox checked={parentAutoDep} onChange={(e) => setParentAutoDep(e.target.checked)}>
+                      <span style={{ fontSize: 'var(--fs-xs)' }}>
+                        自动先跑主表「{selectedParentProvider.jobName}」，再跑本表
+                      </span>
+                    </Checkbox>
+                    <PickerHelpIcon helpKey="PARENT_AUTO_DEP" size={12} placement="topRight" />
+                  </span>
                 )}
               </Space>
             </div>
@@ -2252,15 +2333,19 @@ export default function SmartSourcePicker({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="ssp-gen-grid">
                 {GEN_MODE_CARDS.map((card) => (
-                  <button
-                    key={card.id}
-                    type="button"
-                    className={`ssp-gen-card${genType === card.id ? ' is-selected' : ''}`}
-                    onClick={() => setGenType(card.id)}
-                  >
-                    <div className="ssp-gen-card-title">{card.title}</div>
-                    <div className="ssp-gen-card-desc">{card.desc}</div>
-                  </button>
+                  <div key={card.id} className={`ssp-gen-card-wrap${genType === card.id ? ' is-selected' : ''}`}>
+                    <button
+                      type="button"
+                      className={`ssp-gen-card${genType === card.id ? ' is-selected' : ''}`}
+                      onClick={() => setGenType(card.id)}
+                    >
+                      <div className="ssp-gen-card-title">{card.title}</div>
+                      <div className="ssp-gen-card-desc">{card.desc}</div>
+                    </button>
+                    <span className="ssp-gen-card-help">
+                      <PickerHelpIcon helpKey={getGenCardHelpKey(card.id)} size={12} placement="bottomRight" />
+                    </span>
+                  </div>
                 ))}
               </div>
 
@@ -2292,10 +2377,8 @@ export default function SmartSourcePicker({
                       </Col>
                       <Col span={8}>
                         <div className="ssp-field-label">
-                          覆盖补零位数（选填）
-                          <Tooltip title="留空=自动走表内编码位数列；填写正整数 N 将生成 tableSeq('CODE', N)">
-                            <span style={{ marginLeft: 4, color: 'var(--text-subtle)' }}>ⓘ</span>
-                          </Tooltip>
+                          <span>覆盖补零位数（选填）</span>
+                          <PickerHelpIcon helpKey="GEN_PAD_WIDTH" size={12} placement="topRight" />
                         </div>
                         <InputNumber
                           className="mono"
@@ -2376,11 +2459,14 @@ export default function SmartSourcePicker({
               )}
 
               <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
-                <Checkbox checked={genExpose} onChange={(e) => setGenExpose(e.target.checked)}>
-                  <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                    让其他子表能关联这个新主键
-                  </span>
-                </Checkbox>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <Checkbox checked={genExpose} onChange={(e) => setGenExpose(e.target.checked)}>
+                    <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                      让其他子表能关联这个新主键
+                    </span>
+                  </Checkbox>
+                  <PickerHelpIcon helpKey="GEN_EXPOSE_CHILD" size={12} placement="topLeft" />
+                </div>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', paddingLeft: 24, marginTop: 3 }}>
                   勾选后，子表可以直接按老主键找到这里生成的新主键。
                 </div>
@@ -2403,10 +2489,8 @@ export default function SmartSourcePicker({
                     </Col>
                     <Col span={11}>
                       <div className="ssp-field-label">
-                        关联标识（留空自动生成）
-                        <Tooltip title="已配置过的标识会自动保留，不影响现有子表">
-                          <span style={{ marginLeft: 4, color: 'var(--text-subtle)' }}>ⓘ</span>
-                        </Tooltip>
+                        <span>关联标识（留空自动生成）</span>
+                        <PickerHelpIcon helpKey="GEN_DOMAIN" size={12} placement="topRight" />
                       </div>
                       <Input
                         className="mono"
@@ -2416,9 +2500,12 @@ export default function SmartSourcePicker({
                       />
                     </Col>
                     <Col span={24} style={{ marginTop: 8 }}>
-                      <Checkbox checked={genTrimOldKey} onChange={(e) => setGenTrimOldKey(e.target.checked)}>
-                        <span style={{ fontSize: 'var(--fs-xs)' }}>老主键去首尾空格</span>
-                      </Checkbox>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <Checkbox checked={genTrimOldKey} onChange={(e) => setGenTrimOldKey(e.target.checked)}>
+                          <span style={{ fontSize: 'var(--fs-xs)' }}>老主键去首尾空格</span>
+                        </Checkbox>
+                        <PickerHelpIcon helpKey="PARENT_TRIM" size={12} placement="topLeft" />
+                      </span>
                     </Col>
                   </Row>
                 )}
@@ -2438,7 +2525,10 @@ export default function SmartSourcePicker({
               />
               {constOrExpr === 'CONST' ? (
                 <div>
-                  <div className="ssp-field-label">固定值（每行写入相同内容）</div>
+                  <div className="ssp-field-label">
+                    <span>固定值（每行写入相同内容）</span>
+                    <PickerHelpIcon helpKey="CONST_VALUE" size={12} placement="topLeft" />
+                  </div>
                   <Input
                     className="mono"
                     placeholder="如 0、MIGRATION、CNY"
@@ -2448,7 +2538,10 @@ export default function SmartSourcePicker({
                 </div>
               ) : (
                 <div>
-                  <div className="ssp-field-label">自定义公式（支持自动补全与沙盒试算）</div>
+                  <div className="ssp-field-label">
+                    <span>自定义公式（支持自动补全与沙盒试算）</span>
+                    <PickerHelpIcon helpKey="CUSTOM_EXPR" size={12} placement="topLeft" />
+                  </div>
                   <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
                     <ExpressionEditor
                       value={rawExpr}

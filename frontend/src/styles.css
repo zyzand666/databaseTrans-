@@ -7680,6 +7680,239 @@ button.shard-cell {
   margin-bottom: 4px;
   display: flex;
   align-items: center;
+  gap: 5px;
+}
+
+.ssp-nav-item-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.ssp-nav-item-wrap .ssp-nav-item {
+  width: 100%;
+  padding-right: 28px;
+}
+
+.ssp-nav-help-slot {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  z-index: 2;
+}
+
+.ssp-mode-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border-radius: 7px;
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+}
+
+.ssp-mode-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ssp-mode-header-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--brand-primary);
+  flex-shrink: 0;
+}
+
+.ssp-mode-header-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.ssp-mode-header-desc {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ssp-gen-card-wrap {
+  position: relative;
+  display: flex;
+}
+
+.ssp-gen-card-wrap .ssp-gen-card {
+  width: 100%;
+  padding-right: 26px;
+}
+
+.ssp-gen-card-help {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  z-index: 2;
+}
+
+.ssp-help-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ssp-help-icon-btn:hover {
+  color: var(--brand-primary);
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+}
+
+.ssp-help-icon-btn:focus-visible,
+.ssp-help-pill-btn:focus-visible {
+  outline: none;
+  color: var(--brand-primary);
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+}
+
+.ssp-help-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ssp-help-pill-btn:hover {
+  color: var(--brand-text);
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+}
+
+.ssp-help-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+  line-height: 1.55;
+}
+
+.ssp-help-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.ssp-help-popover-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ssp-help-section {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ssp-help-tag {
+  flex-shrink: 0;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  line-height: 1.5;
+  margin-top: 1px;
+}
+
+.ssp-help-tag.is-what {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  border: 1px solid var(--brand-border);
+}
+
+.ssp-help-tag.is-when {
+  background: var(--status-green-soft);
+  color: var(--status-green-text);
+  border: 1px solid var(--status-green-border);
+}
+
+.ssp-help-text {
+  color: var(--text-secondary);
+  flex: 1;
+  min-width: 0;
+}
+
+.ssp-help-example {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+  color: var(--text-primary);
+  font-size: var(--fs-2xs);
+  word-break: break-all;
+}
+
+.ssp-help-example-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.ssp-help-tips {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ssp-guide-compare-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-group);
+  border: 1px solid var(--border-default);
+}
+
+.ssp-guide-compare-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .ssp-upgrade-bar {
