@@ -7915,6 +7915,11 @@ button.shard-cell {
   color: var(--text-primary);
 }
 
+/* Ensure Popconfirm always renders above AntD Tooltip (z-index 1200) so hover tooltips never occlude confirm buttons */
+.ant-popconfirm {
+  z-index: 1250 !important;
+}
+
 .ssp-upgrade-bar {
   padding: 9px 11px;
   border-radius: 8px;

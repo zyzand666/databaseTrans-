@@ -126,7 +126,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     tone: 'neutral',
     what: '「固定值」让每行写入相同常量；「手写公式」支持完整 Aviator 表达式做复杂拼接、条件分支、日期运算与多函数组合。',
     when: '新表新增必填字段（如租户号、渠道标识、删除标志 = 0）用「固定值」；需要多字段拼接、IF 三元判断、金额换算、正则截取时用「手写公式」。',
-    example: "固定值：'0'；手写公式：STATUS == '1' ? 'ACTIVE' : 'INACTIVE' 或 concat(FIRST_NAME, '-', LAST_NAME)",
+    example: "固定值：0；手写公式：STATUS == '1' ? 'ACTIVE' : 'INACTIVE' 或 concat(FIRST_NAME, '-', LAST_NAME)",
     tips: [
       '手写公式支持输入列名、$ctx. 或函数名自动弹出补全，并带实时语法校验。',
       '固定值模式不会叠加上表格的「清洗规则」，确保原样落库。',
@@ -398,7 +398,7 @@ export function PickerHelpIcon({
       placement={placement}
       content={content}
       zIndex={1160}
-      overlayStyle={{ maxWidth: 380 }}
+      styles={{ root: { maxWidth: 380 } }}
     >
       <button
         type="button"

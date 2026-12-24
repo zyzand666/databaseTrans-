@@ -1550,7 +1550,7 @@ export default function SmartSourcePicker({
                           }))
                         }
                       >
-                        <Tooltip title="删除匹配条件">
+                        <Tooltip title="删除匹配条件" placement="bottom">
                           <Button
                             size="small"
                             type="text"
@@ -1787,7 +1787,7 @@ export default function SmartSourcePicker({
                               isExtra ? removeSqlArgAt(idx) : updateSqlArgAt(idx, '')
                             }
                           >
-                            <Tooltip title={isExtra ? '删除多余参数槽' : '清空绑定参数'}>
+                            <Tooltip title={isExtra ? '删除多余参数槽' : '清空绑定参数'} placement="bottom">
                               <Button
                                 size="small"
                                 type="text"

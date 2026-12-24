@@ -280,7 +280,7 @@ export default function QuickDictCreateModal({
                   placement="topRight"
                   onConfirm={() => setRows((prev) => prev.filter((r) => r.key !== row.key))}
                 >
-                  <Tooltip title="删除字典项">
+                  <Tooltip title="删除字典项" placement="bottom">
                     <Button
                       size="small"
                       type="text"

@@ -1678,7 +1678,7 @@ export default function UnionAlignModal({
                                 placement="topRight"
                                 onConfirm={() => handleRemoveRow(row.uid)}
                               >
-                                <Tooltip title="删除常量列">
+                                <Tooltip title="删除常量列" placement="bottom">
                                   <Button
                                     size="small"
                                     danger

@@ -518,7 +518,7 @@ export default function PostSqlSection({
                       placement="topRight"
                       onConfirm={() => handleDelete(item.id)}
                     >
-                      <Tooltip title="删除步骤">
+                      <Tooltip title="删除步骤" placement="bottom">
                         <Button
                           size="small"
                           type="text"

@@ -7423,7 +7423,7 @@ export default function MappingEditorPage() {
                                     if (next) void refreshSourceColumns(project, next);
                                   }}
                                 >
-                                  <Tooltip title="删除关联表">
+                                  <Tooltip title="删除关联表" placement="bottom">
                                     <Button
                                       size="small"
                                       danger
@@ -7728,7 +7728,7 @@ export default function MappingEditorPage() {
                                       if (next) void refreshSourceColumns(project, next);
                                     }}
                                   >
-                                    <Tooltip title="删除合并源表">
+                                    <Tooltip title="删除合并源表" placement="bottom">
                                       <Button
                                         size="small"
                                         danger
@@ -8714,7 +8714,7 @@ export default function MappingEditorPage() {
                                     });
                                   }}
                                 >
-                                  <Tooltip title="删除变量">
+                                  <Tooltip title="删除变量" placement="bottom">
                                     <Button
                                       size="small"
                                       danger
@@ -10376,6 +10376,47 @@ export default function MappingEditorPage() {
                                     );
                                     return;
                                   }
+                                  if (key === 'clear') {
+                                    const clearableCount = (currentTarget.fieldMappings || []).filter((row) => {
+                                      const mode = (row.mode || 'DIRECT').toUpperCase();
+                                      if (mode === 'CONST' || mode === 'DICT') return false;
+                                      return Array.isArray(row.transforms) && row.transforms.some((t) => t.toUpperCase() === 'NULL_TO_DEFAULT');
+                                    }).length;
+                                    if (clearableCount === 0) {
+                                      message.info('当前表没有需要清除的空值兜底规则');
+                                      return;
+                                    }
+                                    Modal.confirm({
+                                      title: `确认清除 ${clearableCount} 个字段的「空值按类型兜底」规则？`,
+                                      content: '将从这些字段的清洗规则中移除 NULL_TO_DEFAULT（可点顶部「撤销」或 Ctrl+Z 恢复）。',
+                                      okText: '确认清除',
+                                      cancelText: '取消',
+                                      okButtonProps: { danger: true },
+                                      onOk: () => {
+                                        let removedCount = 0;
+                                        updateDsl((d) => {
+                                          const fms = d.targets[activeTargetIdx]?.fieldMappings || [];
+                                          fms.forEach((row) => {
+                                            const mode = (row.mode || 'DIRECT').toUpperCase();
+                                            if (mode === 'CONST' || mode === 'DICT') return;
+                                            const trs = Array.isArray(row.transforms) ? [...row.transforms] : [];
+                                            const next = trs.filter((t) => t.toUpperCase() !== 'NULL_TO_DEFAULT');
+                                            if (next.length !== trs.length) {
+                                              row.transforms = next;
+                                              removedCount += 1;
+                                            }
+                                          });
+                                          return d;
+                                        });
+                                        message.info(
+                                          removedCount > 0
+                                            ? `已清除 ${removedCount} 个字段的空值兜底规则（可点顶部「撤销」恢复）`
+                                            : '当前表没有需要清除的空值兜底规则'
+                                        );
+                                      },
+                                    });
+                                    return;
+                                  }
                                   let changed = 0;
                                   updateDsl((d) => {
                                     const fms = d.targets[activeTargetIdx]?.fieldMappings || [];
@@ -10384,14 +10425,6 @@ export default function MappingEditorPage() {
                                       if (mode === 'CONST' || mode === 'DICT') return;
                                       const cm = metaMap.get((row.targetCol || '').toLowerCase());
                                       const trs = Array.isArray(row.transforms) ? [...row.transforms] : [];
-                                      if (key === 'clear') {
-                                        const next = trs.filter((t) => t.toUpperCase() !== 'NULL_TO_DEFAULT');
-                                        if (next.length !== trs.length) {
-                                          row.transforms = next;
-                                          changed += 1;
-                                        }
-                                        return;
-                                      }
                                       if (cm?.primaryKey) return;
                                       if (key === 'notnull' && cm && cm.nullable !== false) return;
                                       const hasFallback = trs.some((t) =>
@@ -10404,19 +10437,11 @@ export default function MappingEditorPage() {
                                     });
                                     return d;
                                   });
-                                  if (key === 'clear') {
-                                    message.info(
-                                      changed > 0
-                                        ? `已清除 ${changed} 个字段的空值兜底规则（可点顶部「撤销」恢复）`
-                                        : '当前表没有需要清除的空值兜底规则'
-                                    );
-                                  } else {
-                                    message.success(
-                                      changed > 0
-                                        ? `已为 ${changed} 个字段补充「空值按类型兜底」（文本→空格、数值→0、日期→1970-01-01）`
-                                        : '所有符合条件的字段均已配置空值兜底规则'
-                                    );
-                                  }
+                                  message.success(
+                                    changed > 0
+                                      ? `已为 ${changed} 个字段补充「空值按类型兜底」（文本→空格、数值→0、日期→1970-01-01）`
+                                      : '所有符合条件的字段均已配置空值兜底规则'
+                                  );
                                 },
                               }}
                             >
@@ -11318,7 +11343,7 @@ export default function MappingEditorPage() {
                                 okButtonProps={{ danger: true }}
                                 onConfirm={handleBatchClearReviewRemarks}
                               >
-                                <Tooltip title="清空所选可见行的字段批注并重置为已确认">
+                                <Tooltip title="清空所选可见行的字段批注并重置为已确认" placement="bottom">
                                   <Button
                                     size="small"
                                     icon={<Eraser size={12} strokeWidth={1.8} style={{ color: 'var(--text-muted)' }} />}

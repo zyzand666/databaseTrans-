@@ -1386,7 +1386,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
             placement="topRight"
             onConfirm={() => onDeleteRow(uid)}
           >
-            <Tooltip title="删除此行">
+            <Tooltip title="删除此行" placement="bottom">
               <Button
                 size="small"
                 danger
