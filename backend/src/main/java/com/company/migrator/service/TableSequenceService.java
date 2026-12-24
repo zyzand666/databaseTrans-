@@ -73,6 +73,12 @@ public class TableSequenceService {
             if (cfg.getValueColumn() != null && !cfg.getValueColumn().trim().isEmpty()) {
                 TableSequenceConfig.validateIdentifier(cfg.getValueColumn(), "当前值列名", false);
             }
+            if (cfg.getPrefixColumn() != null && !cfg.getPrefixColumn().trim().isEmpty()) {
+                TableSequenceConfig.validateIdentifier(cfg.getPrefixColumn(), "前缀列名", false);
+            }
+            if (cfg.getLengthColumn() != null && !cfg.getLengthColumn().trim().isEmpty()) {
+                TableSequenceConfig.validateIdentifier(cfg.getLengthColumn(), "编码位数列名", false);
+            }
             if (cfg.getSchema() != null && !cfg.getSchema().trim().isEmpty()) {
                 TableSequenceConfig.validateIdentifier(cfg.getSchema(), "序列表 Schema", false);
             }
@@ -115,14 +121,32 @@ public class TableSequenceService {
                 : quoter.quoteIdentifier(cfg.getTableName().trim());
         String codeCol = quoter.quoteIdentifier(cfg.getCodeColumn().trim());
         String valCol = quoter.quoteIdentifier(cfg.getValueColumn().trim());
+        boolean hasPrefixCol = cfg.hasPrefixColumn();
+        boolean hasLengthCol = cfg.hasLengthColumn();
 
         res.setResolvedSchema(resolvedSchema);
         res.setTableName(cfg.getTableName().trim());
         res.setCodeColumn(cfg.getCodeColumn().trim());
         res.setValueColumn(cfg.getValueColumn().trim());
+        res.setPrefixColumn(hasPrefixCol ? cfg.getPrefixColumn().trim() : "");
+        res.setLengthColumn(hasLengthCol ? cfg.getLengthColumn().trim() : "");
         res.setValueMode(cfg.normalizedValueMode());
 
-        String baseSql = "SELECT " + codeCol + ", " + valCol + " FROM " + qualifiedTable + " ORDER BY " + codeCol;
+        StringBuilder selectCols = new StringBuilder();
+        selectCols.append(codeCol).append(", ").append(valCol);
+        int prefixIdx = -1;
+        int lengthIdx = -1;
+        int colCursor = 3;
+        if (hasPrefixCol) {
+            selectCols.append(", ").append(quoter.quoteIdentifier(cfg.getPrefixColumn().trim()));
+            prefixIdx = colCursor++;
+        }
+        if (hasLengthCol) {
+            selectCols.append(", ").append(quoter.quoteIdentifier(cfg.getLengthColumn().trim()));
+            lengthIdx = colCursor++;
+        }
+
+        String baseSql = "SELECT " + selectCols + " FROM " + qualifiedTable + " ORDER BY " + codeCol;
         String sql = quoter.wrapLimit(baseSql, MAX_PREVIEW_ROWS + 1);
         boolean nextValMode = cfg.isNextValueMode();
         List<TableSequenceConfig.TableSequenceEntry> entries = new ArrayList<TableSequenceConfig.TableSequenceEntry>();
@@ -164,6 +188,31 @@ public class TableSequenceService {
                             continue;
                         }
                     }
+
+                    String prefix = "";
+                    if (prefixIdx > 0) {
+                        Object rawPrefix = rs.getObject(prefixIdx);
+                        if (rawPrefix != null) {
+                            prefix = String.valueOf(rawPrefix).trim();
+                        }
+                    }
+
+                    Integer codeLength = null;
+                    if (lengthIdx > 0) {
+                        Object rawLen = rs.getObject(lengthIdx);
+                        try {
+                            codeLength = Integer.valueOf(TableSequenceManager.parsePadWidthValue(rawLen, code));
+                        } catch (BizException | ArithmeticException | NumberFormatException lenEx) {
+                            invalidRowCount++;
+                            if (invalidSampleCodes.size() < 3) {
+                                invalidSampleCodes.add(code);
+                            }
+                            log.warn("Skip invalid table sequence length row for project {}, table={}, code={}, rawLen={}: {}",
+                                    projectId, cfg.getTableName(), code, rawLen, lenEx.getMessage());
+                            continue;
+                        }
+                    }
+
                     if (entries.size() >= MAX_PREVIEW_ROWS) {
                         truncated = true;
                         break;
@@ -175,6 +224,11 @@ public class TableSequenceService {
                             ? curVal
                             : (curVal == Long.MAX_VALUE ? Long.MAX_VALUE : (curVal + 1L));
                     entry.setNextPreview(Long.valueOf(nextPreview));
+                    entry.setPrefix(prefix);
+                    entry.setCodeLength(codeLength);
+                    int effectiveWidth = codeLength != null ? codeLength.intValue() : 0;
+                    entry.setFormattedNextPreview(
+                            TableSequenceConfig.formatSequenceValue(prefix, nextPreview, effectiveWidth));
                     entries.add(entry);
                 }
             }
@@ -184,9 +238,9 @@ public class TableSequenceService {
             res.setTruncated(truncated);
             if (entries.isEmpty() && invalidRowCount > 0) {
                 res.setValid(false);
-                res.setMessage("序列表内未读取到任何有效整数编码，已跳过 " + invalidRowCount
-                        + " 条非整数异常行（示例编码: " + String.join(", ", invalidSampleCodes)
-                        + "），请核对「当前值列」是否配置正确");
+                res.setMessage("序列表内未读取到任何有效编码，已跳过 " + invalidRowCount
+                        + " 条非整数或非法位数异常行（示例编码: " + String.join(", ", invalidSampleCodes)
+                        + "），请核对「当前值列」" + (hasLengthCol ? "与「编码位数列」" : "") + "是否配置正确");
             } else {
                 res.setValid(true);
                 String baseMsg = entries.isEmpty()

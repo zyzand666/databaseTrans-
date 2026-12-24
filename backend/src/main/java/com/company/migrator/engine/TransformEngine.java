@@ -195,22 +195,25 @@ public class TransformEngine {
             @Override public String getName() { return "tableSeq"; }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1) {
                 String code = FunctionUtils.getStringValue(arg1, env);
-                long val = allocateTableSeqId(env, code);
-                return AviatorLong.valueOf(val);
+                TableSequenceAllocation alloc = allocateTableSeq(env, code);
+                if (alloc.hasFormatting()) {
+                    return new AviatorString(formatTableSeqValue(alloc.getPrefix(), alloc.getValue(), alloc.getPadWidth()));
+                }
+                return AviatorLong.valueOf(alloc.getValue());
             }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
                 String code = FunctionUtils.getStringValue(arg1, env);
                 Object wObj = arg2.getValue(env);
                 int width = parseTableSeqPadWidth(wObj);
-                long val = allocateTableSeqId(env, code);
-                return new AviatorString(formatTableSeqValue(val, width));
+                TableSequenceAllocation alloc = allocateTableSeq(env, code);
+                return new AviatorString(formatTableSeqValue(alloc.getPrefix(), alloc.getValue(), width));
             }
-            private long allocateTableSeqId(Map<String, Object> env, String code) {
+            private TableSequenceAllocation allocateTableSeq(Map<String, Object> env, String code) {
                 TableSequenceProvider provider = (TableSequenceProvider) env.get("__tableSeq");
                 if (provider == null) {
                     throw new IllegalStateException("业务序列表发号器未初始化，请先在项目工作台配置「业务序列表」");
                 }
-                return provider.nextId(code);
+                return provider.nextAllocation(code);
             }
         });
         aviator.addFunction(new AbstractFunction() {
@@ -885,28 +888,8 @@ public class TransformEngine {
         return (int) widthLong;
     }
 
-    private static String formatTableSeqValue(long val, int width) {
-        String raw = String.valueOf(val);
-        if (width <= 0 || raw.length() >= width) {
-            return raw;
-        }
-        StringBuilder sb = new StringBuilder(width);
-        if (val < 0L) {
-            // Keep leading '-' at position 0; using raw.substring avoids Long.MIN_VALUE negation overflow
-            sb.append('-');
-            int zeros = width - raw.length();
-            for (int i = 0; i < zeros; i++) {
-                sb.append('0');
-            }
-            sb.append(raw, 1, raw.length());
-        } else {
-            int zeros = width - raw.length();
-            for (int i = 0; i < zeros; i++) {
-                sb.append('0');
-            }
-            sb.append(raw);
-        }
-        return sb.toString();
+    private static String formatTableSeqValue(String prefix, long val, int width) {
+        return com.company.migrator.dto.TableSequenceConfig.formatSequenceValue(prefix, val, width);
     }
 
     private static AviatorObject wrapAviatorValue(Object val) {
@@ -3168,8 +3151,29 @@ public class TransformEngine {
         }
     }
 
+    public static final class TableSequenceAllocation {
+        private final long value;
+        private final String prefix;
+        private final int padWidth;
+
+        public TableSequenceAllocation(long value, String prefix, int padWidth) {
+            this.value = value;
+            this.prefix = prefix == null ? "" : prefix;
+            this.padWidth = Math.max(0, padWidth);
+        }
+
+        public long getValue() { return value; }
+        public String getPrefix() { return prefix; }
+        public int getPadWidth() { return padWidth; }
+        public boolean hasFormatting() { return !prefix.isEmpty() || padWidth > 0; }
+    }
+
     public interface TableSequenceProvider {
         long nextId(String seqCode);
+
+        default TableSequenceAllocation nextAllocation(String seqCode) {
+            return new TableSequenceAllocation(nextId(seqCode), "", 0);
+        }
     }
 
     public static class TransformContext {

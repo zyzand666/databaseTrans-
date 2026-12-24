@@ -54,10 +54,14 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     private static final class QueriedSequenceValue {
         final long value;
         final boolean stringColumn;
+        final String prefix;
+        final int padWidth;
 
-        QueriedSequenceValue(long value, boolean stringColumn) {
+        QueriedSequenceValue(long value, boolean stringColumn, String prefix, int padWidth) {
             this.value = value;
             this.stringColumn = stringColumn;
+            this.prefix = prefix == null ? "" : prefix;
+            this.padWidth = Math.max(0, padWidth);
         }
     }
 
@@ -66,14 +70,23 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
         final long initialDbValue;
         final boolean nextValueMode;
         final boolean stringValueColumn;
+        final String prefix;
+        final int padWidth;
         final AtomicLong cursor; // last issued value (initialized to baseValue - 1 for NEXT_VALUE, baseValue for LAST_USED)
         final AtomicLong issuedCount = new AtomicLong(0L);
 
-        SequenceState(String code, long initialDbValue, boolean nextValueMode, boolean stringValueColumn) {
+        SequenceState(String code,
+                      long initialDbValue,
+                      boolean nextValueMode,
+                      boolean stringValueColumn,
+                      String prefix,
+                      int padWidth) {
             this.code = code;
             this.initialDbValue = initialDbValue;
             this.nextValueMode = nextValueMode;
             this.stringValueColumn = stringValueColumn;
+            this.prefix = prefix == null ? "" : prefix;
+            this.padWidth = Math.max(0, padWidth);
             long startCursor = nextValueMode ? (initialDbValue - 1L) : initialDbValue;
             this.cursor = new AtomicLong(startCursor);
         }
@@ -145,6 +158,11 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
 
     @Override
     public long nextId(String seqCode) {
+        return nextAllocation(seqCode).getValue();
+    }
+
+    @Override
+    public TransformEngine.TableSequenceAllocation nextAllocation(String seqCode) {
         if (seqCode == null || seqCode.trim().isEmpty()) {
             throw new IllegalArgumentException("tableSeq(...) 序列编码参数不能为空");
         }
@@ -153,7 +171,8 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
         if (state == null) {
             state = loadOrInitState(code);
         }
-        return state.nextId();
+        long val = state.nextId();
+        return new TransformEngine.TableSequenceAllocation(val, state.prefix, state.padWidth);
     }
 
     private SequenceState loadOrInitState(String code) {
@@ -166,7 +185,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             if (!isConfiguredAndEnabled()) {
                 if (readOnly) {
                     // Dry-Run / expression sample fallback when sequence table is not yet configured
-                    SequenceState mock = new SequenceState(code, 0L, false, false);
+                    SequenceState mock = new SequenceState(code, 0L, false, false, "", 0);
                     states.put(code, mock);
                     return mock;
                 }
@@ -182,7 +201,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             } catch (BizException bizEx) {
                 if (readOnly) {
                     log.debug("Read-only tableSeq('{}') fallback to {}: {}", code, defaultInitialVal, bizEx.getMessage());
-                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false);
+                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false, "", 0);
                     states.put(code, mock);
                     return mock;
                 }
@@ -190,18 +209,19 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             } catch (Exception ex) {
                 if (readOnly) {
                     log.debug("Read-only tableSeq('{}') fallback to {} on DB error: {}", code, defaultInitialVal, ex.getMessage());
-                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false);
+                    SequenceState mock = new SequenceState(code, defaultInitialVal, nextValMode, false, "", 0);
                     states.put(code, mock);
                     return mock;
                 }
                 throw new BizException(ErrorCode.ENGINE_ERR,
                         "读取目标库业务序列表 [" + config.getTableName() + "] 编码 [" + code + "] 失败: " + ex.getMessage());
             }
-            SequenceState created = new SequenceState(code, queried.value, nextValMode, queried.stringColumn);
+            SequenceState created = new SequenceState(
+                    code, queried.value, nextValMode, queried.stringColumn, queried.prefix, queried.padWidth);
             states.put(code, created);
-            log.info("Initialized tableSeq('{}') from {}.{} (mode={}, initialValue={}, stringCol={})",
+            log.info("Initialized tableSeq('{}') from {}.{} (mode={}, initialValue={}, prefix='{}', padWidth={}, stringCol={})",
                     code, resolveSchema(), config.getTableName(), config.normalizedValueMode(),
-                    queried.value, queried.stringColumn);
+                    queried.value, queried.prefix, queried.padWidth, queried.stringColumn);
             return created;
         }
     }
@@ -217,7 +237,21 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 : quoter.quoteIdentifier(config.getTableName().trim());
         String valCol = quoter.quoteIdentifier(config.getValueColumn().trim());
         String codeCol = quoter.quoteIdentifier(config.getCodeColumn().trim());
-        String sql = "SELECT " + valCol + " FROM " + qualifiedTable + " WHERE " + codeCol + " = ?";
+        boolean hasPrefixCol = config.hasPrefixColumn();
+        boolean hasLengthCol = config.hasLengthColumn();
+        StringBuilder selectCols = new StringBuilder(valCol);
+        int prefixIdx = -1;
+        int lengthIdx = -1;
+        int colCursor = 2;
+        if (hasPrefixCol) {
+            selectCols.append(", ").append(quoter.quoteIdentifier(config.getPrefixColumn().trim()));
+            prefixIdx = colCursor++;
+        }
+        if (hasLengthCol) {
+            selectCols.append(", ").append(quoter.quoteIdentifier(config.getLengthColumn().trim()));
+            lengthIdx = colCursor++;
+        }
+        String sql = "SELECT " + selectCols + " FROM " + qualifiedTable + " WHERE " + codeCol + " = ?";
 
         try (Connection conn = dsManager.getConnection(targetDs);
              PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -241,9 +275,79 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 }
                 long defaultWhenNull = config.isNextValueMode() ? 1L : 0L;
                 long val = parseLongSequenceValue(raw, code, defaultWhenNull);
-                return new QueriedSequenceValue(val, stringCol);
+
+                String prefix = "";
+                if (prefixIdx > 0) {
+                    Object rawPrefix = rs.getObject(prefixIdx);
+                    if (rawPrefix != null) {
+                        prefix = String.valueOf(rawPrefix).trim();
+                    }
+                }
+
+                int padWidth = 0;
+                if (lengthIdx > 0) {
+                    Object rawLen = rs.getObject(lengthIdx);
+                    try {
+                        padWidth = parsePadWidthValue(rawLen, code);
+                    } catch (BizException lenEx) {
+                        if (readOnly) {
+                            log.debug("Read-only tableSeq('{}') ignore invalid length value {}: {}",
+                                    code, rawLen, lenEx.getMessage());
+                            padWidth = 0;
+                        } else {
+                            throw lenEx;
+                        }
+                    }
+                }
+
+                return new QueriedSequenceValue(val, stringCol, prefix, padWidth);
             }
         }
+    }
+
+    public static int parsePadWidthValue(Object raw, String code) {
+        if (raw == null) {
+            return 0;
+        }
+        long widthLong;
+        if (raw instanceof BigDecimal) {
+            try {
+                widthLong = ((BigDecimal) raw).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 编码位数 [" + raw + "] 必须是 0..64 之间的整数");
+            }
+        } else if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            widthLong = ((Number) raw).longValue();
+        } else if (raw instanceof Number) {
+            double d = ((Number) raw).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || Math.rint(d) != d) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 编码位数 [" + raw + "] 必须是 0..64 之间的整数");
+            }
+            try {
+                widthLong = BigDecimal.valueOf(d).longValueExact();
+            } catch (ArithmeticException ex) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 编码位数 [" + raw + "] 必须是 0..64 之间的整数");
+            }
+        } else {
+            String s = String.valueOf(raw).trim();
+            if (s.isEmpty()) {
+                return 0;
+            }
+            try {
+                widthLong = new BigDecimal(s).longValueExact();
+            } catch (Exception ex) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "业务序列表编码 [" + code + "] 编码位数 [" + s + "] 必须是 0..64 之间的整数");
+            }
+        }
+        if (widthLong < 0L || widthLong > 64L) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "业务序列表编码 [" + code + "] 编码位数 [" + widthLong + "] 超出合法范围（必须是 0..64 之间的整数）");
+        }
+        return (int) widthLong;
     }
 
     private static boolean isStringColumnType(int sqlType) {

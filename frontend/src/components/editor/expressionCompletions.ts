@@ -43,6 +43,9 @@ export interface ExprTableSequenceOption {
   code: string;
   currentValue?: number;
   nextPreview?: number;
+  prefix?: string;
+  codeLength?: number | null;
+  formattedNextPreview?: string;
 }
 
 export interface ExpressionCompletionContextData {
@@ -137,11 +140,11 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     name: 'tableSeq',
     shortName: 'tableSeq',
     signature: "tableSeq('序列编码'[, 补零位数])",
-    template: "tableSeq('|', 8)",
+    template: "tableSeq('|')",
     retrigger: true,
-    detail: '新库业务序列表发号（自动回写）',
-    desc: '从项目配置的「业务序列表」按编码读取基准值并无锁连续递增（第 2 参数可选，自动左补零位数），迁移完成后自动将最新序号回写到新库序列表；支持与 concat() 任意前后拼接。',
-    example: "concat('ORD_', tableSeq('BIZ_ORDER', 8), '_CN')",
+    detail: '新库业务序列表发号（自动前缀+补零+回写）',
+    desc: '从项目配置的「业务序列表」按编码读取基准值并无锁连续递增：若序列表已配置前缀列与编码位数列，单参 tableSeq(\'CODE\') 自动拼接前缀并按位数左补零；可选第 2 参数可覆盖补零位数。迁完自动回写最新数字序号。',
+    example: "tableSeq('BIZ_ORDER')",
     group: 'platform',
     featured: true,
   },
@@ -2926,10 +2929,15 @@ export function createAviatorCompletionSource(
         for (const item of data.tableSequenceCodes || []) {
           const sc = matchScore(q, item.code);
           if (sc === null) continue;
+          const previewDisplay = item.formattedNextPreview || (item.nextPreview !== undefined ? String(item.nextPreview) : undefined);
           const detailText =
-            item.currentValue !== undefined && item.nextPreview !== undefined
-              ? `当前 ${item.currentValue} · 首条 ${item.nextPreview}`
+            item.currentValue !== undefined && previewDisplay !== undefined
+              ? `当前 ${item.currentValue} · 首条 ${previewDisplay}`
               : '业务序列编码';
+          const metaParts: string[] = [];
+          if (item.prefix) metaParts.push(`前缀=${item.prefix}`);
+          if (item.codeLength && item.codeLength > 0) metaParts.push(`补零=${item.codeLength}位`);
+          const metaHint = metaParts.length > 0 ? `（${metaParts.join('，')}）` : '';
           options.push({
             label: item.code,
             type: 'enum',
@@ -2937,8 +2945,8 @@ export function createAviatorCompletionSource(
             boost: sc,
             info: buildInfoNode(
               item.code,
-              '项目业务序列表编码',
-              `使用 tableSeq('${item.code}') 或 tableSeq('${item.code}', 8) 自动发号并在迁完后回写新库序列表。`
+              `项目业务序列表编码${metaHint}`,
+              `使用 tableSeq('${item.code}') 自动发号并应用表内前缀/补零（也可传第 2 参覆盖补零位数），迁完后自动回写新库序列表。`
             ),
           });
         }

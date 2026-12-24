@@ -15,8 +15,8 @@ import lombok.Data;
 /**
  * 项目级「业务序列表（Table Sequence）」配置：
  * 持久化于 mig_project.global_config_json 的 "tableSequence" 节点下，零管控库表结构变更。
- * 支撑表达式函数 tableSeq('CODE') 与 tableSeq('CODE', padWidth)，在迁移启动时只读 1 次基准值、
- * 内存高速递增发号，迁移完成后自动回写实际发出的最大值至新库序列表。
+ * 支撑表达式函数 tableSeq('CODE') 与 tableSeq('CODE', padWidth)，在迁移启动时只读 1 次基准值
+ * （及可选的前缀列与编码位数列）、内存高速递增发号，迁移完成后自动回写实际发出的最大值至新库序列表。
  */
 @Data
 public class TableSequenceConfig {
@@ -37,6 +37,10 @@ public class TableSequenceConfig {
     private String codeColumn;
     /** 当前值列名（如 CUR_VAL） */
     private String valueColumn;
+    /** 固定前缀列名（如 SEQ_PREFIX，可选；配置后自动拼接在补零序号之前） */
+    private String prefixColumn;
+    /** 编码位数列名（如 SEQ_LEN，可选；配置后自动将数字序号左补零到指定位数） */
+    private String lengthColumn;
     /**
      * 数值语义：
      * - LAST_USED：表内记录的是「已用最大值」（默认），下次分配从 CUR_VAL + 1 起，回写 maxIssued
@@ -62,6 +66,16 @@ public class TableSequenceConfig {
         return MODE_NEXT_VALUE.equals(normalizedValueMode());
     }
 
+    @JsonIgnore
+    public boolean hasPrefixColumn() {
+        return prefixColumn != null && !prefixColumn.trim().isEmpty();
+    }
+
+    @JsonIgnore
+    public boolean hasLengthColumn() {
+        return lengthColumn != null && !lengthColumn.trim().isEmpty();
+    }
+
     public void validateValueMode() {
         String mode = valueMode == null ? "" : valueMode.trim();
         if (!mode.isEmpty() && !MODE_LAST_USED.equalsIgnoreCase(mode) && !MODE_NEXT_VALUE.equalsIgnoreCase(mode)) {
@@ -74,10 +88,44 @@ public class TableSequenceConfig {
         validateIdentifier(tableName, "序列表名", true);
         validateIdentifier(codeColumn, "序列编码列名", true);
         validateIdentifier(valueColumn, "当前值列名", true);
+        if (prefixColumn != null && !prefixColumn.trim().isEmpty()) {
+            validateIdentifier(prefixColumn, "前缀列名", false);
+        }
+        if (lengthColumn != null && !lengthColumn.trim().isEmpty()) {
+            validateIdentifier(lengthColumn, "编码位数列名", false);
+        }
         if (schema != null && !schema.trim().isEmpty()) {
             validateIdentifier(schema, "序列表 Schema", false);
         }
         validateValueMode();
+    }
+
+    /**
+     * 按静态前缀 + 纯数字左补零位数格式化业务序列结果（溢出位数时保留完整数字，绝不截断）。
+     */
+    public static String formatSequenceValue(String prefix, long val, int width) {
+        String safePrefix = prefix == null ? "" : prefix;
+        String raw = String.valueOf(val);
+        if (width <= 0 || raw.length() >= width) {
+            return safePrefix.isEmpty() ? raw : (safePrefix + raw);
+        }
+        StringBuilder sb = new StringBuilder(safePrefix.length() + width);
+        sb.append(safePrefix);
+        if (val < 0L) {
+            sb.append('-');
+            int zeros = width - raw.length();
+            for (int i = 0; i < zeros; i++) {
+                sb.append('0');
+            }
+            sb.append(raw, 1, raw.length());
+        } else {
+            int zeros = width - raw.length();
+            for (int i = 0; i < zeros; i++) {
+                sb.append('0');
+            }
+            sb.append(raw);
+        }
+        return sb.toString();
     }
 
     public static void validateIdentifier(String raw, String label, boolean required) {
@@ -136,6 +184,8 @@ public class TableSequenceConfig {
         node.put("tableName", clean.getTableName() != null ? clean.getTableName().trim() : "");
         node.put("codeColumn", clean.getCodeColumn() != null ? clean.getCodeColumn().trim() : "");
         node.put("valueColumn", clean.getValueColumn() != null ? clean.getValueColumn().trim() : "");
+        node.put("prefixColumn", clean.getPrefixColumn() != null ? clean.getPrefixColumn().trim() : "");
+        node.put("lengthColumn", clean.getLengthColumn() != null ? clean.getLengthColumn().trim() : "");
         node.put("valueMode", clean.normalizedValueMode());
         node.put("autoSync", clean.isAutoSync());
         root.put(GLOBAL_CONFIG_KEY, node);
@@ -151,6 +201,9 @@ public class TableSequenceConfig {
         private String code;
         private Long currentValue;
         private Long nextPreview;
+        private String prefix;
+        private Integer codeLength;
+        private String formattedNextPreview;
     }
 
     @Data
@@ -161,6 +214,8 @@ public class TableSequenceConfig {
         private String tableName;
         private String codeColumn;
         private String valueColumn;
+        private String prefixColumn;
+        private String lengthColumn;
         private String valueMode;
         private int totalCount;
         private int invalidRowCount;

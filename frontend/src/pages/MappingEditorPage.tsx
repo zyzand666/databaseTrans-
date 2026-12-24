@@ -8287,7 +8287,7 @@ export default function MappingEditorPage() {
                           title={
                             tableSeqEnabled
                               ? '已启用新库业务序列表，点击查看/修改配置与可用序列编码'
-                              : '配置新库公共序列表，在表达式中用 tableSeq(\'CODE\', 8) 前后拼接并迁完自动回写'
+                              : '配置新库公共序列表（支持前缀列与编码位数列自动补零），迁完自动回写'
                           }
                         >
                           <Button

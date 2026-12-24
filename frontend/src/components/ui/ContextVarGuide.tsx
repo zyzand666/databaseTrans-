@@ -76,10 +76,10 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
   },
   {
     key: 'table_seq_pk',
-    scene: '从新库公共序列表取号 + 前后缀拼接（迁完自动回写序列表）',
-    why: '启动仅查 1 次新库序列表基准值、内存无锁连续递增，迁完自动把最新序号回写到新库序列表；放 $ctx 可供主表/子表/ID 对照复用',
+    scene: '从新库公共序列表取号（自动前缀+补零，迁完自动回写）',
+    why: '启动仅查 1 次新库序列表基准值、内存无锁连续递增，支持自动拼接表内前缀与按位数左补零，迁完自动回写数字序号；放 $ctx 可供主表/子表/ID 对照复用',
     varName: 'newBizPk',
-    buildExpr: () => "concat('ORD_', tableSeq('BIZ_ORDER', 8), '_CN')",
+    buildExpr: () => "tableSeq('BIZ_ORDER')",
     usageExample: '先在工作台配置「业务序列表」，主键及子表外键列直接填 $ctx.newBizPk',
     tone: 'green',
     badge: '业务序列表 · 自动回写',

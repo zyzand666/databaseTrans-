@@ -927,6 +927,162 @@ public class TableSequenceEndToEndTest {
         assertEquals("CUR_VAL", tree.get("valueColumn").asText());
         assertEquals(TableSequenceConfig.MODE_NEXT_VALUE, tree.get("valueMode").asText());
         assertTrue(tree.get("autoSync").asBoolean());
+        assertFalse(tree.has("hasPrefixColumn"));
+        assertFalse(tree.has("hasLengthColumn"));
+    }
+
+    /**
+     * 前缀列（prefixColumn）+ 编码位数列（lengthColumn）全链路测试：
+     * - tableSeq('ORDER_NO') 自动拼接静态前缀 + 按编码位数左补零（如 1 -> ORD000001，500 -> ORD000500）
+     * - 仅位数无前缀（000001）、仅前缀无位数（HT-10）、位数溢出不截断（X1000）
+     * - tableSeq('ORDER_NO', 8) 覆盖补零位数且保留表内静态前缀
+     * - 迁完回写仅更新纯数字当前值列，不改动前缀列和位数列
+     * - 预览接口正确返回 prefix / codeLength / formattedNextPreview 并跳过非法位数行
+     */
+    @Test
+    public void testPrefixAndLengthColumnsFormattingPreviewAndSync() throws Exception {
+        final String jdbcUrl = "jdbc:h2:mem:table_seq_prefix_len_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection setupConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             Statement st = setupConn.createStatement()) {
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_FMT\" ("
+                    + "\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, "
+                    + "\"CUR_VAL\" BIGINT, "
+                    + "\"SEQ_PREFIX\" VARCHAR(32), "
+                    + "\"SEQ_LEN\" VARCHAR(16))");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('ORDER_NO', 0, 'ORD', '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('ORDER_500', 499, 'ORD', '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('ONLY_LEN', 0, NULL, '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('ONLY_PREFIX', 9, 'HT-', NULL)");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('OVERFLOW_LEN', 999, 'X', '3')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('PLAIN_NUM', 10, NULL, '0')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_FMT\" VALUES ('BAD_LEN', 1, 'ERR', 'abc')");
+        }
+
+        TableSequenceConfig cfg = createBasicSeqConfig("SYS_SEQ_FMT", TableSequenceConfig.MODE_LAST_USED);
+        cfg.setPrefixColumn("SEQ_PREFIX");
+        cfg.setLengthColumn("SEQ_LEN");
+
+        // Config merge & restore preserves prefixColumn and lengthColumn
+        String merged = TableSequenceConfig.mergeIntoGlobalConfigJson("{}", cfg, OM);
+        TableSequenceConfig restored = TableSequenceConfig.fromGlobalConfigJson(merged, OM);
+        assertEquals("SEQ_PREFIX", restored.getPrefixColumn());
+        assertEquals("SEQ_LEN", restored.getLengthColumn());
+
+        // Unsafe prefix/length identifiers rejected
+        TableSequenceConfig badPrefix = createBasicSeqConfig("SYS_SEQ_FMT", TableSequenceConfig.MODE_LAST_USED);
+        badPrefix.setPrefixColumn("SEQ_PREFIX; DROP TABLE X");
+        assertThrows(BizException.class, badPrefix::validateForUse);
+
+        TableSequenceConfig badLen = createBasicSeqConfig("SYS_SEQ_FMT", TableSequenceConfig.MODE_LAST_USED);
+        badLen.setLengthColumn("SEQ_LEN -- comment");
+        assertThrows(BizException.class, badLen::validateForUse);
+
+        DynamicDataSourceManager dsManager = createH2DsManager(jdbcUrl);
+        MigDatasource targetDs = createH2Datasource();
+        TableSequenceManager mgr = new TableSequenceManager(
+                dsManager, targetDs, new H2Dialect(), "PUBLIC", restored, false);
+        TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(1L));
+
+        List<Map<String, Object>> oneRow = Collections.singletonList(Collections.<String, Object>emptyMap());
+        Map<String, Map<String, String>> noDicts = Collections.emptyMap();
+
+        // 1) prefix='ORD', len=6, val=1 -> ORD000001
+        TransformEngine.ExprEvalItem r1 = engine.evalExpressionSandbox(
+                "tableSeq('ORDER_NO')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(r1.isOk(), r1.getError());
+        assertEquals("ORD000001", r1.getValue());
+
+        // 2) 2-arg override width=8 still keeps table prefix='ORD' -> ORD00000002
+        TransformEngine.ExprEvalItem r2 = engine.evalExpressionSandbox(
+                "tableSeq('ORDER_NO', 8)", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(r2.isOk(), r2.getError());
+        assertEquals("ORD00000002", r2.getValue());
+
+        // 3) prefix='ORD', len=6, val=500 -> ORD000500
+        TransformEngine.ExprEvalItem r500 = engine.evalExpressionSandbox(
+                "tableSeq('ORDER_500')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(r500.isOk(), r500.getError());
+        assertEquals("ORD000500", r500.getValue());
+
+        // 4) only length=6, no prefix -> 000001
+        TransformEngine.ExprEvalItem rOnlyLen = engine.evalExpressionSandbox(
+                "tableSeq('ONLY_LEN')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(rOnlyLen.isOk(), rOnlyLen.getError());
+        assertEquals("000001", rOnlyLen.getValue());
+
+        // 5) only prefix='HT-', no length -> HT-10
+        TransformEngine.ExprEvalItem rOnlyPrefix = engine.evalExpressionSandbox(
+                "tableSeq('ONLY_PREFIX')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(rOnlyPrefix.isOk(), rOnlyPrefix.getError());
+        assertEquals("HT-10", rOnlyPrefix.getValue());
+
+        // 6) overflow length=3, val=1000 -> X1000 (no truncation)
+        TransformEngine.ExprEvalItem rOverflow = engine.evalExpressionSandbox(
+                "tableSeq('OVERFLOW_LEN')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(rOverflow.isOk(), rOverflow.getError());
+        assertEquals("X1000", rOverflow.getValue());
+
+        // 7) plain num (prefix=NULL, len=0) -> 11
+        TransformEngine.ExprEvalItem rPlain = engine.evalExpressionSandbox(
+                "tableSeq('PLAIN_NUM')", "EXPR", oneRow, noDicts, null, null, null, null, mgr).get(0);
+        assertTrue(rPlain.isOk(), rPlain.getError());
+        assertEquals("11", rPlain.getValue());
+
+        // 8) invalid length in LIVE mode fails fast
+        assertThrows(BizException.class, () -> mgr.nextAllocation("BAD_LEN"));
+
+        // 9) syncToTarget updates ONLY numeric CUR_VAL, keeping SEQ_PREFIX & SEQ_LEN intact
+        try (Connection syncConn = DriverManager.getConnection(jdbcUrl, "sa", "")) {
+            List<TableSequenceManager.SyncItemResult> synced = mgr.syncToTarget(syncConn, null);
+            assertEquals(6, synced.size());
+        }
+        assertEquals(2L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_FMT", "ORDER_NO"));
+        assertEquals(500L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_FMT", "ORDER_500"));
+        try (Connection checkConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             PreparedStatement ps = checkConn.prepareStatement(
+                     "SELECT \"SEQ_PREFIX\", \"SEQ_LEN\" FROM \"PUBLIC\".\"SYS_SEQ_FMT\" WHERE \"SEQ_CODE\" = 'ORDER_NO'");
+             ResultSet rs = ps.executeQuery()) {
+            assertTrue(rs.next());
+            assertEquals("ORD", rs.getString(1));
+            assertEquals("6", rs.getString(2));
+        }
+
+        // 10) previewEntries returns prefix, codeLength, formattedNextPreview and skips BAD_LEN row
+        ProjectService projectService = mock(ProjectService.class);
+        MigProjectMapper projectMapper = mock(MigProjectMapper.class);
+        DatasourceService datasourceService = mock(DatasourceService.class);
+        DialectRegistry dialectRegistry = mock(DialectRegistry.class);
+        MigProject project = new MigProject();
+        project.setId(9L);
+        project.setTargetDsId(90L);
+        project.setTargetSchema("PUBLIC");
+        when(projectService.getById(9L)).thenReturn(project);
+        when(datasourceService.getEntityRaw(90L)).thenReturn(targetDs);
+        when(dialectRegistry.get("H2")).thenReturn(new H2Dialect());
+
+        TableSequenceService service = new TableSequenceService(
+                projectService, projectMapper, datasourceService, dsManager, dialectRegistry, OM);
+        TableSequenceConfig.TableSequencePreviewRes preview = service.previewEntries(9L, restored);
+        assertTrue(preview.isValid());
+        assertEquals("SEQ_PREFIX", preview.getPrefixColumn());
+        assertEquals("SEQ_LEN", preview.getLengthColumn());
+        assertEquals(6, preview.getEntries().size());
+        assertEquals(1, preview.getInvalidRowCount());
+
+        Map<String, TableSequenceConfig.TableSequenceEntry> byCode = new HashMap<String, TableSequenceConfig.TableSequenceEntry>();
+        for (TableSequenceConfig.TableSequenceEntry e : preview.getEntries()) {
+            byCode.put(e.getCode(), e);
+        }
+        // ORDER_NO was synced to 2 -> next preview is ORD000003
+        assertEquals("ORD", byCode.get("ORDER_NO").getPrefix());
+        assertEquals(Integer.valueOf(6), byCode.get("ORDER_NO").getCodeLength());
+        assertEquals("ORD000003", byCode.get("ORDER_NO").getFormattedNextPreview());
+        // ORDER_500 was synced to 500 -> next preview is ORD000501
+        assertEquals("ORD000501", byCode.get("ORDER_500").getFormattedNextPreview());
+        // ONLY_LEN was synced to 1 -> next preview is 000002
+        assertEquals("000002", byCode.get("ONLY_LEN").getFormattedNextPreview());
+        // ONLY_PREFIX was synced to 10 -> next preview is HT-11
+        assertEquals("HT-11", byCode.get("ONLY_PREFIX").getFormattedNextPreview());
     }
 
     private DynamicDataSourceManager createH2DsManager(final String jdbcUrl) {

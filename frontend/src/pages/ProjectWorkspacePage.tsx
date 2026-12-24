@@ -453,8 +453,8 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           <Tooltip
             title={
               tableSeqEnabled
-                ? `已启用业务序列表「${tableSeqTableName}」，可在映射表达式中直接使用 tableSeq('CODE', 8)，迁完自动回写`
-                : '配置新库公共序列表，支持在主键公式中用 tableSeq(\'CODE\', 8) 前后拼接并在迁完后自动回写序列表'
+                ? `已启用业务序列表「${tableSeqTableName}」，可在映射表达式中直接使用 tableSeq('CODE') 自动带前缀与补零，迁完自动回写`
+                : '配置新库公共序列表（支持前缀列与编码位数列自动补零），迁完后自动回写序列表'
             }
           >
             <Button

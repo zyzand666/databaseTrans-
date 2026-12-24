@@ -16,7 +16,7 @@ import {
   Tooltip,
   message,
 } from 'antd';
-import { AlertTriangle, CheckCircle2, Copy, Hash, Play, RefreshCw, Save, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Copy, Hash, HelpCircle, Play, RefreshCw, Save, Sparkles } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   ColumnMeta,
@@ -42,17 +42,34 @@ const DEFAULT_CONFIG: TableSequenceConfig = {
   tableName: '',
   codeColumn: '',
   valueColumn: '',
+  prefixColumn: '',
+  lengthColumn: '',
   valueMode: 'LAST_USED',
   autoSync: true,
 };
 
-function guessColumn(columns: ColumnMeta[], patterns: RegExp[], excludeName?: string): string | undefined {
-  const ex = (excludeName || '').toLowerCase();
+function guessColumn(columns: ColumnMeta[], patterns: RegExp[], excludeNames: string[] = []): string | undefined {
+  const excluded = new Set(excludeNames.filter(Boolean).map((n) => n.toLowerCase()));
   for (const pat of patterns) {
-    const hit = columns.find((c) => c.name.toLowerCase() !== ex && pat.test(c.name));
+    const hit = columns.find((c) => !excluded.has(c.name.toLowerCase()) && pat.test(c.name));
     if (hit) return hit.name;
   }
   return undefined;
+}
+
+function formatSeqPreview(prefix: string | undefined, val: number, codeLength?: number | null): string {
+  const safePrefix = (prefix || '').trim();
+  const raw = String(val);
+  const width = typeof codeLength === 'number' && Number.isFinite(codeLength) ? Math.max(0, Math.floor(codeLength)) : 0;
+  if (width <= 0 || raw.length >= width) {
+    return `${safePrefix}${raw}`;
+  }
+  if (val < 0) {
+    const zeros = '0'.repeat(Math.max(0, width - raw.length));
+    return `${safePrefix}-${zeros}${raw.slice(1)}`;
+  }
+  const zeros = '0'.repeat(Math.max(0, width - raw.length));
+  return `${safePrefix}${zeros}${raw}`;
 }
 
 export default function TableSequenceModal({ open, project, onClose, onSaved }: Props) {
@@ -109,6 +126,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
             }
             let nextCode = prev.codeColumn || '';
             let nextVal = prev.valueColumn || '';
+            let nextPrefix = prev.prefixColumn || '';
+            let nextLength = prev.lengthColumn || '';
             if (!nextCode) {
               nextCode =
                 guessColumn(cols, [
@@ -124,10 +143,38 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     /^(cur|curr|current|next|last|seq|max)_?(val|value|num|no|id|seq)$/i,
                     /(val|value|num|no|seq|curr|next)/i,
                   ],
-                  nextCode
+                  [nextCode]
                 ) || '';
             }
-            return { ...prev, codeColumn: nextCode, valueColumn: nextVal };
+            if (!nextPrefix) {
+              nextPrefix =
+                guessColumn(
+                  cols,
+                  [
+                    /^(seq_?|code_?|biz_?)?(prefix|pre_?fix|head|pre)$/i,
+                    /(prefix|pre_?fix)/i,
+                  ],
+                  [nextCode, nextVal]
+                ) || '';
+            }
+            if (!nextLength) {
+              nextLength =
+                guessColumn(
+                  cols,
+                  [
+                    /^(seq_?|code_?|num_?|pad_?)?(len|length|width|digits?|bit_?len|size)$/i,
+                    /(length|pad_?width|digits?|_len$|len_)/i,
+                  ],
+                  [nextCode, nextVal, nextPrefix]
+                ) || '';
+            }
+            return {
+              ...prev,
+              codeColumn: nextCode,
+              valueColumn: nextVal,
+              prefixColumn: nextPrefix,
+              lengthColumn: nextLength,
+            };
           });
         }
       } catch {
@@ -242,6 +289,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       tableName: tbl || '',
       codeColumn: '',
       valueColumn: '',
+      prefixColumn: '',
+      lengthColumn: '',
     }));
     if (tbl) {
       void loadColumnsForTable(resolvedSchema, tbl, true);
@@ -250,15 +299,22 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     }
   };
 
+  const hasPrefixCol = Boolean(config.prefixColumn?.trim() || previewRes?.prefixColumn?.trim());
+  const hasLengthCol = Boolean(config.lengthColumn?.trim() || previewRes?.lengthColumn?.trim());
+
   const computedEntries = useMemo<TableSequenceEntry[]>(() => {
     const list = previewRes?.entries || [];
-    return list.map((item) => ({
-      ...item,
-      nextPreview:
+    return list.map((item) => {
+      const nextNum =
         config.valueMode === 'NEXT_VALUE'
           ? (item.currentValue ?? 1)
-          : (item.currentValue ?? 0) + 1,
-    }));
+          : (item.currentValue ?? 0) + 1;
+      return {
+        ...item,
+        nextPreview: nextNum,
+        formattedNextPreview: formatSeqPreview(item.prefix, nextNum, item.codeLength),
+      };
+    });
   }, [previewRes?.entries, config.valueMode]);
 
   const handleSave = async () => {
@@ -288,13 +344,17 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
         } else {
           const res = await runPreview(saved, true);
           if (res?.valid) {
-            entries = (res.entries || []).map((item) => ({
-              ...item,
-              nextPreview:
+            entries = (res.entries || []).map((item) => {
+              const nextNum =
                 saved.valueMode === 'NEXT_VALUE'
                   ? (item.currentValue ?? 1)
-                  : (item.currentValue ?? 0) + 1,
-            }));
+                  : (item.currentValue ?? 0) + 1;
+              return {
+                ...item,
+                nextPreview: nextNum,
+                formattedNextPreview: formatSeqPreview(item.prefix, nextNum, item.codeLength),
+              };
+            });
           }
         }
       }
@@ -336,7 +396,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       }
       open={open}
       onClose={onClose}
-      width={780}
+      width={860}
       destroyOnClose={false}
       extra={
         <Space size={8}>
@@ -358,12 +418,12 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
             type="info"
             showIcon
             icon={<Sparkles size={15} strokeWidth={1.9} />}
-            message="一次登记，全项目复用：主键前后拼接 + 迁完自动回写序列表"
+            message="一次登记，全项目复用：支持静态前缀 + 编码位数自动补零 + 迁完自动回写"
             description={
               <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.65 }}>
-                在下方选定新库公共序列表后，任意映射任务的主键或 <span className="code-inline">$ctx</span> 表达式只需写{' '}
-                <span className="code-inline">concat(&apos;ORD_&apos;, tableSeq(&apos;BIZ_ORDER&apos;, 8), &apos;_CN&apos;)</span>
-                ：启动时仅查 1 次基准值、内存无锁高速递增（不跳号、多线程安全），任务落库完成后自动将最新序号回写到新库序列表；Dry-Run 试跑只读不回写。
+                选定新库公共序列表并配置可选的「前缀列」「编码位数列」后，映射表达式直接写{' '}
+                <span className="code-inline">tableSeq(&apos;BIZ_ORDER&apos;)</span>{' '}
+                即可自动输出如 <span className="mono">ORD000001</span>（无需再外包 <span className="code-inline">concat</span>）：启动时仅查 1 次基准值、内存无锁高速递增，迁完自动回写最新数字序号；Dry-Run 试跑只读不回写。
               </div>
             }
           />
@@ -471,12 +531,16 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     height: 22,
                     display: 'flex',
                     alignItems: 'center',
+                    gap: 4,
                     fontSize: 'var(--fs-xs)',
                     color: 'var(--text-secondary)',
                     marginBottom: 4,
                   }}
                 >
-                  序列编码列（区分不同表的 Code 列）*
+                  <span>序列编码列 *</span>
+                  <Tooltip title="区分不同业务表/序列类型的编码列（如 SEQ_CODE）">
+                    <HelpCircle size={12} style={{ color: 'var(--text-subtle)' }} />
+                  </Tooltip>
                 </div>
                 <Select
                   showSearch
@@ -503,12 +567,16 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     height: 22,
                     display: 'flex',
                     alignItems: 'center',
+                    gap: 4,
                     fontSize: 'var(--fs-xs)',
                     color: 'var(--text-secondary)',
                     marginBottom: 4,
                   }}
                 >
-                  当前值列（数字序号列，迁完自动 +N 回写）*
+                  <span>当前值列 *</span>
+                  <Tooltip title="存储数字序号的列，迁移完成后自动将最新数字值回写到此列（如 CUR_VAL）">
+                    <HelpCircle size={12} style={{ color: 'var(--text-subtle)' }} />
+                  </Tooltip>
                 </div>
                 <Select
                   showSearch
@@ -519,6 +587,81 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   value={config.valueColumn || undefined}
                   onChange={(v) => {
                     setConfig((prev) => ({ ...prev, valueColumn: v || '' }));
+                    setPreviewRes(null);
+                    setPreviewStale(true);
+                  }}
+                  optionFilterProp="label"
+                  options={tableColumns.map((c) => ({
+                    value: c.name,
+                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
+                  }))}
+                />
+              </Col>
+            </Row>
+
+            <Row gutter={16} style={{ marginTop: 12 }}>
+              <Col span={12}>
+                <div
+                  style={{
+                    height: 22,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
+                  <span>前缀列（可选）</span>
+                  <Tooltip title="存储固定静态前缀的列（如 SEQ_PREFIX）；配置后 tableSeq('CODE') 会自动拼在补零序号前，该行值为空则不拼前缀">
+                    <HelpCircle size={12} style={{ color: 'var(--text-subtle)' }} />
+                  </Tooltip>
+                </div>
+                <Select
+                  showSearch
+                  allowClear
+                  style={{ width: '100%' }}
+                  loading={columnsLoading}
+                  placeholder="不选则不自动拼接前缀（如 SEQ_PREFIX）"
+                  value={config.prefixColumn || undefined}
+                  onChange={(v) => {
+                    setConfig((prev) => ({ ...prev, prefixColumn: v || '' }));
+                    setPreviewRes(null);
+                    setPreviewStale(true);
+                  }}
+                  optionFilterProp="label"
+                  options={tableColumns.map((c) => ({
+                    value: c.name,
+                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
+                  }))}
+                />
+              </Col>
+              <Col span={12}>
+                <div
+                  style={{
+                    height: 22,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                    marginBottom: 4,
+                  }}
+                >
+                  <span>编码位数列（可选）</span>
+                  <Tooltip title="纯数字序号部分的左补零位数列（如 SEQ_LEN=6 时，1 -> 000001，500 -> 000500；超长不截断）">
+                    <HelpCircle size={12} style={{ color: 'var(--text-subtle)' }} />
+                  </Tooltip>
+                </div>
+                <Select
+                  showSearch
+                  allowClear
+                  style={{ width: '100%' }}
+                  loading={columnsLoading}
+                  placeholder="不选则不自动补零（如 SEQ_LEN）"
+                  value={config.lengthColumn || undefined}
+                  onChange={(v) => {
+                    setConfig((prev) => ({ ...prev, lengthColumn: v || '' }));
                     setPreviewRes(null);
                     setPreviewStale(true);
                   }}
@@ -620,7 +763,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 description={
                   previewRes.valid && (previewRes.invalidRowCount ?? 0) > 0 ? (
                     <span style={{ fontSize: 'var(--fs-xs)' }}>
-                      检测到 <span className="mono">{previewRes.invalidRowCount}</span> 行当前值不是有效整数，已自动跳过；请核对「当前值列」是否选对或清理异常行。
+                      检测到 <span className="mono">{previewRes.invalidRowCount}</span> 行当前值或编码位数无效，已自动跳过；请核对「当前值列」{hasLengthCol ? '与「编码位数列」' : ''}是否选对或清理异常行。
                     </span>
                   ) : undefined
                 }
@@ -638,56 +781,128 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   {
                     title: '序列编码 (Code)',
                     dataIndex: 'code',
-                    width: 210,
+                    width: 170,
                     render: (v: string) => <span className="mono" style={{ fontWeight: 600 }}>{v}</span>,
                   },
+                  ...(hasPrefixCol
+                    ? [
+                        {
+                          title: '前缀',
+                          dataIndex: 'prefix',
+                          width: 96,
+                          render: (v?: string) =>
+                            v ? (
+                              <StatusPill tone="violet" mono>
+                                {v}
+                              </StatusPill>
+                            ) : (
+                              <span style={{ color: 'var(--text-subtle)' }}>-</span>
+                            ),
+                        },
+                      ]
+                    : []),
+                  ...(hasLengthCol
+                    ? [
+                        {
+                          title: '编码位数',
+                          dataIndex: 'codeLength',
+                          width: 82,
+                          align: 'right' as const,
+                          render: (v?: number | null) =>
+                            v && v > 0 ? (
+                              <span className="mono">{v} 位</span>
+                            ) : (
+                              <span style={{ color: 'var(--text-subtle)' }}>不补零</span>
+                            ),
+                        },
+                      ]
+                    : []),
                   {
                     title: '当前值',
                     dataIndex: 'currentValue',
-                    width: 110,
+                    width: 90,
                     align: 'right',
                     render: (v: number) => <span className="mono">{v}</span>,
                   },
                   {
                     title: '首条预计发号',
-                    dataIndex: 'nextPreview',
-                    width: 120,
+                    dataIndex: 'formattedNextPreview',
+                    width: 145,
                     align: 'right',
-                    render: (v: number) => (
-                      <StatusPill tone="blue" mono>
-                        {v}
-                      </StatusPill>
-                    ),
+                    render: (v: string | undefined, r: TableSequenceEntry) => {
+                      const display = v ?? String(r.nextPreview);
+                      const isFormatted = display !== String(r.nextPreview);
+                      const pill = (
+                        <StatusPill tone="blue" mono>
+                          {display}
+                        </StatusPill>
+                      );
+                      return isFormatted ? (
+                        <Tooltip title={`纯数字序号: ${r.nextPreview}`}>{pill}</Tooltip>
+                      ) : (
+                        pill
+                      );
+                    },
                   },
                   {
                     title: '一键复制公式',
                     key: 'copy',
                     align: 'right',
-                    render: (_: unknown, r: TableSequenceEntry) => (
-                      <Space size={4}>
-                        <Tooltip title={`复制 tableSeq('${r.code}', 8)`}>
-                          <Button
-                            size="small"
-                            icon={<Copy size={11} />}
-                            onClick={() => void handleCopyExpr(`tableSeq('${r.code}', 8)`)}
-                          >
-                            8位补零
-                          </Button>
-                        </Tooltip>
-                        <Tooltip title={`复制 concat('PREFIX_', tableSeq('${r.code}', 8), '_SUFFIX')`}>
-                          <Button
-                            size="small"
-                            type="dashed"
-                            icon={<Copy size={11} />}
-                            onClick={() =>
-                              void handleCopyExpr(`concat('PREFIX_', tableSeq('${r.code}', 8), '_SUFFIX')`)
-                            }
-                          >
-                            前后拼接模板
-                          </Button>
-                        </Tooltip>
-                      </Space>
-                    ),
+                    render: (_: unknown, r: TableSequenceEntry) => {
+                      const autoFormatted = Boolean(
+                        hasPrefixCol || hasLengthCol || r.prefix || (r.codeLength && r.codeLength > 0)
+                      );
+                      if (autoFormatted) {
+                        return (
+                          <Space size={4}>
+                            <Tooltip title={`复制 tableSeq('${r.code}')（自动带表内前缀与补零）`}>
+                              <Button
+                                size="small"
+                                icon={<Copy size={11} />}
+                                onClick={() => void handleCopyExpr(`tableSeq('${r.code}')`)}
+                              >
+                                复制公式
+                              </Button>
+                            </Tooltip>
+                            <Tooltip title={`复制 tableSeq('${r.code}', 8)（覆盖补零位数为 8，保留表内前缀）`}>
+                              <Button
+                                size="small"
+                                type="dashed"
+                                icon={<Copy size={11} />}
+                                onClick={() => void handleCopyExpr(`tableSeq('${r.code}', 8)`)}
+                              >
+                                指定位数
+                              </Button>
+                            </Tooltip>
+                          </Space>
+                        );
+                      }
+                      return (
+                        <Space size={4}>
+                          <Tooltip title={`复制 tableSeq('${r.code}', 8)`}>
+                            <Button
+                              size="small"
+                              icon={<Copy size={11} />}
+                              onClick={() => void handleCopyExpr(`tableSeq('${r.code}', 8)`)}
+                            >
+                              8位补零
+                            </Button>
+                          </Tooltip>
+                          <Tooltip title={`复制 concat('PREFIX_', tableSeq('${r.code}', 8), '_SUFFIX')`}>
+                            <Button
+                              size="small"
+                              type="dashed"
+                              icon={<Copy size={11} />}
+                              onClick={() =>
+                                void handleCopyExpr(`concat('PREFIX_', tableSeq('${r.code}', 8), '_SUFFIX')`)
+                              }
+                            >
+                              前后拼接模板
+                            </Button>
+                          </Tooltip>
+                        </Space>
+                      );
+                    },
                   },
                 ]}
               />

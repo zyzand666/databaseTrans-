@@ -860,6 +860,8 @@ export interface TableSequenceConfig {
   tableName?: string;
   codeColumn?: string;
   valueColumn?: string;
+  prefixColumn?: string;
+  lengthColumn?: string;
   valueMode: TableSequenceValueMode;
   autoSync: boolean;
 }
@@ -868,6 +870,9 @@ export interface TableSequenceEntry {
   code: string;
   currentValue: number;
   nextPreview: number;
+  prefix?: string;
+  codeLength?: number | null;
+  formattedNextPreview?: string;
 }
 
 export interface TableSequencePreviewRes {
@@ -877,6 +882,8 @@ export interface TableSequencePreviewRes {
   tableName?: string;
   codeColumn?: string;
   valueColumn?: string;
+  prefixColumn?: string;
+  lengthColumn?: string;
   valueMode?: TableSequenceValueMode;
   totalCount: number;
   invalidRowCount?: number;
