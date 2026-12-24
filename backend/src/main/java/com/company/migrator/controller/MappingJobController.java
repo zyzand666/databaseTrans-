@@ -1014,11 +1014,18 @@ public class MappingJobController {
             try {
                 executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
             } catch (Exception firstEx) {
-                if (isCustomSql && SourceSqlBuilder.isDuplicateColumnError(firstEx)) {
+                if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
                     columns.clear();
                     rows.clear();
                     previewSql = compiled.getSql();
-                    executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                    try {
+                        executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                    } catch (Exception retryEx) {
+                        throw new BizException(ErrorCode.ENGINE_ERR,
+                                "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                        retryEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
+                                retryEx);
+                    }
                 } else {
                     throw new BizException(ErrorCode.ENGINE_ERR,
                             "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(

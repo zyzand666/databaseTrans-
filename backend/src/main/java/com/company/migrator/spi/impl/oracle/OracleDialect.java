@@ -103,7 +103,7 @@ public class OracleDialect implements DbDialect {
 
         @Override
         public String wrapLimit(String baseSql, int limit) {
-            return "SELECT * FROM (" + baseSql + ") WHERE ROWNUM <= " + Math.max(1, limit);
+            return "SELECT * FROM (" + baseSql + "\n) WHERE ROWNUM <= " + Math.max(1, limit);
         }
     }
 

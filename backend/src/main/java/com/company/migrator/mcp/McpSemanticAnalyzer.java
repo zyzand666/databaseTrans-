@@ -121,7 +121,7 @@ public class McpSemanticAnalyzer {
                 try {
                     probeColumnsFromSql(conn, probeSql, compiled, cols);
                 } catch (Exception firstEx) {
-                    if (SourceSqlBuilder.isDuplicateColumnError(firstEx)) {
+                    if (SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
                         cols.clear();
                         probeColumnsFromSql(conn, compiled.getSql(), compiled, cols);
                     } else {

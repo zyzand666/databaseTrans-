@@ -29,7 +29,7 @@ public class H2Dialect implements DbDialect {
     private final SqlQuoter quoter = new GenericSqlQuoter("\"", "SELECT 1") {
         @Override
         public String wrapLimit(String baseSql, int limit) {
-            return "SELECT * FROM (" + baseSql + ") _mig_sub FETCH FIRST " + Math.max(1, limit) + " ROWS ONLY";
+            return "SELECT * FROM (" + baseSql + "\n) _mig_sub FETCH FIRST " + Math.max(1, limit) + " ROWS ONLY";
         }
     };
     private final TypeMapper typeMapper = new GenericTypeMapper();

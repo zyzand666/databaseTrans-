@@ -737,6 +737,73 @@ public class SourceSqlBuilder {
     }
 
     /**
+     * Returns true when a {@code wrapLimit}-wrapped CUSTOM_SQL preview/probe/dry-run query failed
+     * with a wrapper-sensitive error (duplicate column ORA-00918, or Oracle/dialect CTE/UNION
+     * subquery-wrapping issues such as ORA-01789 / ORA-32034 / ORA-32033 / ORA-00907), so the caller
+     * can safely retry the un-wrapped read-only SQL bounded by JDBC {@code setMaxRows(limit)} and timeout.
+     */
+    public static boolean shouldFallbackUnwrappedCustomSql(Throwable ex, String rawSql) {
+        if (isDuplicateColumnError(ex)) {
+            return true;
+        }
+        if (rawSql == null || rawSql.trim().isEmpty()) {
+            return false;
+        }
+        if (!startsWithWithClause(rawSql) && !containsTopLevelSetOp(rawSql)) {
+            return false;
+        }
+        Throwable cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 6) {
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("ora-01789")
+                        || lower.contains("query block has incorrect number of result columns")
+                        || lower.contains("查询块具有不正确的结果列数")
+                        || lower.contains("ora-32033")
+                        || lower.contains("ora-32034")
+                        || lower.contains("ora-32035")
+                        || lower.contains("ora-32039")
+                        || lower.contains("unsupported use of with clause")
+                        || lower.contains("ora-00907")
+                        || lower.contains("ora-00933")
+                        || lower.contains("ora-01790")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private static boolean startsWithWithClause(String rawSql) {
+        try {
+            List<SqlToken> tokens = tokenizeSql(rawSql);
+            return !tokens.isEmpty() && !tokens.get(0).quoted && "WITH".equals(tokens.get(0).upper);
+        } catch (Throwable ignored) {
+            return rawSql.trim().toUpperCase(Locale.ROOT).startsWith("WITH");
+        }
+    }
+
+    private static boolean containsTopLevelSetOp(String rawSql) {
+        try {
+            List<SqlToken> tokens = tokenizeSql(rawSql);
+            for (SqlToken tk : tokens) {
+                if (tk.depth == 0 && !tk.quoted
+                        && ("UNION".equals(tk.upper) || "INTERSECT".equals(tk.upper)
+                                || "MINUS".equals(tk.upper) || "EXCEPT".equals(tk.upper))) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
      * Extracts unique column labels from ResultSetMetaData when executing un-wrapped CUSTOM_SQL queries
      * that return duplicate column names across JOINed tables.
      */
@@ -1260,6 +1327,11 @@ public class SourceSqlBuilder {
                 return raw + "（提示：多表关联的 ON 或 WHERE 条件中存在未加表别名的同名字段，请给同名列加上表别名区分，例如 t0.STATUS = '1' 或 j1.STATUS = '1'）";
             }
             return raw + "（提示：自定义 SQL 输出存在重名列，如多表 JOIN 使用 SELECT * 导致同名字段冲突；请显式指定列名并为重名列起不同 AS 别名，例如 SELECT fs.*, fb.COL_X AS FB_COL_X ...）";
+        }
+        if (lower.contains("ora-01789")
+                || lower.contains("query block has incorrect number of result columns")
+                || lower.contains("查询块具有不正确的结果列数")) {
+            return raw + "（提示：UNION / UNION ALL 上下查询块的列数不一致；若某分支使用了 SELECT * / t.* 而另一分支手写了固定列清单（如 FROM DUAL），请核对表当前实际可见列数是否与另一分支完全一致，建议将 SELECT * 改为显式列名清单）";
         }
         if (lower.contains("ora-00942") || lower.contains("表或视图不存在") || lower.contains("table or view does not exist")) {
             String sc = (sourceSchema != null && !sourceSchema.trim().isEmpty()) ? sourceSchema.trim() : "默认 Schema";

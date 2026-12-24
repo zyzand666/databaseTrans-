@@ -391,7 +391,8 @@ public class DryRunExecutor {
                 runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
                         ctx, sandboxWrite, sandboxRowsByTarget, result);
             } catch (Exception sampleEx) {
-                if (isCustomSqlMode && !applyOuterSniper && SourceSqlBuilder.isDuplicateColumnError(sampleEx)) {
+                if (isCustomSqlMode && !applyOuterSniper
+                        && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(sampleEx, baseSql)) {
                     result.getSourceRows().clear();
                     result.getErrors().clear();
                     sandboxRowsByTarget.clear();

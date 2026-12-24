@@ -1958,27 +1958,17 @@ public class McpToolService {
                     String previewSql = srcDialect.sqlQuoter().wrapLimit(compiled.getSql(), limit);
                     List<String> columns = new ArrayList<String>();
                     List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
-                    try (Statement st = conn.createStatement()) {
-                        try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
-                        try { st.setMaxRows(limit); } catch (Throwable ignored) {}
-                        try (ResultSet rs = st.executeQuery(previewSql)) {
-                            ResultSetMetaData rsmd = rs.getMetaData();
-                            int colCount = rsmd.getColumnCount();
-                            for (int i = 1; i <= colCount; i++) {
-                                String name = i <= compiled.getColumnAliases().size()
-                                        ? compiled.getColumnAliases().get(i - 1) : rsmd.getColumnLabel(i);
-                                columns.add(name);
-                            }
-                            while (rs.next()) {
-                                Map<String, Object> row = new LinkedHashMap<String, Object>();
-                                for (int i = 1; i <= colCount; i++) {
-                                    ColumnMeta cm = i <= compiled.getColumnMetas().size()
-                                            ? compiled.getColumnMetas().get(i - 1) : null;
-                                    Object val = srcDialect.typeMapper().readValue(rs, i, cm);
-                                    row.put(columns.get(i - 1), compactCellValue(val));
-                                }
-                                rows.add(row);
-                            }
+                    boolean isCustomSql = "CUSTOM_SQL".equalsIgnoreCase(srcSpec.getMode());
+                    try {
+                        executeMcpPreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                    } catch (Exception firstEx) {
+                        if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
+                            columns.clear();
+                            rows.clear();
+                            previewSql = compiled.getSql();
+                            executeMcpPreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                        } else {
+                            throw firstEx;
                         }
                     }
                     Map<String, Object> res = new LinkedHashMap<String, Object>();
@@ -4190,6 +4180,34 @@ public class McpToolService {
             }
         }
         return out;
+    }
+
+    private void executeMcpPreviewQuery(Connection conn, String sql, int limit,
+                                        SourceSqlBuilder.CompiledSourceSql compiled,
+                                        DbDialect srcDialect,
+                                        List<String> columns,
+                                        List<Map<String, Object>> rows) throws java.sql.SQLException {
+        try (Statement st = conn.createStatement()) {
+            try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
+            try { st.setMaxRows(limit); } catch (Throwable ignored) {}
+            try { st.setFetchSize(limit); } catch (Throwable ignored) {}
+            try (ResultSet rs = st.executeQuery(sql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int colCount = rsmd.getColumnCount();
+                List<String> uniqueCols = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiled.getColumnAliases());
+                columns.addAll(uniqueCols);
+                while (rows.size() < limit && rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<String, Object>();
+                    for (int i = 1; i <= colCount; i++) {
+                        ColumnMeta cm = i <= compiled.getColumnMetas().size()
+                                ? compiled.getColumnMetas().get(i - 1) : null;
+                        Object val = srcDialect.typeMapper().readValue(rs, i, cm);
+                        row.put(columns.get(i - 1), compactCellValue(val));
+                    }
+                    rows.add(row);
+                }
+            }
+        }
     }
 
     private static int clamp(int val, int min, int max) {

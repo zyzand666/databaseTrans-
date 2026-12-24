@@ -40,7 +40,7 @@ public class GenericSqlQuoter implements SqlQuoter {
 
     @Override
     public String wrapLimit(String baseSql, int limit) {
-        return "SELECT * FROM (" + baseSql + ") _mig_sub LIMIT " + Math.max(1, limit);
+        return "SELECT * FROM (" + baseSql + "\n) _mig_sub LIMIT " + Math.max(1, limit);
     }
 
     @Override

@@ -174,5 +174,52 @@ class SourceSqlBuilderCustomSqlTest {
                 new RuntimeException("ORA-00942: 表或视图不存在"), "HZYH");
         Assertions.assertTrue(hint942.contains("ORA-00942"));
         Assertions.assertTrue(hint942.contains("HZYH"));
+
+        String hint1789 = SourceSqlBuilder.formatCustomSqlErrorHint(
+                new RuntimeException("ORA-01789: query block has incorrect number of result columns"), "NSTCSA");
+        Assertions.assertTrue(hint1789.contains("ORA-01789"));
+        Assertions.assertTrue(hint1789.contains("UNION ALL"));
+    }
+
+    @Test
+    void testWithCteAndTrailingCommentWrapLimitAndFallbackDetection() throws Exception {
+        String url = "jdbc:h2:mem:custom_sql_cte_test_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        H2Dialect h2 = new H2Dialect();
+        try (Connection conn = DriverManager.getConnection(url, "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE T_NODE (ID INT, PARENT_ID INT, NAME VARCHAR(32))");
+                st.execute("INSERT INTO T_NODE VALUES (1, 0, 'ROOT'), (2, 1, 'CHILD')");
+            }
+            String cteSql = "WITH base AS (SELECT ID, PARENT_ID, NAME FROM T_NODE),\n"
+                    + "all_rows AS (SELECT * FROM base UNION ALL SELECT 0, 0, 'VIRTUAL' FROM T_NODE WHERE ID = 1)\n"
+                    + "SELECT * FROM all_rows -- trailing comment";
+
+            MappingJobDsl.SourceSpec spec = new MappingJobDsl.SourceSpec();
+            spec.setMode("CUSTOM_SQL");
+            spec.setCustomSql(cteSql);
+            SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
+                    spec, "PUBLIC", conn, h2.metadataInspector(), h2.sqlQuoter());
+            Assertions.assertEquals(cteSql, compiled.getSql());
+
+            // wrapLimit must insert newline before closing ')' so trailing '--' comment never swallows it
+            String wrapped = h2.sqlQuoter().wrapLimit(compiled.getSql(), 10);
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(wrapped)) {
+                int cnt = 0;
+                while (rs.next()) cnt++;
+                Assertions.assertEquals(3, cnt);
+            }
+
+            Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                    new RuntimeException("ORA-01789: query block has incorrect number of result columns"), cteSql));
+            Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                    new RuntimeException("ORA-32034: unsupported use of WITH clause"), cteSql));
+            Assertions.assertFalse(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                    new RuntimeException("ORA-01789: query block has incorrect number of result columns"),
+                    "SELECT ID, NAME FROM T_NODE"));
+            Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                    new RuntimeException("ORA-00918: column ambiguously defined"),
+                    "SELECT * FROM A JOIN B ON A.ID = B.ID"));
+        }
     }
 }

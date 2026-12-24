@@ -119,7 +119,7 @@ public class Dm8Dialect implements DbDialect {
 
         @Override
         public String wrapLimit(String baseSql, int limit) {
-            return "SELECT * FROM (" + baseSql + ") _mig_sub WHERE ROWNUM <= " + Math.max(1, limit);
+            return "SELECT * FROM (" + baseSql + "\n) _mig_sub WHERE ROWNUM <= " + Math.max(1, limit);
         }
     }
 
