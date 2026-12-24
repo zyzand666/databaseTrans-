@@ -280,9 +280,12 @@ export interface UnionAlignResult {
   suggestedOriginCol?: string | null;
 }
 
+export type CleanSqlPhase = 'PRE' | 'POST';
+
 export interface PostSqlSpec {
   id: string;
   name: string;
+  phase?: CleanSqlPhase;
   enabled: boolean;
   sql: string;
   onError: 'FAIL_JOB' | 'WARN_CONTINUE';
@@ -293,6 +296,7 @@ export interface PostSqlSpec {
 export interface PostSqlExecItem {
   id?: string;
   name: string;
+  phase?: CleanSqlPhase;
   targetTable: string;
   statementType?: string;
   status: 'SUCCESS' | 'FAILED' | 'WARN_FAILED' | 'SKIPPED';
@@ -391,6 +395,7 @@ export interface MigMappingJob {
   configStatus?: 'READY' | 'NEED_FIELDS' | 'NEED_TARGET';
   pendingReviewFieldCount?: number;
   remarkedFieldCount?: number;
+  preSqlCount?: number;
   postSqlCount?: number;
 }
 

@@ -8,7 +8,7 @@ export type ValidationSeverity = 'error' | 'warning';
 export type IssueLocation =
   | { area: 'source'; field?: string; index?: number }
   | { area: 'source_advanced'; field: 'contextVars' | 'idMappingOutput' | 'dependsOn'; index?: number }
-  | { area: 'target'; targetIdx: number; field?: 'table' | 'pkStrategy' | 'writeStrategy' | 'routeCondition' | 'rowExplode' | 'postSqls' }
+  | { area: 'target'; targetIdx: number; field?: 'table' | 'pkStrategy' | 'writeStrategy' | 'routeCondition' | 'rowExplode' | 'postSqls'; cleanPhase?: 'PRE' | 'POST' }
   | { area: 'field_mapping'; targetIdx: number; rowIdx: number; colField: 'targetCol' | 'source' | 'clean' | 'exceed' }
   | { area: 'target_missing_not_null'; targetIdx: number; missingCols: string[] };
 
@@ -766,10 +766,12 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       }
     }
 
-    // Post-SQL (迁后清洗 SQL) static validation (only for enabled steps)
+    // Pre/Post Clean SQL static validation (only for enabled steps)
     const postSqls = t.postSqls || [];
     postSqls.forEach((ps, psIdx) => {
       if (ps.enabled === false) return;
+      const cleanPhase: 'PRE' | 'POST' = ps.phase === 'PRE' ? 'PRE' : 'POST';
+      const phaseTitle = cleanPhase === 'PRE' ? '迁前清洗' : '迁后清洗';
       const psLabel = ps.name?.trim() ? `步骤「${ps.name.trim()}」` : `第 ${psIdx + 1} 条清洗 SQL`;
       const analysis = analyzePostSqlStatic(ps.sql, ps.timeoutSec);
       if (analysis.isEmpty) {
@@ -777,9 +779,9 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'error',
           'POST_SQL_EMPTY',
           tScope,
-          `迁后清洗 ${psLabel} 的 SQL 不能为空`,
-          '请在「进阶规则 -> 迁后清洗 SQL」中填写有效的清洗 DML 语句，或关闭/删除该步骤。',
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+          `${phaseTitle} ${psLabel} 的 SQL 不能为空`,
+          `请在「进阶规则 -> 目标表清洗 SQL -> ${phaseTitle}」中填写有效的清洗 DML 语句，或关闭/删除该步骤。`,
+          { area: 'target', targetIdx: tIdx, field: 'postSqls', cleanPhase }
         );
       }
       for (const errMsg of analysis.errors) {
@@ -794,9 +796,9 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'error',
           code,
           tScope,
-          `迁后清洗 ${psLabel} 静态校验不通过`,
+          `${phaseTitle} ${psLabel} 静态校验不通过`,
           errMsg,
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+          { area: 'target', targetIdx: tIdx, field: 'postSqls', cleanPhase }
         );
       }
       for (const warnMsg of analysis.warnings) {
@@ -804,9 +806,9 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'warning',
           'POST_SQL_NO_WHERE',
           tScope,
-          `迁后清洗 ${psLabel} 未包含 WHERE 条件（可能影响整表）`,
+          `${phaseTitle} ${psLabel} 未包含 WHERE 条件（可能影响整表）`,
           warnMsg,
-          { area: 'target', targetIdx: tIdx, field: 'postSqls' }
+          { area: 'target', targetIdx: tIdx, field: 'postSqls', cleanPhase }
         );
       }
     });

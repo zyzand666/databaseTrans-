@@ -278,22 +278,34 @@ function extractSourceTargetSummary(j: MigMappingJob): {
   return { sourceLabel, targetLabels };
 }
 
-function getJobPostSqlCount(job: MigMappingJob): number {
-  if (typeof job.postSqlCount === 'number') {
-    return Math.max(0, job.postSqlCount);
+function getJobCleanSqlCounts(job: MigMappingJob): { preCount: number; postCount: number } {
+  if (typeof job.preSqlCount === 'number' || typeof job.postSqlCount === 'number') {
+    return {
+      preCount: Math.max(0, job.preSqlCount ?? 0),
+      postCount: Math.max(0, job.postSqlCount ?? 0),
+    };
   }
   if (job.dslJson) {
     try {
       const dsl: MappingJobDsl = JSON.parse(job.dslJson);
-      return (dsl.targets || []).reduce(
-        (sum, t) => sum + (t.postSqls || []).filter((p) => p && p.enabled !== false).length,
-        0
-      );
+      let preCount = 0;
+      let postCount = 0;
+      for (const t of dsl.targets || []) {
+        for (const p of t.postSqls || []) {
+          if (!p || p.enabled === false) continue;
+          if ((p.phase || 'POST').toUpperCase() === 'PRE') {
+            preCount += 1;
+          } else {
+            postCount += 1;
+          }
+        }
+      }
+      return { preCount, postCount };
     } catch {
-      return 0;
+      return { preCount: 0, postCount: 0 };
     }
   }
-  return 0;
+  return { preCount: 0, postCount: 0 };
 }
 
 const MAX_VISIBLE_TARGET_PILLS = 3;
@@ -368,7 +380,8 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
   const disabled = job.enabled !== 1;
   const visibleTargets = targetLabels.slice(0, MAX_VISIBLE_TARGET_PILLS);
   const hiddenTargets = targetLabels.slice(MAX_VISIBLE_TARGET_PILLS);
-  const postSqlCount = getJobPostSqlCount(job);
+  const { preCount: preSqlCount, postCount: postSqlCount } = getJobCleanSqlCounts(job);
+  const cleanSqlTotal = preSqlCount + postSqlCount;
 
   return (
     <div
@@ -451,8 +464,20 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
         {job.jobName}
       </div>
 
-      {((job.pendingReviewFieldCount ?? 0) > 0 || (job.remarkedFieldCount ?? 0) > 0 || postSqlCount > 0) && (
+      {((job.pendingReviewFieldCount ?? 0) > 0 || (job.remarkedFieldCount ?? 0) > 0 || cleanSqlTotal > 0) && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+          {preSqlCount > 0 && (
+            <Tooltip
+              title={`该任务配置了 ${preSqlCount} 条已启用的迁前清洗 SQL（Pre-SQL），将在分片写入前按序执行`}
+            >
+              <span>
+                <StatusPill tone="amber" mono style={{ padding: '1px 7px' }}>
+                  <Sparkles size={10} strokeWidth={2} />
+                  迁前SQL ×{preSqlCount}
+                </StatusPill>
+              </span>
+            </Tooltip>
+          )}
           {postSqlCount > 0 && (
             <Tooltip
               title={`该任务配置了 ${postSqlCount} 条已启用的迁后清洗 SQL（Post-SQL），将在写入与序列同步完成后自动执行`}
@@ -3503,7 +3528,7 @@ export default function DagOrchestrationTab({
                 const isTruncate = Boolean(
                   r.preCleanModeSummary && r.preCleanModeSummary.toUpperCase().includes('TRUNCATE')
                 );
-                const postSqlCount = getJobPostSqlCount(r);
+                const { preCount: preSqlCount, postCount: postSqlCount } = getJobCleanSqlCounts(r);
                 return (
                   <Space size={4} wrap>
                     <StatusPill tone={MAPPING_TONE[t] || 'neutral'}>
@@ -3544,6 +3569,16 @@ export default function DagOrchestrationTab({
                       <Tooltip title="已启用增量水位线同步（支持断点续传增量数据）">
                         <span>
                           <StatusPill tone="blue">增量</StatusPill>
+                        </span>
+                      </Tooltip>
+                    )}
+                    {preSqlCount > 0 && (
+                      <Tooltip title={`该任务配置了 ${preSqlCount} 条已启用的迁前清洗 SQL（Pre-SQL），将在写入前执行`}>
+                        <span>
+                          <StatusPill tone="amber" mono>
+                            <Sparkles size={10} strokeWidth={2} />
+                            迁前SQL ×{preSqlCount}
+                          </StatusPill>
                         </span>
                       </Tooltip>
                     )}

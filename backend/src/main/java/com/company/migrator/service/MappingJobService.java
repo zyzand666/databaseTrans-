@@ -393,6 +393,7 @@ public class MappingJobService {
         int mappedFieldCount = 0;
         int pendingReviewFieldCount = 0;
         int remarkedFieldCount = 0;
+        int preSqlCount = 0;
         int postSqlCount = 0;
         boolean anyBlankTarget = false;
         boolean anyEmptyFields = false;
@@ -438,7 +439,11 @@ public class MappingJobService {
                 if (ts.getPostSqls() != null) {
                     for (MappingJobDsl.PostSqlSpec ps : ts.getPostSqls()) {
                         if (ps != null && ps.isEnabled()) {
-                            postSqlCount++;
+                            if ("PRE".equals(MappingJobDsl.normalizePostSqlPhase(ps.getPhase()))) {
+                                preSqlCount++;
+                            } else {
+                                postSqlCount++;
+                            }
                         }
                     }
                 }
@@ -448,6 +453,7 @@ public class MappingJobService {
         dto.setMappedFieldCount(Integer.valueOf(mappedFieldCount));
         dto.setPendingReviewFieldCount(Integer.valueOf(pendingReviewFieldCount));
         dto.setRemarkedFieldCount(Integer.valueOf(remarkedFieldCount));
+        dto.setPreSqlCount(preSqlCount);
         dto.setPostSqlCount(postSqlCount);
         if (anyBlankTarget) {
             dto.setConfigStatus("NEED_TARGET");
@@ -2873,10 +2879,12 @@ public class MappingJobService {
                 continue;
             }
             String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
+            String phaseLabel = "PRE".equals(MappingJobDsl.normalizePostSqlPhase(ps.getPhase()))
+                    ? "迁前清洗 SQL" : "迁后清洗 SQL";
             PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
             if (!pvr.isValid()) {
                 throw new BizException(ErrorCode.DSL_INVALID,
-                        "目标表「" + tLabel + "」后置清洗 SQL「" + stepLabel + "」校验未通过：" + pvr.getError());
+                        "目标表「" + tLabel + "」" + phaseLabel + "「" + stepLabel + "」校验未通过：" + pvr.getError());
             }
         }
     }

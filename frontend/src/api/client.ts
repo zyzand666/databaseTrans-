@@ -835,12 +835,14 @@ export const api = {
     projectId: string;
     targetSchema?: string;
     targetTable?: string;
+    phase?: 'PRE' | 'POST';
     sql: string;
   }) => unwrap<PostSqlValidateResult>(http.post('/jobs/post-sql/validate', payload)),
   executePostSqlOnce: (payload: {
     projectId: string;
     targetSchema?: string;
     targetTable?: string;
+    phase?: 'PRE' | 'POST';
     name?: string;
     sql: string;
     timeoutSec?: number;

@@ -444,4 +444,66 @@ class PostSqlExecutorTest {
             auditSvc.shutdown();
         }
     }
+
+    // ======================== Pre-SQL & Post-SQL phase normalization, resume guard & overall status ========================
+
+    @Test
+    void testPrePostPhaseNormalizationAndResumeSkipGuard() {
+        Assertions.assertEquals("POST", MappingJobDsl.normalizePostSqlPhase(null));
+        Assertions.assertEquals("POST", MappingJobDsl.normalizePostSqlPhase(""));
+        Assertions.assertEquals("POST", MappingJobDsl.normalizePostSqlPhase("POST"));
+        Assertions.assertEquals("POST", MappingJobDsl.normalizePostSqlPhase("unknown"));
+        Assertions.assertEquals("PRE", MappingJobDsl.normalizePostSqlPhase("PRE"));
+        Assertions.assertEquals("PRE", MappingJobDsl.normalizePostSqlPhase(" pre "));
+
+        PostSqlExecutor.PostSqlExecItem preOk = new PostSqlExecutor.PostSqlExecItem();
+        preOk.setPhase("PRE");
+        preOk.setStatus("SUCCESS");
+
+        PostSqlExecutor.PostSqlExecItem preFail = new PostSqlExecutor.PostSqlExecItem();
+        preFail.setPhase("PRE");
+        preFail.setStatus("FAILED");
+
+        PostSqlExecutor.PostSqlExecItem postOk = new PostSqlExecutor.PostSqlExecItem();
+        postOk.setPhase("POST");
+        postOk.setStatus("SUCCESS");
+
+        PostSqlExecutor.PostSqlExecItem postWarn = new PostSqlExecutor.PostSqlExecItem();
+        postWarn.setPhase("POST");
+        postWarn.setStatus("WARN_FAILED");
+
+        // extractPreSqlItems filters only PRE items
+        List<PostSqlExecutor.PostSqlExecItem> onlyPre = BatchOrchestrator.extractPreSqlItems(
+                Arrays.asList(preOk, postOk, preFail));
+        Assertions.assertEquals(2, onlyPre.size());
+
+        // Resume skip guard: skip when completed shards exist OR previous PRE succeeded without failures
+        Assertions.assertTrue(BatchOrchestrator.shouldSkipPreSqlOnResume(Collections.<PostSqlExecutor.PostSqlExecItem>emptyList(), true));
+        Assertions.assertTrue(BatchOrchestrator.shouldSkipPreSqlOnResume(Collections.singletonList(preOk), false));
+        // Must NOT skip when previous PRE failed and no shards completed
+        Assertions.assertFalse(BatchOrchestrator.shouldSkipPreSqlOnResume(Arrays.asList(preOk, preFail), false));
+        Assertions.assertFalse(BatchOrchestrator.shouldSkipPreSqlOnResume(Collections.<PostSqlExecutor.PostSqlExecItem>emptyList(), false));
+
+        // Combined overall status across PRE + POST items
+        Assertions.assertEquals("SUCCESS", BatchOrchestrator.computeCleanSqlOverallStatus(Arrays.asList(preOk, postOk), false));
+        Assertions.assertEquals("PARTIAL_WARN", BatchOrchestrator.computeCleanSqlOverallStatus(Arrays.asList(preOk, postWarn), false));
+        Assertions.assertEquals("FAILED", BatchOrchestrator.computeCleanSqlOverallStatus(Arrays.asList(preFail, postOk), false));
+        Assertions.assertEquals("FAILED", BatchOrchestrator.computeCleanSqlOverallStatus(Arrays.asList(preOk), true));
+
+        // Validation message distinguishes PRE vs POST
+        MappingJobDsl dsl = new MappingJobDsl();
+        MappingJobDsl.TargetTableSpec tgt = new MappingJobDsl.TargetTableSpec();
+        tgt.setTable("T_ORDERS");
+        MappingJobDsl.PostSqlSpec badPre = new MappingJobDsl.PostSqlSpec();
+        badPre.setName("清理老数据");
+        badPre.setPhase("PRE");
+        badPre.setEnabled(true);
+        badPre.setSql("TRUNCATE TABLE T_ORDERS");
+        tgt.setPostSqls(Collections.singletonList(badPre));
+        dsl.setTargets(Collections.singletonList(tgt));
+
+        BizException preEx = Assertions.assertThrows(BizException.class,
+                () -> MappingJobService.validatePostSqlsStatic(dsl));
+        Assertions.assertTrue(preEx.getMessage().contains("迁前清洗 SQL"), "Unexpected msg: " + preEx.getMessage());
+    }
 }

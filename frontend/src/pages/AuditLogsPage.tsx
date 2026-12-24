@@ -92,11 +92,11 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'EXPORT_EXCEL', label: '导出 Excel', tone: 'neutral', modules: ['JOB'] },
   { code: 'IMPORT_EXCEL', label: '导入 Excel', tone: 'blue', modules: ['JOB'] },
   { code: 'IMPORT_TEMPLATE', label: '导入迁移模板', tone: 'blue', modules: ['PROJECT'] },
-  // 审阅 / 盘点 / 血缘 / 缓存 / 迁后清洗
+  // 审阅 / 盘点 / 血缘 / 缓存 / 清洗 SQL
   { code: 'FIELD_REVIEW', label: '字段审阅', tone: 'blue', modules: ['JOB'] },
   { code: 'EXPORT_FIELD_REVIEWS', label: '导出审阅清单', tone: 'neutral', modules: ['JOB'] },
-  { code: 'POST_SQL_VALIDATE', label: '后置SQL预检', tone: 'blue', modules: ['JOB'] },
-  { code: 'POST_SQL_EXECUTE', label: '后置SQL试跑', tone: 'violet', modules: ['JOB'] },
+  { code: 'POST_SQL_VALIDATE', label: '清洗SQL预检', tone: 'blue', modules: ['JOB'] },
+  { code: 'POST_SQL_EXECUTE', label: '清洗SQL试跑', tone: 'violet', modules: ['JOB'] },
   { code: 'MARK_IGNORE_TABLES', label: '标记无需迁移表', tone: 'amber', modules: ['PROJECT'] },
   { code: 'UNMARK_IGNORE_TABLES', label: '恢复待迁表', tone: 'green', modules: ['PROJECT'] },
   { code: 'UPDATE_TABLE_SEQ', label: '更新业务序列表', tone: 'blue', modules: ['PROJECT'] },

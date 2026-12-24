@@ -451,7 +451,7 @@ public class McpSemanticAnalyzer {
             addWarn(warnings, "高危提醒：配置中包含 preCleanMode=TRUNCATE 的目标表 " + truncates + "，执行迁移时将清空目标表数据");
         }
 
-        // 5. 静态校验所有目标表上启用的后置清洗 SQL（错误阻断 + 无 WHERE 告警）
+        // 5. 静态校验所有目标表上启用的迁前/迁后清洗 SQL（错误阻断 + 无 WHERE 告警）
         if (dsl.getTargets() != null) {
             for (MappingJobDsl.TargetTableSpec tgt : dsl.getTargets()) {
                 if (tgt == null || tgt.getPostSqls() == null || tgt.getPostSqls().isEmpty()) {
@@ -464,10 +464,12 @@ public class McpSemanticAnalyzer {
                     if (ps == null || !ps.isEnabled()) {
                         continue;
                     }
+                    String phaseLabel = "PRE".equals(MappingJobDsl.normalizePostSqlPhase(ps.getPhase()))
+                            ? "迁前清洗 SQL" : "迁后清洗 SQL";
                     String stepLabel = !isBlank(ps.getName()) ? ps.getName().trim() : ("#" + (pIdx + 1));
                     PostSqlExecutor.PostSqlValidateResult pvr = PostSqlExecutor.validateStatic(ps.getSql());
                     if (!pvr.isValid()) {
-                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                        addWarn(warnings, "目标表 [" + tTable + "] " + phaseLabel + "「" + stepLabel
                                 + "」语法错误/安全校验未通过：" + pvr.getError());
                         continue;
                     }
@@ -476,7 +478,7 @@ public class McpSemanticAnalyzer {
                         String rendered = PostSqlExecutor.renderPlaceholders(ps.getSql(), tSchema, tTable, "LINT_BATCH");
                         PostSqlExecutor.PostSqlValidateResult afterRender = PostSqlExecutor.validateStatic(rendered);
                         if (!afterRender.isValid()) {
-                            addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                            addWarn(warnings, "目标表 [" + tTable + "] " + phaseLabel + "「" + stepLabel
                                     + "」语法错误/占位符渲染后校验未通过：" + afterRender.getError());
                             continue;
                         }
@@ -486,12 +488,12 @@ public class McpSemanticAnalyzer {
                             }
                         }
                     } catch (BizException ex) {
-                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel
+                        addWarn(warnings, "目标表 [" + tTable + "] " + phaseLabel + "「" + stepLabel
                                 + "」语法错误/占位符校验未通过：" + ex.getMessage());
                         continue;
                     }
                     for (String w : mergedWarnings) {
-                        addWarn(warnings, "目标表 [" + tTable + "] 后置清洗 SQL「" + stepLabel + "」告警：" + w);
+                        addWarn(warnings, "目标表 [" + tTable + "] " + phaseLabel + "「" + stepLabel + "」告警：" + w);
                     }
                 }
             }

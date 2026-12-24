@@ -99,6 +99,7 @@ public class PostSqlExecutor {
     public static class PostSqlExecItem {
         private String id;
         private String name;
+        private String phase = "POST"; // PRE | POST
         private String targetTable;
         private String statementType;
         private String status; // SUCCESS | FAILED | WARN_FAILED | SKIPPED
@@ -131,13 +132,13 @@ public class PostSqlExecutor {
         PostSqlValidateResult res = new PostSqlValidateResult();
         if (rawSql == null || rawSql.trim().isEmpty()) {
             res.setValid(false);
-            res.setError("后置清洗 SQL 不能为空");
+            res.setError("清洗 SQL 不能为空");
             return res;
         }
 
         String stripped;
         try {
-            stripped = SourceSqlBuilder.stripSqlLiteralsAndComments(rawSql, "后置清洗 SQL");
+            stripped = SourceSqlBuilder.stripSqlLiteralsAndComments(rawSql, "清洗 SQL");
         } catch (BizException ex) {
             res.setValid(false);
             res.setError(ex.getMessage());
@@ -147,7 +148,7 @@ public class PostSqlExecutor {
         String trimmedStripped = stripped.trim();
         if (trimmedStripped.isEmpty()) {
             res.setValid(false);
-            res.setError("后置清洗 SQL 不能为空（仅包含注释或空白字符）");
+            res.setError("清洗 SQL 不能为空（仅包含注释或空白字符）");
             return res;
         }
 
@@ -157,26 +158,26 @@ public class PostSqlExecutor {
         }
         if (trimmedStripped.isEmpty()) {
             res.setValid(false);
-            res.setError("后置清洗 SQL 不能为空");
+            res.setError("清洗 SQL 不能为空");
             return res;
         }
         if (trimmedStripped.contains(";")) {
             res.setValid(false);
-            res.setError("每个后置清洗步骤仅允许配置单条 SQL，严禁使用分号分隔多条语句");
+            res.setError("每个清洗步骤仅允许配置单条 SQL，严禁使用分号分隔多条语句");
             return res;
         }
 
         List<SimpleToken> tokens = tokenizeStripped(trimmedStripped);
         if (tokens.isEmpty()) {
             res.setValid(false);
-            res.setError("后置清洗 SQL 不能为空");
+            res.setError("清洗 SQL 不能为空");
             return res;
         }
 
         SimpleToken first = tokens.get(0);
         if (first.symbol || first.quoted) {
             res.setValid(false);
-            res.setError("后置清洗 SQL 必须以合法 DML 关键字开头（UPDATE / DELETE / MERGE / INSERT / WITH / ANALYZE）");
+            res.setError("清洗 SQL 必须以合法 DML 关键字开头（UPDATE / DELETE / MERGE / INSERT / WITH / ANALYZE）");
             return res;
         }
 
@@ -251,7 +252,7 @@ public class PostSqlExecutor {
                         && "(".equals(tokens.get(i + 1).text);
                 if (!qualifiedColumn && !truncateFuncCall) {
                     res.setValid(false);
-                    res.setError("检测到受限关键字「" + tk.upper + "」，后置清洗 SQL 禁止包含 DDL / 权限 / 事务控制 / 存储过程调用");
+                    res.setError("检测到受限关键字「" + tk.upper + "」，清洗 SQL 禁止包含 DDL / 权限 / 事务控制 / 存储过程调用");
                     return res;
                 }
             }

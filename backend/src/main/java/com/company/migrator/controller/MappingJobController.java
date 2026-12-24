@@ -906,13 +906,14 @@ public class MappingJobController {
                 tgtDs, tgtDialect, resolvedSchema, req.getTargetTable(), req.getSql());
         String resource = (req.getTargetTable() != null && !req.getTargetTable().trim().isEmpty())
                 ? req.getTargetTable().trim() : ("project#" + project.getId());
+        String phaseLabel = "PRE".equalsIgnoreCase(req.getPhase()) ? "迁前清洗 SQL" : "迁后清洗 SQL";
         if (res.isValid()) {
             auditLogService.recordSuccess("JOB", "POST_SQL_VALIDATE", resource, project.getId(),
-                    "后置清洗 SQL 预检通过 (" + (res.getStatementType() != null ? res.getStatementType() : "SQL")
+                    phaseLabel + "预检通过 (" + (res.getStatementType() != null ? res.getStatementType() : "SQL")
                             + (res.isExplainChecked() ? ", EXPLAIN 已通过" : "") + ")");
         } else {
             auditLogService.recordFailure("JOB", "POST_SQL_VALIDATE", resource, project.getId(),
-                    "后置清洗 SQL 预检未通过", res.getError());
+                    phaseLabel + "预检未通过", res.getError());
         }
         return Result.ok(res);
     }
@@ -935,14 +936,16 @@ public class MappingJobController {
                 ? (req.getTargetTable().trim() + " / " + stepName) : stepName;
         String sqlBrief = PostSqlExecutor.truncateSqlPreview(
                 res.getRenderedSql() != null && !res.getRenderedSql().isEmpty() ? res.getRenderedSql() : req.getSql());
+        String phaseLabel = "PRE".equalsIgnoreCase(req.getPhase()) ? "迁前清洗 SQL" : "迁后清洗 SQL";
         if (res.isSuccess()) {
             auditLogService.recordSuccess("JOB", "POST_SQL_EXECUTE", resource, project.getId(),
-                    String.format("单独试跑后置清洗 SQL 成功 (%s, 影响 %d 行, 耗时 %d ms) | SQL: %s",
+                    String.format("单独试跑%s成功 (%s, 影响 %d 行, 耗时 %d ms) | SQL: %s",
+                            phaseLabel,
                             res.getStatementType() != null ? res.getStatementType() : "DML",
                             res.getAffectedRows(), res.getElapsedMs(), sqlBrief));
         } else {
             auditLogService.recordFailure("JOB", "POST_SQL_EXECUTE", resource, project.getId(),
-                    String.format("单独试跑后置清洗 SQL 失败 (耗时 %d ms) | SQL: %s", res.getElapsedMs(), sqlBrief),
+                    String.format("单独试跑%s失败 (耗时 %d ms) | SQL: %s", phaseLabel, res.getElapsedMs(), sqlBrief),
                     res.getError());
         }
         return Result.ok(res);
@@ -1288,6 +1291,7 @@ public class MappingJobController {
         private Long projectId;
         private String targetSchema;
         private String targetTable;
+        private String phase;
         private String sql;
     }
 
@@ -1296,6 +1300,7 @@ public class MappingJobController {
         private Long projectId;
         private String targetSchema;
         private String targetTable;
+        private String phase;
         private String name;
         private String sql;
         private Integer timeoutSec = 300;

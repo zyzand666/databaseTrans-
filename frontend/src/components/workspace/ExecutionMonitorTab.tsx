@@ -1517,6 +1517,10 @@ export default function ExecutionMonitorTab({
                         const postSqlItems = parsePostSqlReport(jr.postSqlReportJson);
                         if (!jr.postSqlStatus && postSqlItems.length === 0) return null;
                         const meta = getPostSqlStatusMeta(jr.postSqlStatus);
+                        const preCount = postSqlItems.filter(
+                          (it) => (it.phase || 'POST').toUpperCase() === 'PRE'
+                        ).length;
+                        const postCount = postSqlItems.length - preCount;
                         const okCount = postSqlItems.filter((it) => it.status === 'SUCCESS').length;
                         const warnCount = postSqlItems.filter((it) => it.status === 'WARN_FAILED').length;
                         const failCount = postSqlItems.filter((it) => it.status === 'FAILED').length;
@@ -1526,12 +1530,18 @@ export default function ExecutionMonitorTab({
                           (acc, it) => acc + (Number(it.affectedRows) || 0),
                           0
                         );
+                        const labelPrefix =
+                          preCount > 0 && postCount > 0
+                            ? `清洗SQL(前${preCount}·后${postCount})`
+                            : preCount > 0
+                              ? '迁前清洗'
+                              : '后置清洗';
                         let summaryText: string;
                         if (totalCount > 0) {
                           if ((jr.postSqlStatus || '').toUpperCase() === 'SKIPPED' || skipCount === totalCount) {
-                            summaryText = `后置清洗: 已跳过 ${totalCount}`;
+                            summaryText = `${labelPrefix}: 已跳过 ${totalCount}`;
                           } else if (okCount === totalCount) {
-                            summaryText = `后置清洗: 成功 ${okCount}/${totalCount} · ${totalAffected.toLocaleString()}行`;
+                            summaryText = `${labelPrefix}: 成功 ${okCount}/${totalCount} · ${totalAffected.toLocaleString()}行`;
                           } else {
                             const parts: string[] = [];
                             if (okCount > 0) parts.push(`成功 ${okCount}`);
@@ -1541,14 +1551,14 @@ export default function ExecutionMonitorTab({
                             const breakdown = parts.length > 0 ? parts.join(' / ') : `${okCount}/${totalCount}`;
                             summaryText =
                               okCount > 0 || totalAffected > 0
-                                ? `后置清洗: ${breakdown} · ${totalAffected.toLocaleString()}行`
-                                : `后置清洗: ${breakdown}`;
+                                ? `${labelPrefix}: ${breakdown} · ${totalAffected.toLocaleString()}行`
+                                : `${labelPrefix}: ${breakdown}`;
                           }
                         } else {
-                          summaryText = `后置清洗: ${meta.label}`;
+                          summaryText = `${labelPrefix}: ${meta.label}`;
                         }
                         return (
-                          <Tooltip title="点击查看每条迁后清洗 SQL（Post-SQL）的执行明细与 SQL 预览">
+                          <Tooltip title="点击查看每条迁前/迁后清洗 SQL 的执行明细与 SQL 预览">
                             <button
                               type="button"
                               className="postsql-pill-btn"
@@ -1996,7 +2006,7 @@ export default function ExecutionMonitorTab({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, paddingRight: 24 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <Sparkles size={15} strokeWidth={2} color="var(--brand-primary)" style={{ flexShrink: 0 }} />
-                <span>目标表后置清洗执行明细</span>
+                <span>目标表清洗 SQL 执行明细</span>
                 {inspectPostSql.status && (
                   <StatusPill tone={getPostSqlStatusMeta(inspectPostSql.status).tone}>
                     {getPostSqlStatusMeta(inspectPostSql.status).label}
@@ -2034,7 +2044,7 @@ export default function ExecutionMonitorTab({
               </div>
             </div>
           ) : (
-            '目标表后置清洗执行明细'
+            '目标表清洗 SQL 执行明细'
           )
         }
       >
@@ -2043,7 +2053,7 @@ export default function ExecutionMonitorTab({
             {inspectPostSql.items.length === 0 ? (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="暂无后置清洗 SQL 明细记录"
+                description="暂无清洗 SQL 明细记录"
               />
             ) : (
               <>
@@ -2124,142 +2134,185 @@ export default function ExecutionMonitorTab({
                   );
                 })()}
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, maxHeight: '62vh', overflowY: 'auto' }}>
-                  {inspectPostSql.items.map((item, idx) => {
-                    const stMeta = getPostSqlStatusMeta(item.status);
-                    return (
-                      <div
-                        key={item.id || `${item.name}_${idx}`}
-                        className="form-section-group"
-                        style={{
-                          marginBottom: 0,
-                          padding: '10px 12px',
-                          borderColor:
-                            item.status === 'FAILED'
-                              ? 'var(--status-red-border)'
-                              : item.status === 'WARN_FAILED'
-                                ? 'var(--status-amber-border)'
-                                : undefined,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 8,
-                            marginBottom: 6,
-                          }}
-                        >
-                          <Space size={6} wrap>
-                            <StatusPill tone="neutral" mono>
-                              #{idx + 1}
-                            </StatusPill>
-                            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                              {item.name || `清洗步骤 ${idx + 1}`}
-                            </span>
-                            {item.targetTable && (
-                              <span className="code-inline">{item.targetTable}</span>
-                            )}
-                            {item.statementType && (
-                              <StatusPill tone="neutral" mono>
-                                {item.statementType}
-                              </StatusPill>
-                            )}
-                            <StatusPill tone={stMeta.tone} dot>
-                              {stMeta.label}
-                            </StatusPill>
-                          </Space>
-                          <Space size={12} className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                            <span>
-                              影响{' '}
-                              <b style={{ color: 'var(--text-primary)' }}>
-                                {(item.affectedRows ?? 0).toLocaleString()}
-                              </b>{' '}
-                              行
-                            </span>
-                            <span>
-                              耗时{' '}
-                              <b style={{ color: 'var(--text-primary)' }}>
-                                {formatPostSqlElapsed(item.elapsedMs)}
-                              </b>
-                            </span>
-                          </Space>
-                        </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '62vh', overflowY: 'auto' }}>
+                  {(() => {
+                    const preGroup = inspectPostSql.items.filter(
+                      (i) => (i.phase || 'POST').toUpperCase() === 'PRE'
+                    );
+                    const postGroup = inspectPostSql.items.filter(
+                      (i) => (i.phase || 'POST').toUpperCase() !== 'PRE'
+                    );
+                    const groups = [
+                      {
+                        key: 'PRE' as const,
+                        title: '迁前清洗（Pre-SQL · 写入前执行）',
+                        items: preGroup,
+                      },
+                      {
+                        key: 'POST' as const,
+                        title: '迁后清洗（Post-SQL · 写入与序列同步后执行）',
+                        items: postGroup,
+                      },
+                    ].filter((g) => g.items.length > 0);
 
-                        {item.message && (
-                          <div
+                    return groups.map((group) => (
+                      <div key={group.key} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div className="form-section-title" style={{ marginBottom: 0 }}>
+                          {group.title}
+                          <span
+                            className="mono"
                             style={{
-                              fontSize: 'var(--fs-xs)',
-                              marginBottom: item.sqlPreview ? 6 : 0,
-                              color:
-                                item.status === 'FAILED'
-                                  ? 'var(--status-red-text)'
-                                  : item.status === 'WARN_FAILED'
-                                    ? 'var(--status-amber-text)'
-                                    : 'var(--text-secondary)',
-                              lineHeight: 1.5,
-                              whiteSpace: 'pre-wrap',
-                              wordBreak: 'break-word',
+                              marginLeft: 6,
+                              fontWeight: 500,
+                              color: 'var(--text-muted)',
                             }}
                           >
-                            {item.message}
-                          </div>
-                        )}
-
-                        {item.sqlPreview && (
-                          <div>
+                            ({group.items.length})
+                          </span>
+                        </div>
+                        {group.items.map((item, idx) => {
+                          const stMeta = getPostSqlStatusMeta(item.status);
+                          const isPre = group.key === 'PRE';
+                          return (
                             <div
+                              key={item.id || `${group.key}_${item.name}_${idx}`}
+                              className="form-section-group"
                               style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                marginBottom: 4,
+                                marginBottom: 0,
+                                padding: '10px 12px',
+                                borderColor:
+                                  item.status === 'FAILED'
+                                    ? 'var(--status-red-border)'
+                                    : item.status === 'WARN_FAILED'
+                                      ? 'var(--status-amber-border)'
+                                      : undefined,
                               }}
                             >
-                              <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                                执行 SQL 预览
-                              </span>
-                              <Button
-                                size="small"
-                                type="text"
-                                icon={<Copy size={12} strokeWidth={1.9} />}
-                                onClick={async () => {
-                                  const ok = await copyTextToClipboard(item.sqlPreview || '');
-                                  if (ok) {
-                                    message.success('已复制 SQL');
-                                  } else {
-                                    message.error('复制失败，请手动选中复制');
-                                  }
-                                }}
+                              <div
                                 style={{
-                                  height: 22,
-                                  padding: '0 6px',
-                                  fontSize: 'var(--fs-xs)',
-                                  color: 'var(--text-secondary)',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: 8,
+                                  marginBottom: 6,
                                 }}
                               >
-                                复制 SQL
-                              </Button>
+                                <Space size={6} wrap>
+                                  <StatusPill tone={isPre ? 'amber' : 'violet'} mono>
+                                    {isPre ? `前#${idx + 1}` : `后#${idx + 1}`}
+                                  </StatusPill>
+                                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                    {item.name || `${isPre ? '迁前' : '迁后'}清洗 ${idx + 1}`}
+                                  </span>
+                                  {item.targetTable && (
+                                    <span className="code-inline">{item.targetTable}</span>
+                                  )}
+                                  {item.statementType && (
+                                    <StatusPill tone="neutral" mono>
+                                      {item.statementType}
+                                    </StatusPill>
+                                  )}
+                                  <StatusPill tone={stMeta.tone} dot>
+                                    {stMeta.label}
+                                  </StatusPill>
+                                </Space>
+                                <Space
+                                  size={12}
+                                  className="mono"
+                                  style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}
+                                >
+                                  <span>
+                                    影响{' '}
+                                    <b style={{ color: 'var(--text-primary)' }}>
+                                      {(item.affectedRows ?? 0).toLocaleString()}
+                                    </b>{' '}
+                                    行
+                                  </span>
+                                  <span>
+                                    耗时{' '}
+                                    <b style={{ color: 'var(--text-primary)' }}>
+                                      {formatPostSqlElapsed(item.elapsedMs)}
+                                    </b>
+                                  </span>
+                                </Space>
+                              </div>
+
+                              {item.message && (
+                                <div
+                                  style={{
+                                    fontSize: 'var(--fs-xs)',
+                                    marginBottom: item.sqlPreview ? 6 : 0,
+                                    color:
+                                      item.status === 'FAILED'
+                                        ? 'var(--status-red-text)'
+                                        : item.status === 'WARN_FAILED'
+                                          ? 'var(--status-amber-text)'
+                                          : 'var(--text-secondary)',
+                                    lineHeight: 1.5,
+                                    whiteSpace: 'pre-wrap',
+                                    wordBreak: 'break-word',
+                                  }}
+                                >
+                                  {item.message}
+                                </div>
+                              )}
+
+                              {item.sqlPreview && (
+                                <div>
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      marginBottom: 4,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                      执行 SQL 预览
+                                    </span>
+                                    <Button
+                                      size="small"
+                                      type="text"
+                                      icon={<Copy size={12} strokeWidth={1.9} />}
+                                      onClick={async () => {
+                                        const ok = await copyTextToClipboard(item.sqlPreview || '');
+                                        if (ok) {
+                                          message.success('已复制 SQL');
+                                        } else {
+                                          message.error('复制失败，请手动选中复制');
+                                        }
+                                      }}
+                                      style={{
+                                        height: 22,
+                                        padding: '0 6px',
+                                        fontSize: 'var(--fs-xs)',
+                                        color: 'var(--text-secondary)',
+                                      }}
+                                    >
+                                      复制 SQL
+                                    </Button>
+                                  </div>
+                                  <pre
+                                    className="terminal-box"
+                                    style={{
+                                      margin: 0,
+                                      padding: '7px 10px',
+                                      maxHeight: 150,
+                                      overflow: 'auto',
+                                      fontSize: 11.5,
+                                    }}
+                                  >
+                                    {item.sqlPreview}
+                                  </pre>
+                                </div>
+                              )}
                             </div>
-                            <pre
-                              className="terminal-box"
-                              style={{
-                                margin: 0,
-                                padding: '7px 10px',
-                                maxHeight: 150,
-                                overflow: 'auto',
-                                fontSize: 11.5,
-                              }}
-                            >
-                              {item.sqlPreview}
-                            </pre>
-                          </div>
-                        )}
+                          );
+                        })}
                       </div>
-                    );
-                  })}
+                    ));
+                  })()}
                 </div>
               </>
             )}

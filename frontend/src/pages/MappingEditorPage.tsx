@@ -77,6 +77,7 @@ import type {
   RecentDirtySamplesVo,
   ServerLintResult,
   SourceColumnProfile,
+  CleanSqlPhase,
   SourceProfileResult,
   TableSequenceConfig,
   TableSequenceEntry,
@@ -107,6 +108,8 @@ import SqlClauseInput, { type SqlClauseTableContext } from '../components/editor
 import {
   applyFieldIntent,
   classifyContextVars,
+  cleanupManagedContextVarsAfterTargetRemoval,
+  syncRouteGuardForTarget,
   type ApplyFieldIntentOptions,
   type SourceIntent,
 } from '../components/editor/sourceIntentCodec';
@@ -990,6 +993,7 @@ export default function MappingEditorPage() {
   );
   const [showSourceAdvanced, setShowSourceAdvanced] = useState(false);
   const [targetAdvancedOpenMap, setTargetAdvancedOpenMap] = useState<Record<string, boolean>>({});
+  const [cleanSqlPhaseMap, setCleanSqlPhaseMap] = useState<Record<string, CleanSqlPhase>>({});
   const [openStrategyPopover, setOpenStrategyPopover] = useState<'target' | 'pk' | 'write' | 'clean' | null>(null);
   const [deleteTargetPopOpen, setDeleteTargetPopOpen] = useState(false);
 
@@ -3288,6 +3292,9 @@ export default function MappingEditorPage() {
         flashSectionById('editor-target-explode');
       } else if (loc.field === 'postSqls') {
         setTargetAdvancedOpenMap((prev) => ({ ...prev, [targetKey]: true }));
+        if (loc.cleanPhase) {
+          setCleanSqlPhaseMap((prev) => ({ ...prev, [targetKey]: loc.cleanPhase! }));
+        }
         flashSectionById('editor-target-post-sql-wrap', {
           scrollTargetId: 'editor-target-post-sql',
           block: 'start',
@@ -3605,10 +3612,24 @@ export default function MappingEditorPage() {
     return cnt;
   }, [dsl]);
 
-  const currentTargetEnabledPostSqlCount = useMemo(
-    () => (currentTarget?.postSqls || []).filter((ps) => ps.enabled !== false).length,
+  const currentTargetEnabledPreSqlCount = useMemo(
+    () =>
+      (currentTarget?.postSqls || []).filter(
+        (ps) => ps && ps.enabled !== false && (ps.phase || 'POST').toUpperCase() === 'PRE'
+      ).length,
     [currentTarget?.postSqls]
   );
+
+  const currentTargetEnabledPostSqlCount = useMemo(
+    () =>
+      (currentTarget?.postSqls || []).filter(
+        (ps) => ps && ps.enabled !== false && (ps.phase || 'POST').toUpperCase() !== 'PRE'
+      ).length,
+    [currentTarget?.postSqls]
+  );
+
+  const currentTargetEnabledCleanSqlTotal =
+    currentTargetEnabledPreSqlCount + currentTargetEnabledPostSqlCount;
 
   const currentTargetAdvancedCount = useMemo(() => {
     if (!currentTarget) return 0;
@@ -3619,9 +3640,9 @@ export default function MappingEditorPage() {
     if (currentTarget.pkStrategy?.sequenceName?.trim() || currentTarget.pkStrategy?.autoSyncSeq === false) {
       cnt += 1;
     }
-    cnt += currentTargetEnabledPostSqlCount;
+    cnt += currentTargetEnabledCleanSqlTotal;
     return cnt;
-  }, [currentTarget, currentTargetEnabledPostSqlCount]);
+  }, [currentTarget, currentTargetEnabledCleanSqlTotal]);
 
   const hasCurrentTargetAdvanced = currentTargetAdvancedCount > 0;
 
@@ -5836,6 +5857,12 @@ export default function MappingEditorPage() {
       }
       if (outcome.splitFromSharedCtx) {
         notes.push('已单独修改这一列，不影响其他字段');
+      }
+      if (outcome.sharedFormulaUpdatedAll) {
+        notes.push('已同步更新所有共用此公式的拆表字段');
+      }
+      if (outcome.routeGuarded) {
+        notes.push('已按分流条件自动加守卫，未命中分流时不消耗序号');
       }
       if (notes.length > 0) {
         message.success(notes.join('；'));
@@ -9302,6 +9329,7 @@ export default function MappingEditorPage() {
                                               setOpenStrategyPopover(null);
                                               const next = updateDsl((d) => {
                                                 d.targets.splice(activeTargetIdx, 1);
+                                                cleanupManagedContextVarsAfterTargetRemoval(d);
                                                 return d;
                                               });
                                               if (next) {
@@ -9518,19 +9546,60 @@ export default function MappingEditorPage() {
                                   onOpenChange={(o) => setOpenStrategyPopover(o ? 'clean' : null)}
                                   trigger="click"
                                   placement="bottomLeft"
-                                  content={renderOptionCards(
-                                    '写入前处理策略',
-                                    PRE_CLEAN_OPTIONS,
-                                    currentTarget.writeStrategy.preCleanMode,
-                                    (v) => {
-                                      updateDsl((d) => {
-                                        d.targets[activeTargetIdx].writeStrategy.preCleanMode =
-                                          v as TargetTableSpec['writeStrategy']['preCleanMode'];
-                                        return d;
-                                      });
-                                      setOpenStrategyPopover(null);
-                                    }
-                                  )}
+                                  content={
+                                    <div>
+                                      {renderOptionCards(
+                                        '写入前处理策略',
+                                        PRE_CLEAN_OPTIONS,
+                                        currentTarget.writeStrategy.preCleanMode,
+                                        (v) => {
+                                          updateDsl((d) => {
+                                            d.targets[activeTargetIdx].writeStrategy.preCleanMode =
+                                              v as TargetTableSpec['writeStrategy']['preCleanMode'];
+                                            return d;
+                                          });
+                                          setOpenStrategyPopover(null);
+                                        }
+                                      )}
+                                      <div
+                                        style={{
+                                          marginTop: 8,
+                                          paddingTop: 8,
+                                          borderTop: '1px solid var(--border-muted)',
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          gap: 8,
+                                          fontSize: 'var(--fs-xs)',
+                                          color: 'var(--text-muted)',
+                                        }}
+                                      >
+                                        <span>需按条件局部删除（如 DELETE WHERE）？</span>
+                                        <Button
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                          onClick={() => {
+                                            setOpenStrategyPopover(null);
+                                            setTargetAdvancedOpenMap((prev) => ({
+                                              ...prev,
+                                              [curTargetAdvKey]: true,
+                                            }));
+                                            setCleanSqlPhaseMap((prev) => ({
+                                              ...prev,
+                                              [curTargetAdvKey]: 'PRE',
+                                            }));
+                                            flashSectionById('editor-target-post-sql-wrap', {
+                                              scrollTargetId: 'editor-target-post-sql',
+                                              block: 'start',
+                                            });
+                                          }}
+                                        >
+                                          去配迁前清洗 SQL →
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  }
                                 >
                                   <button
                                     type="button"
@@ -9545,7 +9614,7 @@ export default function MappingEditorPage() {
                                   </button>
                                 </Popover>
 
-                                <Tooltip title="配置条件写入、一列拆多行、迁后清洗 SQL、逻辑主键及自增序列推进（选填）">
+                                <Tooltip title="配置条件写入、一列拆多行、迁前/迁后清洗 SQL、逻辑主键及自增序列推进（选填）">
                                   <button
                                     type="button"
                                     className={`editor-strategy-chip${hasCurrentTargetAdvanced ? ' is-accent' : ''}${isCurTargetAdvOpen ? ' is-open' : ''}`}
@@ -9569,15 +9638,38 @@ export default function MappingEditorPage() {
                                   </button>
                                 </Tooltip>
 
-                                {currentTargetEnabledPostSqlCount > 0 && (
-                                  <Tooltip title="已启用迁后清洗 SQL，点击展开并定位到清洗配置">
+                                {currentTargetEnabledCleanSqlTotal > 0 && (
+                                  <Tooltip
+                                    title={
+                                      currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount > 0
+                                        ? `已启用迁前清洗 ${currentTargetEnabledPreSqlCount} 条、迁后清洗 ${currentTargetEnabledPostSqlCount} 条，点击展开并定位`
+                                        : currentTargetEnabledPreSqlCount > 0
+                                          ? `已启用迁前清洗 SQL ${currentTargetEnabledPreSqlCount} 条（写入前执行），点击展开并定位`
+                                          : `已启用迁后清洗 SQL ${currentTargetEnabledPostSqlCount} 条（写入后执行），点击展开并定位`
+                                    }
+                                  >
                                     <button
                                       type="button"
-                                      className="editor-strategy-chip is-postsql"
+                                      className={`editor-strategy-chip ${
+                                        currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount === 0
+                                          ? 'is-warn'
+                                          : 'is-postsql'
+                                      }`}
                                       onClick={() => {
                                         setTargetAdvancedOpenMap((prev) => ({
                                           ...prev,
                                           [curTargetAdvKey]: true,
+                                        }));
+                                        setCleanSqlPhaseMap((prev) => ({
+                                          ...prev,
+                                          [curTargetAdvKey]:
+                                            currentTargetEnabledPreSqlCount > 0 &&
+                                            currentTargetEnabledPostSqlCount === 0
+                                              ? 'PRE'
+                                              : currentTargetEnabledPostSqlCount > 0 &&
+                                                  currentTargetEnabledPreSqlCount === 0
+                                                ? 'POST'
+                                                : prev[curTargetAdvKey] || 'PRE',
                                         }));
                                         flashSectionById('editor-target-post-sql-wrap', {
                                           scrollTargetId: 'editor-target-post-sql',
@@ -9586,9 +9678,17 @@ export default function MappingEditorPage() {
                                       }}
                                     >
                                       <Sparkles size={11} strokeWidth={1.9} />
-                                      <span className="editor-strategy-chip-val">后置清洗</span>
+                                      <span className="editor-strategy-chip-val">
+                                        {currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount > 0
+                                          ? '清洗SQL'
+                                          : currentTargetEnabledPreSqlCount > 0
+                                            ? '迁前清洗'
+                                            : '后置清洗'}
+                                      </span>
                                       <span className="editor-micro-badge is-violet mono">
-                                        {currentTargetEnabledPostSqlCount}
+                                        {currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount > 0
+                                          ? `前${currentTargetEnabledPreSqlCount}·后${currentTargetEnabledPostSqlCount}`
+                                          : currentTargetEnabledCleanSqlTotal}
                                       </span>
                                     </button>
                                   </Tooltip>
@@ -9664,6 +9764,7 @@ export default function MappingEditorPage() {
                                     updateDsl(
                                       (d) => {
                                         d.targets[activeTargetIdx].routeCondition = nextVal;
+                                        syncRouteGuardForTarget(d, activeTargetIdx, nextVal);
                                         return d;
                                       },
                                       { groupKey: `routeCond_${activeTargetIdx}` }
@@ -9986,6 +10087,16 @@ export default function MappingEditorPage() {
                                       targetColumns={currentTargetColMetas}
                                       postSqls={currentTarget.postSqls || []}
                                       loadTargetTableColumns={loadTargetTableColumns}
+                                      activePhase={
+                                        cleanSqlPhaseMap[currentTarget.targetId || String(activeTargetIdx)] ||
+                                        (currentTargetEnabledPreSqlCount > 0 && currentTargetEnabledPostSqlCount === 0
+                                          ? 'PRE'
+                                          : 'POST')
+                                      }
+                                      onActivePhaseChange={(phase) => {
+                                        const key = currentTarget.targetId || String(activeTargetIdx);
+                                        setCleanSqlPhaseMap((prev) => ({ ...prev, [key]: phase }));
+                                      }}
                                       onChange={(nextPostSqls) =>
                                         updateDsl(
                                           (d) => {
@@ -12262,6 +12373,7 @@ export default function MappingEditorPage() {
               srcColumns={srcColumns}
               targetTables={tgtTables}
               sourceTables={srcTables}
+              targetColsMap={targetColsMap}
               idMapProviders={idMapProviders}
               tableSeqEnabled={tableSeqEnabled}
               tableSeqEntries={tableSeqEntries}

@@ -8,6 +8,7 @@ import {
   InputNumber,
   Popconfirm,
   Row,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -17,12 +18,14 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   HelpCircle,
+  Info,
   Play,
   Plus,
   ShieldCheck,
@@ -33,6 +36,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  CleanSqlPhase,
   ColumnMeta,
   PostSqlRunResult,
   PostSqlSpec,
@@ -58,10 +62,17 @@ export interface PostSqlSectionProps {
   postSqls: PostSqlSpec[];
   onChange: (next: PostSqlSpec[]) => void;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ColumnMeta[]>;
+  activePhase?: CleanSqlPhase;
+  onActivePhaseChange?: (phase: CleanSqlPhase) => void;
 }
 
-function createPostSqlId(): string {
-  return `psql_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+export function normalizeCleanSqlPhase(phase?: string | null): CleanSqlPhase {
+  return phase && phase.trim().toUpperCase() === 'PRE' ? 'PRE' : 'POST';
+}
+
+function createPostSqlId(phase: CleanSqlPhase): string {
+  const prefix = phase === 'PRE' ? 'presql' : 'psql';
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
 interface ItemFeedback {
@@ -78,6 +89,9 @@ const PLACEHOLDER_VARS = [
   { token: '${batchNo}', desc: '本次迁移执行批次号' },
 ];
 
+type PreTemplateKey = 'pre_delete_cond' | 'pre_reset_status' | 'pre_seed_insert';
+type PostTemplateKey = 'self_backfill' | 'join_aggregate' | 'clean_invalid';
+
 export default function PostSqlSection({
   projectId,
   targetSchema,
@@ -87,16 +101,53 @@ export default function PostSqlSection({
   postSqls,
   onChange,
   loadTargetTableColumns,
+  activePhase: controlledPhase,
+  onActivePhaseChange,
 }: PostSqlSectionProps) {
+  const [internalPhase, setInternalPhase] = useState<CleanSqlPhase>(() => {
+    const hasPre = postSqls.some((it) => it && normalizeCleanSqlPhase(it.phase) === 'PRE');
+    const hasPost = postSqls.some((it) => it && normalizeCleanSqlPhase(it.phase) === 'POST');
+    return hasPre && !hasPost ? 'PRE' : 'POST';
+  });
+  const currentPhase: CleanSqlPhase = controlledPhase ?? internalPhase;
+  const setCurrentPhase = (nextPhase: CleanSqlPhase) => {
+    if (onActivePhaseChange) {
+      onActivePhaseChange(nextPhase);
+    } else {
+      setInternalPhase(nextPhase);
+    }
+  };
+
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
   const [validatingMap, setValidatingMap] = useState<Record<string, boolean>>({});
   const [runningMap, setRunningMap] = useState<Record<string, boolean>>({});
   const [feedbackMap, setFeedbackMap] = useState<Record<string, ItemFeedback>>({});
 
-  const enabledCount = useMemo(
-    () => postSqls.filter((item) => item && item.enabled !== false).length,
-    [postSqls]
-  );
+  const { preItems, postItems, preEnabledCount, postEnabledCount } = useMemo(() => {
+    const pre: PostSqlSpec[] = [];
+    const post: PostSqlSpec[] = [];
+    let preEn = 0;
+    let postEn = 0;
+    for (const item of postSqls) {
+      if (!item) continue;
+      if (normalizeCleanSqlPhase(item.phase) === 'PRE') {
+        pre.push(item);
+        if (item.enabled !== false) preEn += 1;
+      } else {
+        post.push(item);
+        if (item.enabled !== false) postEn += 1;
+      }
+    }
+    return {
+      preItems: pre,
+      postItems: post,
+      preEnabledCount: preEn,
+      postEnabledCount: postEn,
+    };
+  }, [postSqls]);
+
+  const visibleItems = currentPhase === 'PRE' ? preItems : postItems;
+  const totalEnabledCount = preEnabledCount + postEnabledCount;
 
   const primaryKeyHint = useMemo(() => {
     const pk = targetColumns.find((c) => c.primaryKey);
@@ -105,12 +156,66 @@ export default function PostSqlSection({
 
   const tableDisplay = targetTable || '${targetTable}';
 
-  const buildTemplateSpec = (tplKey: 'self_backfill' | 'join_aggregate' | 'clean_invalid'): PostSqlSpec => {
+  const buildPreTemplateSpec = (tplKey: PreTemplateKey): PostSqlSpec => {
+    const pk = primaryKeyHint;
+    if (tplKey === 'pre_delete_cond') {
+      return {
+        id: createPostSqlId('PRE'),
+        name: '按条件清理目标表旧数据',
+        phase: 'PRE',
+        enabled: true,
+        sql: [
+          `DELETE FROM \${targetTable}`,
+          `WHERE TENANT_ID = 'REPLACE_ME'`,
+          `  AND DATA_SOURCE = 'LEGACY'`,
+        ].join('\n'),
+        onError: 'FAIL_JOB',
+        runWhenZeroRows: false,
+        timeoutSec: 300,
+      };
+    }
+    if (tplKey === 'pre_reset_status') {
+      return {
+        id: createPostSqlId('PRE'),
+        name: '迁前标记/重置旧记录状态',
+        phase: 'PRE',
+        enabled: true,
+        sql: [
+          `UPDATE \${targetTable}`,
+          `SET STATUS = 'OBSOLETE'`,
+          `WHERE STATUS = 'ACTIVE'`,
+          `  AND ${pk} IS NOT NULL`,
+        ].join('\n'),
+        onError: 'FAIL_JOB',
+        runWhenZeroRows: false,
+        timeoutSec: 300,
+      };
+    }
+    return {
+      id: createPostSqlId('PRE'),
+      name: '迁前预置/补录基准记录',
+      phase: 'PRE',
+      enabled: true,
+      sql: [
+        `INSERT INTO \${targetTable} (${pk}, NAME)`,
+        `SELECT 0, 'DEFAULT_ROOT'`,
+        `WHERE NOT EXISTS (`,
+        `  SELECT 1 FROM \${targetTable} WHERE ${pk} = 0`,
+        `)`,
+      ].join('\n'),
+      onError: 'FAIL_JOB',
+      runWhenZeroRows: false,
+      timeoutSec: 300,
+    };
+  };
+
+  const buildPostTemplateSpec = (tplKey: PostTemplateKey): PostSqlSpec => {
     const pk = primaryKeyHint;
     if (tplKey === 'self_backfill') {
       return {
-        id: createPostSqlId(),
+        id: createPostSqlId('POST'),
         name: '同表自关联回填字段',
+        phase: 'POST',
         enabled: true,
         sql: [
           `UPDATE \${targetTable} t`,
@@ -129,8 +234,9 @@ export default function PostSqlSection({
     }
     if (tplKey === 'join_aggregate') {
       return {
-        id: createPostSqlId(),
+        id: createPostSqlId('POST'),
         name: '按新库关联表聚合更新',
+        phase: 'POST',
         enabled: true,
         sql: [
           `UPDATE \${targetTable} t`,
@@ -151,8 +257,9 @@ export default function PostSqlSection({
       };
     }
     return {
-      id: createPostSqlId(),
+      id: createPostSqlId('POST'),
       name: '清理迁移后无效/空值记录',
+      phase: 'POST',
       enabled: true,
       sql: [
         `DELETE FROM \${targetTable}`,
@@ -167,8 +274,12 @@ export default function PostSqlSection({
 
   const handleAddEmpty = () => {
     const nextItem: PostSqlSpec = {
-      id: createPostSqlId(),
-      name: `清洗步骤 ${postSqls.length + 1}`,
+      id: createPostSqlId(currentPhase),
+      name:
+        currentPhase === 'PRE'
+          ? `迁前清洗 ${preItems.length + 1}`
+          : `迁后清洗 ${postItems.length + 1}`,
+      phase: currentPhase,
       enabled: true,
       sql: '',
       onError: 'FAIL_JOB',
@@ -179,8 +290,11 @@ export default function PostSqlSection({
     setCollapsedMap((prev) => ({ ...prev, [nextItem.id]: false }));
   };
 
-  const handleAddTemplate = (tplKey: 'self_backfill' | 'join_aggregate' | 'clean_invalid') => {
-    const nextItem = buildTemplateSpec(tplKey);
+  const handleAddTemplate = (tplKey: string) => {
+    const nextItem =
+      currentPhase === 'PRE'
+        ? buildPreTemplateSpec(tplKey as PreTemplateKey)
+        : buildPostTemplateSpec(tplKey as PostTemplateKey);
     onChange([...postSqls, nextItem]);
     setCollapsedMap((prev) => ({ ...prev, [nextItem.id]: false }));
     message.success(`已添加模板「${nextItem.name}」，请按实际目标表列名调整 SQL`);
@@ -190,12 +304,29 @@ export default function PostSqlSection({
     onChange(postSqls.map((it) => (it.id === id ? { ...it, ...patch } : it)));
   };
 
-  const handleMove = (index: number, delta: -1 | 1) => {
-    const targetIdx = index + delta;
-    if (targetIdx < 0 || targetIdx >= postSqls.length) return;
+  const handleSwitchPhase = (item: PostSqlSpec) => {
+    const nextPhase: CleanSqlPhase = normalizeCleanSqlPhase(item.phase) === 'PRE' ? 'POST' : 'PRE';
+    onChange(postSqls.map((it) => (it.id === item.id ? { ...it, phase: nextPhase } : it)));
+    setCurrentPhase(nextPhase);
+    setCollapsedMap((prev) => ({ ...prev, [item.id]: false }));
+    message.success(
+      `已将「${item.name?.trim() || '当前步骤'}」切换至${nextPhase === 'PRE' ? '迁前清洗 (Pre-SQL)' : '迁后清洗 (Post-SQL)'}`
+    );
+  };
+
+  // Reorder strictly within the active phase so #1/#2 ordering matches exact execution order
+  const handleMoveInPhase = (phaseIndex: number, delta: -1 | 1) => {
+    const targetPhaseIdx = phaseIndex + delta;
+    if (targetPhaseIdx < 0 || targetPhaseIdx >= visibleItems.length) return;
+    const srcId = visibleItems[phaseIndex].id;
+    const dstId = visibleItems[targetPhaseIdx].id;
+    const rawSrcIdx = postSqls.findIndex((it) => it.id === srcId);
+    const rawDstIdx = postSqls.findIndex((it) => it.id === dstId);
+    if (rawSrcIdx < 0 || rawDstIdx < 0) return;
     const next = [...postSqls];
-    const [moved] = next.splice(index, 1);
-    next.splice(targetIdx, 0, moved);
+    const tmp = next[rawSrcIdx];
+    next[rawSrcIdx] = next[rawDstIdx];
+    next[rawDstIdx] = tmp;
     onChange(next);
   };
 
@@ -214,12 +345,14 @@ export default function PostSqlSection({
       message.warning('请先填写清洗 SQL 再执行语法预检');
       return;
     }
+    const itemPhase = normalizeCleanSqlPhase(item.phase);
     setValidatingMap((prev) => ({ ...prev, [item.id]: true }));
     try {
       const res = await api.validatePostSql({
         projectId,
         targetSchema,
         targetTable,
+        phase: itemPhase,
         sql: item.sql,
       });
       setFeedbackMap((prev) => ({
@@ -265,12 +398,14 @@ export default function PostSqlSection({
       message.error(check.errors[0]);
       return;
     }
+    const itemPhase = normalizeCleanSqlPhase(item.phase);
     setRunningMap((prev) => ({ ...prev, [item.id]: true }));
     try {
       const res = await api.executePostSqlOnce({
         projectId,
         targetSchema,
         targetTable,
+        phase: itemPhase,
         name: item.name,
         sql: item.sql,
         timeoutSec: item.timeoutSec || 300,
@@ -313,51 +448,68 @@ export default function PostSqlSection({
     }
   };
 
+  const templateMenuItems =
+    currentPhase === 'PRE'
+      ? [
+          { key: 'pre_delete_cond', label: '1. 按条件清理目标表旧数据（DELETE）' },
+          { key: 'pre_reset_status', label: '2. 迁前标记/重置旧记录状态（UPDATE）' },
+          { key: 'pre_seed_insert', label: '3. 迁前预置/补录基准记录（INSERT）' },
+        ]
+      : [
+          { key: 'self_backfill', label: '1. 同表自关联回填字段（UPDATE）' },
+          { key: 'join_aggregate', label: '2. 按新库关联表聚合更新（UPDATE）' },
+          { key: 'clean_invalid', label: '3. 清理迁移后无效/空值记录（DELETE）' },
+        ];
+
+  const summaryBadgeText = useMemo(() => {
+    if (postSqls.length === 0) return '未配置';
+    if (totalEnabledCount === 0) return `共 ${postSqls.length} 条（已停用）`;
+    if (preEnabledCount > 0 && postEnabledCount > 0) {
+      return `迁前 ${preEnabledCount} · 迁后 ${postEnabledCount}`;
+    }
+    if (preEnabledCount > 0) {
+      return `迁前 ${preEnabledCount}`;
+    }
+    return `迁后 ${postEnabledCount}`;
+  }, [postSqls.length, totalEnabledCount, preEnabledCount, postEnabledCount]);
+
   return (
     <div id="editor-target-post-sql" className="editor-advanced-card">
       <div className="editor-advanced-card-head" style={{ flexWrap: 'wrap' }}>
         <div className="editor-advanced-card-title" style={{ flexWrap: 'wrap' }}>
           <Sparkles size={13} strokeWidth={2} color="var(--brand-primary)" style={{ flexShrink: 0 }} />
-          <span>迁后清洗 SQL（Post-SQL）</span>
-          <Tooltip title="目标表全部分片写入且自增序列同步完成后、在推进增量水位线之前，按序在目标库执行单条独立事务清洗 SQL。支持 ${targetSchema}、${targetTable}、${batchNo} 占位符。">
+          <span>目标表清洗 SQL（Pre / Post-SQL）</span>
+          <Tooltip title="支持迁前清洗（写入前按条件 DELETE/UPDATE/INSERT）与迁后清洗（分片写入及序列同步后回填/聚合/ANALYZE）。每步以独立事务在目标库执行，支持 ${targetSchema}、${targetTable}、${batchNo} 占位符。">
             <HelpCircle
               size={13}
               strokeWidth={1.9}
               style={{ color: 'var(--text-muted)', cursor: 'help', flexShrink: 0 }}
             />
           </Tooltip>
-          <StatusPill tone={enabledCount > 0 ? 'violet' : 'neutral'} mono>
-            {enabledCount > 0
-              ? `已启用 ${enabledCount}/${postSqls.length}`
-              : postSqls.length > 0
-                ? `共 ${postSqls.length} 条（已停用）`
-                : '未配置'}
+          <StatusPill
+            tone={
+              totalEnabledCount === 0
+                ? 'neutral'
+                : preEnabledCount > 0 && postEnabledCount === 0
+                  ? 'amber'
+                  : 'violet'
+            }
+            mono
+          >
+            {summaryBadgeText}
           </StatusPill>
         </div>
         <Space size={6} wrap>
           <Dropdown
             trigger={['click']}
             menu={{
-              items: [
-                {
-                  key: 'self_backfill',
-                  label: '1. 同表自关联回填字段',
-                },
-                {
-                  key: 'join_aggregate',
-                  label: '2. 按新库关联表聚合更新',
-                },
-                {
-                  key: 'clean_invalid',
-                  label: '3. 清理迁移后无效/空值记录',
-                },
-              ],
-              onClick: ({ key }) =>
-                handleAddTemplate(key as 'self_backfill' | 'join_aggregate' | 'clean_invalid'),
+              items: templateMenuItems,
+              onClick: ({ key }) => handleAddTemplate(key),
             }}
           >
             <Button size="small" icon={<Sparkles size={12} strokeWidth={1.9} />}>
-              常用模板 <ChevronDown size={12} style={{ marginLeft: 2, verticalAlign: 'middle' }} />
+              {currentPhase === 'PRE' ? '迁前模板' : '迁后模板'}{' '}
+              <ChevronDown size={12} style={{ marginLeft: 2, verticalAlign: 'middle' }} />
             </Button>
           </Dropdown>
           <Button
@@ -366,25 +518,139 @@ export default function PostSqlSection({
             icon={<Plus size={13} strokeWidth={2.1} />}
             onClick={handleAddEmpty}
           >
-            添加清洗 SQL
+            {currentPhase === 'PRE' ? '添加迁前 SQL' : '添加迁后 SQL'}
           </Button>
         </Space>
       </div>
 
-      {postSqls.length === 0 ? (
+      {/* Phase Segmented Partition Bar */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8,
+          marginBottom: 10,
+        }}
+      >
+        <Segmented
+          size="small"
+          value={currentPhase}
+          onChange={(val) => setCurrentPhase(val as CleanSqlPhase)}
+          options={[
+            {
+              value: 'PRE',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span>迁前清洗 (Pre-SQL)</span>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      padding: '0 5px',
+                      borderRadius: 999,
+                      background:
+                        preEnabledCount > 0
+                          ? 'var(--status-amber-soft)'
+                          : 'var(--bg-subtle)',
+                      color:
+                        preEnabledCount > 0
+                          ? 'var(--status-amber-text)'
+                          : 'var(--text-subtle)',
+                    }}
+                  >
+                    {preEnabledCount > 0 ? preEnabledCount : preItems.length}
+                  </span>
+                </span>
+              ),
+            },
+            {
+              value: 'POST',
+              label: (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span>迁后清洗 (Post-SQL)</span>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      padding: '0 5px',
+                      borderRadius: 999,
+                      background:
+                        postEnabledCount > 0
+                          ? 'var(--status-violet-soft)'
+                          : 'var(--bg-subtle)',
+                      color:
+                        postEnabledCount > 0
+                          ? 'var(--status-violet-text)'
+                          : 'var(--text-subtle)',
+                    }}
+                  >
+                    {postEnabledCount > 0 ? postEnabledCount : postItems.length}
+                  </span>
+                </span>
+              ),
+            },
+          ]}
+        />
+        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+          {currentPhase === 'PRE'
+            ? '执行顺序：TRUNCATE(若开) → 迁前清洗 → 分片写入'
+            : '执行顺序：分片写入 → 序列同步 → 迁后清洗 → 推进水位线'}
+        </span>
+      </div>
+
+      {currentPhase === 'PRE' && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 6,
+            padding: '6px 10px',
+            marginBottom: 10,
+            borderRadius: 7,
+            background: 'var(--status-amber-soft)',
+            border: '1px solid var(--status-amber-border)',
+            color: 'var(--status-amber-text)',
+            fontSize: 'var(--fs-xs)',
+            lineHeight: 1.5,
+          }}
+        >
+          <Info size={13} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+          <span>
+            迁前清洗适用于<strong>按条件局部清理</strong>（如 <span className="code-inline">DELETE FROM {tableDisplay} WHERE ...</span>）。
+            断点续跑时若任务已有已完成分片将<strong>自动跳过迁前清洗</strong>，防止误删已写入数据；若需整表清空请使用顶部「前处理 → 先清空 TRUNCATE」。
+          </span>
+        </div>
+      )}
+
+      {visibleItems.length === 0 ? (
         <div className="editor-advanced-card-desc">
-          适用于全量/增量写入 <span className="code-inline">{tableDisplay}</span> 后的目标库就地清洗场景（如：同表父子关联回填、跨表聚合重算、清理无效脏记录、执行{' '}
-          <span className="code-inline">ANALYZE</span> 刷新统计信息）。每条步骤以独立事务执行，支持语法预检与单独试跑。
+          {currentPhase === 'PRE' ? (
+            <>
+              尚未配置 <span className="code-inline">{tableDisplay}</span> 的迁前清洗 SQL。适用于迁移写入前先按条件{' '}
+              <span className="code-inline">DELETE</span> 删除特定旧数据、重置历史状态或预置基准记录；点击上方「迁前模板」或「添加迁前 SQL」即可配置。
+            </>
+          ) : (
+            <>
+              尚未配置 <span className="code-inline">{tableDisplay}</span> 的迁后清洗 SQL。适用于全量/增量写入后的目标库就地清洗（如：同表父子关联回填、跨表聚合重算、清理无效脏记录、执行{' '}
+              <span className="code-inline">ANALYZE</span> 刷新统计信息）。
+            </>
+          )}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {postSqls.map((item, idx) => {
+          {visibleItems.map((item, idx) => {
             const isCollapsed = Boolean(collapsedMap[item.id]);
             const risk = analyzePostSqlStatic(item.sql, item.timeoutSec);
             const feedback = feedbackMap[item.id];
             const isFeedbackStale = Boolean(feedback && feedback.sqlSnapshot !== item.sql);
             const validating = Boolean(validatingMap[item.id]);
             const running = Boolean(runningMap[item.id]);
+            const isPre = currentPhase === 'PRE';
+            const hasNoWhereWarning = risk.warnings.some((w) => w.includes('WHERE'));
+            const isDeleteStmt =
+              risk.statementType === 'DELETE' || risk.statementType === 'WITH_DELETE';
 
             return (
               <div
@@ -435,16 +701,20 @@ export default function PostSqlSection({
                       />
                     </Tooltip>
                     <StatusPill
-                      tone={item.enabled === false ? 'neutral' : 'blue'}
+                      tone={item.enabled === false ? 'neutral' : isPre ? 'amber' : 'blue'}
                       mono
                       style={{ flexShrink: 0 }}
                     >
-                      #{idx + 1}
+                      {isPre ? `前#${idx + 1}` : `后#${idx + 1}`}
                     </StatusPill>
                     <Input
                       size="small"
                       style={{ maxWidth: 320, flex: 1 }}
-                      placeholder={`清洗步骤 ${idx + 1}（如：同表回填父级名称）`}
+                      placeholder={
+                        isPre
+                          ? `迁前清洗 ${idx + 1}（如：删除指定租户旧数据）`
+                          : `迁后清洗 ${idx + 1}（如：同表回填父级名称）`
+                      }
                       value={item.name}
                       onChange={(e) => handlePatchItem(item.id, { name: e.target.value })}
                     />
@@ -463,15 +733,47 @@ export default function PostSqlSection({
                         存在语法/安全错误
                       </StatusPill>
                     )}
-                    {isCollapsed && item.enabled !== false && risk.errors.length === 0 && risk.warnings.length > 0 && (
-                      <StatusPill tone="amber" style={{ flexShrink: 0 }}>
-                        {risk.warnings.some((w) => w.includes('WHERE')) ? '无 WHERE 风险' : '含风险提示'}
-                      </StatusPill>
-                    )}
+                    {isCollapsed &&
+                      item.enabled !== false &&
+                      risk.errors.length === 0 &&
+                      risk.warnings.length > 0 && (
+                        <StatusPill tone="amber" style={{ flexShrink: 0 }}>
+                          {hasNoWhereWarning ? '无 WHERE 风险' : '含风险提示'}
+                        </StatusPill>
+                      )}
                   </div>
 
                   <Space size={4} wrap>
-                    <Tooltip title={item.enabled === false ? '已停用，迁移执行时将跳过此步骤' : '已启用，迁移完成后自动执行'}>
+                    <Tooltip
+                      title={
+                        isPre
+                          ? '将该步骤切换为「迁后清洗 (Post-SQL)」执行'
+                          : '将该步骤切换为「迁前清洗 (Pre-SQL)」执行'
+                      }
+                    >
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<ArrowLeftRight size={12} strokeWidth={1.9} />}
+                        onClick={() => handleSwitchPhase(item)}
+                        style={{
+                          fontSize: 'var(--fs-xs)',
+                          color: 'var(--text-secondary)',
+                          padding: '0 6px',
+                        }}
+                      >
+                        {isPre ? '转为迁后' : '转为迁前'}
+                      </Button>
+                    </Tooltip>
+                    <Tooltip
+                      title={
+                        item.enabled === false
+                          ? '已停用，迁移执行时将跳过此步骤'
+                          : isPre
+                            ? '已启用，分片写入前自动执行'
+                            : '已启用，迁移完成后自动执行'
+                      }
+                    >
                       <span
                         style={{
                           display: 'inline-flex',
@@ -490,28 +792,28 @@ export default function PostSqlSection({
                         <span>{item.enabled !== false ? '启用' : '停用'}</span>
                       </span>
                     </Tooltip>
-                    <Tooltip title="上移执行顺序">
+                    <Tooltip title="上移本阶段执行顺序">
                       <Button
                         size="small"
                         type="text"
                         disabled={idx === 0}
                         aria-label="上移步骤"
                         icon={<ArrowUp size={13} strokeWidth={2} />}
-                        onClick={() => handleMove(idx, -1)}
+                        onClick={() => handleMoveInPhase(idx, -1)}
                       />
                     </Tooltip>
-                    <Tooltip title="下移执行顺序">
+                    <Tooltip title="下移本阶段执行顺序">
                       <Button
                         size="small"
                         type="text"
-                        disabled={idx === postSqls.length - 1}
+                        disabled={idx === visibleItems.length - 1}
                         aria-label="下移步骤"
                         icon={<ArrowDown size={13} strokeWidth={2} />}
-                        onClick={() => handleMove(idx, 1)}
+                        onClick={() => handleMoveInPhase(idx, 1)}
                       />
                     </Tooltip>
                     <Popconfirm
-                      title={`确认删除迁后清洗步骤「${item.name?.trim() || `#${idx + 1}`}」？`}
+                      title={`确认删除${isPre ? '迁前' : '迁后'}清洗步骤「${item.name?.trim() || `#${idx + 1}`}」？`}
                       okText="确认删除"
                       cancelText="取消"
                       okButtonProps={{ danger: true }}
@@ -548,7 +850,9 @@ export default function PostSqlSection({
                           options={[
                             {
                               value: 'FAIL_JOB',
-                              label: '失败阻断任务与下游（默认）',
+                              label: isPre
+                                ? '失败立即阻断，不开始写入（默认）'
+                                : '失败阻断任务与下游（默认）',
                             },
                             {
                               value: 'WARN_CONTINUE',
@@ -562,8 +866,14 @@ export default function PostSqlSection({
                           className="editor-advanced-field-label"
                           style={{ display: 'flex', alignItems: 'center', gap: 4 }}
                         >
-                          <span>0 行写入时执行</span>
-                          <Tooltip title="默认关闭：当本次迁移写入 0 行（如增量同步空跑）时自动跳过本清洗 SQL，防止误刷全表；开启后无论写入行数是否为 0 都会执行。">
+                          <span>{isPre ? '增量空跑时执行' : '0 行写入时执行'}</span>
+                          <Tooltip
+                            title={
+                              isPre
+                                ? '默认关闭：开启增量同步且本次源库无新数据时自动跳过迁前清洗，防止无数据补入却误删目标表；全量迁移每次均会执行；断点续跑时若已有完成分片将自动跳过。'
+                                : '默认关闭：当本次迁移写入 0 行（如增量同步空跑）时自动跳过本清洗 SQL，防止误刷全表；开启后无论写入行数是否为 0 都会执行。'
+                            }
+                          >
                             <HelpCircle
                               size={12}
                               strokeWidth={1.9}
@@ -592,7 +902,13 @@ export default function PostSqlSection({
                             }
                           />
                           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-                            {item.runWhenZeroRows ? '空跑仍执行' : '0 行时跳过'}
+                            {isPre
+                              ? item.runWhenZeroRows
+                                ? '无新数据仍执行'
+                                : '无新数据时跳过'
+                              : item.runWhenZeroRows
+                                ? '空跑仍执行'
+                                : '0 行时跳过'}
                           </span>
                         </div>
                       </Col>
@@ -635,7 +951,9 @@ export default function PostSqlSection({
                         }}
                       >
                         <span className="editor-advanced-field-label" style={{ marginBottom: 0 }}>
-                          目标库清洗 SQL（仅允许单条 DML / ANALYZE，自动切换至目标 Schema 执行）
+                          {isPre
+                            ? '目标库迁前清洗 SQL（仅允许单条 DML / ANALYZE，写入前自动切换至目标 Schema 执行）'
+                            : '目标库迁后清洗 SQL（仅允许单条 DML / ANALYZE，写入后自动切换至目标 Schema 执行）'}
                         </span>
                         <Space size={4} wrap>
                           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
@@ -686,7 +1004,11 @@ export default function PostSqlSection({
                           height={140}
                           minHeight={110}
                           maxHeight={220}
-                          placeholder="仅允许单条 UPDATE / DELETE / MERGE / INSERT / ANALYZE 语句，支持 ${targetSchema}、${targetTable}、${batchNo} 占位符，输入 @ 或别名. 可自动补全新库表与字段..."
+                          placeholder={
+                            isPre
+                              ? '如：DELETE FROM ${targetTable} WHERE ...（仅允许单条 DML / ANALYZE，输入 @ 或别名. 可自动补全新库表与字段）'
+                              : '仅允许单条 UPDATE / DELETE / MERGE / INSERT / ANALYZE 语句，支持 ${targetSchema}、${targetTable}、${batchNo} 占位符，输入 @ 或别名. 可自动补全新库表与字段...'
+                          }
                         />
                       </Suspense>
                     </div>
@@ -734,7 +1056,13 @@ export default function PostSqlSection({
                           </Button>
                         </Tooltip>
                         <Popconfirm
-                          title="确认立即在目标库真实执行此清洗 SQL？"
+                          title={
+                            hasNoWhereWarning
+                              ? '高危确认：检测到无 WHERE 条件，确认立即整表执行？'
+                              : isDeleteStmt
+                                ? '确认立即在目标库真实执行此 DELETE 删除语句？'
+                                : '确认立即在目标库真实执行此清洗 SQL？'
+                          }
                           description={
                             <div style={{ maxWidth: 320 }}>
                               该操作将在目标库以独立事务真实执行并提交变更，直接修改目标表{' '}

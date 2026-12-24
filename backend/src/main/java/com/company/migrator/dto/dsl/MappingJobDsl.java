@@ -141,10 +141,18 @@ public class MappingJobDsl {
         private List<PostSqlSpec> postSqls = new ArrayList<PostSqlSpec>();
     }
 
+    public static String normalizePostSqlPhase(String phase) {
+        if (phase != null && "PRE".equalsIgnoreCase(phase.trim())) {
+            return "PRE";
+        }
+        return "POST";
+    }
+
     @Data
     public static class PostSqlSpec {
         private String id;
         private String name;
+        private String phase = "POST"; // PRE (迁前清洗) / POST (迁后清洗，默认向下兼容)
         private boolean enabled = true;
         private String sql;
         private String onError = "FAIL_JOB"; // FAIL_JOB / WARN_CONTINUE
