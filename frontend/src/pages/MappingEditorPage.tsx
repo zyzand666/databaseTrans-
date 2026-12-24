@@ -270,6 +270,23 @@ interface SourceColItem {
   primaryKey?: boolean;
 }
 
+function mergeSrcColumnsWithExisting(
+  columnNames: string[],
+  existing: SourceColItem[]
+): SourceColItem[] {
+  const existingByLower = new Map<string, SourceColItem>();
+  for (const col of existing) {
+    const key = (col.name || '').trim().toLowerCase();
+    if (key && !existingByLower.has(key)) {
+      existingByLower.set(key, col);
+    }
+  }
+  return columnNames.map((cn) => {
+    const prev = existingByLower.get(cn.trim().toLowerCase());
+    return prev ? { ...prev, name: cn } : { name: cn };
+  });
+}
+
 interface LocalDraftRecord {
   dslText: string;
   savedAt: number;
@@ -1069,6 +1086,13 @@ export default function MappingEditorPage() {
   const [applyingEditorImport, setApplyingEditorImport] = useState(false);
   const [detectingSqlCols, setDetectingSqlCols] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [customSqlError, setCustomSqlError] = useState<{ title: string; detail: string } | null>(null);
+
+  useEffect(() => {
+    if (dsl?.source.mode !== 'CUSTOM_SQL') {
+      setCustomSqlError(null);
+    }
+  }, [dsl?.source.mode]);
 
   // Inline live sample preview (auto-fetched on editor entry, default ON)
   const [inlineSampleEnabled, setInlineSampleEnabled] = useState(true);
@@ -1565,6 +1589,7 @@ export default function MappingEditorPage() {
     setDirtySampleMode(false);
     setDirtySampleIdx(0);
     setRecentDirty(null);
+    setCustomSqlError(null);
     api
       .getRecentDirtySamples(jobId, 10)
       .then((res) => {
@@ -1589,12 +1614,18 @@ export default function MappingEditorPage() {
       api.getProject(projectId),
       api.getJob(jobId),
       api.listJobs(projectId),
-      api.listIdMappingDomains(projectId).catch(() => []),
       api.listDicts(projectId),
       api.listDatasources().catch(() => []),
       api.listIdMapProviders(projectId).catch(() => []),
     ])
-      .then(([p, j, jobsList, domainList, dList, dsList, providerList]) => {
+      .then(([p, j, jobsList, dList, dsList, providerList]) => {
+        const domainList = Array.from(
+          new Set(
+            providerList
+              .filter((item) => item.idMappingEnabled && item.domain?.trim())
+              .map((item) => item.domain!.trim())
+          )
+        );
         setProject(p);
         setJob(j);
         setAllJobs(jobsList);
@@ -3706,6 +3737,39 @@ export default function MappingEditorPage() {
     [metaRefreshVersion, project?.id, project?.sourceDsId, project?.sourceSchema]
   );
 
+  const tableSeqCompletionCodes = useMemo(
+    () =>
+      tableSeqEntries.map((e) => {
+        const curNum =
+          typeof e.currentValue === 'number'
+            ? e.currentValue
+            : e.currentValue !== null &&
+                e.currentValue !== undefined &&
+                Number.isSafeInteger(Number(e.currentValue))
+              ? Number(e.currentValue)
+              : undefined;
+        const nextNum =
+          typeof e.nextPreview === 'number'
+            ? e.nextPreview
+            : e.nextPreview !== null &&
+                e.nextPreview !== undefined &&
+                Number.isSafeInteger(Number(e.nextPreview))
+              ? Number(e.nextPreview)
+              : undefined;
+        return {
+          code: e.code,
+          currentValue: curNum,
+          nextPreview: nextNum,
+          prefix: e.prefix,
+          codeLength: e.codeLength,
+          formattedNextPreview:
+            e.formattedNextPreview ||
+            (e.nextPreview !== null && e.nextPreview !== undefined ? String(e.nextPreview) : undefined),
+        };
+      }),
+    [tableSeqEntries]
+  );
+
   const sourceExprContextData: ExpressionCompletionContextData = useMemo(
     () => ({
       mode: 'expr',
@@ -3720,7 +3784,7 @@ export default function MappingEditorPage() {
       loadTargetTableColumns,
       loadSourceTableColumns,
       idDomains: idMappingDomains,
-      tableSequenceCodes: tableSeqEntries,
+      tableSequenceCodes: tableSeqCompletionCodes,
     }),
     [
       dsl?.source.mode,
@@ -3734,7 +3798,7 @@ export default function MappingEditorPage() {
       loadTargetTableColumns,
       loadSourceTableColumns,
       idMappingDomains,
-      tableSeqEntries,
+      tableSeqCompletionCodes,
     ]
   );
 
@@ -4850,16 +4914,23 @@ export default function MappingEditorPage() {
     setPreviewLoading(true);
     try {
       const res = await api.previewSource(project.id, dsl.source, 10);
-      if (dsl.source.mode === 'CUSTOM_SQL' && res.columns.length > 0) {
-        commitSrcColumns(
-          res.columns.map((cn) => ({ name: cn })),
-          dsl.source
-        );
+      if (dsl.source.mode === 'CUSTOM_SQL') {
+        setCustomSqlError(null);
+        if (res.columns.length > 0) {
+          commitSrcColumns(
+            mergeSrcColumnsWithExisting(res.columns, srcColumnsRef.current),
+            dsl.source
+          );
+        }
       }
       setPreviewData(res);
       setPreviewOpen(true);
     } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '预览源 SQL 失败');
+      const errMsg = e instanceof Error ? e.message : '预览源 SQL 失败';
+      if (dsl.source.mode === 'CUSTOM_SQL') {
+        setCustomSqlError({ title: '自定义 SQL 预览失败', detail: errMsg });
+      }
+      message.error(errMsg);
     } finally {
       setPreviewLoading(false);
     }
@@ -7829,17 +7900,21 @@ export default function MappingEditorPage() {
                           })),
                           dsl.source
                         );
+                        setCustomSqlError(null);
                         message.success(`已精准探测出 ${metas.length} 个 SQL 源列（含完整数据类型与长度）`);
                       } else {
                         const res = await api.previewSource(project.id, dsl.source, 1);
                         commitSrcColumns(
-                          res.columns.map((cn) => ({ name: cn })),
+                          mergeSrcColumnsWithExisting(res.columns, srcColumnsRef.current),
                           dsl.source
                         );
+                        setCustomSqlError(null);
                         message.success(`已从 SQL 自动识别出 ${res.columns.length} 个源端输出列`);
                       }
                     } catch (e: unknown) {
-                      message.error(e instanceof Error ? e.message : '解析 SQL 源列失败');
+                      const errMsg = e instanceof Error ? e.message : '解析 SQL 源列失败';
+                      setCustomSqlError({ title: '识别 SQL 源列失败', detail: errMsg });
+                      message.error(errMsg);
                     } finally {
                       setDetectingSqlCols(false);
                     }
@@ -7856,15 +7931,16 @@ export default function MappingEditorPage() {
                       >
                         <SqlCodeEditor
                           value={dsl.source.customSql || ''}
-                          onChange={(nextSql) =>
+                          onChange={(nextSql) => {
+                            if (customSqlError) setCustomSqlError(null);
                             updateDsl(
                               (d) => {
                                 d.source.customSql = nextSql;
                                 return d;
                               },
                               { groupKey: 'customSql' }
-                            )
-                          }
+                            );
+                          }}
                           placeholder="输入只读 SELECT SQL（支持多表 JOIN / UNION / GROUP BY / CTE 聚合，禁止含分号及写关键字）"
                           sourceTables={srcTables}
                           sourceColumns={srcColumns}
@@ -7901,6 +7977,48 @@ export default function MappingEditorPage() {
                           </Button>
                         </Col>
                       </Row>
+                      {customSqlError && (
+                        <Alert
+                          type="error"
+                          showIcon
+                          closable
+                          onClose={() => setCustomSqlError(null)}
+                          message={
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>{customSqlError.title}</span>
+                              <Button
+                                size="small"
+                                type="text"
+                                style={{ height: 22, padding: '0 6px', fontSize: 'var(--fs-2xs)', color: 'var(--status-red-text)' }}
+                                icon={<Copy size={11} strokeWidth={2} />}
+                                onClick={() => {
+                                  void copyTextToClipboard(customSqlError.detail).then((ok) => {
+                                    if (ok) message.success('已复制错误诊断详情');
+                                    else message.warning('复制失败，请手动选中复制');
+                                  });
+                                }}
+                              >
+                                复制详情
+                              </Button>
+                            </div>
+                          }
+                          description={
+                            <div
+                              className="mono"
+                              style={{
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word',
+                                maxHeight: 180,
+                                overflowY: 'auto',
+                                fontSize: 'var(--fs-2xs)',
+                                lineHeight: 1.55,
+                              }}
+                            >
+                              {customSqlError.detail}
+                            </div>
+                          }
+                        />
+                      )}
                     </Space>
                   );
                 })()}
@@ -8451,7 +8569,7 @@ export default function MappingEditorPage() {
                                 <Button
                                   size="small"
                                   type="link"
-                                  style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-2xs)' }}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setManagedCtxEditMode((prev) => !prev);
@@ -8470,11 +8588,11 @@ export default function MappingEditorPage() {
                                         <span style={{ color: 'var(--text-muted)' }}>{mv.summary}</span>
                                       </div>
                                       {mv.consumers.length > 0 && (
-                                        <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-subtle)' }}>
+                                        <div style={{ marginTop: 3, fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                                           引用：<span className="mono">{mv.consumers.join('、')}</span>
                                         </div>
                                       )}
-                                      <div className="mono" style={{ marginTop: 3, fontSize: 11, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
+                                      <div className="mono" style={{ marginTop: 3, fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
                                         {mv.expr}
                                       </div>
                                     </div>
@@ -8587,7 +8705,7 @@ export default function MappingEditorPage() {
                                   projectId={project?.id}
                                   allowClear
                                   showInlineMessage={false}
-                                  placeholder="计算公式，如 tableSeq('BIZ_CODE', 8)、seqNext('目标表名')、targetRow('SELECT ...') 或 sourceRow('SELECT ...')"
+                                  placeholder="计算公式，如 tableSeq('BIZ_ORDER')、seqNext('目标表名')、targetRow('SELECT ...') 或 sourceRow('SELECT ...')"
                                   onValidationChange={(rep) =>
                                     handleReportExprValidation(
                                       `ctx:${idx}`,

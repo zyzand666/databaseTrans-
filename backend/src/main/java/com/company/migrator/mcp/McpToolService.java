@@ -3,6 +3,7 @@ package com.company.migrator.mcp;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
+import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.config.WorkDirManager;
 import com.company.migrator.datasource.DynamicDataSourceManager;
@@ -1966,9 +1967,19 @@ public class McpToolService {
                             columns.clear();
                             rows.clear();
                             previewSql = compiled.getSql();
-                            executeMcpPreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                            try {
+                                executeMcpPreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                            } catch (Exception retryEx) {
+                                throw new BizException(ErrorCode.ENGINE_ERR,
+                                        "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                                retryEx, srcSpec, project.getSourceSchema(), conn, srcDialect.metadataInspector()),
+                                        retryEx);
+                            }
                         } else {
-                            throw firstEx;
+                            throw new BizException(ErrorCode.ENGINE_ERR,
+                                    "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                            firstEx, srcSpec, project.getSourceSchema(), conn, srcDialect.metadataInspector()),
+                                    firstEx);
                         }
                     }
                     Map<String, Object> res = new LinkedHashMap<String, Object>();
@@ -1977,9 +1988,23 @@ public class McpToolService {
                     res.put("rowCount", Integer.valueOf(rows.size()));
                     res.put("rows", rows);
                     return res;
+                } catch (BizException be) {
+                    throw be;
+                } catch (Exception e) {
+                    throw new BizException(ErrorCode.ENGINE_ERR,
+                            "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                    e, srcSpec, project.getSourceSchema(), conn, srcDialect.metadataInspector()),
+                            e);
                 } finally {
                     try { conn.setReadOnly(origRo); } catch (Throwable ignored) {}
                 }
+            } catch (BizException be) {
+                throw be;
+            } catch (Exception e) {
+                throw new BizException(ErrorCode.ENGINE_ERR,
+                        "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                e, srcSpec, project.getSourceSchema(), null, null),
+                        e);
             }
         }
 

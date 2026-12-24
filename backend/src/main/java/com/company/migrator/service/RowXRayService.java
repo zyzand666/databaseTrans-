@@ -1050,7 +1050,7 @@ public class RowXRayService {
                 SourceSqlBuilder.CompiledSourceSql compiled = SourceSqlBuilder.build(
                         dsl.getSource(), project.getSourceSchema(), conn, cachedInspector, quoter);
                 String resolvedPkAlias = compiled.resolvePhysicalAlias(physicalPkCol);
-                String sql = "SELECT * FROM (" + compiled.getSql() + ") v_xray_src WHERE "
+                String sql = "SELECT * FROM (" + compiled.getSql() + "\n) v_xray_src WHERE "
                         + quoter.quoteIdentifier(resolvedPkAlias) + " = ?";
                 QueryRowResult rowRes = executePointQuery(conn, sql, boundPk, pkMeta, compiled, srcDialect.typeMapper());
                 outcome.row = rowRes.row;

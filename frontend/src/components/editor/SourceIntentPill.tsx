@@ -47,7 +47,7 @@ export function isRichVisualIntent(intent: SourceIntent): boolean {
   );
 }
 
-interface SourceIntentPillProps {
+export interface SourceIntentPillProps {
   intent: SourceIntent;
   rawExpr?: string;
   tableSeqEntries?: TableSequenceEntry[];
@@ -96,7 +96,10 @@ export default function SourceIntentPill({
     const orderDesc = intent.orderByCol
       ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '取最新'}`
       : '';
-    subText = `${condDesc || '按条件查表'}${orderDesc}`;
+    const defDesc = intent.defaultVal !== undefined && intent.defaultVal !== ''
+      ? ` · 默认:${intent.defaultVal}`
+      : '';
+    subText = `${condDesc || '按条件查表'}${orderDesc}${defDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
       extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
@@ -107,7 +110,12 @@ export default function SourceIntentPill({
     mainText = intent.returnCol
       ? `${intent.tableHint || intent.backedByCtxVar || 'SQL'}.${intent.returnCol}`
       : intent.tableHint || '自定义查询';
-    subText = intent.sql.length > 48 ? `${intent.sql.slice(0, 48)}…` : intent.sql;
+    const compactSql = intent.sql.replace(/\s+/g, ' ').trim();
+    const sqlExcerpt = compactSql.length > 48 ? `${compactSql.slice(0, 48)}…` : compactSql;
+    const defDesc = intent.defaultVal !== undefined && intent.defaultVal !== ''
+      ? ` · 默认:${intent.defaultVal}`
+      : '';
+    subText = `${sqlExcerpt}${defDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
       extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
@@ -122,7 +130,10 @@ export default function SourceIntentPill({
     const orderDesc = intent.orderByCol
       ? ` · 按 ${intent.orderByCol} ${intent.orderDir === 'ASC' ? '升序' : '取最新'}`
       : '';
-    subText = `${condDesc || '按条件查表'}${orderDesc}`;
+    const defDesc = intent.defaultVal !== undefined && intent.defaultVal !== ''
+      ? ` · 默认:${intent.defaultVal}`
+      : '';
+    subText = `${condDesc || '按条件查表'}${orderDesc}${defDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
       extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
@@ -133,7 +144,12 @@ export default function SourceIntentPill({
     mainText = intent.returnCol
       ? `${intent.tableHint || intent.backedByCtxVar || 'SQL'}.${intent.returnCol}`
       : intent.tableHint || '自定义查询';
-    subText = intent.sql.length > 48 ? `${intent.sql.slice(0, 48)}…` : intent.sql;
+    const compactSql = intent.sql.replace(/\s+/g, ' ').trim();
+    const sqlExcerpt = compactSql.length > 48 ? `${compactSql.slice(0, 48)}…` : compactSql;
+    const defDesc = intent.defaultVal !== undefined && intent.defaultVal !== ''
+      ? ` · 默认:${intent.defaultVal}`
+      : '';
+    subText = `${sqlExcerpt}${defDesc}`;
     if ((intent.sharedPeerCount || 0) > 0) {
       extraBadge = `共用×${(intent.sharedPeerCount || 0) + 1}列`;
     }
@@ -146,8 +162,16 @@ export default function SourceIntentPill({
       const entry = tableSeqEntries?.find(
         (e) => e.code.toLowerCase() === (intent.seqCode || '').toLowerCase()
       );
-      if (entry?.formattedNextPreview) {
-        extraBadge = `下号 ${entry.formattedNextPreview}`;
+      const previewVal =
+        entry?.formattedNextPreview ||
+        (entry?.nextPreview !== undefined && entry?.nextPreview !== null ? String(entry.nextPreview) : '');
+      const padSuffix = intent.padWidth && intent.padWidth > 0 ? `${intent.padWidth}位` : '';
+      if (previewVal && padSuffix) {
+        extraBadge = `下号 ${previewVal} · ${padSuffix}`;
+      } else if (previewVal) {
+        extraBadge = `下号 ${previewVal}`;
+      } else if (padSuffix) {
+        extraBadge = `${padSuffix}补零`;
       }
     } else if (intent.genType === 'SEQ_NEXT') {
       tag = '数字自增';
@@ -165,26 +189,31 @@ export default function SourceIntentPill({
   }
 
   const tooltipContent = (
-    <div style={{ maxWidth: 360, fontSize: 12, lineHeight: 1.55 }}>
+    <div style={{ maxWidth: 360, fontSize: 'var(--fs-xs)', lineHeight: 1.55 }}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>
         {tag} · {mainText}
       </div>
       {subText && <div style={{ opacity: 0.9, marginBottom: 4 }}>{subText}</div>}
       {rawExpr && (
-        <div
-          className="mono"
-          style={{
-            fontSize: 11,
-            padding: '4px 6px',
-            borderRadius: 4,
-            background: 'rgba(255,255,255,0.1)',
-            wordBreak: 'break-all',
-          }}
-        >
-          {rawExpr}
+        <div style={{ marginTop: 4 }}>
+          <div style={{ fontSize: 'var(--fs-2xs)', opacity: 0.78, marginBottom: 2 }}>
+            底层表达式：
+          </div>
+          <div
+            className="mono"
+            style={{
+              fontSize: 'var(--fs-2xs)',
+              padding: '4px 6px',
+              borderRadius: 4,
+              background: 'rgba(255,255,255,0.1)',
+              wordBreak: 'break-all',
+            }}
+          >
+            {rawExpr}
+          </div>
         </div>
       )}
-      <div style={{ marginTop: 4, opacity: 0.72, fontSize: 11 }}>
+      <div style={{ marginTop: 4, opacity: 0.72, fontSize: 'var(--fs-2xs)' }}>
         点击修改配置
       </div>
     </div>

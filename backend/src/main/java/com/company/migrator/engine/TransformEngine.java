@@ -202,8 +202,11 @@ public class TransformEngine {
                 return AviatorLong.valueOf(alloc.getValue());
             }
             @Override public AviatorObject call(Map<String, Object> env, AviatorObject arg1, AviatorObject arg2) {
-                String code = FunctionUtils.getStringValue(arg1, env);
                 Object wObj = arg2.getValue(env);
+                if (wObj == null) {
+                    return call(env, arg1);
+                }
+                String code = FunctionUtils.getStringValue(arg1, env);
                 int width = parseTableSeqPadWidth(wObj);
                 TableSequenceAllocation alloc = allocateTableSeq(env, code);
                 return new AviatorString(formatTableSeqValue(alloc.getPrefix(), alloc.getValue(), width));

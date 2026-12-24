@@ -1245,23 +1245,68 @@ public class OpenGaussDialect implements DbDialect {
             if (seqName == null || seqName.trim().isEmpty()) {
                 return;
             }
-            long maxId = 0L;
-            String maxSql = "SELECT COALESCE(MAX(" + quoter.quoteIdentifier(pkCol) + "), 0) FROM "
-                    + quoter.qualifyTable(schema, table);
+            Long maxId = null;
+            String qualifiedTable = quoter.qualifyTable(schema, table);
+            String maxSql = "SELECT MAX(" + quoter.quoteIdentifier(pkCol) + ") FROM " + qualifiedTable;
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(maxSql)) {
                 if (rs.next()) {
-                    maxId = rs.getLong(1);
+                    Object raw = rs.getObject(1);
+                    if (raw == null) {
+                        log.debug("openGauss sequence sync skipped on {} (empty table or NULL PK max)", qualifiedTable);
+                        return;
+                    }
+                    maxId = parseNumericMaxId(raw);
+                    if (maxId == null) {
+                        log.info("openGauss sequence sync skipped on {} (non-numeric PK max '{}')", qualifiedTable, raw);
+                        return;
+                    }
                 }
             }
+            if (maxId == null) {
+                return;
+            }
+            long nextVal = maxId.longValue() >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, maxId.longValue() + 1L);
             try (PreparedStatement ps = conn.prepareStatement("SELECT setval(?, ?, false)")) {
                 ps.setString(1, seqName);
-                ps.setLong(2, maxId + 1L);
+                ps.setLong(2, nextVal);
                 ps.executeQuery();
             }
             if (!conn.getAutoCommit()) {
                 conn.commit();
             }
-            log.info("Synchronized openGauss sequence [{}] to {}", seqName, maxId + 1L);
+            log.info("Synchronized openGauss sequence [{}] to {}", seqName, Long.valueOf(nextVal));
+        }
+
+        private static Long parseNumericMaxId(Object raw) {
+            if (raw == null) {
+                return null;
+            }
+            if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+                return Long.valueOf(((Number) raw).longValue());
+            }
+            if (raw instanceof java.math.BigInteger) {
+                try {
+                    return Long.valueOf(((java.math.BigInteger) raw).longValueExact());
+                } catch (ArithmeticException ex) {
+                    return null;
+                }
+            }
+            if (raw instanceof BigDecimal) {
+                try {
+                    return Long.valueOf(((BigDecimal) raw).longValueExact());
+                } catch (ArithmeticException ex) {
+                    return null;
+                }
+            }
+            String s = String.valueOf(raw).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            try {
+                return Long.valueOf(Long.parseLong(s));
+            } catch (NumberFormatException nonNumeric) {
+                return null;
+            }
         }
     }
 }

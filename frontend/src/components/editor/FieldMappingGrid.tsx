@@ -47,7 +47,7 @@ import {
 } from '../ui/MetaSelectOptions';
 import type { ExpressionValidationReport } from './ExpressionEditor';
 import type { ExpressionCompletionContextData } from './expressionCompletions';
-import { decodeFieldIntent } from './sourceIntentCodec';
+import { decodeFieldIntent, type SourceIntent } from './sourceIntentCodec';
 import SourceIntentPill, {
   getSemanticBridgeDisplay,
   isRichVisualIntent,
@@ -176,15 +176,8 @@ export interface FieldMappingGridProps {
   resolveQuickFixMeta?: (issue: MappingValidationIssue) => { label: string; description: string } | null;
 }
 
-const MODE_DISPLAY: Record<string, { label: string; tone: 'neutral' | 'blue' | 'violet' | 'slate' }> = {
-  DIRECT: { label: '字段映射', tone: 'neutral' },
-  TRANSFORM: { label: '字段映射', tone: 'neutral' },
-  DICT: { label: '字典翻译', tone: 'blue' },
-  EXPR: { label: '公式计算', tone: 'violet' },
-  CONST: { label: '固定常量', tone: 'slate' },
-};
-
 const EMPTY_ISSUES: MappingValidationIssue[] = [];
+const UNMAPPED_INTENT: SourceIntent = { kind: 'UNMAPPED' };
 
 function renderCompactCellMessages(
   issues: MappingValidationIssue[],
@@ -256,9 +249,7 @@ interface FieldMappingRowProps {
   fm: FieldMappingSpec;
   origIdx: number;
   uid: string;
-  activeTargetIdx: number;
-  dsl?: MappingJobDsl;
-  idMapProviders?: IdMapProviderVo[];
+  decodedIntent: SourceIntent;
   tableSeqEntries?: TableSequenceEntry[];
   onOpenSmartSourcePicker?: (uid: string) => void;
   isSelected: boolean;
@@ -348,9 +339,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   fm,
   origIdx,
   uid,
-  activeTargetIdx,
-  dsl,
-  idMapProviders,
+  decodedIntent,
   tableSeqEntries,
   onOpenSmartSourcePicker,
   isSelected,
@@ -497,10 +486,6 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
 
   const srcFormattedType = formatColumnType(srcMeta);
   const tgtFormattedType = formatColumnType(tgtMeta);
-  const decodedIntent = useMemo(
-    () => decodeFieldIntent(dsl, activeTargetIdx, origIdx, fm, idMapProviders),
-    [dsl, activeTargetIdx, origIdx, fm, idMapProviders]
-  );
   const showRichVisualIntent = Boolean(onOpenSmartSourcePicker && isRichVisualIntent(decodedIntent));
   const modeDisplay = getSemanticBridgeDisplay(decodedIntent, normalizedMode);
 
@@ -1503,6 +1488,101 @@ const FieldMappingGrid = React.memo(
   const lastCheckedRowUidRef = useRef<string | null>(null);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const intentCacheRef = useRef<
+    Map<
+      string,
+      {
+        fm: FieldMappingSpec;
+        origIdx: number;
+        depSig: string;
+        intent: SourceIntent;
+        jsonSig: string;
+      }
+    >
+  >(new Map());
+
+  const idMappingOutputSummary = useMemo(() => {
+    const out = dsl?.idMappingOutput;
+    if (!out?.enabled) return '0';
+    return `1|${(out.domain || '').trim()}|${(out.oldKeyExpr || '').trim()}|${(out.newKeyExpr || '').trim()}`;
+  }, [
+    dsl?.idMappingOutput?.enabled,
+    dsl?.idMappingOutput?.domain,
+    dsl?.idMappingOutput?.oldKeyExpr,
+    dsl?.idMappingOutput?.newKeyExpr,
+  ]);
+
+  const contextVarsSig = useMemo(() => {
+    const cvs = dsl?.contextVars;
+    if (!cvs || cvs.length === 0) return '';
+    return cvs.map((cv) => `${(cv.name || '').trim()}=${(cv.expr || '').trim()}`).join('\u001f');
+  }, [dsl?.contextVars]);
+
+  // Lightweight signature of all $ctx references across targets (only scanned when contextVars exist).
+  // Editing a regular non-$ctx row leaves this signature unchanged so sibling rows keep exact cached refs.
+  const ctxUsageSig = useMemo(() => {
+    if (!contextVarsSig || !dsl?.targets?.length) return '';
+    const parts: string[] = [];
+    dsl.targets.forEach((t, tIdx) => {
+      (t.fieldMappings || []).forEach((fm, fIdx) => {
+        if (fm.mode === 'EXPR' && fm.expr && fm.expr.includes('$ctx.')) {
+          parts.push(`${tIdx}:${fIdx}:${t.table || ''}:${fm.targetCol || ''}:${fm.expr}`);
+        }
+      });
+    });
+    return parts.join('\u001e');
+  }, [contextVarsSig, dsl?.targets]);
+
+  const providersSig = useMemo(() => {
+    if (!idMapProviders || idMapProviders.length === 0) return '';
+    return idMapProviders
+      .filter((p) => p.idMappingEnabled && p.domain)
+      .map(
+        (p) =>
+          `${p.jobId}|${p.jobCode}|${p.jobName}|${p.primaryTargetTable || ''}|${(p.domain || '').trim()}`
+      )
+      .join('\u001f');
+  }, [idMapProviders]);
+
+  const globalCtxSig = `${contextVarsSig}\u001d${idMappingOutputSummary}\u001d${ctxUsageSig}`;
+
+  const decodedIntentByUid = useMemo(() => {
+    const cache = intentCacheRef.current;
+    const nextMap = new Map<string, SourceIntent>();
+    for (let i = 0; i < rows.length; i++) {
+      const { fm, origIdx, uid } = rows[i];
+      const expr = fm.mode === 'EXPR' ? fm.expr || '' : '';
+      const needsGlobalCtx = expr.includes('$ctx.');
+      const needsProviders = expr.includes('idLookup');
+      const depSig =
+        needsGlobalCtx || needsProviders
+          ? `${needsGlobalCtx ? `${activeTargetIdx}|${globalCtxSig}` : ''}|${needsProviders ? providersSig : ''}`
+          : '';
+      const cached = cache.get(uid);
+      if (cached && cached.fm === fm && cached.origIdx === origIdx && cached.depSig === depSig) {
+        nextMap.set(uid, cached.intent);
+        continue;
+      }
+      const decoded = decodeFieldIntent(dsl, activeTargetIdx, origIdx, fm, idMapProviders);
+      const jsonSig = JSON.stringify(decoded);
+      if (cached && cached.jsonSig === jsonSig) {
+        cached.fm = fm;
+        cached.origIdx = origIdx;
+        cached.depSig = depSig;
+        nextMap.set(uid, cached.intent);
+      } else {
+        cache.set(uid, { fm, origIdx, depSig, intent: decoded, jsonSig });
+        nextMap.set(uid, decoded);
+      }
+    }
+    if (cache.size > rows.length * 2 + 64) {
+      const liveUids = new Set(rows.map((r) => r.uid));
+      for (const k of cache.keys()) {
+        if (!liveUids.has(k)) cache.delete(k);
+      }
+    }
+    return nextMap;
+  }, [rows, dsl, activeTargetIdx, globalCtxSig, providersSig, idMapProviders]);
 
   const [draggingUid, setDraggingUid] = useState<string | null>(null);
   const [dragOverInfo, setDragOverInfo] = useState<{ uid: string; pos: 'top' | 'bottom' } | null>(null);
@@ -1914,9 +1994,7 @@ const FieldMappingGrid = React.memo(
                       fm={item.fm}
                       origIdx={item.origIdx}
                       uid={item.uid}
-                      activeTargetIdx={activeTargetIdx}
-                      dsl={dsl}
-                      idMapProviders={idMapProviders}
+                      decodedIntent={decodedIntentByUid.get(uid) || UNMAPPED_INTENT}
                       tableSeqEntries={tableSeqEntries}
                       onOpenSmartSourcePicker={onOpenSmartSourcePicker}
                       isSelected={selectedUidSet.has(uid)}

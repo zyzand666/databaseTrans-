@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -46,6 +47,7 @@ public class SourceSqlBuilder {
             + "|\\bSELECT\\b[\\s\\S]*?\\bINTO\\b");
     private static final Pattern LEADING_ON_PATTERN = Pattern.compile("(?i)^ON(?:\\s+|(?=\\())");
     private static final Pattern LEADING_WHERE_PATTERN = Pattern.compile("(?i)^WHERE(?:\\s+|(?=\\())");
+    private static final Pattern LEADING_SELECT_OR_WITH_PATTERN = Pattern.compile("(?is)^[\\s(]*(SELECT|WITH)\\b");
     private static final Set<String> SQL_CLAUSE_STOP_KEYWORDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "ON", "WHERE", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL", "JOIN",
             "USING", "GROUP", "ORDER", "HAVING", "LIMIT", "FETCH", "OFFSET", "UNION", "INTERSECT",
@@ -711,9 +713,10 @@ public class SourceSqlBuilder {
     }
 
     public static boolean isDuplicateColumnError(Throwable ex) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
         Throwable cur = ex;
         int depth = 0;
-        while (cur != null && depth < 6) {
+        while (cur != null && depth < 6 && visited.add(cur)) {
             String msg = cur.getMessage();
             if (msg != null) {
                 String lower = msg.toLowerCase(Locale.ROOT);
@@ -738,9 +741,9 @@ public class SourceSqlBuilder {
 
     /**
      * Returns true when a {@code wrapLimit}-wrapped CUSTOM_SQL preview/probe/dry-run query failed
-     * with a wrapper-sensitive error (duplicate column ORA-00918, or Oracle/dialect CTE/UNION
-     * subquery-wrapping issues such as ORA-01789 / ORA-32034 / ORA-32033 / ORA-00907), so the caller
-     * can safely retry the un-wrapped read-only SQL bounded by JDBC {@code setMaxRows(limit)} and timeout.
+     * with a wrapper-sensitive error (duplicate column ORA-00918, or Oracle/DM8/dialect CTE/UNION
+     * subquery-wrapping issues such as ORA-01789 / ORA-32034 / ORA-32033 / ORA-00907 / DM8 -2007),
+     * so the caller can safely retry the un-wrapped read-only SQL bounded by JDBC {@code setMaxRows(limit)} and timeout.
      */
     public static boolean shouldFallbackUnwrappedCustomSql(Throwable ex, String rawSql) {
         if (isDuplicateColumnError(ex)) {
@@ -752,9 +755,10 @@ public class SourceSqlBuilder {
         if (!startsWithWithClause(rawSql) && !containsTopLevelSetOp(rawSql)) {
             return false;
         }
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
         Throwable cur = ex;
         int depth = 0;
-        while (cur != null && depth < 6) {
+        while (cur != null && depth < 6 && visited.add(cur)) {
             String msg = cur.getMessage();
             if (msg != null) {
                 String lower = msg.toLowerCase(Locale.ROOT);
@@ -768,7 +772,15 @@ public class SourceSqlBuilder {
                         || lower.contains("unsupported use of with clause")
                         || lower.contains("ora-00907")
                         || lower.contains("ora-00933")
-                        || lower.contains("ora-01790")) {
+                        || lower.contains("ora-01790")
+                        || lower.contains("[-2007]")
+                        || lower.contains("[-2207]")
+                        || lower.contains("[-2106]")
+                        || lower.contains("语法分析出错")
+                        || lower.contains("列数不匹配")
+                        || lower.contains("column count does not match")
+                        || lower.contains("with子句")
+                        || lower.contains("with 子句")) {
                     return true;
                 }
             }
@@ -778,20 +790,78 @@ public class SourceSqlBuilder {
         return false;
     }
 
+    /**
+     * Strips matched outermost wrapping parentheses around the entire token stream
+     * (e.g., {@code ((WITH cte AS (...) SELECT * FROM cte))} or {@code ((SELECT 1 UNION ALL SELECT 2))}),
+     * without stripping separate parenthesized branches like {@code (SELECT 1) UNION ALL (SELECT 2)}.
+     * Returns {@code int[]{lo, hi, topDepth}} (inclusive indices) or null when empty.
+     */
+    private static int[] unwrapOuterParenRange(List<SqlToken> tokens) {
+        if (tokens == null || tokens.isEmpty()) {
+            return null;
+        }
+        int lo = 0;
+        int hi = tokens.size() - 1;
+        int topDepth = 0;
+        while (lo < hi) {
+            SqlToken first = tokens.get(lo);
+            SqlToken last = tokens.get(hi);
+            if (!(first.symbol && "(".equals(first.text) && last.symbol && ")".equals(last.text)
+                    && first.depth == last.depth)) {
+                break;
+            }
+            int outerDepth = first.depth;
+            boolean wrapsEntireSlice = true;
+            for (int k = lo + 1; k < hi; k++) {
+                if (tokens.get(k).depth <= outerDepth) {
+                    wrapsEntireSlice = false;
+                    break;
+                }
+            }
+            if (!wrapsEntireSlice) {
+                break;
+            }
+            lo++;
+            hi--;
+            topDepth = outerDepth + 1;
+        }
+        if (lo > hi) {
+            return null;
+        }
+        return new int[]{lo, hi, topDepth};
+    }
+
     private static boolean startsWithWithClause(String rawSql) {
         try {
             List<SqlToken> tokens = tokenizeSql(rawSql);
-            return !tokens.isEmpty() && !tokens.get(0).quoted && "WITH".equals(tokens.get(0).upper);
+            int[] range = unwrapOuterParenRange(tokens);
+            if (range == null) {
+                return false;
+            }
+            SqlToken head = tokens.get(range[0]);
+            return !head.quoted && "WITH".equals(head.upper);
         } catch (Throwable ignored) {
-            return rawSql.trim().toUpperCase(Locale.ROOT).startsWith("WITH");
+            String stripped = rawSql.trim();
+            while (stripped.startsWith("(") && stripped.endsWith(")") && stripped.length() >= 2) {
+                stripped = stripped.substring(1, stripped.length() - 1).trim();
+            }
+            return stripped.toUpperCase(Locale.ROOT).startsWith("WITH");
         }
     }
 
     private static boolean containsTopLevelSetOp(String rawSql) {
         try {
             List<SqlToken> tokens = tokenizeSql(rawSql);
-            for (SqlToken tk : tokens) {
-                if (tk.depth == 0 && !tk.quoted
+            int[] range = unwrapOuterParenRange(tokens);
+            if (range == null) {
+                return false;
+            }
+            int lo = range[0];
+            int hi = range[1];
+            int topDepth = range[2];
+            for (int i = lo; i <= hi; i++) {
+                SqlToken tk = tokens.get(i);
+                if (tk.depth == topDepth && !tk.quoted
                         && ("UNION".equals(tk.upper) || "INTERSECT".equals(tk.upper)
                                 || "MINUS".equals(tk.upper) || "EXCEPT".equals(tk.upper))) {
                     return true;
@@ -887,16 +957,36 @@ public class SourceSqlBuilder {
     }
 
     public static void validateReadOnlyFragment(String fragment, String fieldName) {
-        validateReadOnlySql(fragment, fieldName,
-                fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords");
+        validateReadOnlyCore(fragment, fieldName,
+                fieldName + " must be a read-only SQL expression without semicolons or DDL/DML keywords",
+                false);
     }
 
-    private static void validateReadOnlySql(String sql, String fieldName, String errorMsg) {
+    /**
+     * Validates that a complete SQL query (e.g., CUSTOM_SQL) is a single read-only SELECT / WITH statement:
+     * strips literals & comments, rejects DDL/DML blacklist and semicolons (with clear Chinese hint),
+     * and enforces a strict SELECT / WITH leading-keyword whitelist (allowing leading whitespace, comments, and '(').
+     */
+    public static void validateReadOnlySql(String sql, String fieldName, String errorMsg) {
+        validateReadOnlyCore(sql, fieldName, errorMsg, true);
+    }
+
+    private static void validateReadOnlyCore(String sql, String fieldName, String errorMsg, boolean requireSelectOrWith) {
         if (sql == null || sql.trim().isEmpty()) {
             return;
         }
         String stripped = stripSqlLiteralsAndComments(sql, fieldName);
-        if (stripped.contains(";") || FORBIDDEN_SQL.matcher(stripped).find()) {
+        if (FORBIDDEN_SQL.matcher(stripped).find()) {
+            throw new BizException(ErrorCode.DSL_INVALID, errorMsg);
+        }
+        if (stripped.contains(";")) {
+            if (requireSelectOrWith || "CUSTOM_SQL".equalsIgnoreCase(fieldName)) {
+                throw new BizException(ErrorCode.DSL_INVALID,
+                        "自定义 SQL 仅支持单条只读 SELECT 查询，请去除末尾分号「;」或多余语句");
+            }
+            throw new BizException(ErrorCode.DSL_INVALID, errorMsg);
+        }
+        if (requireSelectOrWith && !LEADING_SELECT_OR_WITH_PATTERN.matcher(stripped).find()) {
             throw new BizException(ErrorCode.DSL_INVALID, errorMsg);
         }
     }
@@ -1302,13 +1392,38 @@ public class SourceSqlBuilder {
      * (e.g., ORA-00918 ambiguous columns in JOIN ON/WHERE or duplicate output columns in CUSTOM_SQL,
      * or ORA-00942 table/view not found across schemas).
      */
+    private static String collectCauseChainMessages(Throwable ex) {
+        if (ex == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        Throwable cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 6 && visited.add(cur)) {
+            String msg = cur.getMessage();
+            if (msg != null && !msg.trim().isEmpty()) {
+                if (sb.length() > 0) {
+                    sb.append(" | ");
+                }
+                sb.append(msg.trim());
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
+    }
+
     public static String formatSourceSqlErrorHint(Throwable ex,
                                                   MappingJobDsl.SourceSpec source,
                                                   String sourceSchema,
                                                   Connection conn,
                                                   MetadataInspector inspector) {
-        String raw = ex != null && ex.getMessage() != null ? ex.getMessage().trim() : "未知 SQL 执行异常";
-        String lower = raw.toLowerCase(Locale.ROOT);
+        String aggregated = collectCauseChainMessages(ex);
+        String raw = (ex != null && ex.getMessage() != null && !ex.getMessage().trim().isEmpty())
+                ? ex.getMessage().trim()
+                : (!aggregated.isEmpty() ? aggregated : "未知 SQL 执行异常");
+        String lower = (!aggregated.isEmpty() ? aggregated : raw).toLowerCase(Locale.ROOT);
         if (lower.contains("ora-00918")
                 || lower.contains("column ambiguously defined")
                 || lower.contains("ambiguous column")
@@ -1330,7 +1445,13 @@ public class SourceSqlBuilder {
         }
         if (lower.contains("ora-01789")
                 || lower.contains("query block has incorrect number of result columns")
-                || lower.contains("查询块具有不正确的结果列数")) {
+                || lower.contains("查询块具有不正确的结果列数")
+                || lower.contains("column count does not match")
+                || lower.contains("each union query must have the same number of columns")
+                || lower.contains("same number of columns")
+                || lower.contains("different number of columns")
+                || lower.contains("列数不匹配")
+                || lower.contains("column count")) {
             return raw + "（提示：UNION / UNION ALL 上下查询块的列数不一致；若某分支使用了 SELECT * / t.* 而另一分支手写了固定列清单（如 FROM DUAL），请核对表当前实际可见列数是否与另一分支完全一致，建议将 SELECT * 改为显式列名清单）";
         }
         if (lower.contains("ora-00942") || lower.contains("表或视图不存在") || lower.contains("table or view does not exist")) {

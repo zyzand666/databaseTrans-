@@ -481,21 +481,66 @@ public class MySqlDialect implements DbDialect {
                 return;
             }
             String qualified = quoter.qualifyTable(schema, table);
-            long maxId = 0L;
-            String maxSql = "SELECT COALESCE(MAX(" + quoter.quoteIdentifier(pkCol) + "), 0) FROM " + qualified;
+            Long maxId = null;
+            String maxSql = "SELECT MAX(" + quoter.quoteIdentifier(pkCol) + ") FROM " + qualified;
             try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(maxSql)) {
                 if (rs.next()) {
-                    maxId = rs.getLong(1);
+                    Object raw = rs.getObject(1);
+                    if (raw == null) {
+                        log.debug("MySQL AUTO_INCREMENT sync skipped on {} (empty table or NULL PK max)", qualified);
+                        return;
+                    }
+                    maxId = parseNumericMaxId(raw);
+                    if (maxId == null) {
+                        log.info("MySQL AUTO_INCREMENT sync skipped on {} (non-numeric PK max '{}')", qualified, raw);
+                        return;
+                    }
                 }
             }
+            if (maxId == null) {
+                return;
+            }
+            long nextVal = maxId.longValue() >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, maxId.longValue() + 1L);
             try (Statement st = conn.createStatement()) {
-                st.execute("ALTER TABLE " + qualified + " AUTO_INCREMENT = " + (maxId + 1L));
+                st.execute("ALTER TABLE " + qualified + " AUTO_INCREMENT = " + nextVal);
                 if (!conn.getAutoCommit()) {
                     conn.commit();
                 }
-                log.info("Synchronized MySQL AUTO_INCREMENT on {} to {}", qualified, Long.valueOf(maxId + 1L));
+                log.info("Synchronized MySQL AUTO_INCREMENT on {} to {}", qualified, Long.valueOf(nextVal));
             } catch (SQLException e) {
                 log.debug("MySQL AUTO_INCREMENT sync skipped on {}: {}", qualified, e.getMessage());
+            }
+        }
+
+        private static Long parseNumericMaxId(Object raw) {
+            if (raw == null) {
+                return null;
+            }
+            if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+                return Long.valueOf(((Number) raw).longValue());
+            }
+            if (raw instanceof java.math.BigInteger) {
+                try {
+                    return Long.valueOf(((java.math.BigInteger) raw).longValueExact());
+                } catch (ArithmeticException ex) {
+                    return null;
+                }
+            }
+            if (raw instanceof java.math.BigDecimal) {
+                try {
+                    return Long.valueOf(((java.math.BigDecimal) raw).longValueExact());
+                } catch (ArithmeticException ex) {
+                    return null;
+                }
+            }
+            String s = String.valueOf(raw).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            try {
+                return Long.valueOf(Long.parseLong(s));
+            } catch (NumberFormatException nonNumeric) {
+                return null;
             }
         }
     }

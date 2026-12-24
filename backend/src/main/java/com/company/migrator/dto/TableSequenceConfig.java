@@ -3,11 +3,13 @@ package com.company.migrator.dto;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 import lombok.Data;
@@ -19,6 +21,7 @@ import lombok.Data;
  * （及可选的前缀列与编码位数列）、内存高速递增发号，迁移完成后自动回写实际发出的最大值至新库序列表。
  */
 @Data
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class TableSequenceConfig {
     public static final String GLOBAL_CONFIG_KEY = "tableSequence";
     public static final String MODE_LAST_USED = "LAST_USED";
@@ -84,6 +87,31 @@ public class TableSequenceConfig {
         }
     }
 
+    public void validateDistinctColumns() {
+        Map<String, String> seen = new LinkedHashMap<String, String>();
+        String[][] cols = new String[][]{
+                {codeColumn, "编码列"},
+                {valueColumn, "当前值列"},
+                {prefixColumn, "前缀列"},
+                {lengthColumn, "编码位数列"}
+        };
+        for (String[] pair : cols) {
+            String raw = pair[0];
+            if (raw == null || raw.trim().isEmpty()) {
+                continue;
+            }
+            String trimmed = raw.trim();
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            String prevLabel = seen.get(lower);
+            if (prevLabel != null) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "编码列、当前值列、前缀列与编码位数列不能选择同一个字段（"
+                                + prevLabel + "与" + pair[1] + "重复选择了字段: " + trimmed + "）");
+            }
+            seen.put(lower, pair[1]);
+        }
+    }
+
     public void validateForUse() {
         validateIdentifier(tableName, "序列表名", true);
         validateIdentifier(codeColumn, "序列编码列名", true);
@@ -97,6 +125,7 @@ public class TableSequenceConfig {
         if (schema != null && !schema.trim().isEmpty()) {
             validateIdentifier(schema, "序列表 Schema", false);
         }
+        validateDistinctColumns();
         validateValueMode();
     }
 
@@ -219,6 +248,8 @@ public class TableSequenceConfig {
         private String valueMode;
         private int totalCount;
         private int invalidRowCount;
+        private int invalidValueRowCount;
+        private int invalidLengthRowCount;
         private boolean truncated;
         private List<TableSequenceEntry> entries = new ArrayList<TableSequenceEntry>();
     }

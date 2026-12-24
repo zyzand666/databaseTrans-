@@ -1609,7 +1609,7 @@ public class BucketFingerprintVerifyService {
         String qSrcPk = ctx.srcDialect.sqlQuoter().quoteIdentifier(ctx.srcPkAlias);
         String opLo = range.minInclusive ? " >= ? " : " > ? ";
         String opHi = range.maxInclusive ? " <= ?" : " < ?";
-        String baseSql = "SELECT * FROM (" + ctx.compiledSource.getSql() + ") v_src WHERE "
+        String baseSql = "SELECT * FROM (" + ctx.compiledSource.getSql() + "\n) v_src WHERE "
                 + qSrcPk + opLo + "AND " + qSrcPk + opHi + " ORDER BY " + qSrcPk;
         String sql = ctx.srcDialect.sqlQuoter().wrapLimit(baseSql, MAX_LEAF_FETCH_LIMIT + 1);
 
@@ -1767,7 +1767,7 @@ public class BucketFingerprintVerifyService {
                 if (i > 0) inClause.append(", ");
                 inClause.append("?");
             }
-            String sql = "SELECT * FROM (" + ctx.compiledSource.getSql() + ") v_src WHERE "
+            String sql = "SELECT * FROM (" + ctx.compiledSource.getSql() + "\n) v_src WHERE "
                     + qSrcPk + " IN (" + inClause + ")";
             try (PreparedStatement ps = srcConn.prepareStatement(sql)) {
                 applyQueryTimeout(ps);

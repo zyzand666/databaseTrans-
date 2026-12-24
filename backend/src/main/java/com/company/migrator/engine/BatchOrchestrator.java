@@ -789,13 +789,17 @@ public class BatchOrchestrator {
         jr.setPostSqlReportJson(null);
         jobRunMapper.updateById(jr);
 
+        Set<String> jobTableSeqCodes = TableSequenceManager.extractTableSeqCodes(dsl);
+        final TableSequenceManager.JobScopedSequenceView jobTableSeqView = tableSequenceManager != null
+                ? tableSequenceManager.newJobScopedView(jobTableSeqCodes)
+                : null;
+
         try {
             // 1. Inspect target tables, execute optional preClean TRUNCATE, initialize SequenceBlockAllocator
             Map<String, List<ColumnMeta>> targetColMetas = new LinkedHashMap<String, List<ColumnMeta>>();
             Map<String, List<ColumnMeta>> targetColsByTable = new LinkedHashMap<String, List<ColumnMeta>>();
             Map<String, String> targetPkCols = new LinkedHashMap<String, String>();
             SequenceBlockAllocator seqAllocator = new SequenceBlockAllocator();
-            Set<String> jobTableSeqCodes = TableSequenceManager.extractTableSeqCodes(dsl);
             if (!jobTableSeqCodes.isEmpty() && tableSequenceManager != null) {
                 tableSequenceManager.preloadCodes(jobTableSeqCodes);
             }
@@ -1084,7 +1088,8 @@ public class BatchOrchestrator {
                                 }
                                 ShardSpec spec = objectMapper.readValue(sh.getSplitRangeJson(), ShardSpec.class);
                                 TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache, sourceLookupCache, tableSequenceManager);
+                                        seqAllocator.newShardSequenceView(), dicts, idMapStore, targetLookupCache, sourceLookupCache,
+                                        jobTableSeqView != null ? jobTableSeqView : tableSequenceManager);
                                 dirtySink = new DirtyRecordSink(
                                         batch.getId(), batch.getBatchNo(), jr.getId(), sh.getId(), maxDirty, maxDirtyRatio,
                                         dirtyMapper, workDirManager, objectMapper, targetColsByTable,
@@ -1245,22 +1250,29 @@ public class BatchOrchestrator {
                             }
                         }
                     }
-                    if (tableSequenceManager != null && tableSequenceManager.isAutoSyncEnabled()
-                            && (TableSequenceManager.dslUsesTableSeq(dsl)
-                            || !jobTableSeqCodes.isEmpty()
-                            || !tableSequenceManager.snapshotIssuedCounts().isEmpty())) {
-                        try {
-                            List<TableSequenceManager.SyncItemResult> syncedItems =
-                                    tableSequenceManager.syncToTarget(tgtConn, null);
-                            if (!syncedItems.isEmpty()) {
-                                anySynced = true;
-                                log.info("Job {} table sequence synced: {}",
-                                        jr.getJobCode(), TableSequenceManager.formatSyncSummary(syncedItems));
+                    if (tableSequenceManager != null && tableSequenceManager.isAutoSyncEnabled()) {
+                        Set<String> jobSyncCodes = jobTableSeqView != null
+                                ? jobTableSeqView.snapshotUsedCodes()
+                                : null;
+                        boolean shouldSyncTableSeq = (jobSyncCodes != null)
+                                ? !jobSyncCodes.isEmpty()
+                                : (TableSequenceManager.dslUsesTableSeq(dsl)
+                                || !jobTableSeqCodes.isEmpty()
+                                || !tableSequenceManager.snapshotIssuedCounts().isEmpty());
+                        if (shouldSyncTableSeq) {
+                            try {
+                                List<TableSequenceManager.SyncItemResult> syncedItems =
+                                        tableSequenceManager.syncToTarget(tgtConn, jobSyncCodes);
+                                if (!syncedItems.isEmpty()) {
+                                    anySynced = true;
+                                    log.info("Job {} table sequence synced: {}",
+                                            jr.getJobCode(), TableSequenceManager.formatSyncSummary(syncedItems));
+                                }
+                            } catch (Exception tableSeqEx) {
+                                anyFailed = true;
+                                log.warn("Table sequence sync warning for job {}: {}",
+                                        jr.getJobCode(), tableSeqEx.getMessage());
                             }
-                        } catch (Exception tableSeqEx) {
-                            anyFailed = true;
-                            log.warn("Table sequence sync warning for job {}: {}",
-                                    jr.getJobCode(), tableSeqEx.getMessage());
                         }
                     }
                     jr.setSeqSyncStatus(anyFailed ? "FAILED" : (anySynced ? "SUCCESS" : "SKIPPED"));
@@ -1293,8 +1305,9 @@ public class BatchOrchestrator {
                     && tableSequenceManager != null
                     && tableSequenceManager.isAutoSyncEnabled()
                     && !tableSequenceManager.snapshotIssuedCounts().isEmpty()) {
-                // 兜底保护：任务发生部分分片失败/熔断/暂停/取消时，只要已有分片 COMMIT 落库，仍单调回写已消耗序号防后续撞号
-                syncTableSequenceFallback(targetDs, tableSequenceManager, jr, finalJobWrite);
+                // 兜底保护：任务发生部分分片失败/熔断/暂停/取消时，只要已有分片 COMMIT 落库，仍单调回写本任务已消耗序号防后续撞号
+                Set<String> fallbackCodes = jobTableSeqView != null ? jobTableSeqView.snapshotUsedCodes() : null;
+                syncTableSequenceFallback(targetDs, tableSequenceManager, fallbackCodes, jr, finalJobWrite);
             }
 
             long elapsedMs = Math.max(1L, System.currentTimeMillis() - jobStartMs);
@@ -1338,7 +1351,8 @@ public class BatchOrchestrator {
                         && tableSequenceManager != null
                         && tableSequenceManager.isAutoSyncEnabled()
                         && !tableSequenceManager.snapshotIssuedCounts().isEmpty()) {
-                    syncTableSequenceFallback(targetDs, tableSequenceManager, jr, errAgg.writeRows);
+                    Set<String> fallbackCodes = jobTableSeqView != null ? jobTableSeqView.snapshotUsedCodes() : null;
+                    syncTableSequenceFallback(targetDs, tableSequenceManager, fallbackCodes, jr, errAgg.writeRows);
                 }
             }
             jr.setStatus(handle.cancelled.get() ? "CANCELLED"
@@ -1353,11 +1367,15 @@ public class BatchOrchestrator {
     private void syncTableSequenceFallback(
             MigDatasource targetDs,
             TableSequenceManager tableSequenceManager,
+            java.util.Collection<String> filterCodes,
             MigExecJobRun jr,
             long writtenRows) {
+        if (filterCodes != null && filterCodes.isEmpty()) {
+            return;
+        }
         try (Connection tgtConn = dsManager.getConnection(targetDs)) {
             List<TableSequenceManager.SyncItemResult> syncedItems =
-                    tableSequenceManager.syncToTarget(tgtConn, null);
+                    tableSequenceManager.syncToTarget(tgtConn, filterCodes);
             if (!syncedItems.isEmpty()) {
                 if (jr.getSeqSyncStatus() == null || jr.getSeqSyncStatus().isEmpty()) {
                     jr.setSeqSyncStatus("SUCCESS");
@@ -1374,7 +1392,7 @@ public class BatchOrchestrator {
         }
     }
 
-    private static boolean isNumericPkColumn(List<ColumnMeta> cols, String pkCol) {
+    static boolean isNumericPkColumn(List<ColumnMeta> cols, String pkCol) {
         if (cols == null || cols.isEmpty() || pkCol == null || pkCol.trim().isEmpty()) {
             return true;
         }
@@ -1384,12 +1402,43 @@ public class BatchOrchestrator {
                     return true;
                 }
                 CanonicalType ct = c.getCanonicalType();
-                if (ct == null) {
+                if (ct != null) {
+                    return ct == CanonicalType.TINYINT
+                            || ct == CanonicalType.SMALLINT
+                            || ct == CanonicalType.INT
+                            || ct == CanonicalType.BIGINT
+                            || ct == CanonicalType.DECIMAL;
+                }
+                String nt = c.getNativeType();
+                if (nt == null || nt.trim().isEmpty()) {
                     return true;
                 }
-                return ct == CanonicalType.INT
-                        || ct == CanonicalType.BIGINT
-                        || ct == CanonicalType.DECIMAL;
+                String base = nt.trim().toUpperCase(Locale.ROOT);
+                int paren = base.indexOf('(');
+                if (paren > 0) {
+                    base = base.substring(0, paren).trim();
+                }
+                if (base.endsWith(" UNSIGNED")) {
+                    base = base.substring(0, base.length() - " UNSIGNED".length()).trim();
+                }
+                if (base.endsWith(" ZEROFILL")) {
+                    base = base.substring(0, base.length() - " ZEROFILL".length()).trim();
+                }
+                if ("TINYINT".equals(base) || "SMALLINT".equals(base) || "MEDIUMINT".equals(base)
+                        || "INT".equals(base) || "INTEGER".equals(base) || "BIGINT".equals(base)
+                        || "INT2".equals(base) || "INT4".equals(base) || "INT8".equals(base)
+                        || "DECIMAL".equals(base) || "DEC".equals(base)
+                        || "NUMBER".equals(base) || "NUMERIC".equals(base)
+                        || "SERIAL".equals(base) || "SMALLSERIAL".equals(base) || "BIGSERIAL".equals(base)) {
+                    return true;
+                }
+                if (base.contains("CHAR") || base.contains("TEXT") || base.contains("CLOB")
+                        || base.contains("UUID") || base.contains("GUID") || base.contains("STRING")
+                        || base.contains("DATE") || base.contains("TIME")
+                        || base.contains("BOOL") || base.contains("BLOB") || base.contains("BIN")) {
+                    return false;
+                }
+                return true;
             }
         }
         return true;

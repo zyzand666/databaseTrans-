@@ -35,6 +35,7 @@ import com.company.migrator.mapper.MigMappingSnapshotMapper;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
@@ -53,6 +54,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -95,7 +97,7 @@ public class MappingJobService {
     private final DictService dictService;
     private final BatchOrchestrator orchestrator;
     private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
-    private static final Pattern SELECT_OR_WITH_PATTERN = Pattern.compile("(?is)^\\s*(?:--[^\\n]*\\n\\s*|/\\*.*?\\*/\\s*)*(SELECT|WITH)\\b");
+    private static final Pattern ID_MAP_DOMAIN_PATTERN = Pattern.compile("^[A-Za-z0-9_.\\-]{1,80}$");
     private static final Pattern FUZZY_SEP_PATTERN = Pattern.compile("[\\s_\\-./\\\\:,;()\\[\\]{}<>→|]+");
     private static final Pattern DICT_CALL_PATTERN =
             Pattern.compile("\\bdict(?:OrDefault)?\\s*\\(\\s*['\"]([^'\"]+)['\"]");
@@ -689,7 +691,29 @@ public class MappingJobService {
      * enables idMappingOutput, saves a snapshot with a clear Chinese change note, and returns the updated provider.
      */
     public IdMapProviderDto enableJobIdMapping(Long jobId, EnableIdMappingReq req) {
+        if (jobId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "jobId 不能为空");
+        }
+        synchronized (getJobWriteLock(jobId)) {
+            final Long[] projectIdToEvict = new Long[1];
+            IdMapProviderDto result = executeInTx(() -> doEnableJobIdMappingInTx(jobId, req, projectIdToEvict));
+            if (result != null && result.isModified() && projectIdToEvict[0] != null) {
+                parsedProjectDslCache.remove(projectIdToEvict[0]);
+            }
+            return result;
+        }
+    }
+
+    private IdMapProviderDto doEnableJobIdMappingInTx(Long jobId, EnableIdMappingReq req, Long[] projectIdToEvict) {
         MigMappingJob job = getById(jobId);
+        if (req != null && req.getProjectId() != null && !Objects.equals(job.getProjectId(), req.getProjectId())) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "映射任务不属于当前项目，禁止跨项目修改主键对照配置");
+        }
+        int currentVersion = job.getVersion() != null ? job.getVersion().intValue() : 1;
+        if (req != null && req.getExpectedVersion() != null && req.getExpectedVersion().intValue() != currentVersion) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "主表任务「" + job.getJobName() + "」已被其他操作更新（当前版本 v" + currentVersion + "），请刷新后重试");
+        }
         if (isBlank(job.getDslJson())) {
             throw new BizException(ErrorCode.INVALID_PARAM, "主表任务「" + job.getJobName() + "」尚未保存映射配置，请先在主表中完成基础配置");
         }
@@ -699,17 +723,90 @@ public class MappingJobService {
         } catch (Exception e) {
             throw new BizException(ErrorCode.INVALID_PARAM, "解析主表任务 DSL 失败: " + e.getMessage());
         }
-        if (dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+        if (dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "主表任务「" + job.getJobName() + "」尚未配置目标表");
         }
 
-        MappingJobDsl.TargetTableSpec primaryTarget = dsl.getTargets().get(0);
-        if (req != null && !isBlank(req.getTargetTable())) {
+        // Defend against null elements inside dsl.getTargets()
+        MappingJobDsl.TargetTableSpec firstValidTarget = null;
+        int validTargetCount = 0;
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts != null && !isBlank(ts.getTable())) {
+                if (firstValidTarget == null) {
+                    firstValidTarget = ts;
+                }
+                validTargetCount++;
+            }
+        }
+        if (firstValidTarget == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "主表任务「" + job.getJobName() + "」尚未配置目标表");
+        }
+
+        // Validate explicit req.domain format early (whitelist against quote/injection)
+        String requestedDomain = (req != null && !isBlank(req.getDomain())) ? req.getDomain().trim() : null;
+        if (requestedDomain != null && !ID_MAP_DOMAIN_PATTERN.matcher(requestedDomain).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    "主键对照分组名「" + requestedDomain + "」格式不合法，仅允许 1-80 位字母、数字、下划线、点或短横线");
+        }
+
+        // Strict target table matching: never silently fall back to targets.get(0) when explicit req.targetTable misses
+        boolean explicitTargetRequested = req != null && !isBlank(req.getTargetTable());
+        MappingJobDsl.TargetTableSpec primaryTarget = firstValidTarget;
+        if (explicitTargetRequested) {
+            String wantedTable = req.getTargetTable().trim();
+            MappingJobDsl.TargetTableSpec matched = null;
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
-                if (ts.getTable() != null && ts.getTable().trim().equalsIgnoreCase(req.getTargetTable().trim())) {
-                    primaryTarget = ts;
+                if (ts != null && ts.getTable() != null && ts.getTable().trim().equalsIgnoreCase(wantedTable)) {
+                    matched = ts;
                     break;
                 }
+            }
+            if (matched == null) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "主表任务「" + job.getJobName() + "」中未找到目标表「" + wantedTable + "」");
+            }
+            primaryTarget = matched;
+        }
+
+        MappingJobDsl.IdMappingOutputSpec existingOut = dsl.getIdMappingOutput();
+        boolean wasEnabled = existingOut != null && existingOut.isEnabled();
+        boolean alreadyEnabledComplete = wasEnabled
+                && !isBlank(existingOut.getDomain())
+                && !isBlank(existingOut.getOldKeyExpr())
+                && !isBlank(existingOut.getNewKeyExpr());
+
+        // Idempotent fast-path: if already enabled with complete config and caller requests no parameter change,
+        // return current DTO immediately without bumping version, creating redundant snapshot/audit, or overwriting custom config.
+        if (alreadyEnabledComplete) {
+            boolean domainDiff = requestedDomain != null
+                    && !requestedDomain.equals(existingOut.getDomain().trim());
+            boolean oldKeyDiff;
+            if (req != null && !isBlank(req.getOldKeyExpr())) {
+                String desiredOld = req.getOldKeyExpr().trim();
+                if (Boolean.TRUE.equals(req.getTrimOldKey())
+                        && !desiredOld.toLowerCase(Locale.ROOT).startsWith("trim(")) {
+                    desiredOld = "trim(" + desiredOld + ")";
+                }
+                oldKeyDiff = !desiredOld.equals(existingOut.getOldKeyExpr().trim());
+            } else if (req != null && Boolean.TRUE.equals(req.getTrimOldKey())) {
+                oldKeyDiff = !existingOut.getOldKeyExpr().trim().toLowerCase(Locale.ROOT).startsWith("trim(");
+            } else {
+                oldKeyDiff = false;
+            }
+            boolean targetDiff = false;
+            if (explicitTargetRequested && validTargetCount > 1) {
+                MappingJobDsl.FieldMappingSpec targetPk = locatePrimaryPkField(primaryTarget, dsl.getContextVars());
+                String existingNew = existingOut.getNewKeyExpr().trim();
+                targetDiff = !fieldMatchesNewKeyExpr(targetPk, existingNew);
+            }
+            if (!domainDiff && !oldKeyDiff && !targetDiff) {
+                MappingJobDsl.TargetTableSpec dtoTarget = explicitTargetRequested
+                        ? primaryTarget
+                        : resolveTargetMatchingNewKey(dsl, existingOut.getNewKeyExpr());
+                IdMapProviderDto dto = buildIdMapProviderDto(
+                        job.getId(), job.getJobCode(), job.getJobName(), job.getEnabled(), dsl, dtoTarget);
+                dto.setModified(false);
+                return dto;
             }
         }
 
@@ -721,12 +818,20 @@ public class MappingJobService {
 
         // 1. Resolve or hoist newKeyExpr so PK write & idMappingOutput share the exact same generated value
         String newKeyExpr;
-        String mode = pkField.getMode() != null ? pkField.getMode().trim().toUpperCase() : "DIRECT";
+        String mode = pkField.getMode() != null ? pkField.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
         if ("EXPR".equals(mode) && !isBlank(pkField.getExpr())) {
             String trimmedExpr = pkField.getExpr().trim();
             if (trimmedExpr.matches("^\\$ctx\\.[A-Za-z_][A-Za-z0-9_]*$")) {
                 newKeyExpr = trimmedExpr;
             } else {
+                TransformEngine.ExprValidationResult pkExprRes = exprValidator.validateExpression(trimmedExpr, "expr");
+                if (!pkExprRes.isValid()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "主表主键发号公式" + pkExprRes.getMessage());
+                }
+                List<String> pkLookupErrs = TransformEngine.validateLookupCallsInExpr(trimmedExpr);
+                if (!pkLookupErrs.isEmpty()) {
+                    throw new BizException(ErrorCode.DSL_INVALID, "主表主键发号公式" + pkLookupErrs.get(0));
+                }
                 // Hoist generator / function expression into managed $ctx variable
                 String baseVar = "_pk_" + sanitizeIdentifierPart(primaryTarget.getTable());
                 String varName = pickUniqueCtxVarName(dsl.getContextVars(), baseVar);
@@ -751,48 +856,84 @@ public class MappingJobService {
                     "主表任务「" + job.getJobName() + "」主键列「" + pkField.getTargetCol() + "」尚未配置有效来源或发号公式");
         }
 
-        // 2. Resolve oldKeyExpr (explicit > existing > baseTable PK > pkField.sourceCol > metadata PK)
+        // 2. Resolve oldKeyExpr (explicit > existing enabled > baseTable PK > pkField.sourceCol > metadata PK)
         String oldKeyExpr = (req != null && !isBlank(req.getOldKeyExpr())) ? req.getOldKeyExpr().trim() : null;
-        if (isBlank(oldKeyExpr) && dsl.getIdMappingOutput() != null && !isBlank(dsl.getIdMappingOutput().getOldKeyExpr())) {
-            oldKeyExpr = dsl.getIdMappingOutput().getOldKeyExpr().trim();
+        if (isBlank(oldKeyExpr) && wasEnabled && existingOut != null && !isBlank(existingOut.getOldKeyExpr())) {
+            oldKeyExpr = existingOut.getOldKeyExpr().trim();
         }
         if (isBlank(oldKeyExpr)) {
             oldKeyExpr = inferSourcePkExpr(job.getProjectId(), dsl, pkField);
+        }
+        if (isBlank(oldKeyExpr) && existingOut != null && !isBlank(existingOut.getOldKeyExpr())) {
+            oldKeyExpr = existingOut.getOldKeyExpr().trim();
         }
         if (isBlank(oldKeyExpr)) {
             throw new BizException(ErrorCode.INVALID_PARAM,
                     "未能自动识别主表「" + job.getJobName() + "」的老主键列，请在主表中手动指定老键");
         }
         if (req != null && Boolean.TRUE.equals(req.getTrimOldKey())
-                && !oldKeyExpr.toLowerCase().startsWith("trim(")) {
+                && !oldKeyExpr.toLowerCase(Locale.ROOT).startsWith("trim(")) {
             oldKeyExpr = "trim(" + oldKeyExpr + ")";
         }
 
-        // 3. Resolve domain (preserve existing historical domain > explicit > auto MAP_<TARGET_TABLE>)
-        String domain = (dsl.getIdMappingOutput() != null && !isBlank(dsl.getIdMappingOutput().getDomain()))
-                ? dsl.getIdMappingOutput().getDomain().trim()
-                : (req != null && !isBlank(req.getDomain()) ? req.getDomain().trim() : null);
-        if (isBlank(domain)) {
-            String baseDomain = "MAP_" + sanitizeIdentifierPart(primaryTarget.getTable()).toUpperCase();
-            Set<String> usedDomains = new HashSet<String>();
-            CachedProjectDsls cached = getCachedParsedProjectDsls(job.getProjectId());
-            for (ParsedJobLite row : cached.jobs) {
-                if (row.id != null && row.id.equals(job.getId())) continue;
-                if (row.dsl != null && row.dsl.getIdMappingOutput() != null
-                        && row.dsl.getIdMappingOutput().isEnabled()
-                        && !isBlank(row.dsl.getIdMappingOutput().getDomain())) {
-                    usedDomains.add(row.dsl.getIdMappingOutput().getDomain().trim().toUpperCase());
-                }
+        // Validate final oldKeyExpr & newKeyExpr explicitly (Aviator syntax + lookup SQL read-only security)
+        TransformEngine.ExprValidationResult oldExprRes = exprValidator.validateExpression(oldKeyExpr, "expr");
+        if (!oldExprRes.isValid()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + oldExprRes.getMessage());
+        }
+        List<String> oldLookupErrs = TransformEngine.validateLookupCallsInExpr(oldKeyExpr);
+        if (!oldLookupErrs.isEmpty()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「老主键」" + oldLookupErrs.get(0));
+        }
+        TransformEngine.ExprValidationResult newExprRes = exprValidator.validateExpression(newKeyExpr, "expr");
+        if (!newExprRes.isValid()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + newExprRes.getMessage());
+        }
+        List<String> newLookupErrs = TransformEngine.validateLookupCallsInExpr(newKeyExpr);
+        if (!newLookupErrs.isEmpty()) {
+            throw new BizException(ErrorCode.DSL_INVALID, "新旧主键对照「新主键」" + newLookupErrs.get(0));
+        }
+
+        // Collect enabled domains used by OTHER jobs in the same project for conflict detection / auto-dedup
+        Set<String> otherUsedDomainsUpper = new HashSet<String>();
+        CachedProjectDsls cached = getCachedParsedProjectDsls(job.getProjectId());
+        for (ParsedJobLite row : cached.jobs) {
+            if (row == null || (row.id != null && row.id.equals(job.getId()))) continue;
+            if (row.dsl != null && row.dsl.getIdMappingOutput() != null
+                    && row.dsl.getIdMappingOutput().isEnabled()
+                    && !isBlank(row.dsl.getIdMappingOutput().getDomain())) {
+                otherUsedDomainsUpper.add(row.dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
             }
+        }
+
+        // 3. Resolve domain:
+        //    - NEVER inherit a disabled residual domain (e.g., template default ENTITY_ID_MAP when enabled == false)
+        //    - Explicit req.domain takes precedence (validated against whitelist regex and cross-job uniqueness)
+        //    - Otherwise preserve existing enabled domain, or generate conflict-free MAP_<TARGET_TABLE>
+        String existingEnabledDomain = (wasEnabled && existingOut != null && !isBlank(existingOut.getDomain()))
+                ? existingOut.getDomain().trim() : null;
+        String domain;
+        if (requestedDomain != null) {
+            boolean isSameAsSelfEnabled = existingEnabledDomain != null
+                    && requestedDomain.equalsIgnoreCase(existingEnabledDomain);
+            if (!isSameAsSelfEnabled && otherUsedDomainsUpper.contains(requestedDomain.toUpperCase(Locale.ROOT))) {
+                throw new BizException(ErrorCode.INVALID_PARAM,
+                        "主键对照分组名「" + requestedDomain + "」已被同项目其他任务占用，请更换其他分组名");
+            }
+            domain = requestedDomain;
+        } else if (existingEnabledDomain != null && ID_MAP_DOMAIN_PATTERN.matcher(existingEnabledDomain).matches()) {
+            domain = existingEnabledDomain;
+        } else {
+            String baseDomain = "MAP_" + sanitizeIdentifierPart(primaryTarget.getTable()).toUpperCase(Locale.ROOT);
             domain = baseDomain;
             int suffix = 2;
-            while (usedDomains.contains(domain.toUpperCase())) {
+            while (otherUsedDomainsUpper.contains(domain.toUpperCase(Locale.ROOT))) {
                 domain = baseDomain + "_" + (suffix++);
             }
         }
 
-        MappingJobDsl.IdMappingOutputSpec outSpec = dsl.getIdMappingOutput() != null
-                ? dsl.getIdMappingOutput()
+        MappingJobDsl.IdMappingOutputSpec outSpec = existingOut != null
+                ? existingOut
                 : new MappingJobDsl.IdMappingOutputSpec();
         outSpec.setEnabled(true);
         outSpec.setDomain(domain);
@@ -810,12 +951,52 @@ public class MappingJobService {
                 ? "由子表任务「" + req.getTriggeredByJobName().trim() + "」"
                 : "通过智能拾取器";
         String changeNote = caller + "一键开启跨任务主键对照（分组 " + domain + "：" + oldKeyExpr + " → " + newKeyExpr + "）";
-        MigMappingJob saved = save(job, changeNote, false, true);
-        return buildIdMapProviderDto(saved.getId(), saved.getJobCode(), saved.getJobName(), saved.getEnabled(), dsl);
+        MigMappingJob saved = saveInternal(job, changeNote, false, false, false);
+        if (saved != null && saved.getProjectId() != null) {
+            projectIdToEvict[0] = saved.getProjectId();
+        }
+        IdMapProviderDto dto = buildIdMapProviderDto(
+                saved.getId(), saved.getJobCode(), saved.getJobName(), saved.getEnabled(), dsl, primaryTarget);
+        dto.setModified(true);
+        return dto;
+    }
+
+    private static boolean fieldMatchesNewKeyExpr(MappingJobDsl.FieldMappingSpec pkField, String newKeyExpr) {
+        if (pkField == null || isBlank(newKeyExpr)) {
+            return false;
+        }
+        String mode = pkField.getMode() != null ? pkField.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+        if ("EXPR".equals(mode) && !isBlank(pkField.getExpr())) {
+            return pkField.getExpr().trim().equals(newKeyExpr.trim());
+        }
+        if (("DIRECT".equals(mode) || "TRANSFORM".equals(mode)) && !isBlank(pkField.getSourceCol())) {
+            return pkField.getSourceCol().trim().equals(newKeyExpr.trim());
+        }
+        return false;
+    }
+
+    private static MappingJobDsl.TargetTableSpec resolveTargetMatchingNewKey(MappingJobDsl dsl, String newKeyExpr) {
+        if (dsl == null || dsl.getTargets() == null || isBlank(newKeyExpr)) {
+            return null;
+        }
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts == null || isBlank(ts.getTable())) continue;
+            MappingJobDsl.FieldMappingSpec pk = locatePrimaryPkField(ts, dsl.getContextVars());
+            if (fieldMatchesNewKeyExpr(pk, newKeyExpr)) {
+                return ts;
+            }
+        }
+        return null;
     }
 
     private IdMapProviderDto buildIdMapProviderDto(Long jobId, String jobCode, String jobName,
                                                    Integer enabled, MappingJobDsl dsl) {
+        return buildIdMapProviderDto(jobId, jobCode, jobName, enabled, dsl, null);
+    }
+
+    private IdMapProviderDto buildIdMapProviderDto(Long jobId, String jobCode, String jobName,
+                                                   Integer enabled, MappingJobDsl dsl,
+                                                   MappingJobDsl.TargetTableSpec preferredTarget) {
         IdMapProviderDto dto = new IdMapProviderDto();
         dto.setJobId(jobId);
         dto.setJobCode(jobCode);
@@ -825,6 +1006,7 @@ public class MappingJobService {
         if (dsl == null) {
             return dto;
         }
+        Set<String> srcPkDedup = new LinkedHashSet<String>();
         MappingJobDsl.SourceSpec src = dsl.getSource();
         if (src != null) {
             dto.setSourceMode(src.getMode());
@@ -832,47 +1014,89 @@ public class MappingJobService {
                 dto.setSourceTable(src.getBaseTable().getTable());
                 dto.setSourceBaseAlias(src.getBaseTable().getAlias());
                 if (src.getBaseTable().getPkColumns() != null) {
-                    dto.setSourcePkCols(new ArrayList<String>(src.getBaseTable().getPkColumns()));
+                    for (String pk : src.getBaseTable().getPkColumns()) {
+                        String bare = stripTableAliasPrefix(pk);
+                        if (!bare.isEmpty()) {
+                            srcPkDedup.add(bare);
+                        }
+                    }
                 }
-            } else if (src.getUnionSources() != null && !src.getUnionSources().isEmpty()) {
+            } else if (src.getUnionSources() != null && !src.getUnionSources().isEmpty()
+                    && src.getUnionSources().get(0) != null) {
                 dto.setSourceTable(src.getUnionSources().get(0).getTable());
             }
         }
 
         List<String> targetTables = new ArrayList<String>();
-        MappingJobDsl.TargetTableSpec primaryTarget = null;
+        MappingJobDsl.TargetTableSpec firstTarget = null;
         if (dsl.getTargets() != null) {
             for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
                 if (t != null && !isBlank(t.getTable())) {
-                    if (primaryTarget == null) {
-                        primaryTarget = t;
+                    if (firstTarget == null) {
+                        firstTarget = t;
                     }
                     targetTables.add(t.getTable().trim());
                 }
             }
         }
         dto.setTargetTables(targetTables);
-        if (primaryTarget != null) {
-            dto.setPrimaryTargetTable(primaryTarget.getTable().trim());
-            MappingJobDsl.FieldMappingSpec pkField = locatePrimaryPkField(primaryTarget, dsl.getContextVars());
+        MappingJobDsl.TargetTableSpec activeTarget = (preferredTarget != null && !isBlank(preferredTarget.getTable()))
+                ? preferredTarget : firstTarget;
+        if (activeTarget != null) {
+            dto.setPrimaryTargetTable(activeTarget.getTable().trim());
+            MappingJobDsl.FieldMappingSpec pkField = locatePrimaryPkField(activeTarget, dsl.getContextVars());
             if (pkField != null) {
                 dto.setTargetPkCol(pkField.getTargetCol());
                 dto.setPkGenExpr(resolvePkDisplayExpr(pkField, dsl.getContextVars()));
-                dto.setCanAutoEnable(true);
-                if (dto.getSourcePkCols().isEmpty() && !isBlank(pkField.getSourceCol())) {
-                    dto.getSourcePkCols().add(pkField.getSourceCol().trim());
+                dto.setCanAutoEnable(hasValidPkSource(pkField));
+                if (srcPkDedup.isEmpty() && !isBlank(pkField.getSourceCol())) {
+                    String bare = stripTableAliasPrefix(pkField.getSourceCol());
+                    if (!bare.isEmpty()) {
+                        srcPkDedup.add(bare);
+                    }
                 }
             }
         }
+        dto.setSourcePkCols(new ArrayList<String>(srcPkDedup));
 
         MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
         if (idOut != null) {
-            dto.setIdMappingEnabled(idOut.isEnabled() && !isBlank(idOut.getDomain()));
+            boolean fullyEnabled = idOut.isEnabled()
+                    && !isBlank(idOut.getDomain())
+                    && !isBlank(idOut.getOldKeyExpr())
+                    && !isBlank(idOut.getNewKeyExpr());
+            dto.setIdMappingEnabled(fullyEnabled);
             dto.setDomain(idOut.getDomain());
             dto.setOldKeyExpr(idOut.getOldKeyExpr());
             dto.setNewKeyExpr(idOut.getNewKeyExpr());
         }
         return dto;
+    }
+
+    private static boolean hasValidPkSource(MappingJobDsl.FieldMappingSpec pkField) {
+        if (pkField == null) {
+            return false;
+        }
+        String mode = pkField.getMode() != null ? pkField.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+        if ("EXPR".equals(mode)) {
+            return !isBlank(pkField.getExpr());
+        }
+        if ("DIRECT".equals(mode) || "TRANSFORM".equals(mode)) {
+            return !isBlank(pkField.getSourceCol());
+        }
+        return false;
+    }
+
+    private static String stripTableAliasPrefix(String col) {
+        if (col == null) {
+            return "";
+        }
+        String trimmed = col.trim();
+        int dot = trimmed.lastIndexOf('.');
+        if (dot >= 0 && dot < trimmed.length() - 1) {
+            return trimmed.substring(dot + 1).trim();
+        }
+        return trimmed;
     }
 
     private static MappingJobDsl.FieldMappingSpec locatePrimaryPkField(
@@ -895,7 +1119,7 @@ public class MappingJobService {
         if (ctxVars != null) {
             for (MappingJobDsl.ContextVarSpec cv : ctxVars) {
                 if (cv != null && !isBlank(cv.getName()) && !isBlank(cv.getExpr())) {
-                    ctxMap.put(cv.getName().trim().toLowerCase(), cv.getExpr().trim());
+                    ctxMap.put(cv.getName().trim().toLowerCase(Locale.ROOT), cv.getExpr().trim());
                 }
             }
         }
@@ -907,25 +1131,30 @@ public class MappingJobService {
                 }
             }
         }
-        // 3. Column literally named ID
+        // 3. Column literally named ID or PK
         for (MappingJobDsl.FieldMappingSpec fm : effective) {
-            if ("ID".equalsIgnoreCase(fm.getTargetCol().trim())) {
+            String col = fm.getTargetCol().trim();
+            if ("ID".equalsIgnoreCase(col) || "PK".equalsIgnoreCase(col)) {
                 return fm;
             }
         }
-        // 4. First column ending with _ID or matching PK_
+        // 4. First non-CONST column ending with _ID, starting with PK_, or ending with _PK
+        //    (avoid broad endsWith("ID") which falsely matches VALID/PAID/VOID, and never blindly pick CONST/first col)
         for (MappingJobDsl.FieldMappingSpec fm : effective) {
-            String u = fm.getTargetCol().trim().toUpperCase();
-            if (u.endsWith("_ID") || u.endsWith("ID") || u.startsWith("PK_")) {
+            if ("CONST".equalsIgnoreCase(fm.getMode())) {
+                continue;
+            }
+            String u = fm.getTargetCol().trim().toUpperCase(Locale.ROOT);
+            if (u.endsWith("_ID") || u.startsWith("PK_") || u.endsWith("_PK")) {
                 return fm;
             }
         }
-        return effective.get(0);
+        return null;
     }
 
     private static String resolveSimpleCtxExpr(String expr, Map<String, String> ctxMap) {
         if (expr != null && expr.matches("^\\$ctx\\.[A-Za-z_][A-Za-z0-9_]*$")) {
-            String ref = ctxMap.get(expr.substring(5).toLowerCase());
+            String ref = ctxMap.get(expr.substring(5).toLowerCase(Locale.ROOT));
             if (ref != null) return ref;
         }
         return expr;
@@ -933,7 +1162,7 @@ public class MappingJobService {
 
     private static boolean looksLikePkGenerator(String expr) {
         if (expr == null) return false;
-        String lower = expr.trim().toLowerCase();
+        String lower = expr.trim().toLowerCase(Locale.ROOT);
         return lower.startsWith("tableseq(")
                 || lower.startsWith("seqnext(")
                 || lower.startsWith("snowflake(")
@@ -949,7 +1178,7 @@ public class MappingJobService {
             if (ctxVars != null) {
                 for (MappingJobDsl.ContextVarSpec cv : ctxVars) {
                     if (cv != null && !isBlank(cv.getName()) && !isBlank(cv.getExpr())) {
-                        ctxMap.put(cv.getName().trim().toLowerCase(), cv.getExpr().trim());
+                        ctxMap.put(cv.getName().trim().toLowerCase(Locale.ROOT), cv.getExpr().trim());
                     }
                 }
             }
@@ -961,9 +1190,13 @@ public class MappingJobService {
     private String inferSourcePkExpr(Long projectId, MappingJobDsl dsl, MappingJobDsl.FieldMappingSpec pkField) {
         MappingJobDsl.SourceSpec src = dsl.getSource();
         boolean isJoin = src != null && "JOIN".equalsIgnoreCase(src.getMode());
-        String aliasPrefix = (isJoin && src.getBaseTable() != null && !isBlank(src.getBaseTable().getAlias()))
-                ? src.getBaseTable().getAlias().trim() + "."
-                : "";
+        String aliasPrefix = "";
+        if (isJoin) {
+            String baseAlias = (src.getBaseTable() != null && !isBlank(src.getBaseTable().getAlias()))
+                    ? src.getBaseTable().getAlias().trim()
+                    : "t0";
+            aliasPrefix = baseAlias + ".";
+        }
         if (src != null && src.getBaseTable() != null
                 && src.getBaseTable().getPkColumns() != null
                 && !src.getBaseTable().getPkColumns().isEmpty()) {
@@ -973,7 +1206,8 @@ public class MappingJobService {
             }
         }
         if (pkField != null && !isBlank(pkField.getSourceCol())) {
-            return pkField.getSourceCol().trim();
+            String sc = pkField.getSourceCol().trim();
+            return sc.contains(".") ? sc : aliasPrefix + sc;
         }
         if (src != null && src.getBaseTable() != null && !isBlank(src.getBaseTable().getTable())) {
             try {
@@ -1158,7 +1392,7 @@ public class MappingJobService {
         }
         MappingJobDsl dsl = validateDsl(req.getDslJson(), strictValidate && !lightweightMetaUpdate, projectId);
         if (!lightweightMetaUpdate) {
-            if (!autoSave && !strictValidate) {
+            if (!strictValidate) {
                 validateLookupSqlSecurity(dsl);
             }
             if (validatePostSqls && !strictValidate) {
@@ -2343,10 +2577,7 @@ public class MappingJobService {
             if (isBlank(sql)) {
                 throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 不能为空");
             }
-            SourceSqlBuilder.validateReadOnlyFragment(sql, "CUSTOM_SQL");
-            if (!SELECT_OR_WITH_PATTERN.matcher(sql).find()) {
-                throw new BizException(ErrorCode.DSL_INVALID, "自定义 SQL 必须以 SELECT 或 WITH 开头");
-            }
+            SourceSqlBuilder.validateReadOnlySql(sql, "CUSTOM_SQL", "自定义 SQL 必须以 SELECT 或 WITH 开头且为单条只读查询");
         }
 
         // 2. Context variables
@@ -5005,10 +5236,14 @@ public class MappingJobService {
         private String oldKeyExpr;
         private String newKeyExpr;
         private boolean canAutoEnable;
+        @JsonIgnore
+        private boolean modified;
     }
 
     @Data
     public static class EnableIdMappingReq {
+        private Long projectId;
+        private Integer expectedVersion;
         private String oldKeyExpr;
         private String domain;
         private Boolean trimOldKey;

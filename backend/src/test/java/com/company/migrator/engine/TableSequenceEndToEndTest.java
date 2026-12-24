@@ -30,6 +30,8 @@ import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
 import com.company.migrator.spi.impl.generic.GenericTypeMapper;
 import com.company.migrator.spi.impl.generic.H2Dialect;
+import com.company.migrator.spi.impl.mysql.MySqlDialect;
+import com.company.migrator.spi.impl.opengauss.OpenGaussDialect;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.RowData;
@@ -1092,6 +1094,410 @@ public class TableSequenceEndToEndTest {
         assertEquals(6, fallbackPreview.getEntries().size());
         assertEquals("SEQ_PREFIX", fallbackPreview.getPrefixColumn());
         assertEquals("SEQ_LEN", fallbackPreview.getLengthColumn());
+    }
+
+    /**
+     * [P2-02 回归] TableSequenceConfig 带未知/扩展字段的 JSON 反序列化保持 100% 兼容。
+     */
+    @Test
+    public void testP2_02_UnknownFieldsDeserializationCompatible() throws Exception {
+        String rawJson = "{\"enabled\":true,\"schema\":\"PUBLIC\",\"tableName\":\"SYS_SEQ_TABLE\","
+                + "\"codeColumn\":\"SEQ_CODE\",\"valueColumn\":\"CUR_VAL\","
+                + "\"prefixColumn\":\"SEQ_PREFIX\",\"lengthColumn\":\"SEQ_LEN\","
+                + "\"valueMode\":\"NEXT_VALUE\",\"autoSync\":false,"
+                + "\"nextValueMode\":true,\"legacyFlag\":\"v1\",\"futureExt\":{\"k\":1}}";
+        TableSequenceConfig direct = OM.readValue(rawJson, TableSequenceConfig.class);
+        assertNotNull(direct);
+        assertTrue(direct.isEnabled());
+        assertEquals("SYS_SEQ_TABLE", direct.getTableName());
+        assertEquals("SEQ_CODE", direct.getCodeColumn());
+        assertEquals("CUR_VAL", direct.getValueColumn());
+        assertEquals("SEQ_PREFIX", direct.getPrefixColumn());
+        assertEquals("SEQ_LEN", direct.getLengthColumn());
+        assertEquals(TableSequenceConfig.MODE_NEXT_VALUE, direct.normalizedValueMode());
+        assertFalse(direct.isAutoSync());
+
+        String globalJson = "{\"tableSequence\":" + rawJson + ",\"otherKey\":123}";
+        TableSequenceConfig fromGlobal = TableSequenceConfig.fromGlobalConfigJson(globalJson, OM);
+        assertTrue(fromGlobal.isEnabled());
+        assertEquals("SYS_SEQ_TABLE", fromGlobal.getTableName());
+        assertEquals(TableSequenceConfig.MODE_NEXT_VALUE, fromGlobal.getValueMode());
+    }
+
+    /**
+     * [P2-14 & P3-01 回归] 重名列拦截（忽略大小写）、预览 SQL 显式别名防 Duplicate column name、
+     * 局部草稿（仅 schema/prefixColumn/lengthColumn 无 tableName）自动合并已保存配置。
+     */
+    @Test
+    public void testP2_14_DuplicateColumnRejectedExplicitAliasAndPartialDraftMerge() throws Exception {
+        // 1) Duplicate columns rejected (case-insensitive) across validateForUse / saveConfig / previewEntries
+        TableSequenceConfig dupCodeVal = createBasicSeqConfig("SYS_SEQ_ALIAS", TableSequenceConfig.MODE_LAST_USED);
+        dupCodeVal.setValueColumn("seq_code");
+        BizException ex1 = assertThrows(BizException.class, dupCodeVal::validateForUse);
+        assertTrue(ex1.getMessage().contains("不能选择同一个字段"), ex1.getMessage());
+
+        TableSequenceConfig dupPrefixLen = createBasicSeqConfig("SYS_SEQ_ALIAS", TableSequenceConfig.MODE_LAST_USED);
+        dupPrefixLen.setPrefixColumn("SEQ_PREFIX");
+        dupPrefixLen.setLengthColumn("seq_prefix");
+        BizException ex2 = assertThrows(BizException.class, dupPrefixLen::validateForUse);
+        assertTrue(ex2.getMessage().contains("不能选择同一个字段"), ex2.getMessage());
+
+        final String jdbcUrl = "jdbc:h2:mem:table_seq_p2_14_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection setupConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             Statement st = setupConn.createStatement()) {
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_ALIAS\" ("
+                    + "\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, "
+                    + "\"CUR_VAL\" BIGINT, "
+                    + "\"SEQ_PREFIX\" VARCHAR(32), "
+                    + "\"SEQ_PREFIX_ALT\" VARCHAR(32), "
+                    + "\"SEQ_LEN\" VARCHAR(16))");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_ALIAS\" VALUES ('ORD', 10, 'P1-', 'ALT-', '6')");
+        }
+
+        ProjectService projectService = mock(ProjectService.class);
+        MigProjectMapper projectMapper = mock(MigProjectMapper.class);
+        DatasourceService datasourceService = mock(DatasourceService.class);
+        DialectRegistry dialectRegistry = mock(DialectRegistry.class);
+
+        TableSequenceConfig savedCfg = createBasicSeqConfig("SYS_SEQ_ALIAS", TableSequenceConfig.MODE_LAST_USED);
+        savedCfg.setPrefixColumn("SEQ_PREFIX");
+        savedCfg.setLengthColumn("SEQ_LEN");
+
+        MigProject project = new MigProject();
+        project.setId(21L);
+        project.setTargetDsId(210L);
+        project.setTargetSchema("PUBLIC");
+        project.setGlobalConfigJson(TableSequenceConfig.mergeIntoGlobalConfigJson("{}", savedCfg, OM));
+        when(projectService.getById(21L)).thenReturn(project);
+
+        MigDatasource targetDs = createH2Datasource();
+        targetDs.setId(210L);
+        when(datasourceService.getEntityRaw(210L)).thenReturn(targetDs);
+
+        final List<String> capturedSqls = new ArrayList<String>();
+        final H2Dialect h2 = new H2Dialect();
+        DbDialect capturingDialect = new DbDialect() {
+            @Override public String dbType() { return h2.dbType(); }
+            @Override public com.company.migrator.spi.model.DialectDescriptor descriptor() { return h2.descriptor(); }
+            @Override public com.company.migrator.spi.MetadataInspector metadataInspector() { return h2.metadataInspector(); }
+            @Override public com.company.migrator.spi.TypeMapper typeMapper() { return h2.typeMapper(); }
+            @Override public com.company.migrator.spi.SplitStrategy splitStrategy() { return h2.splitStrategy(); }
+            @Override public com.company.migrator.spi.BulkWriter bulkWriter() { return h2.bulkWriter(); }
+            @Override public com.company.migrator.spi.LifecycleHook lifecycleHook() { return h2.lifecycleHook(); }
+            @Override public com.company.migrator.spi.SqlQuoter sqlQuoter() {
+                final com.company.migrator.spi.SqlQuoter delegate = h2.sqlQuoter();
+                return new com.company.migrator.spi.SqlQuoter() {
+                    @Override public String quoteIdentifier(String identifier) { return delegate.quoteIdentifier(identifier); }
+                    @Override public String qualifyTable(String schema, String table) { return delegate.qualifyTable(schema, table); }
+                    @Override public String validationQuery() { return delegate.validationQuery(); }
+                    @Override public String wrapLimit(String baseSql, int limit) {
+                        capturedSqls.add(baseSql);
+                        return delegate.wrapLimit(baseSql, limit);
+                    }
+                };
+            }
+        };
+        when(dialectRegistry.get("H2")).thenReturn(capturingDialect);
+
+        TableSequenceService service = new TableSequenceService(
+                projectService, projectMapper, datasourceService, createH2DsManager(jdbcUrl), dialectRegistry, OM);
+
+        // saveConfig rejects duplicate columns even when disabled
+        TableSequenceConfig disabledDup = createBasicSeqConfig("SYS_SEQ_ALIAS", TableSequenceConfig.MODE_LAST_USED);
+        disabledDup.setEnabled(false);
+        disabledDup.setLengthColumn("CUR_VAL");
+        assertThrows(BizException.class, () -> service.saveConfig(21L, disabledDup));
+        verify(projectMapper, never()).updateById(any(MigProject.class));
+
+        // previewEntries rejects duplicate columns
+        assertThrows(BizException.class, () -> service.previewEntries(21L, dupPrefixLen));
+
+        // Partial draft (only prefixColumn set, tableName is null) merges with saved config cleanly
+        TableSequenceConfig partialDraft = new TableSequenceConfig();
+        partialDraft.setPrefixColumn("SEQ_PREFIX_ALT");
+        TableSequenceConfig.TableSequencePreviewRes partialRes = service.previewEntries(21L, partialDraft);
+        assertTrue(partialRes.isValid(), partialRes.getMessage());
+        assertEquals("SYS_SEQ_ALIAS", partialRes.getTableName());
+        assertEquals("SEQ_PREFIX_ALT", partialRes.getPrefixColumn());
+        assertEquals("SEQ_LEN", partialRes.getLengthColumn());
+        assertEquals(1, partialRes.getEntries().size());
+        assertEquals("ALT-000011", partialRes.getEntries().get(0).getFormattedNextPreview());
+
+        // Verify explicit non-conflicting column aliases in SELECT SQL
+        assertFalse(capturedSqls.isEmpty());
+        String previewSql = capturedSqls.get(capturedSqls.size() - 1);
+        assertTrue(previewSql.contains("_mig_seq_code"), previewSql);
+        assertTrue(previewSql.contains("_mig_seq_val"), previewSql);
+        assertTrue(previewSql.contains("_mig_seq_prefix"), previewSql);
+        assertTrue(previewSql.contains("_mig_seq_len"), previewSql);
+    }
+
+    /**
+     * [P3-01 回归] 区分统计 invalidValueRowCount / invalidLengthRowCount、准确提示文案，
+     * 并验证前置脏行存在时仍能准确读取 200 条有效编码并正确上报 truncated = true。
+     */
+    @Test
+    public void testP3_01_InvalidValueAndLengthCountsAndLeadingDirtyRowsTruncation() throws Exception {
+        final String jdbcUrl = "jdbc:h2:mem:table_seq_p3_01_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection setupConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             Statement st = setupConn.createStatement()) {
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_STATS\" ("
+                    + "\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, "
+                    + "\"CUR_VAL\" VARCHAR(32), "
+                    + "\"SEQ_LEN\" VARCHAR(16))");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_STATS\" VALUES ('GOOD_1', '10', '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_STATS\" VALUES ('BAD_VAL', 'NOT_INT', '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_STATS\" VALUES ('BAD_LEN', '20', '99')");
+
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_TRUNC\" ("
+                    + "\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, "
+                    + "\"CUR_VAL\" VARCHAR(32))");
+            for (int i = 1; i <= 5; i++) {
+                st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_TRUNC\" VALUES ('000_DIRTY_" + i + "', 'BAD_VAL')");
+            }
+            for (int i = 1; i <= 205; i++) {
+                String code = String.format("001_VALID_%03d", i);
+                st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_TRUNC\" VALUES ('" + code + "', '" + i + "')");
+            }
+        }
+
+        ProjectService projectService = mock(ProjectService.class);
+        MigProjectMapper projectMapper = mock(MigProjectMapper.class);
+        DatasourceService datasourceService = mock(DatasourceService.class);
+        DialectRegistry dialectRegistry = mock(DialectRegistry.class);
+
+        MigProject project = new MigProject();
+        project.setId(31L);
+        project.setTargetDsId(310L);
+        project.setTargetSchema("PUBLIC");
+        when(projectService.getById(31L)).thenReturn(project);
+
+        MigDatasource targetDs = createH2Datasource();
+        targetDs.setId(310L);
+        when(datasourceService.getEntityRaw(310L)).thenReturn(targetDs);
+        when(dialectRegistry.get("H2")).thenReturn(new H2Dialect());
+
+        TableSequenceService service = new TableSequenceService(
+                projectService, projectMapper, datasourceService, createH2DsManager(jdbcUrl), dialectRegistry, OM);
+
+        TableSequenceConfig statsCfg = createBasicSeqConfig("SYS_SEQ_STATS", TableSequenceConfig.MODE_LAST_USED);
+        statsCfg.setLengthColumn("SEQ_LEN");
+        TableSequenceConfig.TableSequencePreviewRes statsRes = service.previewEntries(31L, statsCfg);
+        assertTrue(statsRes.isValid());
+        assertEquals(1, statsRes.getEntries().size());
+        assertEquals(2, statsRes.getInvalidRowCount());
+        assertEquals(1, statsRes.getInvalidValueRowCount());
+        assertEquals(1, statsRes.getInvalidLengthRowCount());
+        assertTrue(statsRes.getMessage().contains("非整数或非法位数异常行"), statsRes.getMessage());
+
+        // Leading 5 dirty rows followed by 205 valid rows -> MUST return 200 valid entries & truncated = true
+        TableSequenceConfig truncCfg = createBasicSeqConfig("SYS_SEQ_TRUNC", TableSequenceConfig.MODE_LAST_USED);
+        TableSequenceConfig.TableSequencePreviewRes truncRes = service.previewEntries(31L, truncCfg);
+        assertTrue(truncRes.isValid());
+        assertEquals(200, truncRes.getEntries().size());
+        assertEquals(200, truncRes.getTotalCount());
+        assertEquals(5, truncRes.getInvalidRowCount());
+        assertEquals(5, truncRes.getInvalidValueRowCount());
+        assertEquals(0, truncRes.getInvalidLengthRowCount());
+        assertTrue(truncRes.isTruncated(), "Leading dirty rows must not hide truncation past 200 valid rows");
+    }
+
+    /**
+     * [P3-02 回归] tableSeq('CODE', nil) 回退至序列表 lengthColumn（不再置为 0）；
+     * Dry-Run（readOnly=true）遇到非法 lengthColumn 值时与正式跑批一致抛出中文 BizException。
+     */
+    @Test
+    public void testP3_02_TableSeqNullWidthFallbackAndDryRunInvalidLengthThrows() throws Exception {
+        final String jdbcUrl = "jdbc:h2:mem:table_seq_p3_02_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection setupConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             Statement st = setupConn.createStatement()) {
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_P302\" ("
+                    + "\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, "
+                    + "\"CUR_VAL\" BIGINT, "
+                    + "\"SEQ_PREFIX\" VARCHAR(32), "
+                    + "\"SEQ_LEN\" VARCHAR(16))");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_P302\" VALUES ('ORDER_NO', 0, 'ORD', '6')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_P302\" VALUES ('BAD_LEN_STR', 1, 'ERR', 'abc')");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_P302\" VALUES ('BAD_LEN_RANGE', 1, 'ERR', '65')");
+        }
+
+        TableSequenceConfig cfg = createBasicSeqConfig("SYS_SEQ_P302", TableSequenceConfig.MODE_LAST_USED);
+        cfg.setPrefixColumn("SEQ_PREFIX");
+        cfg.setLengthColumn("SEQ_LEN");
+
+        DynamicDataSourceManager dsManager = createH2DsManager(jdbcUrl);
+        MigDatasource targetDs = createH2Datasource();
+        TableSequenceManager dryMgr = new TableSequenceManager(
+                dsManager, targetDs, new H2Dialect(), "PUBLIC", cfg, true);
+        TransformEngine engine = new TransformEngine(new SnowflakeIdGenerator(1L));
+
+        List<Map<String, Object>> oneRow = Collections.singletonList(Collections.<String, Object>emptyMap());
+        Map<String, Map<String, String>> noDicts = Collections.emptyMap();
+
+        // 1) tableSeq('ORDER_NO', nil) falls back to table lengthColumn=6 -> ORD000001
+        TransformEngine.ExprEvalItem nilWidthRes = engine.evalExpressionSandbox(
+                "tableSeq('ORDER_NO', nil)", "EXPR", oneRow, noDicts, null, null, null, null, dryMgr).get(0);
+        assertTrue(nilWidthRes.isOk(), nilWidthRes.getError());
+        assertEquals("ORD000001", nilWidthRes.getValue());
+
+        // 2) tableSeq('ORDER_NO', 0) explicitly overrides width to 0 -> ORD2
+        TransformEngine.ExprEvalItem zeroWidthRes = engine.evalExpressionSandbox(
+                "tableSeq('ORDER_NO', 0)", "EXPR", oneRow, noDicts, null, null, null, null, dryMgr).get(0);
+        assertTrue(zeroWidthRes.isOk(), zeroWidthRes.getError());
+        assertEquals("ORD2", zeroWidthRes.getValue());
+
+        // 3) Dry-Run (readOnly=true) MUST throw BizException on invalid lengthColumn values (not silently fall back to 0)
+        BizException strEx = assertThrows(BizException.class, () -> dryMgr.nextAllocation("BAD_LEN_STR"));
+        assertTrue(strEx.getMessage().contains("编码位数"), strEx.getMessage());
+
+        BizException rangeEx = assertThrows(BizException.class, () -> dryMgr.nextAllocation("BAD_LEN_RANGE"));
+        assertTrue(rangeEx.getMessage().contains("0..64 之间的整数"), rangeEx.getMessage());
+    }
+
+    /**
+     * [P3-10 回归] 多任务并行共享同一 TableSequenceManager 时，通过 JobScopedSequenceView 精确隔离各任务回写范围：
+     * 任务 A 仅回写自身领用的静态/动态编码，绝不误提前回写并行兄弟任务 B 尚未提交的编码，且共享编码并发零撞号。
+     */
+    @Test
+    public void testP3_10_JobScopedSequenceViewIsolatesParallelSyncAndZeroCollision() throws Exception {
+        final String jdbcUrl = "jdbc:h2:mem:table_seq_p3_10_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (Connection setupConn = DriverManager.getConnection(jdbcUrl, "sa", "");
+             Statement st = setupConn.createStatement()) {
+            st.execute("CREATE TABLE \"PUBLIC\".\"SYS_SEQ_SCOPE\" (\"SEQ_CODE\" VARCHAR(64) PRIMARY KEY, \"CUR_VAL\" BIGINT)");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_SCOPE\" VALUES ('SEQ_A', 100)");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_SCOPE\" VALUES ('DYN_A', 200)");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_SCOPE\" VALUES ('SEQ_B', 300)");
+            st.execute("INSERT INTO \"PUBLIC\".\"SYS_SEQ_SCOPE\" VALUES ('SHARED', 1000)");
+        }
+
+        TableSequenceConfig cfg = createBasicSeqConfig("SYS_SEQ_SCOPE", TableSequenceConfig.MODE_LAST_USED);
+        TableSequenceManager sharedMgr = new TableSequenceManager(
+                createH2DsManager(jdbcUrl), createH2Datasource(), new H2Dialect(), "PUBLIC", cfg, false);
+
+        TableSequenceManager.JobScopedSequenceView viewA = sharedMgr.newJobScopedView(Collections.singleton("SEQ_A"));
+        TableSequenceManager.JobScopedSequenceView viewB = sharedMgr.newJobScopedView(Collections.singleton("SEQ_B"));
+
+        assertEquals(101L, viewA.nextId("SEQ_A"));
+        assertEquals(201L, viewA.nextId("DYN_A"));
+        assertEquals(301L, viewB.nextId("SEQ_B"));
+        assertEquals(302L, viewB.nextId("SEQ_B"));
+
+        // Shared code across Job A and Job B still draws from same AtomicLong cursor (zero collision)
+        assertEquals(1001L, viewA.nextId("SHARED"));
+        assertEquals(1002L, viewB.nextId("SHARED"));
+        assertEquals(1003L, viewA.nextId("SHARED"));
+
+        // Job A finishes first: sync ONLY viewA.snapshotUsedCodes() -> SEQ_A, DYN_A, SHARED updated; SEQ_B untouched!
+        try (Connection syncConn = DriverManager.getConnection(jdbcUrl, "sa", "")) {
+            List<TableSequenceManager.SyncItemResult> syncedA = sharedMgr.syncToTarget(syncConn, viewA.snapshotUsedCodes());
+            assertEquals(3, syncedA.size());
+        }
+        assertEquals(101L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_SCOPE", "SEQ_A"));
+        assertEquals(201L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_SCOPE", "DYN_A"));
+        assertEquals(1003L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_SCOPE", "SHARED"));
+        assertEquals(300L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_SCOPE", "SEQ_B"));
+
+        // Job B finishes later: sync viewB.snapshotUsedCodes() -> SEQ_B updated to 302
+        try (Connection syncConn = DriverManager.getConnection(jdbcUrl, "sa", "")) {
+            List<TableSequenceManager.SyncItemResult> syncedB = sharedMgr.syncToTarget(syncConn, viewB.snapshotUsedCodes());
+            assertEquals(2, syncedB.size());
+        }
+        assertEquals(302L, queryCurValFromTable(jdbcUrl, "SYS_SEQ_SCOPE", "SEQ_B"));
+    }
+
+    /**
+     * [P1-05 回归] isNumericPkColumn 支持 TINYINT/SMALLINT 等整型；
+     * MySqlDialect 与 OpenGaussDialect 的 syncAutoIncrementSequence 遇到字符串/UUID 主键安全跳过不抛异常。
+     */
+    @Test
+    public void testP1_05_NumericPkColumnAndDialectStringPkSyncSkip() throws Exception {
+        // 1) BatchOrchestrator.isNumericPkColumn covers TINYINT & SMALLINT & native types
+        ColumnMeta tinyCol = new ColumnMeta();
+        tinyCol.setName("ID_TINY");
+        tinyCol.setCanonicalType(CanonicalType.TINYINT);
+        ColumnMeta smallCol = new ColumnMeta();
+        smallCol.setName("ID_SMALL");
+        smallCol.setCanonicalType(CanonicalType.SMALLINT);
+        ColumnMeta strCol = new ColumnMeta();
+        strCol.setName("ID_STR");
+        strCol.setCanonicalType(CanonicalType.STRING);
+        ColumnMeta nativeSmall = new ColumnMeta();
+        nativeSmall.setName("ID_NATIVE_SMALL");
+        nativeSmall.setNativeType("SMALLINT UNSIGNED");
+        ColumnMeta nativeSerial = new ColumnMeta();
+        nativeSerial.setName("ID_SERIAL");
+        nativeSerial.setNativeType("SERIAL");
+        ColumnMeta nativeVarchar = new ColumnMeta();
+        nativeVarchar.setName("ID_VARCHAR");
+        nativeVarchar.setNativeType("VARCHAR(64)");
+
+        List<ColumnMeta> cols = Arrays.asList(tinyCol, smallCol, strCol, nativeSmall, nativeSerial, nativeVarchar);
+        assertTrue(BatchOrchestrator.isNumericPkColumn(cols, "ID_TINY"));
+        assertTrue(BatchOrchestrator.isNumericPkColumn(cols, "ID_SMALL"));
+        assertFalse(BatchOrchestrator.isNumericPkColumn(cols, "ID_STR"));
+        assertTrue(BatchOrchestrator.isNumericPkColumn(cols, "ID_NATIVE_SMALL"));
+        assertTrue(BatchOrchestrator.isNumericPkColumn(cols, "ID_SERIAL"));
+        assertFalse(BatchOrchestrator.isNumericPkColumn(cols, "ID_VARCHAR"));
+
+        // 2) MySqlDialect: string PK max ('ORD000001') safely skipped without ALTER TABLE or exception
+        MySqlDialect mysql = new MySqlDialect();
+        Connection mysqlConn = mock(Connection.class);
+        Statement mysqlQuerySt = mock(Statement.class);
+        ResultSet mysqlRs = mock(ResultSet.class);
+        when(mysqlConn.createStatement()).thenReturn(mysqlQuerySt);
+        when(mysqlQuerySt.executeQuery(anyString())).thenReturn(mysqlRs);
+        when(mysqlRs.next()).thenReturn(true);
+        when(mysqlRs.getObject(1)).thenReturn("ORD000001");
+
+        assertDoesNotThrow(() -> mysql.lifecycleHook().syncAutoIncrementSequence(
+                mysqlConn, "app_db", "t_order", "order_no", null));
+        verify(mysqlQuerySt).executeQuery("SELECT MAX(`order_no`) FROM `app_db`.`t_order`");
+        verify(mysqlQuerySt, never()).execute(anyString());
+
+        // MySqlDialect: numeric PK max (100) still executes ALTER TABLE AUTO_INCREMENT = 101
+        Connection mysqlNumConn = mock(Connection.class);
+        Statement mysqlNumSt = mock(Statement.class);
+        ResultSet mysqlNumRs = mock(ResultSet.class);
+        when(mysqlNumConn.createStatement()).thenReturn(mysqlNumSt);
+        when(mysqlNumConn.getAutoCommit()).thenReturn(true);
+        when(mysqlNumSt.executeQuery(anyString())).thenReturn(mysqlNumRs);
+        when(mysqlNumRs.next()).thenReturn(true);
+        when(mysqlNumRs.getObject(1)).thenReturn(Long.valueOf(100L));
+
+        mysql.lifecycleHook().syncAutoIncrementSequence(mysqlNumConn, "app_db", "t_num", "id", null);
+        verify(mysqlNumSt).execute("ALTER TABLE `app_db`.`t_num` AUTO_INCREMENT = 101");
+
+        // 3) OpenGaussDialect: string PK max (UUID) with explicitSeq safely skipped without COALESCE or setval
+        OpenGaussDialect og = new OpenGaussDialect();
+        Connection ogConn = mock(Connection.class);
+        Statement ogQuerySt = mock(Statement.class);
+        ResultSet ogRs = mock(ResultSet.class);
+        when(ogConn.createStatement()).thenReturn(ogQuerySt);
+        when(ogQuerySt.executeQuery(anyString())).thenReturn(ogRs);
+        when(ogRs.next()).thenReturn(true);
+        when(ogRs.getObject(1)).thenReturn("550e8400-e29b-41d4-a716-446655440000");
+
+        assertDoesNotThrow(() -> og.lifecycleHook().syncAutoIncrementSequence(
+                ogConn, "public", "t_order", "order_no", "seq_t_order"));
+        verify(ogQuerySt).executeQuery("SELECT MAX(\"order_no\") FROM \"public\".\"t_order\"");
+        verify(ogConn, never()).prepareStatement("SELECT setval(?, ?, false)");
+
+        // OpenGaussDialect: numeric PK max (42) still executes setval('seq_t_num', 43, false)
+        Connection ogNumConn = mock(Connection.class);
+        Statement ogNumSt = mock(Statement.class);
+        ResultSet ogNumRs = mock(ResultSet.class);
+        PreparedStatement ogSetvalPs = mock(PreparedStatement.class);
+        when(ogNumConn.createStatement()).thenReturn(ogNumSt);
+        when(ogNumConn.getAutoCommit()).thenReturn(true);
+        when(ogNumSt.executeQuery(anyString())).thenReturn(ogNumRs);
+        when(ogNumRs.next()).thenReturn(true);
+        when(ogNumRs.getObject(1)).thenReturn(Long.valueOf(42L));
+        when(ogNumConn.prepareStatement("SELECT setval(?, ?, false)")).thenReturn(ogSetvalPs);
+
+        og.lifecycleHook().syncAutoIncrementSequence(ogNumConn, "public", "t_num", "id", "seq_t_num");
+        verify(ogSetvalPs).setString(1, "seq_t_num");
+        verify(ogSetvalPs).setLong(2, 43L);
+        verify(ogSetvalPs).executeQuery();
     }
 
     private DynamicDataSourceManager createH2DsManager(final String jdbcUrl) {

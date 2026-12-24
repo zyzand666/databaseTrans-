@@ -21,6 +21,7 @@ import com.company.migrator.spi.model.SequenceMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import com.company.migrator.spi.model.TargetRow;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -60,7 +61,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class DryRunExecutor {
     private static final long DEFAULT_DRY_RUN_SEQ_SEED = 900_000_001L;
-    private static final ObjectMapper DRY_RUN_OM = new ObjectMapper();
+    private static final ObjectMapper DRY_RUN_OM = new ObjectMapper()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     private final DynamicDataSourceManager dsManager;
     private final DialectRegistry dialectRegistry;
@@ -381,32 +383,51 @@ public class DryRunExecutor {
                     cachedSrcInspector, srcDialect.sqlQuoter(), transformEngine, enablePruning);
             String baseSql = compiled.getSql();
             if (applyOuterSniper && safeWhere != null && !safeWhere.isEmpty()) {
-                baseSql = "SELECT * FROM (" + baseSql + ") v_sniper WHERE (" + safeWhere + ")";
+                baseSql = "SELECT * FROM (" + baseSql + "\n) v_sniper WHERE (" + safeWhere + ")";
             }
             String sampleSql = srcDialect.sqlQuoter().wrapLimit(baseSql, limit);
             result.setSampleSql(sampleSql);
 
-            boolean isCustomSqlMode = effectiveSource != null && "CUSTOM_SQL".equalsIgnoreCase(effectiveSource.getMode());
+            boolean origReadOnly = false;
+            boolean readOnlyChanged = false;
             try {
-                runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
-                        ctx, sandboxWrite, sandboxRowsByTarget, result);
-            } catch (Exception sampleEx) {
-                if (isCustomSqlMode && !applyOuterSniper
-                        && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(sampleEx, baseSql)) {
-                    result.getSourceRows().clear();
-                    result.getErrors().clear();
-                    sandboxRowsByTarget.clear();
-                    for (TargetPreview tp : result.getTargets().values()) {
-                        tp.getPreviewRows().clear();
-                        tp.getPreviewRowsBySourceRow().clear();
-                        tp.getSkippedSourceRows().clear();
-                        tp.setSkippedCount(0);
-                    }
-                    result.setSampleSql(baseSql);
-                    runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                origReadOnly = srcConn.isReadOnly();
+                if (!origReadOnly) {
+                    srcConn.setReadOnly(true);
+                    readOnlyChanged = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                boolean isCustomSqlMode = effectiveSource != null && "CUSTOM_SQL".equalsIgnoreCase(effectiveSource.getMode());
+                try {
+                    runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
                             ctx, sandboxWrite, sandboxRowsByTarget, result);
-                } else {
-                    throw sampleEx;
+                } catch (Exception sampleEx) {
+                    if (isCustomSqlMode && !applyOuterSniper
+                            && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(sampleEx, baseSql)) {
+                        result.getSourceRows().clear();
+                        result.getErrors().clear();
+                        sandboxRowsByTarget.clear();
+                        for (TargetPreview tp : result.getTargets().values()) {
+                            tp.getPreviewRows().clear();
+                            tp.getPreviewRowsBySourceRow().clear();
+                            tp.getSkippedSourceRows().clear();
+                            tp.setSkippedCount(0);
+                        }
+                        result.setSampleSql(baseSql);
+                        runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                                ctx, sandboxWrite, sandboxRowsByTarget, result);
+                    } else {
+                        throw sampleEx;
+                    }
+                }
+            } finally {
+                if (readOnlyChanged) {
+                    try {
+                        srcConn.setReadOnly(origReadOnly);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
@@ -938,6 +959,16 @@ public class DryRunExecutor {
         } else {
             probeSql.append(" WHERE 1=0");
         }
+        boolean origRo = false;
+        boolean roChanged = false;
+        try {
+            origRo = srcConn.isReadOnly();
+            if (!origRo) {
+                srcConn.setReadOnly(true);
+                roChanged = true;
+            }
+        } catch (Throwable ignored) {
+        }
         try (Statement st = srcConn.createStatement()) {
             try { st.setQueryTimeout(5); } catch (Throwable ignored) {}
             try (ResultSet rs = st.executeQuery(probeSql.toString())) {
@@ -950,6 +981,13 @@ public class DryRunExecutor {
             err.setColumnName(wmColRaw);
             err.setMessage("[增量水位线校验失败] 水位线列或过滤 SQL 无效 (" + wmColRaw + "): " + sanitizeDbMsg(ex.getMessage()));
             result.getErrors().add(err);
+        } finally {
+            if (roChanged) {
+                try {
+                    srcConn.setReadOnly(origRo);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

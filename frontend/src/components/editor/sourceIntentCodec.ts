@@ -22,6 +22,7 @@ export type SourceIntent =
       localCol: string;
       trimKey: boolean;
       defaultVal?: string;
+      defaultValIsNumeric?: boolean;
       parentJobId?: string;
       parentJobCode?: string;
       parentJobName?: string;
@@ -43,6 +44,7 @@ export type SourceIntent =
       orderDir?: 'ASC' | 'DESC';
       returnCol: string;
       defaultVal?: string;
+      defaultValIsNumeric?: boolean;
       backedByCtxVar?: string;
       sharedPeerCount?: number;
     }
@@ -52,6 +54,7 @@ export type SourceIntent =
       args: string[];
       returnCol?: string;
       defaultVal?: string;
+      defaultValIsNumeric?: boolean;
       tableHint?: string;
       backedByCtxVar?: string;
       sharedPeerCount?: number;
@@ -66,6 +69,7 @@ export type SourceIntent =
       orderDir?: 'ASC' | 'DESC';
       returnCol: string;
       defaultVal?: string;
+      defaultValIsNumeric?: boolean;
       backedByCtxVar?: string;
       sharedPeerCount?: number;
     }
@@ -75,6 +79,7 @@ export type SourceIntent =
       args: string[];
       returnCol?: string;
       defaultVal?: string;
+      defaultValIsNumeric?: boolean;
       tableHint?: string;
       backedByCtxVar?: string;
       sharedPeerCount?: number;
@@ -159,20 +164,75 @@ function isQuotedString(raw: string): boolean {
   return !escaped;
 }
 
+const IDENT_SIMPLE_RE = /^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*$/;
+const IDENT_PATH_RE = /^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*$/;
+
 function unquoteString(raw: string): string {
   const s = raw.trim();
   if (!isQuotedString(s)) return s;
-  const q = s[0];
   const inner = s.slice(1, -1);
-  return inner.replace(new RegExp(`\\\\${q}`, 'g'), q).replace(/\\\\/g, '\\');
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next === 'n') {
+        out += '\n';
+        i++;
+      } else if (next === 'r') {
+        out += '\r';
+        i++;
+      } else if (next === 't') {
+        out += '\t';
+        i++;
+      } else if (next === '\\') {
+        out += '\\';
+        i++;
+      } else if (next === "'") {
+        out += "'";
+        i++;
+      } else if (next === '"') {
+        out += '"';
+        i++;
+      } else if (next === '#' && inner[i + 2] === '{') {
+        out += '#{';
+        i += 2;
+      } else {
+        out += `\\${next}`;
+        i++;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function escapeAviatorString(val: string, quote: "'" | '"'): string {
+  let out = '';
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i];
+    if (ch === '\\') out += '\\\\';
+    else if (ch === quote) out += `\\${quote}`;
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (ch === '#' && val[i + 1] === '{') {
+      out += '\\#{';
+      i++;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 function quoteSingle(val: string): string {
-  return `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  return `'${escapeAviatorString(val, "'")}'`;
 }
 
 function quoteDouble(val: string): string {
-  return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return `"${escapeAviatorString(val, '"')}"`;
 }
 
 function splitTopLevelArgs(argText: string): string[] {
@@ -310,16 +370,31 @@ function splitTopLevelTernary(raw: string): { cond: string; whenTrue: string; wh
   };
 }
 
-function unwrapNilGuard(raw: string): string {
-  const tern = splitTopLevelTernary(raw);
-  if (!tern) return raw.trim();
-  if (tern.whenFalse === 'nil' && /!=\s*nil/.test(tern.cond)) {
-    return tern.whenTrue;
+function unwrapNilGuard(raw: string): { expr: string; guardedCols?: Set<string> } {
+  const trimmed = raw.trim();
+  const tern = splitTopLevelTernary(trimmed);
+  if (!tern) return { expr: trimmed };
+  if (tern.whenFalse.trim() !== 'nil') return { expr: trimmed };
+
+  const parts = tern.cond.split('&&');
+  if (parts.length === 0) return { expr: trimmed };
+  const guardedCols = new Set<string>();
+  for (const part of parts) {
+    const clause = part.trim();
+    const mLeft = /^([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)\s*!=\s*nil$/.exec(clause);
+    if (mLeft) {
+      guardedCols.add(mLeft[1].toLowerCase());
+      continue;
+    }
+    const mRight = /^nil\s*!=\s*([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)$/.exec(clause);
+    if (mRight) {
+      guardedCols.add(mRight[1].toLowerCase());
+      continue;
+    }
+    return { expr: trimmed };
   }
-  if (tern.whenTrue === 'nil' && /==\s*nil/.test(tern.cond)) {
-    return tern.whenFalse;
-  }
-  return raw.trim();
+  if (guardedCols.size === 0) return { expr: trimmed };
+  return { expr: tern.whenTrue.trim(), guardedCols };
 }
 
 function parseGeneratorCall(raw: string): {
@@ -330,12 +405,12 @@ function parseGeneratorCall(raw: string): {
 } | null {
   const call = parseTopLevelCall(raw);
   if (!call) return null;
-  const fn = call.fn.toLowerCase();
-  if (fn === 'tableseq' && call.args.length >= 1 && isQuotedString(call.args[0])) {
+  const fn = call.fn;
+  if (fn === 'tableSeq' && call.args.length >= 1 && call.args.length <= 2 && isQuotedString(call.args[0])) {
     const pad = call.args[1] && /^\d+$/.test(call.args[1]) ? Number(call.args[1]) : undefined;
     return { genType: 'TABLE_SEQ', seqCode: unquoteString(call.args[0]), padWidth: pad };
   }
-  if (fn === 'seqnext' && call.args.length === 1 && isQuotedString(call.args[0])) {
+  if (fn === 'seqNext' && call.args.length === 1 && isQuotedString(call.args[0])) {
     return { genType: 'SEQ_NEXT', seqTargetTable: unquoteString(call.args[0]) };
   }
   if (fn === 'snowflake' && call.args.length === 0) {
@@ -359,8 +434,29 @@ interface ParsedSimpleSql {
   orderDir?: 'ASC' | 'DESC';
 }
 
+function hasSqlCommentOutsideStrings(sql: string): boolean {
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (sql[i + 1] === "'") i++;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') return true;
+    if (ch === '/' && sql[i + 1] === '*') return true;
+  }
+  return false;
+}
+
 function extractTableHintFromSql(sql: string): string | undefined {
-  const m = /\bFROM\s+([`"\[\]A-Za-z0-9_.$]+)/i.exec(sql);
+  const m = /\bFROM\s+([`"\[\]A-Za-z0-9_.$\u4e00-\u9fa5]+)/i.exec(sql);
   if (!m) return undefined;
   const cleaned = m[1].replace(/[`"\[\]]/g, '');
   const parts = cleaned.split('.');
@@ -368,12 +464,13 @@ function extractTableHintFromSql(sql: string): string | undefined {
 }
 
 function parseSimpleLookupSql(sql: string, boundArgs: string[]): ParsedSimpleSql | null {
+  if (hasSqlCommentOutsideStrings(sql)) return null;
   const clean = sql.replace(/\s+/g, ' ').trim().replace(/;+\s*$/, '');
   // Reject complex SQL constructs so they fall back cleanly to *_LOOKUP_SQL mode
   if (/\b(JOIN|UNION|GROUP\s+BY|HAVING|OR|LIKE|ILIKE|BETWEEN|EXISTS|DISTINCT|CASE|LIMIT|FETCH|OFFSET)\b/i.test(clean)) {
     return null;
   }
-  const m = /^SELECT\s+(.+?)\s+FROM\s+([`"\[\]A-Za-z0-9_.$]+)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER\s+BY\s+([`"\[\]A-Za-z0-9_.]+)(?:\s+(ASC|DESC))?)?$/i.exec(clean);
+  const m = /^SELECT\s+(.+?)\s+FROM\s+([`"\[\]A-Za-z0-9_.$\u4e00-\u9fa5]+)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER\s+BY\s+([`"\[\]A-Za-z0-9_.\u4e00-\u9fa5]+)(?:\s+(ASC|DESC))?)?$/i.exec(clean);
   if (!m) return null;
 
   const selectPart = m[1].trim();
@@ -381,7 +478,7 @@ function parseSimpleLookupSql(sql: string, boundArgs: string[]): ParsedSimpleSql
   const selectCols = selectPart === '*'
     ? ['*']
     : selectPart.split(',').map((c) => c.trim().replace(/[`"\[\]]/g, ''));
-  if (selectCols.some((c) => c !== '*' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(c))) {
+  if (selectCols.some((c) => c !== '*' && !IDENT_SIMPLE_RE.test(c))) {
     return null;
   }
 
@@ -398,7 +495,7 @@ function parseSimpleLookupSql(sql: string, boundArgs: string[]): ParsedSimpleSql
     if (/[()]/.test(wherePart)) return null; // avoid subqueries or function calls in WHERE
     const clauses = wherePart.split(/\s+AND\s+/i);
     for (const clause of clauses) {
-      const cm = /^([`"\[\]A-Za-z0-9_]+)\s*=\s*(.+)$/.exec(clause.trim());
+      const cm = /^([`"\[\]A-Za-z0-9_\u4e00-\u9fa5]+)\s*=\s*(.+)$/.exec(clause.trim());
       if (!cm) return null;
       const col = cm[1].replace(/[`"\[\]]/g, '');
       const rhs = cm[2].trim();
@@ -407,7 +504,7 @@ function parseSimpleLookupSql(sql: string, boundArgs: string[]): ParsedSimpleSql
         const arg = boundArgs[argIdx++].trim();
         if (isQuotedString(arg)) {
           conditions.push({ col, valType: 'CONST', val: unquoteString(arg) });
-        } else if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(arg)) {
+        } else if (IDENT_PATH_RE.test(arg)) {
           conditions.push({ col, valType: 'SOURCE_COL', val: arg });
         } else {
           return null;
@@ -439,7 +536,7 @@ interface ParsedLookupCall {
 }
 
 function parseLookupCall(raw: string): ParsedLookupCall | null {
-  const unwrapped = unwrapNilGuard(raw);
+  const { expr: unwrapped, guardedCols } = unwrapNilGuard(raw);
   const call = parseTopLevelCall(unwrapped);
   if (!call || call.args.length < 1 || !isQuotedString(call.args[0])) return null;
   const fn = call.fn;
@@ -463,6 +560,24 @@ function parseLookupCall(raw: string): ParsedLookupCall | null {
   const sql = unquoteString(call.args[0]);
   const args = call.args.slice(1);
   const simple = parseSimpleLookupSql(sql, args);
+
+  // If a nil-guard ternary was unwrapped, verify the guarded variable set matches the lookup's SOURCE_COL params EXACTLY
+  if (guardedCols) {
+    if (!simple) return null;
+    const boundSourceCols = new Set(
+      simple.conditions
+        .filter((c) => c.valType === 'SOURCE_COL')
+        .map((c) => c.val.trim().toLowerCase())
+    );
+    if (
+      boundSourceCols.size === 0 ||
+      boundSourceCols.size !== guardedCols.size ||
+      !Array.from(guardedCols).every((col) => boundSourceCols.has(col))
+    ) {
+      return null;
+    }
+  }
+
   return {
     dbSide,
     isRowMode,
@@ -507,19 +622,33 @@ interface ParsedCtxAccess {
   varName: string;
   propCol?: string;
   defaultVal?: string;
+  defaultValIsNumeric?: boolean;
 }
 
-function parseFallbackLiteral(raw: string): string | undefined {
+interface ParsedFallbackLiteral {
+  value: string;
+  isNumeric: boolean;
+}
+
+function parseFallbackLiteralInfo(raw: string): ParsedFallbackLiteral | undefined {
   const s = raw.trim();
   if (s === 'nil' || s === 'null') return undefined;
-  if (isQuotedString(s)) return unquoteString(s);
-  if (/^-?\d+(?:\.\d+)?$/.test(s)) return s;
+  if (isQuotedString(s)) return { value: unquoteString(s), isNumeric: false };
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return { value: s, isNumeric: true };
   return undefined;
+}
+
+function formatFallbackLiteral(defaultVal: string | undefined, isNumeric?: boolean): string | undefined {
+  if (defaultVal === undefined) return undefined;
+  if (isNumeric && /^-?\d+(?:\.\d+)?$/.test(defaultVal.trim())) {
+    return defaultVal.trim();
+  }
+  return quoteSingle(defaultVal);
 }
 
 function parseDirectCtxAccess(raw: string): { varName: string; propCol?: string } | null {
   const s = raw.trim();
-  const m = /^\$ctx\.([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?$/.exec(s);
+  const m = /^\$ctx\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)(?:\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*))?$/.exec(s);
   if (!m) return null;
   return { varName: m[1], propCol: m[2] };
 }
@@ -533,23 +662,33 @@ function parseFieldCtxAccess(raw: string): ParsedCtxAccess | null {
   // 2. Ternary: $ctx.var != nil ? $ctx.var.COL : fallback
   const tern = splitTopLevelTernary(s);
   if (tern) {
-    const condNotNil = /^\$ctx\.([A-Za-z_][A-Za-z0-9_]*)\s*!=\s*nil$/.exec(tern.cond);
+    const condNotNil = /^\$ctx\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)\s*!=\s*nil$/.exec(tern.cond);
     if (condNotNil) {
       const inner = parseDirectCtxAccess(tern.whenTrue);
       if (inner && inner.varName.toLowerCase() === condNotNil[1].toLowerCase()) {
-        const fb = parseFallbackLiteral(tern.whenFalse);
+        const fb = parseFallbackLiteralInfo(tern.whenFalse);
         if (tern.whenFalse.trim() === 'nil' || fb !== undefined) {
-          return { varName: inner.varName, propCol: inner.propCol, defaultVal: fb };
+          return {
+            varName: inner.varName,
+            propCol: inner.propCol,
+            defaultVal: fb?.value,
+            ...(fb?.isNumeric ? { defaultValIsNumeric: true } : {}),
+          };
         }
       }
     }
-    const condIsNil = /^\$ctx\.([A-Za-z_][A-Za-z0-9_]*)\s*==\s*nil$/.exec(tern.cond);
+    const condIsNil = /^\$ctx\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)\s*==\s*nil$/.exec(tern.cond);
     if (condIsNil) {
       const inner = parseDirectCtxAccess(tern.whenFalse);
       if (inner && inner.varName.toLowerCase() === condIsNil[1].toLowerCase()) {
-        const fb = parseFallbackLiteral(tern.whenTrue);
+        const fb = parseFallbackLiteralInfo(tern.whenTrue);
         if (tern.whenTrue.trim() === 'nil' || fb !== undefined) {
-          return { varName: inner.varName, propCol: inner.propCol, defaultVal: fb };
+          return {
+            varName: inner.varName,
+            propCol: inner.propCol,
+            defaultVal: fb?.value,
+            ...(fb?.isNumeric ? { defaultValIsNumeric: true } : {}),
+          };
         }
       }
     }
@@ -559,9 +698,16 @@ function parseFieldCtxAccess(raw: string): ParsedCtxAccess | null {
   const call = parseTopLevelCall(s);
   if (call && /^(coalesce|ifNull|ifBlank)$/i.test(call.fn) && call.args.length === 2) {
     const inner = parseFieldCtxAccess(call.args[0]);
-    const fb = parseFallbackLiteral(call.args[1]);
+    const fb = parseFallbackLiteralInfo(call.args[1]);
     if (inner && (fb !== undefined || call.args[1].trim() === 'nil')) {
-      return { varName: inner.varName, propCol: inner.propCol, defaultVal: fb ?? inner.defaultVal };
+      const defaultVal = fb !== undefined ? fb.value : inner.defaultVal;
+      const isNum = fb !== undefined ? fb.isNumeric : inner.defaultValIsNumeric;
+      return {
+        varName: inner.varName,
+        propCol: inner.propCol,
+        defaultVal,
+        ...(isNum ? { defaultValIsNumeric: true } : {}),
+      };
     }
   }
   return null;
@@ -572,14 +718,23 @@ function unwrapTrimArg(raw: string): { col: string; trimmed: boolean } | null {
   const call = parseTopLevelCall(s);
   if (call && call.fn.toLowerCase() === 'trim' && call.args.length === 1) {
     const inner = call.args[0].trim();
-    if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(inner)) {
+    if (IDENT_PATH_RE.test(inner)) {
       return { col: inner, trimmed: true };
     }
   }
-  if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(s)) {
+  if (IDENT_PATH_RE.test(s)) {
     return { col: s, trimmed: false };
   }
   return null;
+}
+
+function collectCtxPropRefsFromExpr(expr: string, varName: string, outCols: Set<string>): void {
+  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`\\$ctx\\.${escaped}\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(expr)) !== null) {
+    if (m[1]) outCols.add(m[1]);
+  }
 }
 
 function countCtxFieldRefs(
@@ -589,7 +744,7 @@ function countCtxFieldRefs(
   excludeFieldIdx?: number
 ): Array<{ targetIdx: number; fieldIdx: number; table: string; targetCol: string }> {
   const hits: Array<{ targetIdx: number; fieldIdx: number; table: string; targetCol: string }> = [];
-  const regex = new RegExp(`\\$ctx\\.${varNameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`, 'i');
+  const regex = new RegExp(`\\$ctx\\.${varNameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_\\u4e00-\\u9fa5])`, 'i');
   (dsl.targets || []).forEach((t, tIdx) => {
     (t.fieldMappings || []).forEach((fm, fIdx) => {
       if (tIdx === excludeTargetIdx && fIdx === excludeFieldIdx) return;
@@ -603,7 +758,7 @@ function countCtxFieldRefs(
 
 function isCtxVarReferencedAnywhere(dsl: MappingJobDsl, varName: string): boolean {
   const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`\\$ctx\\.${escaped}(?![A-Za-z0-9_])`, 'i');
+  const regex = new RegExp(`\\$ctx\\.${escaped}(?![A-Za-z0-9_\\u4e00-\\u9fa5])`, 'i');
   for (const t of dsl.targets || []) {
     if (t.routeCondition && regex.test(t.routeCondition)) return true;
     for (const fm of t.fieldMappings || []) {
@@ -626,14 +781,18 @@ export function lookupSignature(
   table: string,
   conditions: LookupCondition[],
   orderByCol?: string,
-  orderDir?: 'ASC' | 'DESC'
+  orderDir?: 'ASC' | 'DESC',
+  schema?: string
 ): string {
   const condSig = (conditions || [])
     .filter((c) => c.col && c.val !== undefined && c.val !== '')
     .map((c) => `${c.col.trim().toUpperCase()}=${c.valType}:${c.val.trim()}`)
     .sort()
     .join('&');
-  return `${kind}|${(table || '').trim().toUpperCase()}|${condSig}|${(orderByCol || '').trim().toUpperCase()}|${(orderDir || 'DESC').toUpperCase()}`;
+  const normSchema = (schema || '').trim().toUpperCase();
+  const normOrderCol = (orderByCol || '').trim().toUpperCase();
+  const orderSig = normOrderCol ? `${normOrderCol}|${(orderDir || 'DESC').toUpperCase()}` : '';
+  return `${kind}|${normSchema}|${(table || '').trim().toUpperCase()}|${condSig}|${orderSig}`;
 }
 
 export function summarizeGenExpr(genType: IdGenType, seqCode?: string, seqTargetTable?: string): string {
@@ -675,7 +834,7 @@ export function decodeFieldIntent(
   const ctxRef = parseFieldCtxAccess(expr);
   if (ctxRef) {
     const def = ctxMap.get(ctxRef.varName.toLowerCase());
-    if (def && def.kind === 'GEN' && def.gen && !ctxRef.propCol) {
+    if (def && def.kind === 'GEN' && def.gen && !ctxRef.propCol && ctxRef.defaultVal === undefined) {
       // Determine whether this field is the owner (primary PK) or a secondary 1:N consumer
       const allRefs = dsl ? countCtxFieldRefs(dsl, def.name.toLowerCase()) : [];
       const firstRef = allRefs[0];
@@ -728,6 +887,7 @@ export function decodeFieldIntent(
             orderDir: lkp.simple.orderDir,
             returnCol: retCol,
             defaultVal: ctxRef.defaultVal,
+            ...(ctxRef.defaultValIsNumeric ? { defaultValIsNumeric: true } : {}),
             backedByCtxVar: def.name,
             sharedPeerCount: peers.length,
           };
@@ -739,6 +899,7 @@ export function decodeFieldIntent(
         args: lkp.args,
         returnCol: ctxRef.propCol,
         defaultVal: ctxRef.defaultVal,
+        ...(ctxRef.defaultValIsNumeric ? { defaultValIsNumeric: true } : {}),
         tableHint: lkp.tableHint,
         backedByCtxVar: def.name,
         sharedPeerCount: peers.length,
@@ -748,14 +909,18 @@ export function decodeFieldIntent(
   }
 
   // B. Direct idLookup('DOMAIN', key) or coalesce(idLookup(...), 'def')
-  const decodeIdLookup = (rawExpr: string): { domain: string; localCol: string; trimKey: boolean; defaultVal?: string } | null => {
+  const decodeIdLookup = (rawExpr: string): { domain: string; localCol: string; trimKey: boolean; defaultVal?: string; defaultValIsNumeric?: boolean } | null => {
     const outer = parseTopLevelCall(rawExpr);
     if (!outer) return null;
     if (/^(coalesce|ifNull|ifBlank)$/i.test(outer.fn) && outer.args.length === 2) {
       const inner = decodeIdLookup(outer.args[0]);
-      const fb = parseFallbackLiteral(outer.args[1]);
+      const fb = parseFallbackLiteralInfo(outer.args[1]);
       if (inner && fb !== undefined) {
-        return { ...inner, defaultVal: fb };
+        return {
+          ...inner,
+          defaultVal: fb.value,
+          ...(fb.isNumeric ? { defaultValIsNumeric: true } : {}),
+        };
       }
       return null;
     }
@@ -782,6 +947,7 @@ export function decodeFieldIntent(
       localCol: idLkp.localCol,
       trimKey: idLkp.trimKey,
       defaultVal: idLkp.defaultVal,
+      ...(idLkp.defaultValIsNumeric ? { defaultValIsNumeric: true } : {}),
       parentJobId: matchedProvider?.jobId,
       parentJobCode: matchedProvider?.jobCode,
       parentJobName: matchedProvider?.jobName,
@@ -806,28 +972,33 @@ export function decodeFieldIntent(
     const matchCol = unquoteString(dbLkpCall.args[1]);
     const keyArg = dbLkpCall.args[2].trim();
     const retCol = unquoteString(dbLkpCall.args[3]);
-    const defVal = dbLkpCall.args[4] ? parseFallbackLiteral(dbLkpCall.args[4]) : undefined;
+    const defInfo = dbLkpCall.args[4] ? parseFallbackLiteralInfo(dbLkpCall.args[4]) : undefined;
     const isConstVal = isQuotedString(keyArg);
-    if (isConstVal || /^[A-Za-z_][A-Za-z0-9_.]*$/.test(keyArg)) {
+    if (isConstVal || IDENT_PATH_RE.test(keyArg)) {
       return {
         kind: 'TARGET_LOOKUP',
         table,
         schema,
         conditions: [{ col: matchCol, valType: isConstVal ? 'CONST' : 'SOURCE_COL', val: isConstVal ? unquoteString(keyArg) : keyArg }],
         returnCol: retCol,
-        defaultVal: defVal,
+        defaultVal: defInfo?.value,
+        ...(defInfo?.isNumeric ? { defaultValIsNumeric: true } : {}),
       };
     }
   }
 
   // D. Direct targetSql / sourceSql (with optional coalesce fallback)
-  const decodeDirectSql = (rawExpr: string): { lkp: ParsedLookupCall; defaultVal?: string } | null => {
+  const decodeDirectSql = (rawExpr: string): { lkp: ParsedLookupCall; defaultVal?: string; defaultValIsNumeric?: boolean } | null => {
     const outer = parseTopLevelCall(rawExpr);
     if (outer && /^(coalesce|ifNull|ifBlank)$/i.test(outer.fn) && outer.args.length === 2) {
       const inner = parseLookupCall(outer.args[0]);
-      const fb = parseFallbackLiteral(outer.args[1]);
+      const fb = parseFallbackLiteralInfo(outer.args[1]);
       if (inner && !inner.isRowMode && fb !== undefined) {
-        return { lkp: inner, defaultVal: fb };
+        return {
+          lkp: inner,
+          defaultVal: fb.value,
+          ...(fb.isNumeric ? { defaultValIsNumeric: true } : {}),
+        };
       }
     }
     const direct = parseLookupCall(rawExpr);
@@ -838,7 +1009,7 @@ export function decodeFieldIntent(
   };
   const directSql = decodeDirectSql(expr);
   if (directSql) {
-    const { lkp, defaultVal } = directSql;
+    const { lkp, defaultVal, defaultValIsNumeric } = directSql;
     if (lkp.simple && lkp.simple.selectCols.length === 1 && lkp.simple.selectCols[0] !== '*') {
       return {
         kind: lkp.dbSide === 'TARGET' ? 'TARGET_LOOKUP' : 'SOURCE_LOOKUP',
@@ -849,6 +1020,7 @@ export function decodeFieldIntent(
         orderDir: lkp.simple.orderDir,
         returnCol: lkp.simple.selectCols[0],
         defaultVal,
+        ...(defaultValIsNumeric ? { defaultValIsNumeric: true } : {}),
       };
     }
     return {
@@ -856,6 +1028,7 @@ export function decodeFieldIntent(
       sql: lkp.sql,
       args: lkp.args,
       defaultVal,
+      ...(defaultValIsNumeric ? { defaultValIsNumeric: true } : {}),
       tableHint: lkp.tableHint,
       isRowMode: false,
     };
@@ -945,7 +1118,7 @@ export function discoverReusableLookups(
       if (tIdx === excludeTargetIdx && fIdx === excludeFieldIdx) return;
       const intent = decodeFieldIntent(dsl, tIdx, fIdx, fm);
       if (intent.kind === kind && intent.table) {
-        const sig = lookupSignature(kind, intent.table, intent.conditions, intent.orderByCol, intent.orderDir);
+        const sig = lookupSignature(kind, intent.table, intent.conditions, intent.orderByCol, intent.orderDir, intent.schema);
         if (!seen.has(sig)) {
           seen.set(sig, {
             kind,
@@ -1023,17 +1196,26 @@ function buildLookupRowCtxExpr(
   const args = validConds.map((c) =>
     c.valType === 'SOURCE_COL' ? c.val.trim() : quoteSingle(c.val)
   );
-  const guards = validConds
-    .filter((c) => c.valType === 'SOURCE_COL')
-    .map((c) => `${c.val.trim()} != nil`);
+  const guards = Array.from(
+    new Set(
+      validConds
+        .filter((c) => c.valType === 'SOURCE_COL')
+        .map((c) => `${c.val.trim()} != nil`)
+    )
+  );
   const orderSql = orderByCol?.trim() ? ` ORDER BY ${orderByCol.trim()} ${orderDir || 'DESC'}` : '';
   const sql = `SELECT ${selectPart} FROM ${fullTable}${whereParts.length ? ` WHERE ${whereParts.join(' AND ')}` : ''}${orderSql}`;
   const call = `${fn}(${quoteDouble(sql)}${args.length ? `, ${args.join(', ')}` : ''})`;
   return guards.length > 0 ? `${guards.join(' && ')} ? ${call} : nil` : call;
 }
 
-function buildCtxColAccessExpr(varName: string, propCol: string | undefined, defaultVal?: string): string {
-  const fb = defaultVal !== undefined && defaultVal !== '' ? quoteSingle(defaultVal) : 'nil';
+function buildCtxColAccessExpr(
+  varName: string,
+  propCol: string | undefined,
+  defaultVal?: string,
+  defaultValIsNumeric?: boolean
+): string {
+  const fb = formatFallbackLiteral(defaultVal, defaultValIsNumeric) ?? 'nil';
   if (!propCol) {
     return fb === 'nil' ? `$ctx.${varName}` : `coalesce($ctx.${varName}, ${fb})`;
   }
@@ -1099,11 +1281,18 @@ export function applyFieldIntent(
     fm.sourceCol = undefined;
     fm.expr = undefined;
     fm.constVal = undefined;
+    fm.dictCode = undefined;
   } else if (intent.kind === 'DIRECT') {
-    fm.mode = 'DIRECT';
-    fm.sourceCol = intent.sourceCol || undefined;
-    fm.expr = undefined;
-    fm.constVal = undefined;
+    if (fm.mode === 'DICT') {
+      fm.sourceCol = intent.sourceCol || undefined;
+      fm.expr = undefined;
+      fm.constVal = undefined;
+    } else {
+      fm.mode = 'DIRECT';
+      fm.sourceCol = intent.sourceCol || undefined;
+      fm.expr = undefined;
+      fm.constVal = undefined;
+    }
   } else if (intent.kind === 'CONST') {
     fm.mode = 'CONST';
     fm.constVal = intent.constVal;
@@ -1117,11 +1306,9 @@ export function applyFieldIntent(
   } else if (intent.kind === 'PARENT_PK') {
     const keyExpr = intent.trimKey ? `trim(${intent.localCol.trim()})` : intent.localCol.trim();
     const call = `idLookup(${quoteSingle(intent.domain.trim())}, ${keyExpr})`;
+    const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
     fm.mode = 'EXPR';
-    fm.expr =
-      intent.defaultVal !== undefined && intent.defaultVal !== ''
-        ? `coalesce(${call}, ${quoteSingle(intent.defaultVal)})`
-        : call;
+    fm.expr = fb !== undefined ? `coalesce(${call}, ${fb})` : call;
     fm.sourceCol = undefined;
     fm.constVal = undefined;
     maybeAddDependsOn();
@@ -1229,9 +1416,10 @@ export function applyFieldIntent(
   } else if (intent.kind === 'TARGET_LOOKUP' || intent.kind === 'SOURCE_LOOKUP') {
     const isTarget = intent.kind === 'TARGET_LOOKUP';
     const dbSide: 'TARGET' | 'SOURCE' = isTarget ? 'TARGET' : 'SOURCE';
-    const effSchema = intent.schema?.trim() || (isTarget ? opts.targetSchema?.trim() : opts.sourceSchema?.trim());
+    const defaultSideSchema = isTarget ? opts.targetSchema?.trim() : opts.sourceSchema?.trim();
+    const effSchema = intent.schema?.trim() || defaultSideSchema;
     const validConds = (intent.conditions || []).filter((c) => c.col?.trim() && c.val !== undefined && c.val !== '');
-    const sig = lookupSignature(intent.kind, intent.table, validConds, intent.orderByCol, intent.orderDir);
+    const sig = lookupSignature(intent.kind, intent.table, validConds, intent.orderByCol, intent.orderDir, effSchema);
 
     const scope = opts.sharedEditScope || 'SELF_ONLY';
     const prevPeers = prevBackedCtx ? countCtxFieldRefs(dsl, prevBackedCtx.toLowerCase(), targetIdx, fieldIdx) : [];
@@ -1239,14 +1427,38 @@ export function applyFieldIntent(
     // Case 1: User explicitly chose ALL_SHARED when editing a shared $ctx lookup -> update existing $ctx in place!
     if (prevBackedCtx && prevPeers.length > 0 && scope === 'ALL_SHARED') {
       const existingCv = dsl.contextVars.find((c) => c.name.trim().toLowerCase() === prevBackedCtx.toLowerCase());
-      const peerCols = new Set<string>([intent.returnCol]);
-      prevPeers.forEach((p) => {
-        const peerFm = dsl.targets[p.targetIdx]?.fieldMappings[p.fieldIdx];
-        if (peerFm?.expr) {
-          const acc = parseFieldCtxAccess(peerFm.expr);
-          if (acc?.propCol) peerCols.add(acc.propCol);
+      const existingParsed = existingCv ? parseLookupCall(existingCv.expr) : null;
+      const keepWildcard = Boolean(existingParsed?.simple?.selectCols.includes('*'));
+      const peerCols = new Set<string>(keepWildcard ? ['*'] : [intent.returnCol]);
+      if (!keepWildcard) {
+        prevPeers.forEach((p) => {
+          const peerFm = dsl.targets[p.targetIdx]?.fieldMappings[p.fieldIdx];
+          if (peerFm?.expr) {
+            const acc = parseFieldCtxAccess(peerFm.expr);
+            if (acc?.propCol) peerCols.add(acc.propCol);
+            collectCtxPropRefsFromExpr(peerFm.expr, prevBackedCtx, peerCols);
+          }
+        });
+        for (const t of dsl.targets || []) {
+          if (t.routeCondition) {
+            collectCtxPropRefsFromExpr(t.routeCondition, prevBackedCtx, peerCols);
+          }
         }
-      });
+        if (dsl.idMappingOutput?.enabled) {
+          if (dsl.idMappingOutput.oldKeyExpr) {
+            collectCtxPropRefsFromExpr(dsl.idMappingOutput.oldKeyExpr, prevBackedCtx, peerCols);
+          }
+          if (dsl.idMappingOutput.newKeyExpr) {
+            collectCtxPropRefsFromExpr(dsl.idMappingOutput.newKeyExpr, prevBackedCtx, peerCols);
+          }
+        }
+        for (const cv of dsl.contextVars || []) {
+          if (cv.name.trim().toLowerCase() === prevBackedCtx.toLowerCase()) continue;
+          if (cv.expr) {
+            collectCtxPropRefsFromExpr(cv.expr, prevBackedCtx, peerCols);
+          }
+        }
+      }
       if (existingCv) {
         existingCv.expr = buildLookupRowCtxExpr(
           dbSide,
@@ -1259,7 +1471,7 @@ export function applyFieldIntent(
         );
       }
       fm.mode = 'EXPR';
-      fm.expr = buildCtxColAccessExpr(prevBackedCtx, intent.returnCol, intent.defaultVal);
+      fm.expr = buildCtxColAccessExpr(prevBackedCtx, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
       outcome.mergedIntoCtxVar = prevBackedCtx;
@@ -1283,7 +1495,8 @@ export function applyFieldIntent(
         def.lookup.simple.table,
         def.lookup.simple.conditions,
         def.lookup.simple.orderByCol,
-        def.lookup.simple.orderDir
+        def.lookup.simple.orderDir,
+        def.lookup.simple.schema || defaultSideSchema
       );
       if (defSig === sig) {
         matchedCtxDef = def;
@@ -1307,7 +1520,7 @@ export function applyFieldIntent(
         );
       }
       fm.mode = 'EXPR';
-      fm.expr = buildCtxColAccessExpr(matchedCtxDef.name, intent.returnCol, intent.defaultVal);
+      fm.expr = buildCtxColAccessExpr(matchedCtxDef.name, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
       outcome.mergedIntoCtxVar = matchedCtxDef.name;
@@ -1324,7 +1537,14 @@ export function applyFieldIntent(
         if (tIdx === targetIdx && fIdx === fieldIdx) continue;
         const dec = decodeFieldIntent(dsl, tIdx, fIdx, t.fieldMappings[fIdx]);
         if (dec.kind === intent.kind && !dec.backedByCtxVar) {
-          const peerSig = lookupSignature(dec.kind, dec.table, dec.conditions, dec.orderByCol, dec.orderDir);
+          const peerSig = lookupSignature(
+            dec.kind,
+            dec.table,
+            dec.conditions,
+            dec.orderByCol,
+            dec.orderDir,
+            dec.schema || defaultSideSchema
+          );
           if (peerSig === sig) {
             matchingDirectPeer = { targetIdx: tIdx, fieldIdx: fIdx, intent: dec };
             break;
@@ -1344,9 +1564,14 @@ export function applyFieldIntent(
       });
       const peerFm = dsl.targets[matchingDirectPeer.targetIdx].fieldMappings[matchingDirectPeer.fieldIdx];
       peerFm.mode = 'EXPR';
-      peerFm.expr = buildCtxColAccessExpr(varName, matchingDirectPeer.intent.returnCol, matchingDirectPeer.intent.defaultVal);
+      peerFm.expr = buildCtxColAccessExpr(
+        varName,
+        matchingDirectPeer.intent.returnCol,
+        matchingDirectPeer.intent.defaultVal,
+        matchingDirectPeer.intent.defaultValIsNumeric
+      );
       fm.mode = 'EXPR';
-      fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal);
+      fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
       outcome.mergedIntoCtxVar = varName;
@@ -1365,9 +1590,13 @@ export function applyFieldIntent(
     if (canUseDbLookup) {
       const c0 = validConds[0];
       const keyArg = c0.valType === 'SOURCE_COL' ? c0.val.trim() : quoteSingle(c0.val);
-      const args = [quoteSingle(intent.table.trim()), quoteSingle(c0.col.trim()), keyArg, quoteSingle(intent.returnCol.trim())];
-      if (intent.defaultVal !== undefined && intent.defaultVal !== '') {
-        args.push(quoteSingle(intent.defaultVal));
+      const tableArg = intent.schema?.trim()
+        ? `${intent.schema.trim()}.${intent.table.trim()}`
+        : intent.table.trim();
+      const args = [quoteSingle(tableArg), quoteSingle(c0.col.trim()), keyArg, quoteSingle(intent.returnCol.trim())];
+      const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
+      if (fb !== undefined) {
+        args.push(fb);
       }
       fm.mode = 'EXPR';
       fm.expr = `dbLookup(${args.join(', ')})`;
@@ -1380,13 +1609,13 @@ export function applyFieldIntent(
       const orderSql = intent.orderByCol?.trim() ? ` ORDER BY ${intent.orderByCol.trim()} ${intent.orderDir || 'DESC'}` : '';
       const sql = `SELECT ${intent.returnCol.trim()} FROM ${fullTable}${whereParts.length ? ` WHERE ${whereParts.join(' AND ')}` : ''}${orderSql}`;
       const call = `sourceSql(${quoteDouble(sql)}${args.length ? `, ${args.join(', ')}` : ''})`;
-      const guards = validConds.filter((c) => c.valType === 'SOURCE_COL').map((c) => `${c.val.trim()} != nil`);
+      const guards = Array.from(
+        new Set(validConds.filter((c) => c.valType === 'SOURCE_COL').map((c) => `${c.val.trim()} != nil`))
+      );
       const guarded = guards.length > 0 ? `${guards.join(' && ')} ? ${call} : nil` : call;
+      const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
       fm.mode = 'EXPR';
-      fm.expr =
-        intent.defaultVal !== undefined && intent.defaultVal !== ''
-          ? `coalesce(${guarded}, ${quoteSingle(intent.defaultVal)})`
-          : guarded;
+      fm.expr = fb !== undefined ? `coalesce(${guarded}, ${fb})` : guarded;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
     } else {
@@ -1410,7 +1639,7 @@ export function applyFieldIntent(
         dsl.contextVars.push({ name: varName, expr: rowExpr });
       }
       fm.mode = 'EXPR';
-      fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal);
+      fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
       outcome.mergedIntoCtxVar = varName;
@@ -1441,20 +1670,36 @@ export function applyFieldIntent(
         dsl.contextVars.push({ name: varName, expr: call });
       }
       fm.mode = 'EXPR';
-      fm.expr = buildCtxColAccessExpr(varName, intent.isRowMode ? intent.returnCol : undefined, intent.defaultVal);
+      fm.expr = buildCtxColAccessExpr(
+        varName,
+        intent.isRowMode ? intent.returnCol : undefined,
+        intent.defaultVal,
+        intent.defaultValIsNumeric
+      );
       fm.sourceCol = undefined;
       fm.constVal = undefined;
       outcome.mergedIntoCtxVar = varName;
     } else {
+      const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
       fm.mode = 'EXPR';
-      fm.expr =
-        intent.defaultVal !== undefined && intent.defaultVal !== ''
-          ? `coalesce(${call}, ${quoteSingle(intent.defaultVal)})`
-          : call;
+      fm.expr = fb !== undefined ? `coalesce(${call}, ${fb})` : call;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
     }
     if (isTarget) maybeAddDependsOn();
+  }
+
+  // If this field previously owned a $ctx PK generator and was switched away from ID_GEN (e.g. DIRECT / UNMAPPED / LOOKUP),
+  // disable stale idMappingOutput pointing to that orphaned $ctx var once no target field references it anymore.
+  if (
+    prevIntent.kind === 'ID_GEN' &&
+    prevBackedCtx &&
+    intent.kind !== 'ID_GEN' &&
+    countCtxFieldRefs(dsl, prevBackedCtx.toLowerCase()).length === 0 &&
+    dsl.idMappingOutput?.enabled &&
+    dsl.idMappingOutput.newKeyExpr?.trim().toLowerCase() === `$ctx.${prevBackedCtx.toLowerCase()}`
+  ) {
+    dsl.idMappingOutput.enabled = false;
   }
 
   gcUnusedManagedContextVars(dsl, gcCandidates);

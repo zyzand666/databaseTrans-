@@ -27,6 +27,13 @@ import type {
   TableSummary,
 } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
+import {
+  buildColumnSelectOptions,
+  buildTableSelectOptions,
+  createTableLabelRender,
+  filterDualOption,
+  renderDualOption,
+} from '../ui/MetaSelectOptions';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
 interface Props {
@@ -57,14 +64,120 @@ function guessColumn(columns: ColumnMeta[], patterns: RegExp[], excludeNames: st
   return undefined;
 }
 
-function formatSeqPreview(prefix: string | undefined, val: number, codeLength?: number | null): string {
+const LONG_MAX_BIGINT = 9223372036854775807n;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+
+type SeqColumnFieldKey = 'codeColumn' | 'valueColumn' | 'prefixColumn' | 'lengthColumn';
+
+const SEQ_COLUMN_FIELD_LABELS: Record<SeqColumnFieldKey, string> = {
+  codeColumn: '序列编码列',
+  valueColumn: '当前值列',
+  prefixColumn: '前缀列',
+  lengthColumn: '编码位数列',
+};
+
+function detectSeqColumnConflicts(cfg: TableSequenceConfig): {
+  conflictingFields: Set<SeqColumnFieldKey>;
+  messages: string[];
+} {
+  const byCol = new Map<string, Array<{ key: SeqColumnFieldKey; label: string; raw: string }>>();
+  const keys: SeqColumnFieldKey[] = ['codeColumn', 'valueColumn', 'prefixColumn', 'lengthColumn'];
+  for (const key of keys) {
+    const raw = (cfg[key] || '').trim();
+    if (!raw) continue;
+    const lower = raw.toLowerCase();
+    const list = byCol.get(lower) || [];
+    list.push({ key, label: SEQ_COLUMN_FIELD_LABELS[key], raw });
+    byCol.set(lower, list);
+  }
+  const conflictingFields = new Set<SeqColumnFieldKey>();
+  const messages: string[] = [];
+  for (const group of byCol.values()) {
+    if (group.length > 1) {
+      group.forEach((g) => conflictingFields.add(g.key));
+      const labels = group.map((g) => `「${g.label}」`).join('、');
+      messages.push(`${labels} 不能同时选择同一列（${group[0].raw}）`);
+    }
+  }
+  return { conflictingFields, messages };
+}
+
+function parseSeqBigInt(val: number | string | null | undefined): bigint | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return null;
+    return BigInt(Math.trunc(val));
+  }
+  const trimmed = String(val).trim();
+  if (!trimmed) return null;
+  if (/^-?\d+$/.test(trimmed)) {
+    try {
+      return BigInt(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function toSeqNumberOrString(val: bigint): number | string {
+  if (val <= MAX_SAFE_BIGINT && val >= MIN_SAFE_BIGINT) {
+    return Number(val);
+  }
+  return val.toString();
+}
+
+function computeNextSeqBigInt(
+  item: TableSequenceEntry,
+  targetMode: TableSequenceConfig['valueMode'],
+  sourceMode?: TableSequenceConfig['valueMode']
+): bigint {
+  // If preview came back in the exact same valueMode, trust server nextPreview directly
+  if (sourceMode && sourceMode === targetMode) {
+    const serverNext = parseSeqBigInt(item.nextPreview);
+    if (serverNext !== null) return serverNext;
+  }
+  // Backend NULL rows start at 1 under both LAST_USED and NEXT_VALUE
+  const isNullVal =
+    Boolean(item.currentValueNull) ||
+    item.currentValue === null ||
+    item.currentValue === undefined ||
+    String(item.currentValue).trim() === '';
+  if (isNullVal) {
+    return 1n;
+  }
+  const cur = parseSeqBigInt(item.currentValue);
+  if (cur === null) {
+    return 1n;
+  }
+  // In LAST_USED mode, backend maps DB NULL -> currentValue=0 (nextPreview=1).
+  // When switching locally to NEXT_VALUE, avoid mis-estimating such 0/NULL rows as 0.
+  if (targetMode === 'NEXT_VALUE') {
+    if (sourceMode === 'LAST_USED' && cur === 0n) {
+      return 1n;
+    }
+    return cur;
+  }
+  return cur >= LONG_MAX_BIGINT ? LONG_MAX_BIGINT : cur + 1n;
+}
+
+function formatSeqPreview(
+  prefix: string | undefined,
+  val: number | string | bigint | null | undefined,
+  codeLength?: number | null
+): string {
   const safePrefix = (prefix || '').trim();
-  const raw = String(val);
-  const width = typeof codeLength === 'number' && Number.isFinite(codeLength) ? Math.max(0, Math.floor(codeLength)) : 0;
+  const bi = typeof val === 'bigint' ? val : parseSeqBigInt(val);
+  const raw = bi !== null ? bi.toString() : String(val ?? '');
+  const width =
+    typeof codeLength === 'number' && Number.isFinite(codeLength)
+      ? Math.max(0, Math.floor(codeLength))
+      : 0;
   if (width <= 0 || raw.length >= width) {
     return `${safePrefix}${raw}`;
   }
-  if (val < 0) {
+  if (raw.startsWith('-')) {
     const zeros = '0'.repeat(Math.max(0, width - raw.length));
     return `${safePrefix}-${zeros}${raw.slice(1)}`;
   }
@@ -90,6 +203,40 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
   const resolvedSchema = useMemo(
     () => (config.schema?.trim() || project?.targetSchema || ''),
     [config.schema, project?.targetSchema]
+  );
+
+  const columnConflictState = useMemo(() => detectSeqColumnConflicts(config), [config]);
+  const hasColumnConflict = columnConflictState.messages.length > 0;
+
+  const tableSelectOptions = useMemo(() => buildTableSelectOptions(targetTables), [targetTables]);
+  const tableCommentMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    targetTables.forEach((t) => {
+      if (t.tableName && t.comment) {
+        map[t.tableName.toLowerCase()] = t.comment;
+      }
+    });
+    return map;
+  }, [targetTables]);
+  const tableLabelRender = useMemo(() => createTableLabelRender(tableCommentMap), [tableCommentMap]);
+
+  const columnSelectOptions = useMemo(
+    () =>
+      buildColumnSelectOptions(
+        tableColumns.map((c) => ({
+          value: c.name,
+          displayName: c.name,
+          nativeType: c.nativeType,
+          canonicalType: c.canonicalType,
+          length: c.length,
+          precision: c.precision,
+          scale: c.scale,
+          nullable: c.nullable,
+          primaryKey: c.primaryKey,
+          comment: c.comment,
+        }))
+      ),
+    [tableColumns]
   );
 
   const loadTargetTables = useCallback(
@@ -193,6 +340,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
         if (!silent) message.warning('请先选择序列表、序列编码列与当前值列');
         return null;
       }
+      const conflicts = detectSeqColumnConflicts(draft);
+      if (conflicts.messages.length > 0) {
+        if (!silent) message.error(`字段配置冲突：${conflicts.messages.join('；')}`);
+        return null;
+      }
       setPreviewLoading(true);
       try {
         const res = await api.previewTableSequence(project.id, draft);
@@ -216,16 +368,17 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
         return res;
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : '预览序列表失败';
-        setPreviewRes({
+        const errRes: TableSequencePreviewRes = {
           valid: false,
           message: msg,
           totalCount: 0,
           truncated: false,
           entries: [],
-        });
+        };
+        setPreviewRes(errRes);
         setPreviewStale(false);
         if (!silent) message.error(msg);
-        return null;
+        return errRes;
       } finally {
         setPreviewLoading(false);
       }
@@ -285,7 +438,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     setPreviewStale(true);
     setConfig((prev) => ({
       ...prev,
-      enabled: true,
+      enabled: tbl ? true : prev.enabled,
       tableName: tbl || '',
       codeColumn: '',
       valueColumn: '',
@@ -301,21 +454,22 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
 
   const hasPrefixCol = Boolean(config.prefixColumn?.trim() || previewRes?.prefixColumn?.trim());
   const hasLengthCol = Boolean(config.lengthColumn?.trim() || previewRes?.lengthColumn?.trim());
+  const valueModeChangedSincePreview = Boolean(
+    previewRes?.valid && previewRes.valueMode && previewRes.valueMode !== config.valueMode
+  );
 
   const computedEntries = useMemo<TableSequenceEntry[]>(() => {
     const list = previewRes?.entries || [];
     return list.map((item) => {
-      const nextNum =
-        config.valueMode === 'NEXT_VALUE'
-          ? (item.currentValue ?? 1)
-          : (item.currentValue ?? 0) + 1;
+      const nextBig = computeNextSeqBigInt(item, config.valueMode, previewRes?.valueMode);
+      const nextVal = toSeqNumberOrString(nextBig);
       return {
         ...item,
-        nextPreview: nextNum,
-        formattedNextPreview: formatSeqPreview(item.prefix, nextNum, item.codeLength),
+        nextPreview: nextVal,
+        formattedNextPreview: formatSeqPreview(item.prefix, nextBig, item.codeLength),
       };
     });
-  }, [previewRes?.entries, config.valueMode]);
+  }, [previewRes?.entries, previewRes?.valueMode, config.valueMode]);
 
   const handleSave = async () => {
     if (!project?.id) return;
@@ -332,33 +486,50 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
         message.warning('启用后请选择当前值列');
         return;
       }
+      if (hasColumnConflict) {
+        message.error(`请先修正列配置冲突：${columnConflictState.messages.join('；')}`);
+        return;
+      }
     }
     setSaving(true);
     try {
       const saved = await api.saveTableSequenceConfig(project.id, config);
       setConfig(saved);
       let entries: TableSequenceEntry[] = [];
+      let previewWarningMsg: string | null = null;
       if (saved.enabled && saved.tableName && saved.codeColumn && saved.valueColumn) {
-        if (!previewStale && previewRes?.valid) {
+        const needsRePreview =
+          previewStale ||
+          !previewRes?.valid ||
+          (Boolean(previewRes.valueMode) && previewRes.valueMode !== saved.valueMode);
+        if (!needsRePreview && previewRes?.valid) {
           entries = computedEntries;
         } else {
           const res = await runPreview(saved, true);
           if (res?.valid) {
             entries = (res.entries || []).map((item) => {
-              const nextNum =
-                saved.valueMode === 'NEXT_VALUE'
-                  ? (item.currentValue ?? 1)
-                  : (item.currentValue ?? 0) + 1;
+              const nextBig = computeNextSeqBigInt(item, saved.valueMode, res.valueMode);
+              const nextVal = toSeqNumberOrString(nextBig);
               return {
                 ...item,
-                nextPreview: nextNum,
-                formattedNextPreview: formatSeqPreview(item.prefix, nextNum, item.codeLength),
+                nextPreview: nextVal,
+                formattedNextPreview: formatSeqPreview(item.prefix, nextBig, item.codeLength),
               };
             });
+          } else {
+            previewWarningMsg = res?.message || '序列表实时预览校验未通过，请稍后重新测试连接';
           }
         }
       }
-      message.success(saved.enabled ? '业务序列表配置已保存，可在任意映射公式中使用 tableSeq(...)' : '已关闭业务序列表配置');
+      if (previewWarningMsg) {
+        message.warning(`业务序列表配置已保存，但实时校验未通过：${previewWarningMsg}`);
+      } else {
+        message.success(
+          saved.enabled
+            ? '业务序列表配置已保存，可在任意映射公式中使用 tableSeq(...)'
+            : '已关闭业务序列表配置'
+        );
+      }
       onSaved?.(saved, entries);
       onClose();
     } catch (e: unknown) {
@@ -397,7 +568,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       open={open}
       onClose={onClose}
       width={860}
-      destroyOnClose={false}
+      destroyOnHidden={false}
       extra={
         <Space size={8}>
           <Button onClick={onClose}>取消</Button>
@@ -460,19 +631,24 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               <Col span={8}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     alignItems: 'center',
+                    gap: 4,
                     fontSize: 'var(--fs-xs)',
                     color: 'var(--text-secondary)',
                     marginBottom: 4,
+                    whiteSpace: 'nowrap',
                   }}
                 >
-                  目标 Schema（默认项目目标库）
+                  <span>目标 Schema</span>
+                  <Tooltip title="留空则默认使用项目目标库 Schema">
+                    <HelpCircle size={12} style={{ color: 'var(--text-subtle)' }} />
+                  </Tooltip>
                 </div>
                 <Input
                   className="mono"
-                  placeholder={project?.targetSchema || '默认目标 Schema'}
+                  placeholder={project?.targetSchema ? `默认：${project.targetSchema}` : '留空默认项目目标库 Schema'}
                   value={config.schema || ''}
                   onChange={(e) => {
                     const nextSchema = e.target.value;
@@ -486,7 +662,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               <Col span={16}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
@@ -510,16 +686,18 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Select
                   showSearch
                   allowClear
+                  className="mono"
                   style={{ width: '100%' }}
                   loading={tablesLoading}
                   placeholder="选择目标库中的公共序列表（如 SYS_SEQ_TABLE）"
                   value={config.tableName || undefined}
                   onChange={(v) => handleTableChange(v || '')}
-                  optionFilterProp="label"
-                  options={targetTables.map((t) => ({
-                    value: t.tableName,
-                    label: t.comment ? `${t.tableName} (${t.comment})` : t.tableName,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  labelRender={tableLabelRender}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 480 } } }}
+                  options={tableSelectOptions}
                 />
               </Col>
             </Row>
@@ -528,7 +706,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               <Col span={12}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 4,
@@ -545,6 +723,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Select
                   showSearch
                   allowClear
+                  className="mono"
+                  status={columnConflictState.conflictingFields.has('codeColumn') ? 'error' : undefined}
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="选择编码列（如 SEQ_CODE）"
@@ -554,17 +734,17 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     setPreviewRes(null);
                     setPreviewStale(true);
                   }}
-                  optionFilterProp="label"
-                  options={tableColumns.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
+                  options={columnSelectOptions}
                 />
               </Col>
               <Col span={12}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 4,
@@ -581,6 +761,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Select
                   showSearch
                   allowClear
+                  className="mono"
+                  status={columnConflictState.conflictingFields.has('valueColumn') ? 'error' : undefined}
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="选择数值列（如 CUR_VAL）"
@@ -590,11 +772,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     setPreviewRes(null);
                     setPreviewStale(true);
                   }}
-                  optionFilterProp="label"
-                  options={tableColumns.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
+                  options={columnSelectOptions}
                 />
               </Col>
             </Row>
@@ -603,7 +785,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               <Col span={12}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 4,
@@ -620,6 +802,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Select
                   showSearch
                   allowClear
+                  className="mono"
+                  status={columnConflictState.conflictingFields.has('prefixColumn') ? 'error' : undefined}
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="不选则不自动拼接前缀（如 SEQ_PREFIX）"
@@ -629,17 +813,17 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     setPreviewRes(null);
                     setPreviewStale(true);
                   }}
-                  optionFilterProp="label"
-                  options={tableColumns.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
+                  options={columnSelectOptions}
                 />
               </Col>
               <Col span={12}>
                 <div
                   style={{
-                    height: 22,
+                    minHeight: 22,
                     display: 'flex',
                     alignItems: 'center',
                     gap: 4,
@@ -656,6 +840,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Select
                   showSearch
                   allowClear
+                  className="mono"
+                  status={columnConflictState.conflictingFields.has('lengthColumn') ? 'error' : undefined}
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="不选则不自动补零（如 SEQ_LEN）"
@@ -665,14 +851,28 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                     setPreviewRes(null);
                     setPreviewStale(true);
                   }}
-                  optionFilterProp="label"
-                  options={tableColumns.map((c) => ({
-                    value: c.name,
-                    label: c.comment ? `${c.name} (${c.comment})` : `${c.name} [${c.nativeType || c.canonicalType}]`,
-                  }))}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
+                  options={columnSelectOptions}
                 />
               </Col>
             </Row>
+
+            {hasColumnConflict && (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginTop: 12 }}
+                message="检测到字段选择冲突"
+                description={
+                  <div style={{ fontSize: 'var(--fs-xs)' }}>
+                    {columnConflictState.messages.join('；')}。请为各个角色选择互不相同的列后再预览或保存。
+                  </div>
+                }
+              />
+            )}
 
             <div style={{ marginTop: 14 }}>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 6 }}>
@@ -771,10 +971,21 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
               />
             )}
 
+            {valueModeChangedSincePreview && (
+              <Alert
+                type="info"
+                showIcon
+                icon={<AlertTriangle size={14} />}
+                message="当前值语义已切换，下方「首条预计发号」为本地同步推算结果（NULL 空值行均按 1 起步），建议点击右上角「测试并预览序列表」以数据库实测值为准"
+                style={{ marginBottom: 10 }}
+              />
+            )}
+
             {filteredEntries.length > 0 ? (
               <Table<TableSequenceEntry>
                 size="small"
                 rowKey="code"
+                scroll={{ x: 'max-content' }}
                 dataSource={filteredEntries}
                 pagination={{ pageSize: 8, showSizeChanger: false, showTotal: (t) => `共 ${t} 个编码` }}
                 columns={[
@@ -820,9 +1031,14 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   {
                     title: '当前值',
                     dataIndex: 'currentValue',
-                    width: 90,
+                    width: 110,
                     align: 'right',
-                    render: (v: number) => <span className="mono">{v}</span>,
+                    render: (v: number | string | null | undefined, r: TableSequenceEntry) =>
+                      r.currentValueNull || v === null || v === undefined ? (
+                        <span className="mono" style={{ color: 'var(--text-subtle)' }}>NULL</span>
+                      ) : (
+                        <span className="mono">{String(v)}</span>
+                      ),
                   },
                   {
                     title: '首条预计发号',

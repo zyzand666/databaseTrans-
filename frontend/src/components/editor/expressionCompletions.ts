@@ -1505,7 +1505,7 @@ export function computeWordEndTo(
   const limit = maxEnd !== undefined ? Math.min(doc.length, maxEnd) : doc.length;
   if (pos >= limit) return pos;
   const ahead = doc.sliceString(pos, Math.min(limit, pos + 128));
-  const tail = ahead.match(/^[A-Za-z0-9_]+/);
+  const tail = ahead.match(/^[A-Za-z0-9_$\u4e00-\u9fa5]+/);
   return tail ? Math.min(limit, pos + tail[0].length) : pos;
 }
 
@@ -1664,9 +1664,9 @@ function tokenizeSqlSimple(cleanedSql: string): SqlSimpleToken[] {
       i = j < len ? j + 1 : j;
       continue;
     }
-    if (/[A-Za-z_]/.test(ch)) {
+    if (/[A-Za-z_\u4e00-\u9fa5]/.test(ch)) {
       let j = i + 1;
-      while (j < len && /[A-Za-z0-9_$]/.test(cleanedSql[j])) j++;
+      while (j < len && /[A-Za-z0-9_$\u4e00-\u9fa5]/.test(cleanedSql[j])) j++;
       const text = cleanedSql.slice(i, j);
       tokens.push({ kind: 'ident', text, upper: text.toUpperCase(), quoted: false });
       i = j;
@@ -2301,7 +2301,7 @@ function buildTargetTableCompletion(
 }
 
 // ==================== targetRow / sourceRow SELECT Projection Parser (for $ctx.xxx. completion) ====================
-interface SelectProjectionItem {
+export interface SelectProjectionItem {
   wildcard?: boolean;
   tableAlias?: string;
   outputName?: string;
@@ -2332,11 +2332,29 @@ function extractRowLookupSql(expr: string): { kind: 'target' | 'source'; sql: st
   return out ? { kind, sql: out } : null;
 }
 
-function extractSelectProjections(sql: string): SelectProjectionItem[] {
+export function extractSelectProjections(sql: string): SelectProjectionItem[] {
   const cleaned = stripSqlCommentsAndLiterals(sql);
-  const selectMatch = /\bSELECT\b(?:\s+(?:DISTINCT|ALL))?(?:\s+TOP\s+\d+)?\s+/i.exec(cleaned);
-  if (!selectMatch || selectMatch.index === undefined) return [];
-  const start = selectMatch.index + selectMatch[0].length;
+  // Find the top-level (depth 0) SELECT clause so WITH CTEs like `WITH cte AS (SELECT ...) SELECT a, b FROM cte` resolve the outer projection.
+  let start = -1;
+  let scanDepth = 0;
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '(') {
+      scanDepth++;
+    } else if (ch === ')') {
+      scanDepth = Math.max(0, scanDepth - 1);
+    } else if (scanDepth === 0) {
+      const prevOk = i === 0 || /[\s);]/.test(cleaned[i - 1]);
+      if (prevOk) {
+        const m = /^SELECT\b(?:\s+(?:DISTINCT|ALL))?(?:\s+TOP\s+\d+)?\s+/i.exec(cleaned.slice(i));
+        if (m) {
+          start = i + m[0].length;
+          break;
+        }
+      }
+    }
+  }
+  if (start < 0) return [];
 
   // Locate top-level FROM (depth 0)
   let depth = 0;
@@ -2381,7 +2399,7 @@ function extractSelectProjections(sql: string): SelectProjectionItem[] {
       items.push({ wildcard: true });
       continue;
     }
-    const aliasStar = rawPart.match(/^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.\*$/);
+    const aliasStar = rawPart.match(/^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))\.\*$/);
     if (aliasStar) {
       items.push({ wildcard: true, tableAlias: aliasStar[1] || aliasStar[2] || aliasStar[3] });
       continue;
@@ -2389,13 +2407,13 @@ function extractSelectProjections(sql: string): SelectProjectionItem[] {
 
     // Explicit AS alias
     const asMatch = rawPart.match(
-      /^([\s\S]+?)\s+\bAS\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/i
+      /^([\s\S]+?)\s+\bAS\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))$/i
     );
     if (asMatch) {
       const lhs = asMatch[1].trim();
       const alias = asMatch[2] || asMatch[3] || asMatch[4];
       const simpleCol = lhs.match(
-        /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+        /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))$/
       );
       items.push({
         outputName: alias,
@@ -2407,7 +2425,7 @@ function extractSelectProjections(sql: string): SelectProjectionItem[] {
 
     // Simple column reference without alias: [tbl.]col
     const bareCol = rawPart.match(
-      /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+      /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))$/
     );
     if (bareCol) {
       const colName = bareCol[4] || bareCol[5] || bareCol[6];
@@ -2421,14 +2439,14 @@ function extractSelectProjections(sql: string): SelectProjectionItem[] {
 
     // Implicit alias (space separated at end): expr alias
     const implicitAlias = rawPart.match(
-      /^([\s\S]+?)\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+      /^([\s\S]+?)\s+(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))$/
     );
     if (implicitAlias) {
       const lhs = implicitAlias[1].trim();
       const alias = implicitAlias[2] || implicitAlias[3] || implicitAlias[4];
       if (!SQL_NON_ALIAS_KEYWORDS.has(alias.toUpperCase())) {
         const simpleCol = lhs.match(
-          /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))$/
+          /^(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))\.)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_$\u4e00-\u9fa5]*))$/
         );
         items.push({
           outputName: alias,
@@ -2927,7 +2945,8 @@ export function createAviatorCompletionSource(
         const from = strScan.contentStart;
         const options: Completion[] = [];
         for (const item of data.tableSequenceCodes || []) {
-          const sc = matchScore(q, item.code);
+          const secondary = [item.prefix, item.formattedNextPreview].filter(Boolean).join(' ');
+          const sc = matchScore(q, item.code, secondary || undefined);
           if (sc === null) continue;
           const previewDisplay = item.formattedNextPreview || (item.nextPreview !== undefined ? String(item.nextPreview) : undefined);
           const detailText =

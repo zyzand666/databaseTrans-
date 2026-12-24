@@ -55,6 +55,7 @@ import {
   computeWordEndTo,
   detectSqlCursorContext,
   extractSqlTableRefs,
+  isInsideSqlLiteralOrComment,
   type SqlTableRef,
 } from './expressionCompletions';
 
@@ -369,15 +370,34 @@ async function loadSqlTableColumnsCached(
   return p;
 }
 
-function sqlMatchScore(query: string, primary: string, secondary?: string): number | null {
+function sqlMatchScore(query: string, primary: string, secondary?: string, extra?: string): number | null {
   const q = query.trim().toLowerCase();
   if (!q) return 0;
   const p = primary.toLowerCase();
   if (p === q) return 100;
   if (p.startsWith(q)) return 80;
   if (p.includes(q)) return 55;
-  if (secondary && secondary.toLowerCase().includes(q)) return 40;
+  const qCompact = q.replace(/[_\s-]+/g, '');
+  const pCompact = p.replace(/[_\s-]+/g, '');
+  if (qCompact) {
+    if (pCompact === qCompact) return 75;
+    if (pCompact.startsWith(qCompact)) return 65;
+    if (pCompact.includes(qCompact)) return 48;
+  }
+  if (secondary) {
+    const s = secondary.toLowerCase();
+    if (s.includes(q) || (qCompact && s.replace(/[_\s-]+/g, '').includes(qCompact))) return 40;
+  }
+  if (extra) {
+    const e = extra.toLowerCase();
+    if (e.includes(q) || (qCompact && e.replace(/[_\s-]+/g, '').includes(qCompact))) return 32;
+  }
   return null;
+}
+
+function getSqlColMatchExtra(col: SqlTableColumnOption): string {
+  const typeText = formatColumnType(col) || col.nativeType || '';
+  return col.primaryKey ? `${typeText} pk 主键`.trim() : typeText;
 }
 
 function formatSqlColDetail(col: SqlTableColumnOption, tableLabel?: string): string {
@@ -437,6 +457,7 @@ interface InnerCodeMirrorProps {
   onChange: (next: string) => void;
   placeholder?: string;
   mode: 'query' | 'dml';
+  tableRoleLabel?: string;
   minHeight: number;
   maxHeight?: number;
   tables: TableSummary[];
@@ -452,6 +473,7 @@ function InnerSqlCodeMirror({
   onChange,
   placeholder,
   mode,
+  tableRoleLabel,
   minHeight,
   maxHeight,
   tables,
@@ -467,6 +489,7 @@ function InnerSqlCodeMirror({
   onChangeRef.current = onChange;
   const metaRef = useRef({
     mode,
+    tableRoleLabel,
     tables,
     sourceColumns,
     defaultSchema,
@@ -475,6 +498,7 @@ function InnerSqlCodeMirror({
   });
   metaRef.current = {
     mode,
+    tableRoleLabel,
     tables,
     sourceColumns,
     defaultSchema,
@@ -511,12 +535,13 @@ function InnerSqlCodeMirror({
     const completionSource: CompletionSource = async (ctx: CompletionContext): Promise<CompletionResult | null> => {
       const {
         mode: curMode,
+        tableRoleLabel: customTableRoleLabel,
         tables: curTables,
         sourceColumns: curSourceCols,
         defaultSchema: curDefSchema,
         keywordAndFuncCompletions: kwAndFn,
       } = metaRef.current;
-      const tableRoleLabel = curMode === 'dml' ? '目标库表' : '老库表';
+      const tableRoleLabel = customTableRoleLabel || (curMode === 'dml' ? '目标库表' : '老库表');
       const fullSql = ctx.state.doc.toString();
       const sqlBefore = ctx.state.doc.sliceString(0, ctx.pos);
 
@@ -559,6 +584,11 @@ function InnerSqlCodeMirror({
         tableRefs.some(isTargetTablePlaceholderRef) || /\$\{targetTable\}/i.test(fullSql);
       const wordEndTo = computeWordEndTo(ctx.state.doc, ctx.pos);
 
+      // Suppress completions (including '@' trigger like 'a@b.com') inside SQL string literals or comments
+      if (isInsideSqlLiteralOrComment(sqlBefore)) {
+        return null;
+      }
+
       // 1. '@' / '＠' quick trigger (searches tables, dynamically loaded columns, static columns, functions, keywords)
       const atWord = ctx.matchBefore(/[@＠][A-Za-z0-9_$\u4e00-\u9fa5]*/);
       if (atWord) {
@@ -574,7 +604,7 @@ function InnerSqlCodeMirror({
           for (const col of cols) {
             const k = `col::${col.name.toLowerCase()}`;
             if (seen.has(k)) continue;
-            const sc = sqlMatchScore(q, col.name, col.comment);
+            const sc = sqlMatchScore(q, col.name, col.comment, getSqlColMatchExtra(col));
             if (sc === null) continue;
             seen.add(k);
             scored.push({
@@ -592,7 +622,7 @@ function InnerSqlCodeMirror({
           for (const col of curSourceCols) {
             const k = `col::${col.name.toLowerCase()}`;
             if (seen.has(k)) continue;
-            const sc = sqlMatchScore(q, col.name, col.comment);
+            const sc = sqlMatchScore(q, col.name, col.comment, getSqlColMatchExtra(col));
             if (sc === null) continue;
             seen.add(k);
             scored.push({
@@ -715,7 +745,7 @@ function InnerSqlCodeMirror({
           for (const col of cols) {
             const k = col.name.toLowerCase();
             if (seen.has(k)) continue;
-            const sc = sqlMatchScore(query, col.name, col.comment);
+            const sc = sqlMatchScore(query, col.name, col.comment, getSqlColMatchExtra(col));
             if (sc === null) continue;
             seen.add(k);
             scored.push({
@@ -738,7 +768,7 @@ function InnerSqlCodeMirror({
             ? `当前目标表 (${matchedPlaceholderRef.alias})`
             : '当前目标表';
           for (const col of curSourceCols) {
-            const sc = sqlMatchScore(query, col.name, col.comment);
+            const sc = sqlMatchScore(query, col.name, col.comment, getSqlColMatchExtra(col));
             if (sc === null) continue;
             scored.push({
               score: sc + 100 + (col.primaryKey ? 5 : 0),
@@ -810,7 +840,7 @@ function InnerSqlCodeMirror({
         for (const col of cols) {
           const k = `${(ref.alias || tableName).toLowerCase()}::${col.name.toLowerCase()}`;
           if (seenCols.has(k)) continue;
-          const sc = sqlMatchScore(query, col.name, col.comment);
+          const sc = sqlMatchScore(query, col.name, col.comment, getSqlColMatchExtra(col));
           if (sc === null) continue;
           seenCols.add(k);
           scored.push({
@@ -841,7 +871,7 @@ function InnerSqlCodeMirror({
         for (const col of curSourceCols) {
           const low = col.name.toLowerCase();
           if (loadedColNames.has(low)) continue;
-          const sc = sqlMatchScore(query, col.name, col.comment);
+          const sc = sqlMatchScore(query, col.name, col.comment, getSqlColMatchExtra(col));
           if (sc === null) continue;
           scored.push({
             score: sc + (isColCtx ? 105 : 60) + (col.primaryKey ? 5 : 0),
@@ -986,6 +1016,7 @@ export interface SqlCodeEditorProps {
   onChange?: (val: string) => void;
   placeholder?: string;
   mode?: 'query' | 'dml';
+  tableRoleLabel?: string;
   /** Optional alias for sourceTables (e.g. targetTables in DML mode) */
   tables?: TableSummary[];
   sourceTables?: TableSummary[];
@@ -1006,6 +1037,7 @@ export default function SqlCodeEditor({
   onChange,
   placeholder,
   mode = 'query',
+  tableRoleLabel,
   tables,
   sourceTables = [],
   sourceColumns = [],
@@ -1022,7 +1054,7 @@ export default function SqlCodeEditor({
   const safeOnChange = onChange || (() => {});
   const effectiveTables = tables ?? sourceTables;
   const isDml = mode === 'dml';
-  const tableRoleText = isDml ? '目标库表' : '老库表';
+  const tableRoleText = tableRoleLabel || (isDml ? '目标库表' : '老库表');
   const inlineViewRef = useRef<EditorView | null>(null);
   const modalViewRef = useRef<EditorView | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -1043,7 +1075,19 @@ export default function SqlCodeEditor({
       });
     });
     SQL_FUNCTIONS.forEach((fn) => {
-      list.push({ label: fn, type: 'function', apply: `${fn}()`, detail: '函数' });
+      list.push({
+        label: fn,
+        type: 'function',
+        detail: '函数',
+        apply: (view, completion, from, to) => {
+          const insert = `${fn}()`;
+          view.dispatch({
+            changes: { from, to, insert },
+            selection: { anchor: from + fn.length + 1 },
+            annotations: pickedCompletion.of(completion),
+          });
+        },
+      });
     });
     return list;
   }, [isDml]);
@@ -1216,6 +1260,7 @@ export default function SqlCodeEditor({
             onChange={safeOnChange}
             placeholder={placeholder}
             mode={mode}
+            tableRoleLabel={tableRoleText}
             minHeight={minHeight}
             tables={effectiveTables}
             sourceColumns={sourceColumns}
@@ -1280,6 +1325,7 @@ export default function SqlCodeEditor({
             onChange={safeOnChange}
             placeholder={placeholder}
             mode={mode}
+            tableRoleLabel={tableRoleText}
             minHeight={560}
             maxHeight={760}
             tables={effectiveTables}

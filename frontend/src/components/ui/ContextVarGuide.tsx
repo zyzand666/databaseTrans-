@@ -259,21 +259,8 @@ export function ContextVarGuideModalTrigger({
                               <button
                                 type="button"
                                 aria-label="复制公式"
+                                className={`ctx-guide-copy-btn${isCopied ? ' is-copied' : ''}`}
                                 onClick={(e) => handleCopyExpr(e, tpl.key, expr)}
-                                style={{
-                                  flexShrink: 0,
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  width: 24,
-                                  height: 24,
-                                  padding: 0,
-                                  borderRadius: 5,
-                                  border: '1px solid var(--border-default)',
-                                  background: 'var(--bg-surface)',
-                                  color: isCopied ? 'var(--status-green-text)' : 'var(--text-muted)',
-                                  cursor: 'pointer',
-                                }}
                               >
                                 {isCopied ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} strokeWidth={1.8} />}
                               </button>

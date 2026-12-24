@@ -81,52 +81,93 @@ public class SourceDataProfiler {
             String sampleSql = srcDialect.sqlQuoter().wrapLimit(compiled.getSql(), safeLimit);
             result.setSampleSql(sampleSql);
 
-            try (Statement st = conn.createStatement()) {
-                try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
-                try { st.setMaxRows(safeLimit); } catch (Throwable ignored) {}
-                try { st.setFetchSize(Math.min(500, safeLimit)); } catch (Throwable ignored) {}
-
-                try (ResultSet rs = st.executeQuery(sampleSql)) {
-                    ResultSetMetaData rsmd = rs.getMetaData();
-                    int colCount = rsmd.getColumnCount();
-                    List<ColAccumulator> accs = new ArrayList<ColAccumulator>(colCount);
-                    for (int i = 1; i <= colCount; i++) {
-                        String colName = i <= compiled.getColumnAliases().size()
-                                ? compiled.getColumnAliases().get(i - 1)
-                                : rsmd.getColumnLabel(i);
-                        ColumnMeta cm = i <= compiled.getColumnMetas().size()
-                                ? compiled.getColumnMetas().get(i - 1)
-                                : null;
-                        accs.add(new ColAccumulator(colName, cm));
+            boolean origReadOnly = false;
+            boolean readOnlyChanged = false;
+            try {
+                origReadOnly = conn.isReadOnly();
+                if (!origReadOnly) {
+                    conn.setReadOnly(true);
+                    readOnlyChanged = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                boolean isCustomSql = sourceSpec != null && "CUSTOM_SQL".equalsIgnoreCase(sourceSpec.getMode());
+                try {
+                    executeProfileQuery(conn, sampleSql, safeLimit, compiled, srcDialect, result);
+                } catch (Exception firstEx) {
+                    if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
+                        result.getColumns().clear();
+                        result.getColumnList().clear();
+                        result.setSampledRows(0);
+                        sampleSql = compiled.getSql();
+                        result.setSampleSql(sampleSql);
+                        executeProfileQuery(conn, sampleSql, safeLimit, compiled, srcDialect, result);
+                    } else {
+                        throw firstEx;
                     }
-
-                    int rowCount = 0;
-                    while (rs.next()) {
-                        rowCount++;
-                        for (int i = 1; i <= colCount; i++) {
-                            ColAccumulator acc = accs.get(i - 1);
-                            if (acc.skipBinaryLob) {
-                                // Skip reading multi-MB BLOB/BINARY payloads during lightweight profiling
-                                Object probe = rs.getObject(i);
-                                acc.acceptBinaryPresence(probe != null);
-                                continue;
-                            }
-                            Object val = srcDialect.typeMapper().readValue(rs, i, acc.meta);
-                            acc.accept(val);
-                        }
-                    }
-
-                    result.setSampledRows(rowCount);
-                    for (ColAccumulator acc : accs) {
-                        ColumnProfile cp = acc.toProfile(rowCount);
-                        result.getColumns().put(cp.getColName(), cp);
-                        result.getColumnList().add(cp);
+                }
+            } finally {
+                if (readOnlyChanged) {
+                    try {
+                        conn.setReadOnly(origReadOnly);
+                    } catch (Throwable ignored) {
                     }
                 }
             }
         }
         result.setElapsedMs(System.currentTimeMillis() - t0);
         return result;
+    }
+
+    private void executeProfileQuery(Connection conn,
+                                     String sampleSql,
+                                     int safeLimit,
+                                     SourceSqlBuilder.CompiledSourceSql compiled,
+                                     DbDialect srcDialect,
+                                     SourceProfileResult result) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            try { st.setQueryTimeout(15); } catch (Throwable ignored) {}
+            try { st.setMaxRows(safeLimit); } catch (Throwable ignored) {}
+            try { st.setFetchSize(Math.min(500, safeLimit)); } catch (Throwable ignored) {}
+
+            try (ResultSet rs = st.executeQuery(sampleSql)) {
+                ResultSetMetaData rsmd = rs.getMetaData();
+                int colCount = rsmd.getColumnCount();
+                List<String> colNames = SourceSqlBuilder.extractUniqueColumnLabels(rsmd, compiled.getColumnAliases());
+                List<ColAccumulator> accs = new ArrayList<ColAccumulator>(colCount);
+                for (int i = 1; i <= colCount; i++) {
+                    String colName = i <= colNames.size() ? colNames.get(i - 1) : rsmd.getColumnLabel(i);
+                    ColumnMeta cm = i <= compiled.getColumnMetas().size()
+                            ? compiled.getColumnMetas().get(i - 1)
+                            : null;
+                    accs.add(new ColAccumulator(colName, cm));
+                }
+
+                int rowCount = 0;
+                while (rowCount < safeLimit && rs.next()) {
+                    rowCount++;
+                    for (int i = 1; i <= colCount; i++) {
+                        ColAccumulator acc = accs.get(i - 1);
+                        if (acc.skipBinaryLob) {
+                            // Skip reading multi-MB BLOB/BINARY payloads during lightweight profiling
+                            Object probe = rs.getObject(i);
+                            acc.acceptBinaryPresence(probe != null);
+                            continue;
+                        }
+                        Object val = srcDialect.typeMapper().readValue(rs, i, acc.meta);
+                        acc.accept(val);
+                    }
+                }
+
+                result.setSampledRows(rowCount);
+                for (ColAccumulator acc : accs) {
+                    ColumnProfile cp = acc.toProfile(rowCount);
+                    result.getColumns().put(cp.getColName(), cp);
+                    result.getColumnList().add(cp);
+                }
+            }
+        }
     }
 
     private MetadataInspector buildCachedInspector(final Long dsId,

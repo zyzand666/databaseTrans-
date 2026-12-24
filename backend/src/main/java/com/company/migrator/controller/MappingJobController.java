@@ -133,11 +133,13 @@ public class MappingJobController {
             @PathVariable Long jobId,
             @RequestBody(required = false) MappingJobService.EnableIdMappingReq req) {
         MappingJobService.IdMapProviderDto res = mappingJobService.enableJobIdMapping(jobId, req);
-        try {
-            MigMappingJob summary = mappingJobService.getSummaryById(jobId);
-            auditLogService.recordSuccess("JOB", "ENABLE_ID_MAPPING", summary.getJobCode(), summary.getProjectId(),
-                    "一键开启跨任务主键对照（分组 " + res.getDomain() + "：" + res.getOldKeyExpr() + " → " + res.getNewKeyExpr() + "）");
-        } catch (Exception ignored) {
+        if (res != null && res.isModified()) {
+            try {
+                MigMappingJob summary = mappingJobService.getSummaryById(jobId);
+                auditLogService.recordSuccess("JOB", "ENABLE_ID_MAPPING", summary.getJobCode(), summary.getProjectId(),
+                        "一键开启跨任务主键对照（分组 " + res.getDomain() + "：" + res.getOldKeyExpr() + " → " + res.getNewKeyExpr() + "）");
+            } catch (Exception ignored) {
+            }
         }
         return Result.ok(res);
     }
@@ -1030,26 +1032,45 @@ public class MappingJobController {
             List<String> columns = new ArrayList<String>();
             List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
             boolean isCustomSql = "CUSTOM_SQL".equalsIgnoreCase(req.getSource().getMode());
+            boolean origReadOnly = false;
+            boolean readOnlyChanged = false;
             try {
-                executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
-            } catch (Exception firstEx) {
-                if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
-                    columns.clear();
-                    rows.clear();
-                    previewSql = compiled.getSql();
-                    try {
-                        executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
-                    } catch (Exception retryEx) {
+                origReadOnly = conn.isReadOnly();
+                if (!origReadOnly) {
+                    conn.setReadOnly(true);
+                    readOnlyChanged = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                try {
+                    executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                } catch (Exception firstEx) {
+                    if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(firstEx, compiled.getSql())) {
+                        columns.clear();
+                        rows.clear();
+                        previewSql = compiled.getSql();
+                        try {
+                            executePreviewQuery(conn, previewSql, limit, compiled, srcDialect, columns, rows);
+                        } catch (Exception retryEx) {
+                            throw new BizException(ErrorCode.ENGINE_ERR,
+                                    "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
+                                            retryEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
+                                    retryEx);
+                        }
+                    } else {
                         throw new BizException(ErrorCode.ENGINE_ERR,
                                 "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
-                                        retryEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
-                                retryEx);
+                                        firstEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
+                                firstEx);
                     }
-                } else {
-                    throw new BizException(ErrorCode.ENGINE_ERR,
-                            "源端 SQL 预览失败: " + SourceSqlBuilder.formatSourceSqlErrorHint(
-                                    firstEx, req.getSource(), project.getSourceSchema(), conn, cachedInspector),
-                            firstEx);
+                }
+            } finally {
+                if (readOnlyChanged) {
+                    try {
+                        conn.setReadOnly(origReadOnly);
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
             Map<String, Object> res = new LinkedHashMap<String, Object>();

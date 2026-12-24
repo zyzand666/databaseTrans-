@@ -126,7 +126,7 @@ export function buildColumnSelectOptions(cols: ColumnOptionInput[]): DualSelectO
       comment: c.comment || undefined,
       primaryKey: c.primaryKey,
       nullable: c.nullable,
-      searchText: `${c.displayName} ${c.value} ${c.comment || ''} ${metaType}`.toLowerCase(),
+      searchText: `${c.displayName} ${c.value} ${c.comment || ''} ${metaType}${c.primaryKey ? ' pk 主键' : ''}`.toLowerCase(),
     };
   });
 }
@@ -184,7 +184,7 @@ export function buildGroupedTargetColumnOptions(
       primaryKey: c.primaryKey,
       nullable: c.nullable,
       alreadyUsed: isMapped,
-      searchText: `${c.displayName} ${c.value} ${c.comment || ''} ${metaType}`.toLowerCase(),
+      searchText: `${c.displayName} ${c.value} ${c.comment || ''} ${metaType}${c.primaryKey ? ' pk 主键' : ''}`.toLowerCase(),
     };
     if (isMapped) {
       mapped.push(opt);
@@ -234,7 +234,17 @@ export function buildGroupedTargetColumnOptions(
 
 export function filterDualOption(input: string, option?: DualSelectOption | GroupedDualSelectOption): boolean {
   if (!option || !('value' in option)) return false;
-  return matchesFuzzyFields([option.label, option.value, option.comment, option.metaType], input);
+  return matchesFuzzyFields(
+    [
+      option.label,
+      option.value,
+      option.comment,
+      option.metaType,
+      option.searchText,
+      option.primaryKey ? 'pk 主键' : undefined,
+    ],
+    input
+  );
 }
 
 export function renderDualOption(opt: { data: DualSelectOption | GroupedDualSelectOption }) {

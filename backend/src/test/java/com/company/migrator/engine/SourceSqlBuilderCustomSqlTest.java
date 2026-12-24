@@ -222,4 +222,105 @@ class SourceSqlBuilderCustomSqlTest {
                     "SELECT * FROM A JOIN B ON A.ID = B.ID"));
         }
     }
+
+    @Test
+    void testValidateReadOnlySqlWhitelistSemicolonAndComments() {
+        // Leading whitespace, single-line/block comments, and outer parentheses before SELECT/WITH are allowed
+        Assertions.assertDoesNotThrow(() -> SourceSqlBuilder.validateReadOnlySql(
+                "  /* header comment */\n-- line comment\n (( SELECT 1 FROM DUAL ))",
+                "CUSTOM_SQL", "err"));
+        Assertions.assertDoesNotThrow(() -> SourceSqlBuilder.validateReadOnlySql(
+                "-- cte header\n(WITH c AS (SELECT 1 AS X FROM DUAL) SELECT X FROM c)",
+                "CUSTOM_SQL", "err"));
+
+        // Non-SELECT / non-WITH statements must be blocked by whitelist even if not in DML/DDL blacklist
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("SHOW TABLES", "CUSTOM_SQL", "only select"));
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("VALUES (1, 2)", "CUSTOM_SQL", "only select"));
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("EXPLAIN SELECT 1", "CUSTOM_SQL", "only select"));
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("SET SCHEMA PUBLIC", "CUSTOM_SQL", "only select"));
+
+        // Trailing semicolon must produce a clear Chinese hint
+        com.company.migrator.common.BizException semiEx = Assertions.assertThrows(
+                com.company.migrator.common.BizException.class,
+                () -> SourceSqlBuilder.validateReadOnlySql("SELECT 1 FROM DUAL;", "CUSTOM_SQL", "only select"));
+        Assertions.assertTrue(semiEx.getMessage().contains("分号"));
+        Assertions.assertTrue(semiEx.getMessage().contains("SELECT"));
+
+        // Blacklist still blocks DDL/DML and locking clauses
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("DELETE FROM T", "CUSTOM_SQL", "only select"));
+        Assertions.assertThrows(com.company.migrator.common.BizException.class, () ->
+                SourceSqlBuilder.validateReadOnlySql("SELECT * FROM T FOR UPDATE", "CUSTOM_SQL", "only select"));
+
+        // Fragment validation still allows WHERE/ON expressions without leading SELECT/WITH
+        Assertions.assertDoesNotThrow(() ->
+                SourceSqlBuilder.validateReadOnlyFragment("t0.STATUS = '1' AND t0.DEL_FLAG = 0", "source.whereClause"));
+    }
+
+    @Test
+    void testFormatSourceSqlErrorHintCauseChainAndMultiDialectUnion() {
+        // Nested cause chain extraction (depth <= 6)
+        Exception root = new java.sql.SQLException("Column count does not match; SQL statement: SELECT 1 UNION ALL SELECT 1, 2");
+        Exception mid = new IllegalStateException("wrapper layer", root);
+        Exception outer = new RuntimeException("outer failure", mid);
+        String h2Hint = SourceSqlBuilder.formatSourceSqlErrorHint(outer, null, "PUBLIC", null, null);
+        Assertions.assertTrue(h2Hint.contains("UNION / UNION ALL"));
+
+        // PostgreSQL / openGauss
+        String pgHint = SourceSqlBuilder.formatCustomSqlErrorHint(
+                new RuntimeException("ERROR: each UNION query must have the same number of columns"), "public");
+        Assertions.assertTrue(pgHint.contains("UNION / UNION ALL"));
+
+        // MySQL
+        String mysqlHint = SourceSqlBuilder.formatCustomSqlErrorHint(
+                new RuntimeException("The used SELECT statements have a different number of columns"), "testdb");
+        Assertions.assertTrue(mysqlHint.contains("UNION / UNION ALL"));
+
+        // DM8 Chinese & English column count mismatch
+        String dmHintZh = SourceSqlBuilder.formatCustomSqlErrorHint(
+                new RuntimeException("[-2207]: 集合运算列数不匹配"), "SYSDBA");
+        Assertions.assertTrue(dmHintZh.contains("UNION / UNION ALL"));
+        String dmHintEn = SourceSqlBuilder.formatCustomSqlErrorHint(
+                new RuntimeException("DM error: column count mismatch"), "SYSDBA");
+        Assertions.assertTrue(dmHintEn.contains("UNION / UNION ALL"));
+
+        // Cyclic cause chain must terminate safely without infinite loop
+        RuntimeException a = new RuntimeException("wrapper A");
+        RuntimeException b = new RuntimeException("ORA-00942: table or view does not exist", a);
+        a.initCause(b);
+        String cyclicHint = SourceSqlBuilder.formatCustomSqlErrorHint(a, "HZYH");
+        Assertions.assertTrue(cyclicHint.contains("HZYH"));
+    }
+
+    @Test
+    void testShouldFallbackUnwrappedCustomSqlOuterParensAndDm8Errors() {
+        // Outer parenthesized CTE & UNION must unwrap outer parens before detection
+        String wrappedCte = "((WITH cte AS (SELECT ID FROM T_NODE) SELECT * FROM cte))";
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("ORA-32034: unsupported use of WITH clause"), wrappedCte));
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("[-2007]: 第1行附近出现错误: 语法分析出错"), wrappedCte));
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("不支持的 WITH 子句嵌套"), wrappedCte));
+
+        String wrappedUnion = "((SELECT ID FROM A UNION ALL SELECT ID FROM B))";
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("[-2207]: 集合运算列数不匹配"), wrappedUnion));
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("ORA-01789: query block has incorrect number of result columns"), wrappedUnion));
+
+        // Branch-parenthesized UNION must NOT over-strip across separate branches
+        String branchUnion = "(SELECT ID FROM A) UNION ALL (SELECT ID FROM B)";
+        Assertions.assertTrue(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("ORA-01789: query block has incorrect number of result columns"), branchUnion));
+
+        // Simple SELECT without CTE/UNION must NOT trigger DM8 syntax fallback
+        Assertions.assertFalse(SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(
+                new RuntimeException("[-2007]: 第1行附近出现错误: 语法分析出错"),
+                "SELECT ID FROM T_NODE"));
+    }
 }

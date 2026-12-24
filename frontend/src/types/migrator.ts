@@ -868,8 +868,9 @@ export interface TableSequenceConfig {
 
 export interface TableSequenceEntry {
   code: string;
-  currentValue: number;
-  nextPreview: number;
+  currentValue: number | string | null;
+  nextPreview: number | string;
+  currentValueNull?: boolean;
   prefix?: string;
   codeLength?: number | null;
   formattedNextPreview?: string;
@@ -1841,6 +1842,8 @@ export interface IdMapProviderVo {
 }
 
 export interface EnableIdMappingReq {
+  projectId?: string;
+  expectedVersion?: number;
   oldKeyExpr?: string;
   domain?: string;
   trimOldKey?: boolean;

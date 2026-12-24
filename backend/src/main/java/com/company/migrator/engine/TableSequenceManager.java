@@ -50,6 +50,63 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
 
     private final ConcurrentHashMap<String, SequenceState> states = new ConcurrentHashMap<String, SequenceState>();
     private final ConcurrentHashMap<String, Object> codeLocks = new ConcurrentHashMap<String, Object>();
+    private final ConcurrentHashMap<String, Object> syncLocks = new ConcurrentHashMap<String, Object>();
+
+    /**
+     * 标记编码位数列（lengthColumn）存在非法配置值：无论 LIVE 还是 Dry-Run 都必须透传报错，绝不静默降级为 0。
+     */
+    private static final class InvalidSequenceLengthException extends BizException {
+        InvalidSequenceLengthException(BizException cause) {
+            super(cause.getCode(), cause.getMessage(), cause);
+        }
+    }
+
+    /**
+     * 单任务作用域代理视图：底层仍共享同一批次的 TableSequenceManager 无锁游标（多任务并行零撞号），
+     * 同时线程安全地记录本任务实际领用过的全部 seqCode（含静态字面量与动态列参数 tableSeq(t0.CODE)），
+     * 供任务完成或部分写入兜底时精确仅回写本任务相关编码，避免误提前回写并行兄弟任务尚未提交的编码。
+     */
+    public static final class JobScopedSequenceView implements TransformEngine.TableSequenceProvider {
+        private final TableSequenceManager delegate;
+        private final Set<String> usedCodes = ConcurrentHashMap.newKeySet();
+
+        JobScopedSequenceView(TableSequenceManager delegate, Collection<String> staticCodes) {
+            this.delegate = delegate;
+            if (staticCodes != null) {
+                for (String c : staticCodes) {
+                    if (c != null && !c.trim().isEmpty()) {
+                        usedCodes.add(c.trim());
+                    }
+                }
+            }
+        }
+
+        @Override
+        public long nextId(String seqCode) {
+            return nextAllocation(seqCode).getValue();
+        }
+
+        @Override
+        public TransformEngine.TableSequenceAllocation nextAllocation(String seqCode) {
+            TransformEngine.TableSequenceAllocation alloc = delegate.nextAllocation(seqCode);
+            if (seqCode != null && !seqCode.trim().isEmpty()) {
+                usedCodes.add(seqCode.trim());
+            }
+            return alloc;
+        }
+
+        public Set<String> snapshotUsedCodes() {
+            return new LinkedHashSet<String>(usedCodes);
+        }
+
+        public boolean hasUsedCodes() {
+            return !usedCodes.isEmpty();
+        }
+    }
+
+    public JobScopedSequenceView newJobScopedView(Collection<String> staticCodes) {
+        return new JobScopedSequenceView(this, staticCodes);
+    }
 
     private static final class QueriedSequenceValue {
         final long value;
@@ -198,6 +255,8 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             QueriedSequenceValue queried;
             try {
                 queried = queryCurrentValueFromTarget(code);
+            } catch (InvalidSequenceLengthException lenEx) {
+                throw lenEx;
             } catch (BizException bizEx) {
                 if (readOnly) {
                     log.debug("Read-only tableSeq('{}') fallback to {}: {}", code, defaultInitialVal, bizEx.getMessage());
@@ -290,13 +349,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                     try {
                         padWidth = parsePadWidthValue(rawLen, code);
                     } catch (BizException lenEx) {
-                        if (readOnly) {
-                            log.debug("Read-only tableSeq('{}') ignore invalid length value {}: {}",
-                                    code, rawLen, lenEx.getMessage());
-                            padWidth = 0;
-                        } else {
-                            throw lenEx;
-                        }
+                        throw new InvalidSequenceLengthException(lenEx);
                     }
                 }
 
@@ -439,7 +492,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             return results;
         }
         config.validateForUse();
-        Set<String> targetCodes = new LinkedHashSet<String>();
+        Set<String> targetCodes = new java.util.TreeSet<String>();
         if (filterCodes != null && !filterCodes.isEmpty()) {
             for (String c : filterCodes) {
                 if (c != null && !c.trim().isEmpty() && states.containsKey(c.trim())) {
@@ -480,27 +533,31 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 if (st == null || st.issuedCount.get() <= 0L) {
                     continue;
                 }
-                long newVal = st.computeSyncBackValue();
+                long newVal;
                 int updated;
-                if (st.stringValueColumn) {
-                    if (stringSelectPs == null) {
-                        stringSelectPs = tgtConn.prepareStatement(stringSelectSql);
-                        try { stringSelectPs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                Object syncLock = syncLocks.computeIfAbsent(code, k -> new Object());
+                synchronized (syncLock) {
+                    newVal = st.computeSyncBackValue();
+                    if (st.stringValueColumn) {
+                        if (stringSelectPs == null) {
+                            stringSelectPs = tgtConn.prepareStatement(stringSelectSql);
+                            try { stringSelectPs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                        }
+                        if (stringUpdatePs == null) {
+                            stringUpdatePs = tgtConn.prepareStatement(stringUpdateSql);
+                            try { stringUpdatePs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                        }
+                        updated = syncStringColumnCode(stringSelectPs, stringUpdatePs, code, newVal);
+                    } else {
+                        if (numericPs == null) {
+                            numericPs = tgtConn.prepareStatement(numericUpdateSql);
+                            try { numericPs.setQueryTimeout(30); } catch (Throwable ignored) {}
+                        }
+                        numericPs.setLong(1, newVal);
+                        numericPs.setString(2, code);
+                        numericPs.setLong(3, newVal);
+                        updated = numericPs.executeUpdate();
                     }
-                    if (stringUpdatePs == null) {
-                        stringUpdatePs = tgtConn.prepareStatement(stringUpdateSql);
-                        try { stringUpdatePs.setQueryTimeout(30); } catch (Throwable ignored) {}
-                    }
-                    updated = syncStringColumnCode(stringSelectPs, stringUpdatePs, code, newVal);
-                } else {
-                    if (numericPs == null) {
-                        numericPs = tgtConn.prepareStatement(numericUpdateSql);
-                        try { numericPs.setQueryTimeout(30); } catch (Throwable ignored) {}
-                    }
-                    numericPs.setLong(1, newVal);
-                    numericPs.setString(2, code);
-                    numericPs.setLong(3, newVal);
-                    updated = numericPs.executeUpdate();
                 }
                 SyncItemResult item = new SyncItemResult();
                 item.setCode(code);
