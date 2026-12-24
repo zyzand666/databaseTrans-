@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Button, Input, Popover, Space, Tooltip, message } from 'antd';
+import { Button, Input, Popconfirm, Popover, Space, Tooltip, message } from 'antd';
 import { AlertTriangle, ArrowRight, BookPlus, Check, Plus, RotateCcw, Sparkles, Wand2, X } from 'lucide-react';
 import { api } from '../../api/client';
 import type { ColumnMeta, DictGroupVo, FieldMappingSpec } from '../../types/migrator';
@@ -578,16 +578,24 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
                       )
                     }
                   />
-                  <button
-                    type="button"
-                    className="expr-editor-clear"
-                    aria-label="删除自定义对比行"
-                    onClick={() =>
+                  <Popconfirm
+                    title="确认删除该条自定义对比样例？"
+                    okText="确认删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    placement="topRight"
+                    onConfirm={() =>
                       setCustomExamples((prev) => prev.filter((item) => item.id !== cex.id))
                     }
                   >
-                    <X size={11} />
-                  </button>
+                    <button
+                      type="button"
+                      className="expr-editor-clear"
+                      aria-label="删除自定义对比行"
+                    >
+                      <X size={11} />
+                    </button>
+                  </Popconfirm>
                 </div>
               ))}
 

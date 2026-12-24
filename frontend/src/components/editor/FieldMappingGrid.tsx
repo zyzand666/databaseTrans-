@@ -10,7 +10,7 @@ import React, {
   useState,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Button, Checkbox, Empty, Input, Select, Tooltip, Typography } from 'antd';
+import { Button, Checkbox, Empty, Input, Popconfirm, Select, Tooltip, Typography } from 'antd';
 import {
   AlertCircle,
   AlertTriangle,
@@ -1377,17 +1377,26 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               />
             </Tooltip>
           )}
-          <Tooltip title="删除此行">
-            <Button
-              size="small"
-              danger
-              type="text"
-              style={{ width: 24, padding: 0 }}
-              aria-label={`删除第 ${origIdx + 1} 行字段映射`}
-              icon={<Trash2 size={13} strokeWidth={1.8} />}
-              onClick={() => onDeleteRow(uid)}
-            />
-          </Tooltip>
+          <Popconfirm
+            title={`确认删除「${fm.targetCol || `第 ${origIdx + 1} 行`}」字段映射？`}
+            description="删除后可通过顶部「撤销」或 Ctrl+Z 恢复。"
+            okText="确认删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            placement="topRight"
+            onConfirm={() => onDeleteRow(uid)}
+          >
+            <Tooltip title="删除此行">
+              <Button
+                size="small"
+                danger
+                type="text"
+                style={{ width: 24, padding: 0 }}
+                aria-label={`删除第 ${origIdx + 1} 行字段映射`}
+                icon={<Trash2 size={13} strokeWidth={1.8} />}
+              />
+            </Tooltip>
+          </Popconfirm>
         </div>
       </div>
     </div>

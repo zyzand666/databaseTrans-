@@ -510,25 +510,14 @@ export default function PostSqlSection({
                         onClick={() => handleMove(idx, 1)}
                       />
                     </Tooltip>
-                    {item.sql?.trim() ? (
-                      <Popconfirm
-                        title="确认删除该条迁后清洗 SQL？"
-                        okText="删除"
-                        cancelText="取消"
-                        okButtonProps={{ danger: true }}
-                        onConfirm={() => handleDelete(item.id)}
-                      >
-                        <Tooltip title="删除步骤">
-                          <Button
-                            size="small"
-                            type="text"
-                            danger
-                            aria-label="删除步骤"
-                            icon={<Trash2 size={13} strokeWidth={2} />}
-                          />
-                        </Tooltip>
-                      </Popconfirm>
-                    ) : (
+                    <Popconfirm
+                      title={`确认删除迁后清洗步骤「${item.name?.trim() || `#${idx + 1}`}」？`}
+                      okText="确认删除"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      placement="topRight"
+                      onConfirm={() => handleDelete(item.id)}
+                    >
                       <Tooltip title="删除步骤">
                         <Button
                           size="small"
@@ -536,10 +525,9 @@ export default function PostSqlSection({
                           danger
                           aria-label="删除步骤"
                           icon={<Trash2 size={13} strokeWidth={2} />}
-                          onClick={() => handleDelete(item.id)}
                         />
                       </Tooltip>
-                    )}
+                    </Popconfirm>
                   </Space>
                 </div>
 

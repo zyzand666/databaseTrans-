@@ -1670,13 +1670,24 @@ export default function UnionAlignModal({
                               </Tooltip>
                             )}
                             {meta.code === 'const' && (
-                              <Button
-                                size="small"
-                                danger
-                                type="text"
-                                icon={<Trash2 size={13} strokeWidth={1.8} style={{ verticalAlign: '-2px' }} />}
-                                onClick={() => handleRemoveRow(row.uid)}
-                              />
+                              <Popconfirm
+                                title={`确认删除常量列「${row.outputAlias || '未命名'}」？`}
+                                okText="确认删除"
+                                cancelText="取消"
+                                okButtonProps={{ danger: true }}
+                                placement="topRight"
+                                onConfirm={() => handleRemoveRow(row.uid)}
+                              >
+                                <Tooltip title="删除常量列">
+                                  <Button
+                                    size="small"
+                                    danger
+                                    type="text"
+                                    aria-label={`删除常量列 ${row.outputAlias || ''}`}
+                                    icon={<Trash2 size={13} strokeWidth={1.8} style={{ verticalAlign: '-2px' }} />}
+                                  />
+                                </Tooltip>
+                              </Popconfirm>
                             )}
                           </div>
                         </td>

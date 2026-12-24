@@ -9,6 +9,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Radio,
   Row,
   Segmented,
@@ -1524,18 +1525,29 @@ export default function SmartSourcePicker({
                       />
                     )}
                     {draft.conditions.length > 1 && (
-                      <Button
-                        size="small"
-                        type="text"
-                        danger
-                        icon={<Trash2 size={13} />}
-                        onClick={() =>
+                      <Popconfirm
+                        title="确认删除该条匹配条件？"
+                        okText="确认删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        placement="topRight"
+                        onConfirm={() =>
                           setDraft((prev) => ({
                             ...prev,
                             conditions: prev.conditions.filter((_, i) => i !== idx),
                           }))
                         }
-                      />
+                      >
+                        <Tooltip title="删除匹配条件">
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            aria-label={`删除第 ${idx + 1} 条匹配条件`}
+                            icon={<Trash2 size={13} />}
+                          />
+                        </Tooltip>
+                      </Popconfirm>
                     )}
                   </div>
                 ))}
@@ -1736,15 +1748,30 @@ export default function SmartSourcePicker({
                           </Space>
                         )}
                         {(isExtra || draft.sqlArgs.length > placeholderCount || val) && (
-                          <Button
-                            size="small"
-                            type="text"
-                            danger
-                            icon={<Trash2 size={13} />}
-                            onClick={() =>
+                          <Popconfirm
+                            title={
+                              isExtra
+                                ? `确认删除多余的第 ${idx + 1} 个 ? 参数槽？`
+                                : `确认清空第 ${idx + 1} 个 ? 的绑定参数？`
+                            }
+                            okText={isExtra ? '确认删除' : '确认清空'}
+                            cancelText="取消"
+                            okButtonProps={{ danger: true }}
+                            placement="topRight"
+                            onConfirm={() =>
                               isExtra ? removeSqlArgAt(idx) : updateSqlArgAt(idx, '')
                             }
-                          />
+                          >
+                            <Tooltip title={isExtra ? '删除多余参数槽' : '清空绑定参数'}>
+                              <Button
+                                size="small"
+                                type="text"
+                                danger
+                                aria-label={isExtra ? `删除第 ${idx + 1} 个多余参数槽` : `清空第 ${idx + 1} 个参数`}
+                                icon={<Trash2 size={13} />}
+                              />
+                            </Tooltip>
+                          </Popconfirm>
                         )}
                       </div>
                     );
@@ -1849,17 +1876,26 @@ export default function SmartSourcePicker({
       footer={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <Space size={12} wrap>
-            <Button
-              type="link"
-              size="small"
-              danger
+            <Popconfirm
+              title="确认清空当前字段的取值来源？"
+              description="将置空来源配置，并自动清理不再被引用的上下文变量。"
+              okText="确认清空"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
               disabled={initialIntent.kind === 'UNMAPPED'}
-              style={{ padding: 0 }}
-              icon={<Trash2 size={13} strokeWidth={1.9} />}
-              onClick={handleClearSource}
+              onConfirm={handleClearSource}
             >
-              清空来源
-            </Button>
+              <Button
+                type="link"
+                size="small"
+                danger
+                disabled={initialIntent.kind === 'UNMAPPED'}
+                style={{ padding: 0 }}
+                icon={<Trash2 size={13} strokeWidth={1.9} />}
+              >
+                清空来源
+              </Button>
+            </Popconfirm>
             {!(tab === 'CONST_EXPR' && constOrExpr === 'EXPR') && (
               <Button
                 type="link"

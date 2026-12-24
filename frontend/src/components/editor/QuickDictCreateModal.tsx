@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Input, Modal, Space, Table, Tooltip, message } from 'antd';
+import { Button, Input, Modal, Popconfirm, Space, Table, Tooltip, message } from 'antd';
 import { Plus, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { DictGroupVo, MigDictItem } from '../../types/migrator';
@@ -272,13 +272,24 @@ export default function QuickDictCreateModal({
               width: 40,
               align: 'center',
               render: (_: unknown, row: DraftRow) => (
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  icon={<Trash2 size={12} strokeWidth={1.8} />}
-                  onClick={() => setRows((prev) => prev.filter((r) => r.key !== row.key))}
-                />
+                <Popconfirm
+                  title={`确认删除字典项「${row.sourceVal || row.targetVal || '该行'}」？`}
+                  okText="确认删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  placement="topRight"
+                  onConfirm={() => setRows((prev) => prev.filter((r) => r.key !== row.key))}
+                >
+                  <Tooltip title="删除字典项">
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      aria-label="删除字典项"
+                      icon={<Trash2 size={12} strokeWidth={1.8} />}
+                    />
+                  </Tooltip>
+                </Popconfirm>
               ),
             },
           ]}

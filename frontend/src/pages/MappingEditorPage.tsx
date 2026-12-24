@@ -7409,19 +7409,30 @@ export default function MappingEditorPage() {
                                 />
                               </Col>
                               <Col span={2}>
-                                <Button
-                                  size="small"
-                                  danger
-                                  type="text"
-                                  icon={<Trash2 size={13} strokeWidth={1.8} />}
-                                  onClick={() => {
+                                <Popconfirm
+                                  title={`确认删除关联表「${j.table || j.alias || `关联表 #${idx + 1}`}」？`}
+                                  description="将移除该 JOIN 配置（可通过顶部「撤销」或 Ctrl+Z 恢复）。"
+                                  okText="确认删除"
+                                  cancelText="取消"
+                                  okButtonProps={{ danger: true }}
+                                  onConfirm={() => {
                                     const next = updateDsl((d) => {
                                       d.source.joins!.splice(idx, 1);
                                       return d;
                                     });
                                     if (next) void refreshSourceColumns(project, next);
                                   }}
-                                />
+                                >
+                                  <Tooltip title="删除关联表">
+                                    <Button
+                                      size="small"
+                                      danger
+                                      type="text"
+                                      aria-label={`删除关联表 ${j.table || idx + 1}`}
+                                      icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                    />
+                                  </Tooltip>
+                                </Popconfirm>
                               </Col>
                             </Row>
                             {j.table && srcTableCommentMap[j.table.toLowerCase()] && (
@@ -7695,12 +7706,13 @@ export default function MappingEditorPage() {
                               </Col>
                               <Col span={3} style={{ textAlign: 'right' }}>
                                 {unions.length > 1 && (
-                                  <Button
-                                    size="small"
-                                    danger
-                                    type="text"
-                                    icon={<Trash2 size={13} strokeWidth={1.8} />}
-                                    onClick={() => {
+                                  <Popconfirm
+                                    title={`确认删除合并源表「${u.table || `源表 #${idx + 1}`}」？`}
+                                    description="将同步移除该分支在字段对齐方案中的对应列（可按 Ctrl+Z 撤销）。"
+                                    okText="确认删除"
+                                    cancelText="取消"
+                                    okButtonProps={{ danger: true }}
+                                    onConfirm={() => {
                                       const next = updateDsl((d) => {
                                         d.source.unionSources!.splice(idx, 1);
                                         if (d.source.unionColumns && d.source.unionColumns.length > 0) {
@@ -7715,7 +7727,17 @@ export default function MappingEditorPage() {
                                       });
                                       if (next) void refreshSourceColumns(project, next);
                                     }}
-                                  />
+                                  >
+                                    <Tooltip title="删除合并源表">
+                                      <Button
+                                        size="small"
+                                        danger
+                                        type="text"
+                                        aria-label={`删除合并源表 ${u.table || idx + 1}`}
+                                        icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                      />
+                                    </Tooltip>
+                                  </Popconfirm>
                                 )}
                               </Col>
                             </Row>
@@ -8658,42 +8680,51 @@ export default function MappingEditorPage() {
                                 <span className="ctx-var-index-badge mono" title={`公共临时变量 #${idx + 1}`}>
                                   #{idx + 1}
                                 </span>
-                                <Tooltip title="删除变量">
-                                  <Button
-                                    size="small"
-                                    danger
-                                    type="text"
-                                    className="ctx-var-delete-btn"
-                                    aria-label={`删除变量 ${cv.name || idx + 1}`}
-                                    icon={<Trash2 size={13} strokeWidth={1.8} />}
-                                    onClick={() => {
-                                      updateDsl((d) => {
-                                        d.contextVars.splice(idx, 1);
-                                        return d;
-                                      });
-                                      setExprValidations((prev) => {
-                                        const next: Record<string, ExprValidationEntry> = {};
-                                        Object.entries(prev).forEach(([k, v]) => {
-                                          if (!k.startsWith('ctx:')) {
+                                <Popconfirm
+                                  title={`确认删除公共临时变量「${cv.name ? `$ctx.${cv.name}` : `#${idx + 1}`}」？`}
+                                  description="若字段映射或写入条件仍引用此变量，删除后会导致校验报错（可按 Ctrl+Z 撤销）。"
+                                  okText="确认删除"
+                                  cancelText="取消"
+                                  okButtonProps={{ danger: true }}
+                                  placement="topRight"
+                                  onConfirm={() => {
+                                    updateDsl((d) => {
+                                      d.contextVars.splice(idx, 1);
+                                      return d;
+                                    });
+                                    setExprValidations((prev) => {
+                                      const next: Record<string, ExprValidationEntry> = {};
+                                      Object.entries(prev).forEach(([k, v]) => {
+                                        if (!k.startsWith('ctx:')) {
+                                          next[k] = v;
+                                        } else {
+                                          const cIdx = Number(k.slice(4));
+                                          if (cIdx < idx) {
                                             next[k] = v;
-                                          } else {
-                                            const cIdx = Number(k.slice(4));
-                                            if (cIdx < idx) {
-                                              next[k] = v;
-                                            } else if (cIdx > idx) {
-                                              next[`ctx:${cIdx - 1}`] = {
-                                                ...v,
-                                                scopeLabel: `公共临时变量 #${cIdx}`,
-                                                location: { area: 'source_advanced', field: 'contextVars', index: cIdx - 1 },
-                                              };
-                                            }
+                                          } else if (cIdx > idx) {
+                                            next[`ctx:${cIdx - 1}`] = {
+                                              ...v,
+                                              scopeLabel: `公共临时变量 #${cIdx}`,
+                                              location: { area: 'source_advanced', field: 'contextVars', index: cIdx - 1 },
+                                            };
                                           }
-                                        });
-                                        return next;
+                                        }
                                       });
-                                    }}
-                                  />
-                                </Tooltip>
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  <Tooltip title="删除变量">
+                                    <Button
+                                      size="small"
+                                      danger
+                                      type="text"
+                                      className="ctx-var-delete-btn"
+                                      aria-label={`删除变量 ${cv.name || idx + 1}`}
+                                      icon={<Trash2 size={13} strokeWidth={1.8} />}
+                                    />
+                                  </Tooltip>
+                                </Popconfirm>
                               </div>
                             </div>
                             <div className="ctx-var-card-expr">
@@ -10278,29 +10309,46 @@ export default function MappingEditorPage() {
                                     return;
                                   }
                                   if (key === 'prune-empty') {
-                                    let removed = 0;
-                                    updateDsl((d) => {
-                                      const before = d.targets[activeTargetIdx]?.fieldMappings || [];
-                                      const kept = before.filter((row) => {
-                                        const mode = (row.mode || 'DIRECT').toUpperCase();
-                                        const hasRemark = Boolean(row.remark?.trim());
-                                        const hasEffectiveSource =
-                                          ((mode === 'DIRECT' || mode === 'TRANSFORM') && Boolean(row.sourceCol?.trim())) ||
-                                          (mode === 'DICT' && (Boolean(row.sourceCol?.trim()) || Boolean(row.dictCode?.trim()))) ||
-                                          (mode === 'EXPR' && Boolean(row.expr?.trim())) ||
-                                          (mode === 'CONST' && row.constVal !== undefined && row.constVal !== '');
-                                        const empty = !hasRemark && !hasEffectiveSource;
-                                        if (empty) removed += 1;
-                                        return !empty;
-                                      });
-                                      d.targets[activeTargetIdx].fieldMappings = kept;
-                                      return d;
+                                    const isRowEmpty = (row: FieldMappingSpec) => {
+                                      const mode = (row.mode || 'DIRECT').toUpperCase();
+                                      const hasRemark = Boolean(row.remark?.trim());
+                                      const hasEffectiveSource =
+                                        ((mode === 'DIRECT' || mode === 'TRANSFORM') && Boolean(row.sourceCol?.trim())) ||
+                                        (mode === 'DICT' && (Boolean(row.sourceCol?.trim()) || Boolean(row.dictCode?.trim()))) ||
+                                        (mode === 'EXPR' && Boolean(row.expr?.trim())) ||
+                                        (mode === 'CONST' && row.constVal !== undefined && row.constVal !== '');
+                                      return !hasRemark && !hasEffectiveSource;
+                                    };
+                                    const emptyCount = (currentTarget.fieldMappings || []).filter(isRowEmpty).length;
+                                    if (emptyCount === 0) {
+                                      message.info('当前表没有空白未配置的映射行');
+                                      return;
+                                    }
+                                    Modal.confirm({
+                                      title: `确认清理 ${emptyCount} 条空白映射行？`,
+                                      content: '将删除未配置来源且无备注的映射行（已保留带来源或备注的待评估行，可按 Ctrl+Z 撤销）。',
+                                      okText: '确认清理',
+                                      cancelText: '取消',
+                                      okButtonProps: { danger: true },
+                                      onOk: () => {
+                                        let removed = 0;
+                                        updateDsl((d) => {
+                                          const before = d.targets[activeTargetIdx]?.fieldMappings || [];
+                                          const kept = before.filter((row) => {
+                                            const empty = isRowEmpty(row);
+                                            if (empty) removed += 1;
+                                            return !empty;
+                                          });
+                                          d.targets[activeTargetIdx].fieldMappings = kept;
+                                          return d;
+                                        });
+                                        message.info(
+                                          removed > 0
+                                            ? `已清理 ${removed} 条空白映射行（已保留带来源或备注的待评估行，可按 Ctrl+Z 撤销）`
+                                            : '当前表没有空白未配置的映射行'
+                                        );
+                                      },
                                     });
-                                    message.info(
-                                      removed > 0
-                                        ? `已清理 ${removed} 条空白映射行（已保留带来源或备注的待评估行，可按 Ctrl+Z 撤销）`
-                                        : '当前表没有空白未配置的映射行'
-                                    );
                                     return;
                                   }
                                   if (key === 'exceed-truncate' || key === 'exceed-error') {
@@ -11000,9 +11048,17 @@ export default function MappingEditorPage() {
                                     options={TRANSFORM_OPTIONS}
                                   />
                                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                                    <Button size="small" type="text" danger onClick={handleBatchClearTransforms}>
-                                      清空已有清洗
-                                    </Button>
+                                    <Popconfirm
+                                      title={`确认清空已选 ${visibleSelectedFieldUids.length} 行的清洗规则？`}
+                                      okText="确认清空"
+                                      cancelText="取消"
+                                      okButtonProps={{ danger: true }}
+                                      onConfirm={handleBatchClearTransforms}
+                                    >
+                                      <Button size="small" type="text" danger>
+                                        清空已有清洗
+                                      </Button>
+                                    </Popconfirm>
                                     <Space size={6}>
                                       <Button size="small" onClick={() => setBatchTransformOpen(false)}>
                                         取消
@@ -11254,25 +11310,41 @@ export default function MappingEditorPage() {
                               >
                                 已确认
                               </Button>
-                              <Tooltip title="清空所选可见行的字段批注并重置为已确认">
-                                <Button
-                                  size="small"
-                                  icon={<Eraser size={12} strokeWidth={1.8} style={{ color: 'var(--text-muted)' }} />}
-                                  onClick={handleBatchClearReviewRemarks}
-                                >
-                                  清空批注
-                                </Button>
-                              </Tooltip>
+                              <Popconfirm
+                                title={`确认清空已选 ${visibleSelectedFieldUids.length} 行的字段批注？`}
+                                description="将清空批注并重置为「已确认」状态（可按 Ctrl+Z 撤销）。"
+                                okText="确认清空"
+                                cancelText="取消"
+                                okButtonProps={{ danger: true }}
+                                onConfirm={handleBatchClearReviewRemarks}
+                              >
+                                <Tooltip title="清空所选可见行的字段批注并重置为已确认">
+                                  <Button
+                                    size="small"
+                                    icon={<Eraser size={12} strokeWidth={1.8} style={{ color: 'var(--text-muted)' }} />}
+                                  >
+                                    清空批注
+                                  </Button>
+                                </Tooltip>
+                              </Popconfirm>
                             </Space.Compact>
 
-                            <Button
-                              size="small"
-                              danger
-                              icon={<Trash2 size={12} strokeWidth={1.8} />}
-                              onClick={handleBatchDeleteSelected}
+                            <Popconfirm
+                              title={`确认删除已选的 ${visibleSelectedFieldUids.length} 行字段映射？`}
+                              description="删除后可通过顶部「撤销」或 Ctrl+Z 恢复。"
+                              okText="确认删除"
+                              cancelText="取消"
+                              okButtonProps={{ danger: true }}
+                              onConfirm={handleBatchDeleteSelected}
                             >
-                              删除
-                            </Button>
+                              <Button
+                                size="small"
+                                danger
+                                icon={<Trash2 size={12} strokeWidth={1.8} />}
+                              >
+                                删除
+                              </Button>
+                            </Popconfirm>
                           </div>
 
                           <Button
