@@ -43,7 +43,11 @@ public class MigratorProperties {
     // Lookup Acceleration & Safety (dbLookup / targetRow / targetSql / sourceRow / sourceSql)
     private int lookupCacheMaxEntries = 200000;
     private int lookupBatchSize = 300;
+    private int lookupCompositeBatchSize = 150;
     private int lookupSmallTablePreloadThreshold = 50000;
+    private int lookupOffHeapPreloadThreshold = 1500000;
+    private long lookupPreloadMaxTimeMs = 25000L;
     private int lookupQueryTimeoutSec = 15;
     private long lookupSlowQueryThresholdMs = 500L;
+    private boolean enableSourceLookupJoinPushdown = true;
 }

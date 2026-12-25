@@ -67,9 +67,13 @@ migrator:
   oracle-read-timeout-ms: 300000
   lookup-cache-max-entries: 200000
   lookup-batch-size: 300
+  lookup-composite-batch-size: 150
   lookup-small-table-preload-threshold: 50000
+  lookup-off-heap-preload-threshold: 1500000
+  lookup-preload-max-time-ms: 25000
   lookup-query-timeout-sec: 15
   lookup-slow-query-threshold-ms: 500
+  enable-source-lookup-join-pushdown: true
 
 logging:
   level:

@@ -69,6 +69,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     public static final class JobScopedSequenceView implements TransformEngine.TableSequenceProvider {
         private final TableSequenceManager delegate;
         private final Set<String> usedCodes = ConcurrentHashMap.newKeySet();
+        private volatile SequenceState fastState;
 
         JobScopedSequenceView(TableSequenceManager delegate, Collection<String> staticCodes) {
             this.delegate = delegate;
@@ -83,16 +84,38 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
 
         @Override
         public long nextId(String seqCode) {
+            SequenceState st = this.fastState;
+            if (st != null && st.code.equals(seqCode)) {
+                return st.nextId();
+            }
             return nextAllocation(seqCode).getValue();
         }
 
         @Override
         public TransformEngine.TableSequenceAllocation nextAllocation(String seqCode) {
-            TransformEngine.TableSequenceAllocation alloc = delegate.nextAllocation(seqCode);
-            if (seqCode != null && !seqCode.trim().isEmpty()) {
-                usedCodes.add(seqCode.trim());
+            SequenceState st = this.fastState;
+            if (st != null && st.code.equals(seqCode)) {
+                long val = st.nextId();
+                return new TransformEngine.TableSequenceAllocation(val, st.prefix, st.padWidth);
             }
-            return alloc;
+            if (seqCode == null || seqCode.trim().isEmpty()) {
+                throw new IllegalArgumentException("tableSeq(...) 序列编码参数不能为空");
+            }
+            String trimmed = seqCode.trim();
+            st = this.fastState;
+            if (st != null && st.code.equals(trimmed)) {
+                long val = st.nextId();
+                return new TransformEngine.TableSequenceAllocation(val, st.prefix, st.padWidth);
+            }
+            st = delegate.resolveState(trimmed);
+            long val = st.nextId();
+            if (!usedCodes.contains(trimmed)) {
+                usedCodes.add(trimmed);
+            }
+            if (this.fastState == null) {
+                this.fastState = st;
+            }
+            return new TransformEngine.TableSequenceAllocation(val, st.prefix, st.padWidth);
         }
 
         public Set<String> snapshotUsedCodes() {
@@ -123,14 +146,17 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     }
 
     private static final class SequenceState {
+        private static final long OVERFLOW_GUARD_THRESHOLD = Long.MAX_VALUE - 10_000_000_000L;
+
         final String code;
         final long initialDbValue;
         final boolean nextValueMode;
         final boolean stringValueColumn;
         final String prefix;
         final int padWidth;
+        final long startCursor;
+        final boolean overflowGuardRequired;
         final AtomicLong cursor; // last issued value (initialized to baseValue - 1 for NEXT_VALUE, baseValue for LAST_USED)
-        final AtomicLong issuedCount = new AtomicLong(0L);
 
         SequenceState(String code,
                       long initialDbValue,
@@ -144,11 +170,16 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
             this.stringValueColumn = stringValueColumn;
             this.prefix = prefix == null ? "" : prefix;
             this.padWidth = Math.max(0, padWidth);
-            long startCursor = nextValueMode ? (initialDbValue - 1L) : initialDbValue;
-            this.cursor = new AtomicLong(startCursor);
+            this.startCursor = nextValueMode ? (initialDbValue - 1L) : initialDbValue;
+            this.overflowGuardRequired = initialDbValue >= OVERFLOW_GUARD_THRESHOLD
+                    || this.startCursor >= OVERFLOW_GUARD_THRESHOLD;
+            this.cursor = new AtomicLong(this.startCursor);
         }
 
         long nextId() {
+            if (!overflowGuardRequired) {
+                return cursor.incrementAndGet();
+            }
             while (true) {
                 long cur = cursor.get();
                 if (cur >= Long.MAX_VALUE) {
@@ -157,14 +188,28 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 }
                 long next = cur + 1L;
                 if (cursor.compareAndSet(cur, next)) {
-                    issuedCount.incrementAndGet();
                     return next;
                 }
             }
         }
 
+        long getIssuedCount() {
+            return issuedCountFromCursor(cursor.get());
+        }
+
+        long issuedCountFromCursor(long cur) {
+            if (cur <= startCursor) {
+                return 0L;
+            }
+            long diff = cur - startCursor;
+            return diff < 0L ? Long.MAX_VALUE : diff;
+        }
+
         long computeSyncBackValue() {
-            long lastIssued = cursor.get();
+            return computeSyncBackValueFromCursor(cursor.get());
+        }
+
+        long computeSyncBackValueFromCursor(long lastIssued) {
             if (nextValueMode) {
                 return lastIssued >= Long.MAX_VALUE ? Long.MAX_VALUE : (lastIssued + 1L);
             }
@@ -220,16 +265,24 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
 
     @Override
     public TransformEngine.TableSequenceAllocation nextAllocation(String seqCode) {
-        if (seqCode == null || seqCode.trim().isEmpty()) {
+        if (seqCode == null || seqCode.isEmpty()) {
             throw new IllegalArgumentException("tableSeq(...) 序列编码参数不能为空");
         }
         String code = seqCode.trim();
-        SequenceState state = states.get(code);
-        if (state == null) {
-            state = loadOrInitState(code);
+        if (code.isEmpty()) {
+            throw new IllegalArgumentException("tableSeq(...) 序列编码参数不能为空");
         }
+        SequenceState state = resolveState(code);
         long val = state.nextId();
         return new TransformEngine.TableSequenceAllocation(val, state.prefix, state.padWidth);
+    }
+
+    SequenceState resolveState(String trimmedCode) {
+        SequenceState state = states.get(trimmedCode);
+        if (state == null) {
+            state = loadOrInitState(trimmedCode);
+        }
+        return state;
     }
 
     private SequenceState loadOrInitState(String code) {
@@ -530,14 +583,20 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
         try {
             for (String code : targetCodes) {
                 SequenceState st = states.get(code);
-                if (st == null || st.issuedCount.get() <= 0L) {
+                if (st == null || st.getIssuedCount() <= 0L) {
                     continue;
                 }
                 long newVal;
+                long issuedSnapshot;
                 int updated;
                 Object syncLock = syncLocks.computeIfAbsent(code, k -> new Object());
                 synchronized (syncLock) {
-                    newVal = st.computeSyncBackValue();
+                    long lastIssued = st.cursor.get();
+                    issuedSnapshot = st.issuedCountFromCursor(lastIssued);
+                    if (issuedSnapshot <= 0L) {
+                        continue;
+                    }
+                    newVal = st.computeSyncBackValueFromCursor(lastIssued);
                     if (st.stringValueColumn) {
                         if (stringSelectPs == null) {
                             stringSelectPs = tgtConn.prepareStatement(stringSelectSql);
@@ -563,12 +622,12 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
                 item.setCode(code);
                 item.setInitialValue(st.initialDbValue);
                 item.setSyncedValue(newVal);
-                item.setIssuedCount(st.issuedCount.get());
+                item.setIssuedCount(issuedSnapshot);
                 item.setUpdatedRows(updated);
                 results.add(item);
                 log.info("Synced tableSeq('{}') to {}.{}: {} -> {} (+{}, updatedRows={}, stringCol={})",
                         code, schema, config.getTableName(), st.initialDbValue, newVal,
-                        st.issuedCount.get(), updated, st.stringValueColumn);
+                        issuedSnapshot, updated, st.stringValueColumn);
             }
             if (!originalAutoCommit) {
                 tgtConn.commit();
@@ -717,7 +776,7 @@ public class TableSequenceManager implements TransformEngine.TableSequenceProvid
     public Map<String, Long> snapshotIssuedCounts() {
         Map<String, Long> snap = new LinkedHashMap<String, Long>();
         for (Map.Entry<String, SequenceState> e : states.entrySet()) {
-            snap.put(e.getKey(), Long.valueOf(e.getValue().issuedCount.get()));
+            snap.put(e.getKey(), Long.valueOf(e.getValue().getIssuedCount()));
         }
         return snap;
     }

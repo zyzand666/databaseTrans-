@@ -6,6 +6,8 @@ import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.engine.BatchOrchestrator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,6 +34,8 @@ import org.springframework.stereotype.Service;
 public class EngineTuningService {
     private static final Logger log = LoggerFactory.getLogger(EngineTuningService.class);
     private static final String TUNING_FILE = "engine-tuning.json";
+    private static final String RECOMMENDED_8C32G_JVM_ARGS =
+            "java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899";
 
     private final MigratorProperties properties;
     private final WorkDirManager workDirManager;
@@ -76,18 +80,24 @@ public class EngineTuningService {
         }
         try {
             String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            JsonNode tree = objectMapper.readTree(json);
             EngineTuningConfig saved = objectMapper.readValue(json, EngineTuningConfig.class);
             if (saved != null) {
+                applyLegacyMissingFieldDefaults(saved, tree);
                 sanitizeAndApply(saved);
                 resizeThreadPools();
-                log.info("Loaded engine performance tuning from {}: jobs={}, shards={}, sshShards={}, batch={}x{}, sshTimeout={}ms",
+                log.info("Loaded engine performance tuning from {}: jobs={}, shards={}, sshShards={}, batch={}x{}, sshTimeout={}ms, lookupL1={}, lookupL2={}, lookupCache={}, joinPushdown={}",
                         file.toAbsolutePath(),
                         properties.getMaxConcurrentJobs(),
                         properties.getMaxConcurrentShards(),
                         properties.getSshMaxConcurrentShards(),
                         properties.getDefaultBatchSize(),
                         properties.getDefaultCommitBatchCount(),
-                        properties.getSshConnectionTimeoutMs());
+                        properties.getSshConnectionTimeoutMs(),
+                        properties.getLookupSmallTablePreloadThreshold(),
+                        properties.getLookupOffHeapPreloadThreshold(),
+                        properties.getLookupCacheMaxEntries(),
+                        properties.isEnableSourceLookupJoinPushdown());
             }
         } catch (Exception ex) {
             log.warn("Failed to load persisted engine-tuning.json (falling back to optimal defaults): {}", ex.getMessage());
@@ -103,6 +113,9 @@ public class EngineTuningService {
             view.setActiveBatchRunning(orchestrator != null && orchestrator.hasActiveBatches());
             view.setConfigFilePath(getConfigFile().toAbsolutePath().toString());
             view.setCustomized(Files.exists(getConfigFile()));
+            view.setDetectedCpuCores(Runtime.getRuntime().availableProcessors());
+            view.setDetectedJvmMaxHeapMb(Runtime.getRuntime().maxMemory() / (1024L * 1024L));
+            view.setRecommended8c32gJvmArgs(RECOMMENDED_8C32G_JVM_ARGS);
             return view;
         }
     }
@@ -215,6 +228,12 @@ public class EngineTuningService {
         checkRange("SSH 隧道建连超时(ms)", c.getSshConnectionTimeoutMs(), 5000L, 180000L);
         checkRange("SSH 隧道预热空闲连接数", c.getSshMinimumIdle(), 1, 16);
         checkRange("Oracle Socket 读超时(ms)", c.getOracleReadTimeoutMs(), 10000, 1800000);
+        checkRange("查表 L1 全内存预热阈值", c.getLookupSmallTablePreloadThreshold(), 0, 1_000_000);
+        checkRange("查表 L2 堆外预热阈值", c.getLookupOffHeapPreloadThreshold(), 0, 10_000_000);
+        checkRange("查表热点缓存最大条目数", c.getLookupCacheMaxEntries(), 10_000, 5_000_000);
+        checkRange("单键查表批量大小", c.getLookupBatchSize(), 50, 500);
+        checkRange("复合键查表批量大小", c.getLookupCompositeBatchSize(), 20, 300);
+        checkRange("查表预热最大超时(ms)", c.getLookupPreloadMaxTimeMs(), 3000L, 180000L);
     }
 
     private static void checkRange(String label, long val, long min, long max) {
@@ -247,6 +266,46 @@ public class EngineTuningService {
         properties.setSshConnectionTimeoutMs(clampLong(c.getSshConnectionTimeoutMs(), 5000L, 180000L));
         properties.setSshMinimumIdle(clamp(c.getSshMinimumIdle(), 1, 16));
         properties.setOracleReadTimeoutMs(clamp(c.getOracleReadTimeoutMs(), 10000, 1800000));
+        properties.setLookupSmallTablePreloadThreshold(clamp(c.getLookupSmallTablePreloadThreshold(), 0, 1_000_000));
+        properties.setLookupOffHeapPreloadThreshold(clamp(c.getLookupOffHeapPreloadThreshold(), 0, 10_000_000));
+        properties.setLookupCacheMaxEntries(clamp(c.getLookupCacheMaxEntries(), 10_000, 5_000_000));
+        properties.setLookupBatchSize(clamp(c.getLookupBatchSize(), 50, 500));
+        properties.setLookupCompositeBatchSize(clamp(c.getLookupCompositeBatchSize(), 20, 300));
+        properties.setLookupPreloadMaxTimeMs(clampLong(c.getLookupPreloadMaxTimeMs(), 3000L, 180000L));
+        properties.setEnableSourceLookupJoinPushdown(c.isEnableSourceLookupJoinPushdown());
+    }
+
+    private static void applyLegacyMissingFieldDefaults(EngineTuningConfig saved, JsonNode tree) {
+        EngineTuningConfig defaults = buildOptimalDefaults();
+        if (!hasNonNullField(tree, "lookupSmallTablePreloadThreshold") || saved.getLookupSmallTablePreloadThreshold() < 0) {
+            saved.setLookupSmallTablePreloadThreshold(defaults.getLookupSmallTablePreloadThreshold());
+        }
+        if (!hasNonNullField(tree, "lookupOffHeapPreloadThreshold") || saved.getLookupOffHeapPreloadThreshold() < 0) {
+            saved.setLookupOffHeapPreloadThreshold(defaults.getLookupOffHeapPreloadThreshold());
+        }
+        if (!hasNonNullField(tree, "lookupCacheMaxEntries") || saved.getLookupCacheMaxEntries() <= 0) {
+            saved.setLookupCacheMaxEntries(defaults.getLookupCacheMaxEntries());
+        }
+        if (!hasNonNullField(tree, "lookupBatchSize") || saved.getLookupBatchSize() <= 0) {
+            saved.setLookupBatchSize(defaults.getLookupBatchSize());
+        }
+        if (!hasNonNullField(tree, "lookupCompositeBatchSize") || saved.getLookupCompositeBatchSize() <= 0) {
+            saved.setLookupCompositeBatchSize(defaults.getLookupCompositeBatchSize());
+        }
+        if (!hasNonNullField(tree, "lookupPreloadMaxTimeMs") || saved.getLookupPreloadMaxTimeMs() <= 0L) {
+            saved.setLookupPreloadMaxTimeMs(defaults.getLookupPreloadMaxTimeMs());
+        }
+        if (!hasNonNullField(tree, "enableSourceLookupJoinPushdown")) {
+            saved.setEnableSourceLookupJoinPushdown(defaults.isEnableSourceLookupJoinPushdown());
+        }
+    }
+
+    private static boolean hasNonNullField(JsonNode tree, String fieldName) {
+        if (tree == null || !tree.isObject()) {
+            return false;
+        }
+        JsonNode node = tree.get(fieldName);
+        return node != null && !node.isNull();
     }
 
     private void resizeThreadPools() {
@@ -297,6 +356,13 @@ public class EngineTuningService {
         c.setSshConnectionTimeoutMs(properties.getSshConnectionTimeoutMs());
         c.setSshMinimumIdle(properties.getSshMinimumIdle());
         c.setOracleReadTimeoutMs(properties.getOracleReadTimeoutMs());
+        c.setLookupSmallTablePreloadThreshold(properties.getLookupSmallTablePreloadThreshold());
+        c.setLookupOffHeapPreloadThreshold(properties.getLookupOffHeapPreloadThreshold());
+        c.setLookupCacheMaxEntries(properties.getLookupCacheMaxEntries());
+        c.setLookupBatchSize(properties.getLookupBatchSize());
+        c.setLookupCompositeBatchSize(properties.getLookupCompositeBatchSize());
+        c.setLookupPreloadMaxTimeMs(properties.getLookupPreloadMaxTimeMs());
+        c.setEnableSourceLookupJoinPushdown(properties.isEnableSourceLookupJoinPushdown());
         return c;
     }
 
@@ -323,6 +389,13 @@ public class EngineTuningService {
         c.setSshConnectionTimeoutMs(45000L);
         c.setSshMinimumIdle(4);
         c.setOracleReadTimeoutMs(300000);
+        c.setLookupSmallTablePreloadThreshold(50000);
+        c.setLookupOffHeapPreloadThreshold(1500000);
+        c.setLookupCacheMaxEntries(200000);
+        c.setLookupBatchSize(300);
+        c.setLookupCompositeBatchSize(150);
+        c.setLookupPreloadMaxTimeMs(25000L);
+        c.setEnableSourceLookupJoinPushdown(true);
         return c;
     }
 
@@ -348,6 +421,13 @@ public class EngineTuningService {
         lanCfg.setDefaultCommitBatchCount(6);
         lanCfg.setDefaultQueueCapacity(24);
         lanCfg.setMaxPoolSize(60);
+        lanCfg.setLookupSmallTablePreloadThreshold(100000);
+        lanCfg.setLookupOffHeapPreloadThreshold(2500000);
+        lanCfg.setLookupCacheMaxEntries(400000);
+        lanCfg.setLookupBatchSize(400);
+        lanCfg.setLookupCompositeBatchSize(200);
+        lanCfg.setLookupPreloadMaxTimeMs(40000L);
+        lanCfg.setEnableSourceLookupJoinPushdown(true);
         EngineTuningPreset lan = new EngineTuningPreset();
         lan.setCode("LAN_HIGH_THROUGHPUT");
         lan.setName("同机房内网极速模式");
@@ -368,6 +448,13 @@ public class EngineTuningService {
         sshCfg.setDefaultQueueCapacity(12);
         sshCfg.setSshConnectionTimeoutMs(60000L);
         sshCfg.setSshMinimumIdle(6);
+        sshCfg.setLookupSmallTablePreloadThreshold(50000);
+        sshCfg.setLookupOffHeapPreloadThreshold(1000000);
+        sshCfg.setLookupCacheMaxEntries(200000);
+        sshCfg.setLookupBatchSize(250);
+        sshCfg.setLookupCompositeBatchSize(120);
+        sshCfg.setLookupPreloadMaxTimeMs(45000L);
+        sshCfg.setEnableSourceLookupJoinPushdown(true);
         EngineTuningPreset ssh = new EngineTuningPreset();
         ssh.setCode("WAN_SSH_STABLE");
         ssh.setName("公网 / SSH 隧道稳健模式");
@@ -375,6 +462,32 @@ public class EngineTuningService {
         ssh.setDescription("适用于跨机房公网或经 SSH 跳板机转发的高延迟链路，收紧隧道并发至 6 分片并预热 6 连接、延长建连超时至 60s。");
         ssh.setConfig(sshCfg);
         list.add(ssh);
+
+        EngineTuningConfig turboCfg = buildOptimalDefaults();
+        turboCfg.setMaxConcurrentJobs(8);
+        turboCfg.setMaxConcurrentShards(32);
+        turboCfg.setSshMaxConcurrentShards(12);
+        turboCfg.setMaxAutoShards(8);
+        turboCfg.setDefaultParallelShards(8);
+        turboCfg.setDefaultFetchSize(5000);
+        turboCfg.setDefaultBatchSize(10000);
+        turboCfg.setDefaultCommitBatchCount(4);
+        turboCfg.setDefaultQueueCapacity(32);
+        turboCfg.setMaxPoolSize(96);
+        turboCfg.setLookupSmallTablePreloadThreshold(500000);
+        turboCfg.setLookupOffHeapPreloadThreshold(5000000);
+        turboCfg.setLookupCacheMaxEntries(1000000);
+        turboCfg.setLookupBatchSize(500);
+        turboCfg.setLookupCompositeBatchSize(200);
+        turboCfg.setLookupPreloadMaxTimeMs(60000L);
+        turboCfg.setEnableSourceLookupJoinPushdown(true);
+        EngineTuningPreset turbo = new EngineTuningPreset();
+        turbo.setCode("DEDICATED_8C32G_TURBO");
+        turbo.setName("8C32G 独享服务器极限模式");
+        turbo.setTag("百万级拉满");
+        turbo.setDescription("专为 8核 32G 内存 200G 硬盘独享内网服务器打造（建议 -Xms8g -Xmx16g，余下 16G 供 OS Page Cache 加速堆外 MapDB）：32 并发分片、96 连接池、50万行 L1 全内存预热 + 500万行 L2 堆外预热 + 100万热点缓存。");
+        turbo.setConfig(turboCfg);
+        list.add(turbo);
 
         return list;
     }
@@ -388,6 +501,7 @@ public class EngineTuningService {
     }
 
     @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class EngineTuningConfig {
         private int maxConcurrentJobs = 4;
         private int maxConcurrentShards = 16;
@@ -410,6 +524,13 @@ public class EngineTuningService {
         private long sshConnectionTimeoutMs = 45000L;
         private int sshMinimumIdle = 4;
         private int oracleReadTimeoutMs = 300000;
+        private int lookupSmallTablePreloadThreshold = 50000;
+        private int lookupOffHeapPreloadThreshold = 1500000;
+        private int lookupCacheMaxEntries = 200000;
+        private int lookupBatchSize = 300;
+        private int lookupCompositeBatchSize = 150;
+        private long lookupPreloadMaxTimeMs = 25000L;
+        private boolean enableSourceLookupJoinPushdown = true;
     }
 
     @Data
@@ -429,6 +550,9 @@ public class EngineTuningService {
         private boolean activeBatchRunning;
         private String configFilePath;
         private boolean customized;
+        private int detectedCpuCores;
+        private long detectedJvmMaxHeapMb;
+        private String recommended8c32gJvmArgs;
     }
 
     @Data

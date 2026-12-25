@@ -2353,6 +2353,7 @@ public class BucketFingerprintVerifyService {
         if (expr == null) return false;
         String low = expr.toLowerCase();
         return low.contains("now(") || low.contains("uuid(") || low.contains("uuid32(")
+                || low.contains("uuid7(") || low.contains("uuid7_32(")
                 || low.contains("snowflake(") || low.contains("seqnext(") || low.contains("tableseq(") || low.contains("timestamp()");
     }
 

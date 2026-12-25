@@ -51,10 +51,11 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -72,10 +73,22 @@ public class TransformEngine {
     private static final Pattern SQL_LOGIC_OP_PATTERN = Pattern.compile("(?i)\\b(AND|OR)\\b");
     private static final Pattern SINGLE_ASSIGN_EQ_PATTERN = Pattern.compile("(?<![=!<>])=(?![=~])");
     private static final Pattern MULTI_WHITESPACE_PATTERN = Pattern.compile("\\s+");
-    private static final Pattern FAST_SEQ_NEXT = Pattern.compile("^seqNext\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)$");
-    private static final Pattern FAST_ID_LOOKUP = Pattern.compile("^idLookup\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*([A-Za-z0-9_.$]+)\\s*\\)$");
-    private static final Pattern FAST_CTX_VAR = Pattern.compile("^\\$ctx\\.([A-Za-z0-9_]+)$");
-    private static final Pattern FAST_COL_REF = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?$");
+    private static final Pattern FAST_CTX_VAR = Pattern.compile("^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
+    private static final Pattern FAST_CTX_PROP_DIRECT = Pattern.compile(
+            "^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)(?:\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*))?$");
+    private static final Pattern FAST_COL_REF = Pattern.compile(
+            "^[A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*(?:\\.[A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)?$");
+    private static final Pattern INT_LITERAL_PATTERN = Pattern.compile("^[+-]?\\d+$");
+    private static final Pattern DECIMAL_LITERAL_PATTERN = Pattern.compile("^[+-]?\\d+\\.\\d+$");
+    private static final Pattern BIGDECIMAL_LITERAL_PATTERN = Pattern.compile("^[+-]?\\d+(?:\\.\\d+)?[Mm]$");
+    private static final Pattern PAD_WIDTH_LITERAL_PATTERN = Pattern.compile("^\\d{1,2}$");
+
+    private static final ThreadLocal<long[]> UUID7_STATE = new ThreadLocal<long[]>() {
+        @Override
+        protected long[] initialValue() {
+            return new long[]{0L, 0L};
+        }
+    };
 
     private static final int MAX_EXPR_CACHE_SIZE = 4096;
     private static final int MAX_DATE_FMT_CACHE_SIZE = 4096;
@@ -164,13 +177,25 @@ public class TransformEngine {
         aviator.addFunction(new AbstractFunction() {
             @Override public String getName() { return "uuid"; }
             @Override public AviatorObject call(Map<String, Object> env) {
-                return new AviatorString(UUID.randomUUID().toString());
+                return new AviatorString(fastUuid4());
             }
         });
         aviator.addFunction(new AbstractFunction() {
             @Override public String getName() { return "uuid32"; }
             @Override public AviatorObject call(Map<String, Object> env) {
-                return new AviatorString(UUID.randomUUID().toString().replace("-", ""));
+                return new AviatorString(fastUuid4Compact());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "uuid7"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return new AviatorString(fastUuid7());
+            }
+        });
+        aviator.addFunction(new AbstractFunction() {
+            @Override public String getName() { return "uuid7_32"; }
+            @Override public AviatorObject call(Map<String, Object> env) {
+                return new AviatorString(fastUuid7Compact());
             }
         });
         aviator.addFunction(new AbstractFunction() {
@@ -1136,6 +1161,151 @@ public class TransformEngine {
         }
     }
 
+    /**
+     * Generates an RFC-4122 UUIDv4 (36-char lowercase with hyphens) using lock-free ThreadLocalRandom.
+     */
+    public static String fastUuid4() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long msb = (rng.nextLong() & 0xFFFFFFFFFFFF0FFFL) | 0x0000000000004000L;
+        long lsb = (rng.nextLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
+        return formatUuid36(msb, lsb);
+    }
+
+    /**
+     * Generates a 32-char compact RFC-4122 UUIDv4 (lowercase, without hyphens) using lock-free ThreadLocalRandom.
+     */
+    public static String fastUuid4Compact() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long msb = (rng.nextLong() & 0xFFFFFFFFFFFF0FFFL) | 0x0000000000004000L;
+        long lsb = (rng.nextLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
+        return formatUuid32(msb, lsb);
+    }
+
+    /**
+     * Generates an RFC-9562 time-ordered UUIDv7 (36-char lowercase with hyphens):
+     * 48-bit Unix epoch ms + 4-bit version (7) + 12-bit monotonic sub-ms counter + 2-bit variant (2) + 62-bit random.
+     */
+    public static String fastUuid7() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long msb = nextUuid7Msb(rng);
+        long lsb = (rng.nextLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
+        return formatUuid36(msb, lsb);
+    }
+
+    /**
+     * Generates a 32-char compact RFC-9562 time-ordered UUIDv7 (lowercase, without hyphens).
+     */
+    public static String fastUuid7Compact() {
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        long msb = nextUuid7Msb(rng);
+        long lsb = (rng.nextLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L;
+        return formatUuid32(msb, lsb);
+    }
+
+    private static long nextUuid7Msb(ThreadLocalRandom rng) {
+        long[] st = UUID7_STATE.get();
+        long nowMs = System.currentTimeMillis();
+        long lastTs = st[0];
+        long seq = st[1];
+        if (nowMs > lastTs) {
+            lastTs = nowMs;
+            seq = rng.nextInt(1024);
+        } else {
+            seq++;
+            if (seq > 0x0FFFL) {
+                lastTs++;
+                seq = 0L;
+            }
+        }
+        st[0] = lastTs;
+        st[1] = seq;
+        return ((lastTs & 0xFFFFFFFFFFFFL) << 16) | 0x7000L | (seq & 0x0FFFL);
+    }
+
+    private static void writeHex(char[] buf, int offset, long val, int digits) {
+        for (int i = digits - 1; i >= 0; i--) {
+            buf[offset + i] = HEX_CHARS[(int) (val & 0xFL)];
+            val >>>= 4;
+        }
+    }
+
+    private static String formatUuid36(long msb, long lsb) {
+        char[] buf = new char[36];
+        writeHex(buf, 0, msb >>> 32, 8);
+        buf[8] = '-';
+        writeHex(buf, 9, msb >>> 16, 4);
+        buf[13] = '-';
+        writeHex(buf, 14, msb, 4);
+        buf[18] = '-';
+        writeHex(buf, 19, lsb >>> 48, 4);
+        buf[23] = '-';
+        writeHex(buf, 24, lsb, 12);
+        return new String(buf);
+    }
+
+    private static String formatUuid32(long msb, long lsb) {
+        char[] buf = new char[32];
+        writeHex(buf, 0, msb, 16);
+        writeHex(buf, 16, lsb, 16);
+        return new String(buf);
+    }
+
+    /**
+     * Immutable descriptor for a sourceRow(...) / sourceSql(...) lookup pushed down into the
+     * source query as a native SQL LEFT JOIN by SourceSqlBuilder.
+     */
+    public static final class PushedSourceLookupSpec {
+        private final String expressionKey;
+        private final boolean rowMode;
+        private final String trimmedSql;
+        private final List<String> trimmedArgExprs;
+        private final Map<String, String> outputColToSourceAlias;
+        private final String presenceCheckAlias;
+
+        public PushedSourceLookupSpec(boolean rowMode,
+                                      String trimmedSql,
+                                      List<String> trimmedArgExprs,
+                                      LinkedHashMap<String, String> outputColToSourceAlias,
+                                      String presenceCheckAlias) {
+            this(null, rowMode, trimmedSql, trimmedArgExprs, outputColToSourceAlias, presenceCheckAlias);
+        }
+
+        public PushedSourceLookupSpec(String expressionKey,
+                                      boolean rowMode,
+                                      String trimmedSql,
+                                      List<String> trimmedArgExprs,
+                                      LinkedHashMap<String, String> outputColToSourceAlias,
+                                      String presenceCheckAlias) {
+            this.expressionKey = (expressionKey != null && !expressionKey.trim().isEmpty())
+                    ? expressionKey.trim() : null;
+            this.rowMode = rowMode;
+            this.trimmedSql = trimmedSql != null ? trimmedSql.trim() : "";
+            if (trimmedArgExprs != null && !trimmedArgExprs.isEmpty()) {
+                List<String> copy = new ArrayList<String>(trimmedArgExprs.size());
+                for (String a : trimmedArgExprs) {
+                    copy.add(a != null ? a.trim() : "");
+                }
+                this.trimmedArgExprs = Collections.unmodifiableList(copy);
+            } else {
+                this.trimmedArgExprs = Collections.emptyList();
+            }
+            if (outputColToSourceAlias != null && !outputColToSourceAlias.isEmpty()) {
+                this.outputColToSourceAlias = Collections.unmodifiableMap(
+                        new LinkedHashMap<String, String>(outputColToSourceAlias));
+            } else {
+                this.outputColToSourceAlias = Collections.emptyMap();
+            }
+            this.presenceCheckAlias = presenceCheckAlias != null ? presenceCheckAlias.trim() : "";
+        }
+
+        public String getExpressionKey() { return expressionKey; }
+        public boolean isRowMode() { return rowMode; }
+        public String getTrimmedSql() { return trimmedSql; }
+        public List<String> getTrimmedArgExprs() { return trimmedArgExprs; }
+        public Map<String, String> getOutputColToSourceAlias() { return outputColToSourceAlias; }
+        public String getPresenceCheckAlias() { return presenceCheckAlias; }
+    }
+
     public interface TargetRowSink {
         void accept(String targetKey, TargetRow row);
         default void onSkipped(String targetKey) {}
@@ -1146,22 +1316,144 @@ public class TransformEngine {
     }
 
     private enum FastExprKind {
-        NONE, SNOWFLAKE, UUID, UUID32, NOW, SEQ_NEXT, ID_LOOKUP, CTX_VAR, COL_REF, AVIATOR
+        NONE,
+        SNOWFLAKE,
+        UUID,
+        UUID32,
+        UUID7,
+        UUID7_32,
+        NOW,
+        SEQ_NEXT,
+        TABLE_SEQ,
+        ID_LOOKUP,
+        TRIM_COL,
+        CTX_VAR,
+        CTX_PROP,
+        COL_REF,
+        PUSHED_JOIN_ROW,
+        PUSHED_JOIN_SCALAR,
+        PUSHED_JOIN_PROP,
+        AVIATOR
+    }
+
+    private enum FallbackMode {
+        NONE,
+        TERNARY_NIL,
+        COALESCE,
+        IF_NULL,
+        IF_BLANK
+    }
+
+    private static final class PushedLookupKey {
+        final boolean rowMode;
+        final String trimmedSql;
+        final List<String> normalizedArgs;
+
+        PushedLookupKey(boolean rowMode, String trimmedSql, List<String> normalizedArgs) {
+            this.rowMode = rowMode;
+            this.trimmedSql = trimmedSql;
+            this.normalizedArgs = normalizedArgs;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof PushedLookupKey)) return false;
+            PushedLookupKey other = (PushedLookupKey) o;
+            return rowMode == other.rowMode
+                    && trimmedSql.equals(other.trimmedSql)
+                    && normalizedArgs.equals(other.normalizedArgs);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = rowMode ? 1231 : 1237;
+            h = 31 * h + trimmedSql.hashCode();
+            h = 31 * h + normalizedArgs.hashCode();
+            return h;
+        }
+    }
+
+    private static final class ResolvedPushedLookup {
+        final boolean rowMode;
+        final int presenceColIdx;
+        final String[] outputColNames;
+        final int[] outputColIndices;
+        final Map<String, Integer> colLowerToSourceIdx;
+        final int scalarColIdx;
+        final int[] defaultGuardColIndices;
+
+        ResolvedPushedLookup(boolean rowMode,
+                             int presenceColIdx,
+                             String[] outputColNames,
+                             int[] outputColIndices,
+                             Map<String, Integer> colLowerToSourceIdx,
+                             int scalarColIdx,
+                             int[] defaultGuardColIndices) {
+            this.rowMode = rowMode;
+            this.presenceColIdx = presenceColIdx;
+            this.outputColNames = outputColNames;
+            this.outputColIndices = outputColIndices;
+            this.colLowerToSourceIdx = colLowerToSourceIdx;
+            this.scalarColIdx = scalarColIdx;
+            this.defaultGuardColIndices = defaultGuardColIndices;
+        }
+
+        ResolvedPushedLookup withGuardCols(int[] guardCols) {
+            return new ResolvedPushedLookup(rowMode, presenceColIdx, outputColNames, outputColIndices,
+                    colLowerToSourceIdx, scalarColIdx, guardCols);
+        }
     }
 
     private static final class CompiledExpr {
         final FastExprKind kind;
         final String arg1;
+        final String propCol;
         final int sourceColIdx;
         final int ctxVarSlot;
+        final boolean hasPadWidth;
+        final int padWidth;
+        final boolean trimArg;
+        final FallbackMode fallbackMode;
+        final Object defaultVal;
+        final ResolvedPushedLookup pushedLookup;
+        final int[] guardColIndices;
         final Expression aviatorExpr;
+        final String rawExpr;
 
         CompiledExpr(FastExprKind kind, String arg1, int sourceColIdx, int ctxVarSlot, Expression aviatorExpr) {
+            this(kind, arg1, null, sourceColIdx, ctxVarSlot, false, 0, false,
+                    FallbackMode.NONE, null, null, null, aviatorExpr, null);
+        }
+
+        CompiledExpr(FastExprKind kind,
+                     String arg1,
+                     String propCol,
+                     int sourceColIdx,
+                     int ctxVarSlot,
+                     boolean hasPadWidth,
+                     int padWidth,
+                     boolean trimArg,
+                     FallbackMode fallbackMode,
+                     Object defaultVal,
+                     ResolvedPushedLookup pushedLookup,
+                     int[] guardColIndices,
+                     Expression aviatorExpr,
+                     String rawExpr) {
             this.kind = kind;
             this.arg1 = arg1;
+            this.propCol = propCol;
             this.sourceColIdx = sourceColIdx;
             this.ctxVarSlot = ctxVarSlot;
+            this.hasPadWidth = hasPadWidth;
+            this.padWidth = padWidth;
+            this.trimArg = trimArg;
+            this.fallbackMode = fallbackMode != null ? fallbackMode : FallbackMode.NONE;
+            this.defaultVal = defaultVal;
+            this.pushedLookup = pushedLookup;
+            this.guardColIndices = guardColIndices;
             this.aviatorExpr = aviatorExpr;
+            this.rawExpr = rawExpr;
         }
     }
 
@@ -1189,6 +1481,7 @@ public class TransformEngine {
     private static final class CompiledContextVar {
         final String name;
         final CompiledExpr expr;
+        boolean skipEval;
 
         CompiledContextVar(String name, CompiledExpr expr) {
             this.name = name;
@@ -1292,8 +1585,9 @@ public class TransformEngine {
      */
     public static final class ReusableRowEnv extends AbstractMap<String, Object> {
         private final EnvLayout layout;
+        private final boolean populateAviatorMap;
         private final Map<String, Map<String, Object>> aliasViews;
-        private final Map<String, Object> ctxVars = new LinkedHashMap<String, Object>();
+        private final Map<String, Object> ctxVars;
         private final Object[] ctxSlots;
         private Map<String, Object> extras;
         private RowData currentRow;
@@ -1305,6 +1599,10 @@ public class TransformEngine {
 
         ReusableRowEnv(EnvLayout layout, int ctxSlotCount) {
             this.layout = layout;
+            this.populateAviatorMap = (layout != null);
+            this.ctxVars = this.populateAviatorMap
+                    ? new LinkedHashMap<String, Object>()
+                    : Collections.<String, Object>emptyMap();
             this.ctxSlots = ctxSlotCount > 0 ? new Object[ctxSlotCount] : null;
             if (layout != null && !layout.aliasColIndexes.isEmpty()) {
                 Map<String, Map<String, Object>> views = new HashMap<String, Map<String, Object>>(layout.aliasColIndexes.size() * 2);
@@ -1320,17 +1618,21 @@ public class TransformEngine {
         void reset(RowData row, TransformContext ctx) {
             this.currentRow = row;
             this.currentCtx = ctx;
-            this.ctxVars.clear();
             if (this.ctxSlots != null) {
                 Arrays.fill(this.ctxSlots, null);
             }
-            if (this.extras != null && !this.extras.isEmpty()) {
-                this.extras.clear();
+            if (this.populateAviatorMap) {
+                if (!this.ctxVars.isEmpty()) {
+                    this.ctxVars.clear();
+                }
+                if (this.extras != null && !this.extras.isEmpty()) {
+                    this.extras.clear();
+                }
+                this.explodeAlias = null;
+                this.explodeItem = null;
+                this.explodeIdx = null;
+                this.explodeCol = null;
             }
-            this.explodeAlias = null;
-            this.explodeItem = null;
-            this.explodeIdx = null;
-            this.explodeCol = null;
         }
 
         void setExplodeItem(String alias, Object item) {
@@ -1358,7 +1660,9 @@ public class TransformEngine {
             if (ctxSlots != null && slot >= 0 && slot < ctxSlots.length) {
                 ctxSlots[slot] = val;
             }
-            ctxVars.put(name, val);
+            if (populateAviatorMap) {
+                ctxVars.put(name, val);
+            }
         }
 
         Object getCtxSlot(int slot) {
@@ -1478,6 +1782,7 @@ public class TransformEngine {
 
     public static final class PreparedTransformPlan {
         final boolean needsAviatorEnv;
+        final boolean hasActiveContextVars;
         final boolean stripNul;
         final CompiledContextVar[] contextVars;
         final boolean idMapEnabled;
@@ -1487,12 +1792,13 @@ public class TransformEngine {
         final CompiledTargetPlan[] targets;
         final EnvLayout envLayout;
 
-        PreparedTransformPlan(boolean needsAviatorEnv, boolean stripNul,
+        PreparedTransformPlan(boolean needsAviatorEnv, boolean hasActiveContextVars, boolean stripNul,
                               CompiledContextVar[] contextVars,
                               boolean idMapEnabled, String idMapDomain,
                               CompiledExpr idMapOldKeyExpr, CompiledExpr idMapNewKeyExpr,
                               CompiledTargetPlan[] targets, EnvLayout envLayout) {
             this.needsAviatorEnv = needsAviatorEnv;
+            this.hasActiveContextVars = hasActiveContextVars;
             this.stripNul = stripNul;
             this.contextVars = contextVars;
             this.idMapEnabled = idMapEnabled;
@@ -1504,7 +1810,7 @@ public class TransformEngine {
         }
 
         public ReusableRowEnv newReusableEnv() {
-            if (!needsAviatorEnv && contextVars.length == 0) {
+            if (!needsAviatorEnv && !hasActiveContextVars) {
                 return null;
             }
             return new ReusableRowEnv(needsAviatorEnv ? envLayout : null, contextVars.length);
@@ -1519,7 +1825,7 @@ public class TransformEngine {
             RowSchema sourceSchema,
             MappingJobDsl dsl,
             Map<String, List<ColumnMeta>> targetColMetasByTargetId) {
-        return preparePlan(sourceSchema, dsl, targetColMetasByTargetId, true);
+        return preparePlan(sourceSchema, dsl, targetColMetasByTargetId, true, null);
     }
 
     public PreparedTransformPlan preparePlan(
@@ -1527,19 +1833,56 @@ public class TransformEngine {
             MappingJobDsl dsl,
             Map<String, List<ColumnMeta>> targetColMetasByTargetId,
             boolean enableClientNotNullPrecheck) {
+        return preparePlan(sourceSchema, dsl, targetColMetasByTargetId, enableClientNotNullPrecheck, null);
+    }
+
+    public PreparedTransformPlan preparePlan(
+            RowSchema sourceSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetasByTargetId,
+            boolean enableClientNotNullPrecheck,
+            List<PushedSourceLookupSpec> pushedSourceLookups) {
         boolean stripNul = dsl.getRuntimePolicy() == null || dsl.getRuntimePolicy().isStripNul();
         boolean needsAviatorEnv = false;
 
+        Map<PushedLookupKey, ResolvedPushedLookup> pushedIndex = null;
+        Map<String, ResolvedPushedLookup> pushedByExprKey = null;
+        if (pushedSourceLookups != null && !pushedSourceLookups.isEmpty() && sourceSchema != null) {
+            pushedIndex = new HashMap<PushedLookupKey, ResolvedPushedLookup>(pushedSourceLookups.size() * 2);
+            pushedByExprKey = new HashMap<String, ResolvedPushedLookup>(pushedSourceLookups.size() * 2);
+            for (PushedSourceLookupSpec spec : pushedSourceLookups) {
+                ResolvedPushedLookup resolved = resolvePushedLookupSpec(spec, sourceSchema);
+                if (resolved == null) {
+                    continue;
+                }
+                if (spec.getTrimmedSql() != null && !spec.getTrimmedSql().isEmpty()) {
+                    PushedLookupKey key = new PushedLookupKey(
+                            spec.isRowMode(),
+                            spec.getTrimmedSql(),
+                            normalizePushedArgs(spec.getTrimmedArgExprs()));
+                    pushedIndex.put(key, resolved);
+                }
+                if (spec.getExpressionKey() != null && !spec.getExpressionKey().isEmpty()) {
+                    pushedByExprKey.put(spec.getExpressionKey(), resolved);
+                }
+            }
+        }
+
         Map<String, Integer> ctxVarSlots = new HashMap<String, Integer>();
+        Map<Integer, ResolvedPushedLookup> pushedRowByCtxSlot = new HashMap<Integer, ResolvedPushedLookup>();
         List<MappingJobDsl.ContextVarSpec> rawCtxVars = dsl.getContextVars();
         CompiledContextVar[] compiledCtxVars;
         if (rawCtxVars != null && !rawCtxVars.isEmpty()) {
             compiledCtxVars = new CompiledContextVar[rawCtxVars.size()];
             for (int i = 0; i < rawCtxVars.size(); i++) {
                 MappingJobDsl.ContextVarSpec cv = rawCtxVars.get(i);
-                CompiledExpr ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots);
+                CompiledExpr ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots,
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
                 if (ce.kind == FastExprKind.AVIATOR) {
                     needsAviatorEnv = true;
+                }
+                if (ce.kind == FastExprKind.PUSHED_JOIN_ROW && ce.pushedLookup != null) {
+                    pushedRowByCtxSlot.put(Integer.valueOf(i), ce.pushedLookup.withGuardCols(ce.guardColIndices));
                 }
                 ctxVarSlots.put(cv.getName(), i);
                 compiledCtxVars[i] = new CompiledContextVar(cv.getName(), ce);
@@ -1554,8 +1897,10 @@ public class TransformEngine {
         CompiledExpr idOldExpr = null;
         CompiledExpr idNewExpr = null;
         if (idMapEnabled) {
-            idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots);
-            idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots);
+            idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots,
+                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
+            idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots,
+                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
             if (idOldExpr.kind == FastExprKind.AVIATOR || idNewExpr.kind == FastExprKind.AVIATOR) {
                 needsAviatorEnv = true;
             }
@@ -1569,7 +1914,8 @@ public class TransformEngine {
             String rc = tSpec.getRouteCondition();
             CompiledExpr routeExpr = null;
             if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
-                routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots);
+                routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots,
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
                 if (routeExpr.kind == FastExprKind.AVIATOR) {
                     needsAviatorEnv = true;
                 }
@@ -1598,7 +1944,8 @@ public class TransformEngine {
 
                 CompiledExpr compiledExpr = null;
                 if (mode == FieldMode.EXPR) {
-                    compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots);
+                    compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots,
+                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
                     if (compiledExpr.kind == FastExprKind.AVIATOR) {
                         needsAviatorEnv = true;
                     }
@@ -1643,12 +1990,109 @@ public class TransformEngine {
                     tSpec.getRowExplode(), fieldPlans, enableClientNotNullPrecheck);
         }
 
+        // Skip materializing CaseInsensitiveRowMap for pure read-only PUSHED_JOIN_ROW contextVars
+        // when no Aviator expression and no remaining CTX_VAR/CTX_PROP expression reads that slot.
+        if (!needsAviatorEnv && compiledCtxVars.length > 0 && !pushedRowByCtxSlot.isEmpty()) {
+            boolean[] slotReferenced = new boolean[compiledCtxVars.length];
+            for (int i = 0; i < compiledCtxVars.length; i++) {
+                markCtxSlotRef(compiledCtxVars[i].expr, slotReferenced);
+            }
+            markCtxSlotRef(idOldExpr, slotReferenced);
+            markCtxSlotRef(idNewExpr, slotReferenced);
+            for (int t = 0; t < compiledTargets.length; t++) {
+                markCtxSlotRef(compiledTargets[t].routeCondition, slotReferenced);
+                CompiledFieldPlan[] fps = compiledTargets[t].fields;
+                for (int f = 0; f < fps.length; f++) {
+                    markCtxSlotRef(fps[f].expr, slotReferenced);
+                }
+            }
+            for (int i = 0; i < compiledCtxVars.length; i++) {
+                if (compiledCtxVars[i].expr != null
+                        && compiledCtxVars[i].expr.kind == FastExprKind.PUSHED_JOIN_ROW
+                        && !slotReferenced[i]) {
+                    compiledCtxVars[i].skipEval = true;
+                }
+            }
+        }
+
+        boolean hasActiveContextVars = false;
+        for (int i = 0; i < compiledCtxVars.length; i++) {
+            if (!compiledCtxVars[i].skipEval) {
+                hasActiveContextVars = true;
+                break;
+            }
+        }
+
         EnvLayout envLayout = needsAviatorEnv ? new EnvLayout(sourceSchema) : null;
-        return new PreparedTransformPlan(needsAviatorEnv, stripNul, compiledCtxVars,
+        return new PreparedTransformPlan(needsAviatorEnv, hasActiveContextVars, stripNul, compiledCtxVars,
                 idMapEnabled, idMapDomain, idOldExpr, idNewExpr, compiledTargets, envLayout);
     }
 
-    private CompiledExpr compileExprFast(String expr, RowSchema schema, Map<String, Integer> ctxVarSlots) {
+    private static void markCtxSlotRef(CompiledExpr ce, boolean[] slotReferenced) {
+        if (ce == null) {
+            return;
+        }
+        if ((ce.kind == FastExprKind.CTX_VAR || ce.kind == FastExprKind.CTX_PROP)
+                && ce.ctxVarSlot >= 0 && ce.ctxVarSlot < slotReferenced.length) {
+            slotReferenced[ce.ctxVarSlot] = true;
+        }
+    }
+
+    private static ResolvedPushedLookup resolvePushedLookupSpec(PushedSourceLookupSpec spec, RowSchema schema) {
+        if (spec == null || schema == null) {
+            return null;
+        }
+        String presenceAlias = spec.getPresenceCheckAlias();
+        if (presenceAlias == null || presenceAlias.isEmpty()) {
+            return null;
+        }
+        Integer presenceIdx = schema.indexOf(presenceAlias);
+        if (presenceIdx == null) {
+            return null;
+        }
+        Map<String, String> outMap = spec.getOutputColToSourceAlias();
+        if (outMap == null || outMap.isEmpty()) {
+            return null;
+        }
+        int size = outMap.size();
+        String[] outNames = new String[size];
+        int[] outIndices = new int[size];
+        Map<String, Integer> colLowerToIdx = new HashMap<String, Integer>(Math.max(4, size * 2));
+        int pos = 0;
+        for (Map.Entry<String, String> e : outMap.entrySet()) {
+            String outCol = e.getKey();
+            String logicalAlias = e.getValue();
+            if (outCol == null || logicalAlias == null) {
+                return null;
+            }
+            Integer colIdx = schema.indexOf(logicalAlias);
+            if (colIdx == null) {
+                return null;
+            }
+            outNames[pos] = outCol;
+            outIndices[pos] = colIdx.intValue();
+            String low = outCol.toLowerCase(Locale.ROOT);
+            if (!colLowerToIdx.containsKey(low)) {
+                colLowerToIdx.put(low, colIdx);
+            }
+            pos++;
+        }
+        return new ResolvedPushedLookup(
+                spec.isRowMode(),
+                presenceIdx.intValue(),
+                outNames,
+                outIndices,
+                colLowerToIdx,
+                outIndices[0],
+                null);
+    }
+
+    private CompiledExpr compileExprFast(String expr,
+                                         RowSchema schema,
+                                         Map<String, Integer> ctxVarSlots,
+                                         Map<Integer, ResolvedPushedLookup> pushedRowByCtxSlot,
+                                         Map<PushedLookupKey, ResolvedPushedLookup> pushedIndex,
+                                         Map<String, ResolvedPushedLookup> pushedByExprKey) {
         if (expr == null || expr.trim().isEmpty()) {
             return new CompiledExpr(FastExprKind.NONE, null, -1, -1, null);
         }
@@ -1662,13 +2106,26 @@ public class TransformEngine {
         if ("uuid32()".equals(trimmed)) {
             return new CompiledExpr(FastExprKind.UUID32, null, -1, -1, null);
         }
+        if ("uuid7()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.UUID7, null, -1, -1, null);
+        }
+        if ("uuid7_32()".equals(trimmed)) {
+            return new CompiledExpr(FastExprKind.UUID7_32, null, -1, -1, null);
+        }
         if ("now()".equals(trimmed)) {
             return new CompiledExpr(FastExprKind.NOW, null, -1, -1, null);
         }
-        Matcher seqM = FAST_SEQ_NEXT.matcher(trimmed);
-        if (seqM.matches()) {
-            return new CompiledExpr(FastExprKind.SEQ_NEXT, seqM.group(1), -1, -1, null);
+        // seqNext('table')
+        CompiledExpr seqNext = tryCompileSeqNext(trimmed);
+        if (seqNext != null) {
+            return seqNext;
         }
+        // tableSeq('CODE') / tableSeq('CODE', width) / tableSeq('CODE', nil)
+        CompiledExpr tableSeq = tryCompileTableSeq(trimmed);
+        if (tableSeq != null) {
+            return tableSeq;
+        }
+        // Direct $ctx.var
         Matcher ctxM = FAST_CTX_VAR.matcher(trimmed);
         if (ctxM.matches()) {
             Integer slot = ctxVarSlots.get(ctxM.group(1));
@@ -1676,14 +2133,31 @@ public class TransformEngine {
                 return new CompiledExpr(FastExprKind.CTX_VAR, ctxM.group(1), -1, slot.intValue(), null);
             }
         }
+        // $ctx.var.COL, ternary $ctx.var != nil ? ..., coalesce($ctx.var[.COL], def), ifNull(...)
+        CompiledExpr ctxProp = tryCompileCtxProp(trimmed, ctxVarSlots, pushedRowByCtxSlot);
+        if (ctxProp != null) {
+            return ctxProp;
+        }
         if (schema != null) {
-            Matcher idM = FAST_ID_LOOKUP.matcher(trimmed);
-            if (idM.matches()) {
-                Integer colIdx = schema.indexOf(idM.group(2));
-                if (colIdx != null) {
-                    return new CompiledExpr(FastExprKind.ID_LOOKUP, idM.group(1), colIdx.intValue(), -1, null);
+            // idLookup('DOM', col), idLookup('DOM', trim(col)), coalesce/ifNull(idLookup(...), def)
+            CompiledExpr idLkp = tryCompileIdLookup(trimmed, schema);
+            if (idLkp != null) {
+                return idLkp;
+            }
+            // trim(col)
+            CompiledExpr trimCol = tryCompileTrimCol(trimmed, schema);
+            if (trimCol != null) {
+                return trimCol;
+            }
+            // Pushed sourceRow(...) / sourceSql(...) with optional nil-guard & coalesce/ifNull wrapper
+            if ((pushedIndex != null && !pushedIndex.isEmpty())
+                    || (pushedByExprKey != null && !pushedByExprKey.isEmpty())) {
+                CompiledExpr pushed = tryCompilePushedSourceLookup(trimmed, schema, pushedIndex, pushedByExprKey);
+                if (pushed != null) {
+                    return pushed;
                 }
             }
+            // Direct column reference: col or t0.col
             if (FAST_COL_REF.matcher(trimmed).matches()
                     && !"true".equals(trimmed) && !"false".equals(trimmed) && !"nil".equals(trimmed)) {
                 Integer colIdx = schema.indexOf(trimmed);
@@ -1694,6 +2168,848 @@ public class TransformEngine {
         }
         Expression compiled = getOrCompileExpr(trimmed);
         return new CompiledExpr(FastExprKind.AVIATOR, trimmed, -1, -1, compiled);
+    }
+
+    private static final class ParsedCall {
+        final String fnName;
+        final List<String> args;
+
+        ParsedCall(String fnName, List<String> args) {
+            this.fnName = fnName;
+            this.args = args;
+        }
+    }
+
+    private static final class ParsedTernary {
+        final String cond;
+        final String whenTrue;
+        final String whenFalse;
+
+        ParsedTernary(String cond, String whenTrue, String whenFalse) {
+            this.cond = cond;
+            this.whenTrue = whenTrue;
+            this.whenFalse = whenFalse;
+        }
+    }
+
+    private static final class ParsedLiteral {
+        final Object value;
+
+        ParsedLiteral(Object value) {
+            this.value = value;
+        }
+    }
+
+    private static ParsedCall parseTopLevelCall(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        int len = s.length();
+        if (len < 3 || s.charAt(len - 1) != ')') {
+            return null;
+        }
+        int i = 0;
+        char first = s.charAt(0);
+        if (!(Character.isLetter(first) || first == '_')) {
+            return null;
+        }
+        i++;
+        while (i < len) {
+            char ch = s.charAt(i);
+            if (Character.isLetterOrDigit(ch) || ch == '_') {
+                i++;
+            } else {
+                break;
+            }
+        }
+        String fnName = s.substring(0, i);
+        while (i < len && Character.isWhitespace(s.charAt(i))) {
+            i++;
+        }
+        if (i >= len || s.charAt(i) != '(') {
+            return null;
+        }
+        int openIdx = i;
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        for (int p = openIdx; p < len; p++) {
+            char ch = s.charAt(p);
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0 && p != len - 1) {
+                    return null;
+                }
+            }
+        }
+        if (depth != 0 || quote != 0) {
+            return null;
+        }
+        String inner = s.substring(openIdx + 1, len - 1).trim();
+        if (inner.isEmpty()) {
+            return new ParsedCall(fnName, Collections.<String>emptyList());
+        }
+        List<String> args = splitTopLevelArgs(inner);
+        return args != null ? new ParsedCall(fnName, args) : null;
+    }
+
+    private static List<String> splitTopLevelArgs(String inner) {
+        List<String> args = new ArrayList<String>(4);
+        int len = inner.length();
+        int start = 0;
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        for (int i = 0; i < len; i++) {
+            char ch = inner.charAt(i);
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                depth--;
+                if (depth < 0) {
+                    return null;
+                }
+            } else if (ch == ',' && depth == 0) {
+                args.add(inner.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        if (depth != 0 || quote != 0) {
+            return null;
+        }
+        args.add(inner.substring(start).trim());
+        return args;
+    }
+
+    private static ParsedTernary splitTopLevelTernary(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        int len = s.length();
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        int qIdx = -1;
+        int nestedTernary = 0;
+        int colonIdx = -1;
+        for (int i = 0; i < len; i++) {
+            char ch = s.charAt(i);
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+                continue;
+            }
+            if (ch == ')' || ch == ']' || ch == '}') {
+                depth--;
+                if (depth < 0) return null;
+                continue;
+            }
+            if (depth == 0) {
+                if (ch == '?') {
+                    if (qIdx == -1) {
+                        qIdx = i;
+                    } else {
+                        nestedTernary++;
+                    }
+                } else if (ch == ':' && qIdx != -1) {
+                    if (nestedTernary == 0) {
+                        colonIdx = i;
+                        break;
+                    }
+                    nestedTernary--;
+                }
+            }
+        }
+        if (qIdx <= 0 || colonIdx <= qIdx || depth != 0 || quote != 0) {
+            return null;
+        }
+        return new ParsedTernary(
+                s.substring(0, qIdx).trim(),
+                s.substring(qIdx + 1, colonIdx).trim(),
+                s.substring(colonIdx + 1).trim());
+    }
+
+    private static String parseStaticQuotedString(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        int len = s.length();
+        if (len < 2) return null;
+        char quote = s.charAt(0);
+        if ((quote != '\'' && quote != '"') || s.charAt(len - 1) != quote) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(len - 2);
+        int cur = 1;
+        boolean closed = false;
+        while (cur < len) {
+            char ch = s.charAt(cur);
+            if (ch == '\\') {
+                if (cur + 1 >= len) {
+                    return null;
+                }
+                char next = s.charAt(cur + 1);
+                switch (next) {
+                    case 'n': sb.append('\n'); cur += 2; break;
+                    case 'r': sb.append('\r'); cur += 2; break;
+                    case 't': sb.append('\t'); cur += 2; break;
+                    case 'b': sb.append('\b'); cur += 2; break;
+                    case 'f': sb.append('\f'); cur += 2; break;
+                    case '\\': sb.append('\\'); cur += 2; break;
+                    case '\'': sb.append('\''); cur += 2; break;
+                    case '"': sb.append('"'); cur += 2; break;
+                    case '#': sb.append('#'); cur += 2; break;
+                    case 'u': {
+                        if (cur + 5 >= len) {
+                            return null;
+                        }
+                        int cp = parseHex4(s, cur + 2);
+                        if (cp < 0) {
+                            return null;
+                        }
+                        sb.append((char) cp);
+                        cur += 6;
+                        break;
+                    }
+                    default:
+                        sb.append(next);
+                        cur += 2;
+                        break;
+                }
+                continue;
+            }
+            if (ch == quote) {
+                closed = (cur == len - 1);
+                break;
+            }
+            // Abort on unescaped Aviator string interpolation #{...}
+            if (ch == '#' && cur + 1 < len && s.charAt(cur + 1) == '{') {
+                return null;
+            }
+            sb.append(ch);
+            cur++;
+        }
+        return closed ? sb.toString() : null;
+    }
+
+    private static ParsedLiteral parseStaticLiteral(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        if ("nil".equals(s)) {
+            return new ParsedLiteral(null);
+        }
+        if ("true".equals(s)) {
+            return new ParsedLiteral(Boolean.TRUE);
+        }
+        if ("false".equals(s)) {
+            return new ParsedLiteral(Boolean.FALSE);
+        }
+        char first = s.charAt(0);
+        if (first == '\'' || first == '"') {
+            String unquoted = parseStaticQuotedString(s);
+            return unquoted != null ? new ParsedLiteral(unquoted) : null;
+        }
+        if (INT_LITERAL_PATTERN.matcher(s).matches()) {
+            try {
+                return new ParsedLiteral(Long.valueOf(Long.parseLong(s)));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (DECIMAL_LITERAL_PATTERN.matcher(s).matches()) {
+            try {
+                double d = Double.parseDouble(s);
+                if (!Double.isNaN(d) && !Double.isInfinite(d)) {
+                    return new ParsedLiteral(Double.valueOf(d));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+            return null;
+        }
+        if (BIGDECIMAL_LITERAL_PATTERN.matcher(s).matches()) {
+            try {
+                return new ParsedLiteral(new BigDecimal(s.substring(0, s.length() - 1)));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static List<String> normalizePushedArgs(List<String> rawArgs) {
+        if (rawArgs == null || rawArgs.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<String>(rawArgs.size());
+        for (String a : rawArgs) {
+            out.add(normalizePushedArg(a));
+        }
+        return out;
+    }
+
+    private static String normalizePushedArg(String rawArg) {
+        if (rawArg == null) {
+            return "E:";
+        }
+        String s = rawArg.trim();
+        if (s.length() >= 2 && (s.charAt(0) == '\'' || s.charAt(0) == '"')) {
+            String unquoted = parseStaticQuotedString(s);
+            if (unquoted != null) {
+                return "S:" + unquoted;
+            }
+        }
+        return "E:" + MULTI_WHITESPACE_PATTERN.matcher(s).replaceAll(" ").toLowerCase(Locale.ROOT);
+    }
+
+    private static CompiledExpr tryCompileSeqNext(String trimmed) {
+        if (!trimmed.startsWith("seqNext")) return null;
+        ParsedCall call = parseTopLevelCall(trimmed);
+        if (call == null || !"seqNext".equals(call.fnName) || call.args.size() != 1) {
+            return null;
+        }
+        String table = parseStaticQuotedString(call.args.get(0));
+        if (table == null) {
+            return null;
+        }
+        return new CompiledExpr(FastExprKind.SEQ_NEXT, table, -1, -1, null);
+    }
+
+    private static CompiledExpr tryCompileTableSeq(String trimmed) {
+        if (!trimmed.startsWith("tableSeq")) return null;
+        ParsedCall call = parseTopLevelCall(trimmed);
+        if (call == null || !"tableSeq".equals(call.fnName)
+                || call.args.isEmpty() || call.args.size() > 2) {
+            return null;
+        }
+        String code = parseStaticQuotedString(call.args.get(0));
+        if (code == null) {
+            return null;
+        }
+        boolean hasPadWidth = false;
+        int padWidth = 0;
+        if (call.args.size() == 2) {
+            String wArg = call.args.get(1).trim();
+            if (!"nil".equals(wArg)) {
+                if (!PAD_WIDTH_LITERAL_PATTERN.matcher(wArg).matches()) {
+                    return null;
+                }
+                int w = Integer.parseInt(wArg);
+                if (w < 0 || w > 64) {
+                    return null;
+                }
+                hasPadWidth = true;
+                padWidth = w;
+            }
+        }
+        return new CompiledExpr(FastExprKind.TABLE_SEQ, code, null, -1, -1,
+                hasPadWidth, padWidth, false, FallbackMode.NONE, null, null, null, null, null);
+    }
+
+    private static CompiledExpr tryCompileTrimCol(String trimmed, RowSchema schema) {
+        if (!trimmed.startsWith("trim")) return null;
+        ParsedCall call = parseTopLevelCall(trimmed);
+        if (call == null || !"trim".equals(call.fnName) || call.args.size() != 1) {
+            return null;
+        }
+        String colArg = call.args.get(0).trim();
+        if (!FAST_COL_REF.matcher(colArg).matches()
+                || "true".equals(colArg) || "false".equals(colArg) || "nil".equals(colArg)) {
+            return null;
+        }
+        Integer colIdx = schema.indexOf(colArg);
+        if (colIdx == null) {
+            return null;
+        }
+        return new CompiledExpr(FastExprKind.TRIM_COL, colArg, colIdx.intValue(), -1, null);
+    }
+
+    private static CompiledExpr tryCompileIdLookup(String trimmed, RowSchema schema) {
+        if (!trimmed.contains("idLookup")) return null;
+        FallbackMode fbMode = FallbackMode.NONE;
+        Object defaultVal = null;
+        String inner = stripBalancedOuterParens(trimmed);
+
+        FallbackMode outerFb = matchFallbackFnName(inner);
+        if (outerFb != FallbackMode.NONE) {
+            ParsedCall outer = parseTopLevelCall(inner);
+            if (outer != null && outer.args.size() == 2
+                    && matchFallbackFnName(outer.fnName) == outerFb) {
+                ParsedLiteral lit = parseStaticLiteral(outer.args.get(1));
+                if (lit == null) {
+                    return null;
+                }
+                fbMode = outerFb;
+                defaultVal = lit.value;
+                inner = stripBalancedOuterParens(outer.args.get(0));
+            }
+        }
+
+        if (!inner.startsWith("idLookup")) return null;
+        ParsedCall call = parseTopLevelCall(inner);
+        if (call == null || !"idLookup".equals(call.fnName) || call.args.size() != 2) {
+            return null;
+        }
+        String domain = parseStaticQuotedString(call.args.get(0));
+        if (domain == null) {
+            return null;
+        }
+        String keyArg = call.args.get(1).trim();
+        boolean trimArg = false;
+        if (keyArg.startsWith("trim")) {
+            ParsedCall trimCall = parseTopLevelCall(keyArg);
+            if (trimCall != null && "trim".equals(trimCall.fnName) && trimCall.args.size() == 1) {
+                keyArg = trimCall.args.get(0).trim();
+                trimArg = true;
+            }
+        }
+        if (!FAST_COL_REF.matcher(keyArg).matches()
+                || "true".equals(keyArg) || "false".equals(keyArg) || "nil".equals(keyArg)) {
+            return null;
+        }
+        Integer colIdx = schema.indexOf(keyArg);
+        if (colIdx == null) {
+            return null;
+        }
+        return new CompiledExpr(FastExprKind.ID_LOOKUP, domain, null, colIdx.intValue(), -1,
+                false, 0, trimArg, fbMode, defaultVal, null, null, null, null);
+    }
+
+    private static CompiledExpr tryCompileCtxProp(String trimmed,
+                                                  Map<String, Integer> ctxVarSlots,
+                                                  Map<Integer, ResolvedPushedLookup> pushedRowByCtxSlot) {
+        if (ctxVarSlots == null || ctxVarSlots.isEmpty() || !trimmed.contains("$ctx.")) {
+            return null;
+        }
+        FallbackMode fbMode = FallbackMode.NONE;
+        Object defaultVal = null;
+        String inner = stripBalancedOuterParens(trimmed);
+
+        FallbackMode outerFb = matchFallbackFnName(inner);
+        if (outerFb != FallbackMode.NONE) {
+            ParsedCall outer = parseTopLevelCall(inner);
+            if (outer != null && outer.args.size() == 2
+                    && matchFallbackFnName(outer.fnName) == outerFb) {
+                ParsedLiteral lit = parseStaticLiteral(outer.args.get(1));
+                if (lit == null) {
+                    return null;
+                }
+                fbMode = outerFb;
+                defaultVal = lit.value;
+                inner = stripBalancedOuterParens(outer.args.get(0));
+            }
+        }
+
+        String varName = null;
+        String propCol = null;
+
+        Matcher directM = FAST_CTX_PROP_DIRECT.matcher(inner);
+        if (directM.matches()) {
+            varName = directM.group(1);
+            propCol = directM.group(2);
+            // Bare $ctx.var without fallback is already handled by FAST_CTX_VAR above
+            if (propCol == null && fbMode == FallbackMode.NONE) {
+                return null;
+            }
+        } else {
+            ParsedTernary tern = splitTopLevelTernary(inner);
+            if (tern == null) {
+                return null;
+            }
+            String condVar = extractCtxNilCheckVar(tern.cond, true);
+            boolean isNotNilCheck = (condVar != null);
+            if (!isNotNilCheck) {
+                condVar = extractCtxNilCheckVar(tern.cond, false);
+            }
+            if (condVar == null) {
+                return null;
+            }
+            String accessSide = isNotNilCheck ? tern.whenTrue : tern.whenFalse;
+            String fallbackSide = isNotNilCheck ? tern.whenFalse : tern.whenTrue;
+            Matcher accM = FAST_CTX_PROP_DIRECT.matcher(accessSide);
+            if (!accM.matches() || !condVar.equals(accM.group(1))) {
+                return null;
+            }
+            ParsedLiteral ternLit = parseStaticLiteral(fallbackSide);
+            if (ternLit == null) {
+                return null;
+            }
+            // If wrapped inside coalesce/ifNull, only unwrap ternary whose fallback is literally nil
+            if (fbMode != FallbackMode.NONE) {
+                if (ternLit.value != null) {
+                    return null;
+                }
+            } else {
+                fbMode = FallbackMode.TERNARY_NIL;
+                defaultVal = ternLit.value;
+            }
+            varName = accM.group(1);
+            propCol = accM.group(2);
+        }
+
+        Integer slot = ctxVarSlots.get(varName);
+        if (slot == null) {
+            return null;
+        }
+        if (propCol != null && pushedRowByCtxSlot != null) {
+            ResolvedPushedLookup pushed = pushedRowByCtxSlot.get(slot);
+            if (pushed != null) {
+                Integer propColIdx = pushed.colLowerToSourceIdx.get(propCol.toLowerCase(Locale.ROOT));
+                if (propColIdx != null) {
+                    return new CompiledExpr(FastExprKind.PUSHED_JOIN_PROP, varName, propCol,
+                            propColIdx.intValue(), slot.intValue(), false, 0, false,
+                            fbMode, defaultVal, pushed, pushed.defaultGuardColIndices, null, null);
+                }
+            }
+        }
+        return new CompiledExpr(FastExprKind.CTX_PROP, varName, propCol, -1, slot.intValue(),
+                false, 0, false, fbMode, defaultVal, null, null, null, trimmed);
+    }
+
+    private static String extractCtxNilCheckVar(String cond, boolean expectNotNil) {
+        if (cond == null) return null;
+        String cleanCond = stripBalancedOuterParens(cond);
+        String op = expectNotNil ? "!=" : "==";
+        int idx = cleanCond.indexOf(op);
+        if (idx <= 0 || cleanCond.indexOf(op, idx + 2) >= 0) {
+            return null;
+        }
+        String left = cleanCond.substring(0, idx).trim();
+        String right = cleanCond.substring(idx + 2).trim();
+        String candidate = null;
+        if ("nil".equals(right)) {
+            candidate = left;
+        } else if ("nil".equals(left)) {
+            candidate = right;
+        } else {
+            return null;
+        }
+        Matcher m = FAST_CTX_VAR.matcher(candidate);
+        return m.matches() ? m.group(1) : null;
+    }
+
+    private static FallbackMode matchFallbackFnName(String exprOrFn) {
+        return matchFallbackFnName(exprOrFn, false);
+    }
+
+    private static FallbackMode matchFallbackFnName(String exprOrFn, boolean ignoreCase) {
+        if (exprOrFn == null) return FallbackMode.NONE;
+        String check = ignoreCase ? exprOrFn.toLowerCase(Locale.ROOT) : exprOrFn;
+        if (check.equals("coalesce") || (check.startsWith("coalesce") && check.length() > 8
+                && !Character.isJavaIdentifierPart(check.charAt(8)))) {
+            return FallbackMode.COALESCE;
+        }
+        String ifNullKey = ignoreCase ? "ifnull" : "ifNull";
+        if (check.equals(ifNullKey) || (check.startsWith(ifNullKey) && check.length() > 6
+                && !Character.isJavaIdentifierPart(check.charAt(6)))) {
+            return FallbackMode.IF_NULL;
+        }
+        String ifBlankKey = ignoreCase ? "ifblank" : "ifBlank";
+        if (check.equals(ifBlankKey) || (check.startsWith(ifBlankKey) && check.length() > 7
+                && !Character.isJavaIdentifierPart(check.charAt(7)))) {
+            return FallbackMode.IF_BLANK;
+        }
+        return FallbackMode.NONE;
+    }
+
+    private static CompiledExpr tryCompilePushedSourceLookup(String trimmed,
+                                                             RowSchema schema,
+                                                             Map<PushedLookupKey, ResolvedPushedLookup> pushedIndex,
+                                                             Map<String, ResolvedPushedLookup> pushedByExprKey) {
+        if (!trimmed.contains("sourceRow") && !trimmed.contains("sourceSql")) {
+            return null;
+        }
+        // Preserve static lookup security checks on all sourceRow/sourceSql expressions
+        if (!validateLookupCallsInExpr(trimmed).isEmpty()) {
+            return null;
+        }
+
+        if (pushedByExprKey != null) {
+            ResolvedPushedLookup exactKeyHit = pushedByExprKey.get(trimmed);
+            if (exactKeyHit != null) {
+                if (exactKeyHit.rowMode) {
+                    return new CompiledExpr(FastExprKind.PUSHED_JOIN_ROW, null, null, -1, -1,
+                            false, 0, false, FallbackMode.NONE, null, exactKeyHit, null, null, null);
+                }
+                return new CompiledExpr(FastExprKind.PUSHED_JOIN_SCALAR, null, null, exactKeyHit.scalarColIdx, -1,
+                        false, 0, false, FallbackMode.NONE, null, exactKeyHit, null, null, null);
+            }
+        }
+
+        FallbackMode fbMode = FallbackMode.NONE;
+        Object defaultVal = null;
+        int[] guardColIndices = null;
+        String cur = stripBalancedOuterParens(trimmed);
+
+        // Step 1: Optional outer fallback wrapper (Shape C): fb(<inner>, <staticLit>)
+        ParsedCall outerCall = parseTopLevelCall(cur);
+        if (outerCall != null) {
+            FallbackMode outerFb = matchFallbackFnName(outerCall.fnName, true);
+            if (outerFb != FallbackMode.NONE) {
+                if (outerCall.args.size() != 2) {
+                    return null;
+                }
+                ParsedLiteral lit = parseStaticLiteral(stripBalancedOuterParens(outerCall.args.get(1)));
+                if (lit == null) {
+                    return null;
+                }
+                fbMode = outerFb;
+                defaultVal = lit.value;
+                cur = stripBalancedOuterParens(outerCall.args.get(0));
+            }
+        }
+
+        // Step 2: Optional single nil-guard ternary (Shapes B, C-inner, D)
+        ParsedTernary tern = splitTopLevelTernary(cur);
+        if (tern != null) {
+            String thenPart = stripBalancedOuterParens(tern.whenTrue);
+            String elsePart = stripBalancedOuterParens(tern.whenFalse);
+
+            String callBranch;
+            String fallbackBranch;
+            int[] notNilIndices = parseNilGuardColumns(tern.cond, schema);
+            if (notNilIndices != null) {
+                guardColIndices = notNilIndices;
+                callBranch = thenPart;
+                fallbackBranch = elsePart;
+            } else {
+                int[] eqNilIndices = parseEqNilGuardColumns(tern.cond, schema);
+                if (eqNilIndices == null) {
+                    return null;
+                }
+                guardColIndices = eqNilIndices;
+                callBranch = elsePart;
+                fallbackBranch = thenPart;
+            }
+
+            if ("nil".equals(fallbackBranch)) {
+                cur = callBranch;
+            } else if (fbMode == FallbackMode.NONE) {
+                // Shape D: outer nil-guard ternary wrapping inner fb(sourceSql(...), sameLit)
+                ParsedLiteral ternLit = parseStaticLiteral(fallbackBranch);
+                if (ternLit == null) {
+                    return null;
+                }
+                ParsedCall innerFb = parseTopLevelCall(callBranch);
+                if (innerFb == null || innerFb.args.size() != 2) {
+                    return null;
+                }
+                FallbackMode innerFbMode = matchFallbackFnName(innerFb.fnName, true);
+                if (innerFbMode == FallbackMode.NONE) {
+                    return null;
+                }
+                ParsedLiteral innerLit = parseStaticLiteral(stripBalancedOuterParens(innerFb.args.get(1)));
+                if (innerLit == null || !literalsSemanticallyEqual(ternLit.value, innerLit.value)) {
+                    return null;
+                }
+                fbMode = innerFbMode;
+                defaultVal = innerLit.value;
+                cur = stripBalancedOuterParens(innerFb.args.get(0));
+            } else {
+                return null;
+            }
+        }
+
+        // Step 3: Exact top-level sourceRow(...) or sourceSql(...) call
+        ParsedCall call = parseTopLevelCall(cur);
+        if (call == null || call.args.isEmpty()) {
+            return null;
+        }
+        boolean rowMode;
+        if ("sourceRow".equals(call.fnName)) {
+            rowMode = true;
+        } else if ("sourceSql".equals(call.fnName)) {
+            rowMode = false;
+        } else {
+            return null;
+        }
+        if (rowMode && fbMode != FallbackMode.NONE) {
+            return null;
+        }
+        String sql = parseStaticQuotedString(call.args.get(0));
+        if (sql == null) {
+            return null;
+        }
+        List<String> rawCallArgs = call.args.size() > 1
+                ? call.args.subList(1, call.args.size())
+                : Collections.<String>emptyList();
+
+        ResolvedPushedLookup resolved = null;
+        if (pushedIndex != null) {
+            PushedLookupKey lookupKey = new PushedLookupKey(rowMode, sql.trim(), normalizePushedArgs(rawCallArgs));
+            resolved = pushedIndex.get(lookupKey);
+        }
+        if (resolved == null && pushedByExprKey != null) {
+            resolved = pushedByExprKey.get(cur.trim());
+        }
+        if (resolved == null || resolved.rowMode != rowMode) {
+            return null;
+        }
+        if (rowMode) {
+            return new CompiledExpr(FastExprKind.PUSHED_JOIN_ROW, null, null, -1, -1,
+                    false, 0, false, FallbackMode.NONE, null, resolved, guardColIndices, null, null);
+        }
+        return new CompiledExpr(FastExprKind.PUSHED_JOIN_SCALAR, null, null, resolved.scalarColIdx, -1,
+                false, 0, false, fbMode, defaultVal, resolved, guardColIndices, null, null);
+    }
+
+    private static boolean literalsSemanticallyEqual(Object a, Object b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.equals(b);
+    }
+
+    private static int[] parseEqNilGuardColumns(String cond, RowSchema schema) {
+        if (cond == null || cond.trim().isEmpty() || schema == null) {
+            return null;
+        }
+        String cleanCond = stripBalancedOuterParens(cond);
+        String[] parts = cleanCond.split("\\|\\|");
+        int[] indices = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            String clause = stripBalancedOuterParens(parts[i]);
+            int eq = clause.indexOf("==");
+            if (eq <= 0 || clause.indexOf("==", eq + 2) >= 0) {
+                return null;
+            }
+            String left = clause.substring(0, eq).trim();
+            String right = clause.substring(eq + 2).trim();
+            String colRef;
+            if ("nil".equals(right)) {
+                colRef = left;
+            } else if ("nil".equals(left)) {
+                colRef = right;
+            } else {
+                return null;
+            }
+            if (!FAST_COL_REF.matcher(colRef).matches()) {
+                return null;
+            }
+            Integer idx = schema.indexOf(colRef);
+            if (idx == null) {
+                return null;
+            }
+            indices[i] = idx.intValue();
+        }
+        return indices;
+    }
+
+    private static int[] parseNilGuardColumns(String cond, RowSchema schema) {
+        if (cond == null || cond.trim().isEmpty() || schema == null) {
+            return null;
+        }
+        String cleanCond = stripBalancedOuterParens(cond);
+        String[] parts = cleanCond.split("&&");
+        int[] indices = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            String clause = stripBalancedOuterParens(parts[i]);
+            int neq = clause.indexOf("!=");
+            if (neq <= 0 || clause.indexOf("!=", neq + 2) >= 0) {
+                return null;
+            }
+            String left = clause.substring(0, neq).trim();
+            String right = clause.substring(neq + 2).trim();
+            String colRef;
+            if ("nil".equals(right)) {
+                colRef = left;
+            } else if ("nil".equals(left)) {
+                colRef = right;
+            } else {
+                return null;
+            }
+            if (!FAST_COL_REF.matcher(colRef).matches()) {
+                return null;
+            }
+            Integer idx = schema.indexOf(colRef);
+            if (idx == null) {
+                return null;
+            }
+            indices[i] = idx.intValue();
+        }
+        return indices;
+    }
+
+    private static String stripBalancedOuterParens(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        while (s.length() >= 2 && s.charAt(0) == '(' && s.charAt(s.length() - 1) == ')') {
+            int depth = 0;
+            char quote = 0;
+            boolean escaped = false;
+            boolean wrapsWhole = true;
+            for (int i = 0; i < s.length(); i++) {
+                char ch = s.charAt(i);
+                if (quote != 0) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (ch == '\\') {
+                        escaped = true;
+                    } else if (ch == quote) {
+                        quote = 0;
+                    }
+                    continue;
+                }
+                if (ch == '\'' || ch == '"') {
+                    quote = ch;
+                    continue;
+                }
+                if (ch == '(') {
+                    depth++;
+                } else if (ch == ')') {
+                    depth--;
+                    if (depth == 0 && i < s.length() - 1) {
+                        wrapsWhole = false;
+                        break;
+                    }
+                }
+            }
+            if (wrapsWhole && depth == 0 && quote == 0) {
+                s = s.substring(1, s.length() - 1).trim();
+            } else {
+                break;
+            }
+        }
+        return s;
     }
 
     private CompiledTransformOp compileTransformOp(String spec) {
@@ -1790,7 +3106,7 @@ public class TransformEngine {
                 ? plan : preparePlan(sourceSchema, dsl, targetColMetasByTargetId);
 
         ReusableRowEnv env = reusableEnv;
-        if (activePlan.needsAviatorEnv || activePlan.contextVars.length > 0) {
+        if (activePlan.needsAviatorEnv || activePlan.hasActiveContextVars) {
             if (env == null) {
                 env = activePlan.newReusableEnv();
             }
@@ -1799,6 +3115,9 @@ public class TransformEngine {
             // 1. Evaluate row-level contextVars (e.g. $ctx.newUserId = seqNext('sys_user_account'))
             for (int i = 0; i < activePlan.contextVars.length; i++) {
                 CompiledContextVar cv = activePlan.contextVars[i];
+                if (cv.skipEval) {
+                    continue;
+                }
                 Object val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx);
                 env.putCtxVar(i, cv.name, val);
             }
@@ -1902,8 +3221,10 @@ public class TransformEngine {
         switch (ce.kind) {
             case NONE: return null;
             case SNOWFLAKE: return Long.valueOf(snowflake.nextId());
-            case UUID: return UUID.randomUUID().toString();
-            case UUID32: return UUID.randomUUID().toString().replace("-", "");
+            case UUID: return fastUuid4();
+            case UUID32: return fastUuid4Compact();
+            case UUID7: return fastUuid7();
+            case UUID7_32: return fastUuid7Compact();
             case NOW: return LocalDateTime.now();
             case SEQ_NEXT: {
                 SequenceBlockAllocator.ThreadLocalSequence seq = ctx != null ? ctx.getSequenceView() : null;
@@ -1912,23 +3233,154 @@ public class TransformEngine {
                 }
                 return Long.valueOf(seq.nextId(ce.arg1));
             }
+            case TABLE_SEQ: {
+                TableSequenceProvider provider = ctx != null ? ctx.getTableSequenceProvider() : null;
+                if (provider == null) {
+                    throw new IllegalStateException("业务序列表发号器未初始化，请先在项目工作台配置「业务序列表」");
+                }
+                TableSequenceAllocation alloc = provider.nextAllocation(ce.arg1);
+                if (ce.hasPadWidth) {
+                    return formatTableSeqValue(alloc.getPrefix(), alloc.getValue(), ce.padWidth);
+                }
+                if (alloc.hasFormatting()) {
+                    return formatTableSeqValue(alloc.getPrefix(), alloc.getValue(), alloc.getPadWidth());
+                }
+                return Long.valueOf(alloc.getValue());
+            }
             case CTX_VAR:
                 return env != null ? env.getCtxSlot(ce.ctxVarSlot) : null;
+            case CTX_PROP: {
+                Object ctxVal = env != null ? env.getCtxSlot(ce.ctxVarSlot) : null;
+                if (ce.propCol == null) {
+                    return applyFallback(ctxVal, ce.fallbackMode, ce.defaultVal);
+                }
+                if (ctxVal == null) {
+                    return applyNullContainerFallback(ce.fallbackMode, ce.defaultVal);
+                }
+                if (ctxVal instanceof Map) {
+                    Object propVal = ((Map<?, ?>) ctxVal).get(ce.propCol);
+                    return applyPropertyFallback(propVal, ce.fallbackMode, ce.defaultVal);
+                }
+                // Rare non-Map $ctx bean property access: fall back cleanly to Aviator
+                if (ce.rawExpr != null) {
+                    Map<String, Object> miniEnv = Collections.<String, Object>singletonMap(
+                            "$ctx", Collections.<String, Object>singletonMap(ce.arg1, ctxVal));
+                    return getOrCompileExpr(ce.rawExpr).execute(miniEnv);
+                }
+                return null;
+            }
             case COL_REF:
                 return ce.sourceColIdx >= 0 ? row.get(ce.sourceColIdx) : null;
+            case TRIM_COL: {
+                Object v = ce.sourceColIdx >= 0 ? row.get(ce.sourceColIdx) : null;
+                return v == null ? null : String.valueOf(v).trim();
+            }
             case ID_LOOKUP: {
-                if (ctx == null || ctx.getIdMapStore() == null || ce.sourceColIdx < 0) {
+                Object found = null;
+                if (ctx != null && ctx.getIdMapStore() != null && ce.sourceColIdx >= 0) {
+                    Object oldKey = row.get(ce.sourceColIdx);
+                    if (oldKey != null) {
+                        String keyStr = String.valueOf(oldKey);
+                        if (ce.trimArg) {
+                            keyStr = keyStr.trim();
+                        }
+                        found = ctx.getIdMapStore().getValue(ce.arg1, keyStr);
+                    }
+                }
+                return applyFallback(found, ce.fallbackMode, ce.defaultVal);
+            }
+            case PUSHED_JOIN_ROW: {
+                ResolvedPushedLookup pushed = ce.pushedLookup;
+                if (!isPushedJoinMatched(row, pushed.presenceColIdx, ce.guardColIndices)) {
                     return null;
                 }
-                Object oldKey = row.get(ce.sourceColIdx);
-                if (oldKey == null) {
-                    return null;
+                String[] names = pushed.outputColNames;
+                int[] indices = pushed.outputColIndices;
+                LinkedHashMap<String, Object> map = new LinkedHashMap<String, Object>(Math.max(4, names.length * 2));
+                for (int i = 0; i < names.length; i++) {
+                    map.put(names[i], row.get(indices[i]));
                 }
-                return ctx.getIdMapStore().getValue(ce.arg1, String.valueOf(oldKey));
+                return new TargetLookupCache.CaseInsensitiveRowMap(map);
+            }
+            case PUSHED_JOIN_SCALAR: {
+                ResolvedPushedLookup pushed = ce.pushedLookup;
+                Object val = isPushedJoinMatched(row, pushed.presenceColIdx, ce.guardColIndices)
+                        ? row.get(ce.sourceColIdx)
+                        : null;
+                return applyFallback(val, ce.fallbackMode, ce.defaultVal);
+            }
+            case PUSHED_JOIN_PROP: {
+                ResolvedPushedLookup pushed = ce.pushedLookup;
+                if (!isPushedJoinMatched(row, pushed.presenceColIdx, ce.guardColIndices)) {
+                    return applyNullContainerFallback(ce.fallbackMode, ce.defaultVal);
+                }
+                Object propVal = ce.sourceColIdx >= 0 ? row.get(ce.sourceColIdx) : null;
+                return applyPropertyFallback(propVal, ce.fallbackMode, ce.defaultVal);
             }
             case AVIATOR:
             default:
                 return ce.aviatorExpr != null ? ce.aviatorExpr.execute(env) : null;
+        }
+    }
+
+    private static boolean isPushedJoinMatched(RowData row, int presenceColIdx, int[] guardColIndices) {
+        if (guardColIndices != null) {
+            for (int i = 0; i < guardColIndices.length; i++) {
+                if (row.get(guardColIndices[i]) == null) {
+                    return false;
+                }
+            }
+        }
+        return row.get(presenceColIdx) != null;
+    }
+
+    private static Object applyFallback(Object val, FallbackMode mode, Object defaultVal) {
+        switch (mode) {
+            case TERNARY_NIL:
+            case IF_NULL:
+                return val != null ? val : defaultVal;
+            case IF_BLANK:
+                return !isBlankValue(val) ? val : defaultVal;
+            case COALESCE:
+                if (val != null && !"".equals(val)) {
+                    return val;
+                }
+                return (defaultVal != null && !"".equals(defaultVal)) ? defaultVal : null;
+            case NONE:
+            default:
+                return val;
+        }
+    }
+
+    private static Object applyNullContainerFallback(FallbackMode mode, Object defaultVal) {
+        switch (mode) {
+            case TERNARY_NIL:
+            case IF_NULL:
+            case IF_BLANK:
+                return defaultVal;
+            case COALESCE:
+                return (defaultVal != null && !"".equals(defaultVal)) ? defaultVal : null;
+            case NONE:
+            default:
+                return null;
+        }
+    }
+
+    private static Object applyPropertyFallback(Object propVal, FallbackMode mode, Object defaultVal) {
+        switch (mode) {
+            case IF_NULL:
+                return propVal != null ? propVal : defaultVal;
+            case IF_BLANK:
+                return !isBlankValue(propVal) ? propVal : defaultVal;
+            case COALESCE:
+                if (propVal != null && !"".equals(propVal)) {
+                    return propVal;
+                }
+                return (defaultVal != null && !"".equals(defaultVal)) ? defaultVal : null;
+            case TERNARY_NIL:
+            case NONE:
+            default:
+                return propVal;
         }
     }
 

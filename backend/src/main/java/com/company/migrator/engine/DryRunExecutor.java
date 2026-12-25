@@ -153,16 +153,26 @@ public class DryRunExecutor {
             } catch (Exception ignored) {
             }
         }
-        if ((lookupCache != null || sourceLookupCache != null) && rows != null && rows.size() > 1) {
-            prefetchSandboxLookups(expr, contextVars, rows, lookupCache, sourceLookupCache);
-        }
         DryRunIdMapStore dryIdMap = null;
         try {
+            if (lookupCache != null) {
+                lookupCache.beginChunkPrefetchScope();
+            }
+            if (sourceLookupCache != null) {
+                sourceLookupCache.beginChunkPrefetchScope();
+            }
+            if ((lookupCache != null || sourceLookupCache != null) && rows != null && rows.size() > 1) {
+                prefetchSandboxLookups(expr, contextVars, rows, lookupCache, sourceLookupCache);
+            }
             if (needsIdLookup) {
                 dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
             }
             return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, sourceLookupCache, dryIdMap, tableSeqManager);
         } finally {
+            clearChunkScopeQuietly(lookupCache);
+            clearChunkScopeQuietly(sourceLookupCache);
+            closeLookupCacheQuietly(lookupCache);
+            closeLookupCacheQuietly(sourceLookupCache);
             if (dryIdMap != null) {
                 dryIdMap.close();
             }
@@ -315,14 +325,26 @@ public class DryRunExecutor {
             }
 
             if (!bufferedRows.isEmpty()) {
-                LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
-                if (prefetcher.hasBatchableLookups()) {
-                    prefetcher.prefetchChunk(bufferedRows, rowSchema, lookupCache, sourceLookupCache, resolveLookupBatchSize(), null);
+                if (lookupCache != null) {
+                    lookupCache.beginChunkPrefetchScope();
                 }
-            }
-
-            for (int idx = 0; idx < bufferedRows.size(); idx++) {
-                evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+                if (sourceLookupCache != null) {
+                    sourceLookupCache.beginChunkPrefetchScope();
+                }
+                try {
+                    LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
+                    if (prefetcher.hasBatchableLookups()) {
+                        prefetcher.prefetchChunk(
+                                bufferedRows, rowSchema, lookupCache, sourceLookupCache,
+                                resolveLookupBatchSize(), resolveLookupCompositeBatchSize(), null);
+                    }
+                    for (int idx = 0; idx < bufferedRows.size(); idx++) {
+                        evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+                    }
+                } finally {
+                    clearChunkScopeQuietly(lookupCache);
+                    clearChunkScopeQuietly(sourceLookupCache);
+                }
             }
 
             if (sandboxWrite) {
@@ -453,6 +475,10 @@ public class DryRunExecutor {
         return result;
         } finally {
             populateLookupDiagnostics(result, lookupCache, sourceLookupCache);
+            clearChunkScopeQuietly(lookupCache);
+            clearChunkScopeQuietly(sourceLookupCache);
+            closeLookupCacheQuietly(lookupCache);
+            closeLookupCacheQuietly(sourceLookupCache);
             if (dryIdMap != null) {
                 dryIdMap.close();
             }
@@ -509,15 +535,28 @@ public class DryRunExecutor {
             TargetLookupCache sourceCache =
                     (ctx != null && ctx.getSourceLookup() instanceof TargetLookupCache)
                             ? (TargetLookupCache) ctx.getSourceLookup() : null;
-            if (targetCache != null || sourceCache != null) {
-                LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
-                if (prefetcher.hasBatchableLookups()) {
-                    prefetcher.prefetchChunk(bufferedRows, rowSchema, targetCache, sourceCache, resolveLookupBatchSize(), null);
-                }
+            if (targetCache != null) {
+                targetCache.beginChunkPrefetchScope();
             }
-            for (int idx = 0; idx < bufferedRows.size(); idx++) {
-                evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect,
-                        ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+            if (sourceCache != null) {
+                sourceCache.beginChunkPrefetchScope();
+            }
+            try {
+                if (targetCache != null || sourceCache != null) {
+                    LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
+                    if (prefetcher.hasBatchableLookups()) {
+                        prefetcher.prefetchChunk(
+                                bufferedRows, rowSchema, targetCache, sourceCache,
+                                resolveLookupBatchSize(), resolveLookupCompositeBatchSize(), null);
+                    }
+                }
+                for (int idx = 0; idx < bufferedRows.size(); idx++) {
+                    evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect,
+                            ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+                }
+            } finally {
+                clearChunkScopeQuietly(targetCache);
+                clearChunkScopeQuietly(sourceCache);
             }
         }
     }
@@ -525,6 +564,29 @@ public class DryRunExecutor {
     private int resolveLookupBatchSize() {
         return (properties != null && properties.getLookupBatchSize() > 0)
                 ? properties.getLookupBatchSize() : 300;
+    }
+
+    private int resolveLookupCompositeBatchSize() {
+        return (properties != null && properties.getLookupCompositeBatchSize() > 0)
+                ? properties.getLookupCompositeBatchSize() : 150;
+    }
+
+    private static void clearChunkScopeQuietly(TargetLookupCache cache) {
+        if (cache != null) {
+            try {
+                cache.clearChunkPrefetchScope();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static void closeLookupCacheQuietly(TargetLookupCache cache) {
+        if (cache != null) {
+            try {
+                cache.close();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private TargetLookupCache createConfiguredLookupCache(MigDatasource ds,
@@ -659,7 +721,9 @@ public class DryRunExecutor {
                 }
                 bufferedRows.add(row);
             }
-            prefetcher.prefetchChunk(bufferedRows, rowSchema, targetCache, sourceCache, resolveLookupBatchSize(), null);
+            prefetcher.prefetchChunk(
+                    bufferedRows, rowSchema, targetCache, sourceCache,
+                    resolveLookupBatchSize(), resolveLookupCompositeBatchSize(), null);
         } catch (Exception ignored) {
             // Never block sandbox expression evaluation if prefetch analysis fails on partial/invalid expressions
         }

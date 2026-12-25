@@ -38,8 +38,12 @@ import org.slf4j.LoggerFactory;
 public class SourceSqlBuilder {
     private static final Logger log = LoggerFactory.getLogger(SourceSqlBuilder.class);
     private static final int MAX_SAFE_ALIAS_BYTES = 30;
+    private static final int MAX_PUSHED_SOURCE_LOOKUP_COLS = 64;
+    private static final int MAX_PUSHED_SOURCE_JOINS = 16;
+    private static final String PUSHED_JOIN_ALIAS_PREFIX = "__mslj";
     private static final Pattern SAFE_ALIAS_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,30}$");
     private static final Pattern SAFE_SCHEMA_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
+    private static final Pattern SAFE_PLAIN_NUMERIC_LITERAL = Pattern.compile("^[+-]?\\d+(?:\\.\\d+)?$");
     private static final Pattern FORBIDDEN_SQL = Pattern.compile(
             "(?is)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|MERGE|EXEC|EXECUTE|CALL|CREATE|COPY|DO|PREPARE)\\b"
             + "|\\bFOR\\s+(?:NO\\s+KEY\\s+)?UPDATE\\b"
@@ -67,22 +71,38 @@ public class SourceSqlBuilder {
         private final List<String> pkColumnAliases;
         private final Map<String, String> physicalAliasMap;
         private final List<String> disambiguatedColumns;
+        private final List<TransformEngine.PushedSourceLookupSpec> pushedSourceLookups;
+        private final Set<String> pushedSourceLookupKeys;
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases) {
-            this(sql, columnAliases, columnMetas, pkColumnAliases, Collections.<String, String>emptyMap(), Collections.<String>emptyList());
+            this(sql, columnAliases, columnMetas, pkColumnAliases,
+                    Collections.<String, String>emptyMap(), Collections.<String>emptyList(),
+                    Collections.<TransformEngine.PushedSourceLookupSpec>emptyList(), Collections.<String>emptySet());
         }
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
                                  Map<String, String> physicalAliasMap) {
-            this(sql, columnAliases, columnMetas, pkColumnAliases, physicalAliasMap, Collections.<String>emptyList());
+            this(sql, columnAliases, columnMetas, pkColumnAliases, physicalAliasMap,
+                    Collections.<String>emptyList(),
+                    Collections.<TransformEngine.PushedSourceLookupSpec>emptyList(), Collections.<String>emptySet());
         }
 
         public CompiledSourceSql(String sql, List<String> columnAliases,
                                  List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
                                  Map<String, String> physicalAliasMap,
                                  List<String> disambiguatedColumns) {
+            this(sql, columnAliases, columnMetas, pkColumnAliases, physicalAliasMap, disambiguatedColumns,
+                    Collections.<TransformEngine.PushedSourceLookupSpec>emptyList(), Collections.<String>emptySet());
+        }
+
+        public CompiledSourceSql(String sql, List<String> columnAliases,
+                                 List<ColumnMeta> columnMetas, List<String> pkColumnAliases,
+                                 Map<String, String> physicalAliasMap,
+                                 List<String> disambiguatedColumns,
+                                 List<TransformEngine.PushedSourceLookupSpec> pushedSourceLookups,
+                                 Set<String> pushedSourceLookupKeys) {
             this.sql = sql;
             this.columnAliases = columnAliases;
             this.columnMetas = columnMetas;
@@ -93,6 +113,12 @@ public class SourceSqlBuilder {
             this.disambiguatedColumns = disambiguatedColumns != null
                     ? Collections.unmodifiableList(new ArrayList<String>(disambiguatedColumns))
                     : Collections.<String>emptyList();
+            this.pushedSourceLookups = pushedSourceLookups != null && !pushedSourceLookups.isEmpty()
+                    ? Collections.unmodifiableList(new ArrayList<TransformEngine.PushedSourceLookupSpec>(pushedSourceLookups))
+                    : Collections.<TransformEngine.PushedSourceLookupSpec>emptyList();
+            this.pushedSourceLookupKeys = pushedSourceLookupKeys != null && !pushedSourceLookupKeys.isEmpty()
+                    ? Collections.unmodifiableSet(new LinkedHashSet<String>(pushedSourceLookupKeys))
+                    : Collections.<String>emptySet();
         }
 
         public String getSql() { return sql; }
@@ -101,6 +127,8 @@ public class SourceSqlBuilder {
         public List<String> getPkColumnAliases() { return pkColumnAliases; }
         public Map<String, String> getPhysicalAliasMap() { return physicalAliasMap; }
         public List<String> getDisambiguatedColumns() { return disambiguatedColumns; }
+        public List<TransformEngine.PushedSourceLookupSpec> getPushedSourceLookups() { return pushedSourceLookups; }
+        public Set<String> getPushedSourceLookupKeys() { return pushedSourceLookupKeys; }
 
         /**
          * Resolves logical column alias (e.g. "t0.VERY_LONG_ORACLE_COLUMN_NAME") to its physical SQL alias
@@ -125,22 +153,31 @@ public class SourceSqlBuilder {
 
     public static CompiledSourceSql build(MappingJobDsl.SourceSpec source, String defaultSchema,
                                           Connection conn, MetadataInspector inspector, SqlQuoter quoter) throws SQLException {
-        return buildInternal(source, null, defaultSchema, conn, inspector, quoter, null, false);
+        return buildInternal(source, null, defaultSchema, conn, inspector, quoter, null, false, false);
     }
 
     public static CompiledSourceSql build(MappingJobDsl dsl, String defaultSchema,
                                           Connection conn, MetadataInspector inspector, SqlQuoter quoter,
                                           TransformEngine transformEngine, boolean enableColumnPruning) throws SQLException {
+        return build(dsl, defaultSchema, conn, inspector, quoter, transformEngine, enableColumnPruning, false);
+    }
+
+    public static CompiledSourceSql build(MappingJobDsl dsl, String defaultSchema,
+                                          Connection conn, MetadataInspector inspector, SqlQuoter quoter,
+                                          TransformEngine transformEngine, boolean enableColumnPruning,
+                                          boolean enableSourceLookupJoinPushdown) throws SQLException {
         if (dsl == null || dsl.getSource() == null) {
             throw new BizException(ErrorCode.DSL_INVALID, "dsl.source is required");
         }
-        return buildInternal(dsl.getSource(), dsl, defaultSchema, conn, inspector, quoter, transformEngine, enableColumnPruning);
+        return buildInternal(dsl.getSource(), dsl, defaultSchema, conn, inspector, quoter,
+                transformEngine, enableColumnPruning, enableSourceLookupJoinPushdown);
     }
 
     private static CompiledSourceSql buildInternal(MappingJobDsl.SourceSpec source, MappingJobDsl dsl,
                                                    String defaultSchema, Connection conn,
                                                    MetadataInspector inspector, SqlQuoter quoter,
-                                                   TransformEngine transformEngine, boolean enableColumnPruning) throws SQLException {
+                                                   TransformEngine transformEngine, boolean enableColumnPruning,
+                                                   boolean enableSourceLookupJoinPushdown) throws SQLException {
         String mode = source.getMode() != null ? source.getMode().toUpperCase() : "SINGLE";
         if ("CUSTOM_SQL".equals(mode)) {
             String custom = source.getCustomSql();
@@ -232,6 +269,20 @@ public class SourceSqlBuilder {
 
         ColumnPruningPlan pruning = (enableColumnPruning && dsl != null && dsl.getTargets() != null && !dsl.getTargets().isEmpty())
                 ? analyzeRequiredColumns(dsl, knownAliases, transformEngine) : null;
+        List<LookupBatchPrefetcher.PushableSourceLookupCandidate> pushableCandidates =
+                (enableSourceLookupJoinPushdown && dsl != null && inspector != null && conn != null)
+                        ? LookupBatchPrefetcher.extractPushableSourceLookups(dsl)
+                        : Collections.<LookupBatchPrefetcher.PushableSourceLookupCandidate>emptyList();
+        if (pruning != null && !pushableCandidates.isEmpty()) {
+            // Retain base/join key columns referenced by pushdown ON clauses and TransformEngine nil-guards
+            for (LookupBatchPrefetcher.PushableSourceLookupCandidate cand : pushableCandidates) {
+                if (cand != null && cand.getSourceColRefs() != null) {
+                    for (String colRef : cand.getSourceColRefs()) {
+                        pruning.addColRef(colRef, knownAliases);
+                    }
+                }
+            }
+        }
         Set<String> explicitBasePks = new HashSet<String>();
         if (base.getPkColumns() != null) {
             for (String pk : base.getPkColumns()) {
@@ -241,12 +292,19 @@ public class SourceSqlBuilder {
             }
         }
 
+        List<SourceTableBinding> sourceTableBindings = new ArrayList<SourceTableBinding>();
+        Map<String, SourceTableBinding> sourceBindingsByAliasLower = new LinkedHashMap<String, SourceTableBinding>();
+        SourceTableBinding baseBinding = new SourceTableBinding(baseAlias, baseMeta);
+        sourceTableBindings.add(baseBinding);
+        sourceBindingsByAliasLower.put(baseAlias.toLowerCase(Locale.ROOT), baseBinding);
+
         StringBuilder selectCols = new StringBuilder();
         List<String> aliases = new ArrayList<String>();
         List<ColumnMeta> metas = new ArrayList<ColumnMeta>();
         List<String> pkAliases = new ArrayList<String>();
         Map<String, String> physicalAliasMap = new LinkedHashMap<String, String>();
         Set<String> usedPhysicalAliasesLower = new HashSet<String>();
+        List<String> joinOnFragments = new ArrayList<String>();
         int totalCandidateCols = baseMeta.getColumns().size();
 
         for (ColumnMeta cm : baseMeta.getColumns()) {
@@ -276,6 +334,9 @@ public class SourceSqlBuilder {
                 String jSchema = resolveSchema(j.getSchema(), defaultSchema);
                 String jAlias = validatedJoinAliases.get(ji);
                 TableMeta jMeta = inspector.inspectTable(conn, jSchema, j.getTable());
+                SourceTableBinding joinBinding = new SourceTableBinding(jAlias, jMeta);
+                sourceTableBindings.add(joinBinding);
+                sourceBindingsByAliasLower.put(jAlias.toLowerCase(Locale.ROOT), joinBinding);
                 totalCandidateCols += jMeta.getColumns().size();
                 for (ColumnMeta cm : jMeta.getColumns()) {
                     if (pruning != null && !pruning.isRequired(jAlias, cm.getName())) {
@@ -299,10 +360,16 @@ public class SourceSqlBuilder {
                             "第 " + (ji + 1) + " 张关联表（" + j.getTable() + " / " + jAlias + "）缺少 ON 关联条件");
                 }
                 validateReadOnlyFragment(normalizedOn, "joins[].on");
+                joinOnFragments.add(normalizedOn);
                 fromClause.append(" ").append(joinKw).append(" ")
                         .append(quoter.qualifyTable(jSchema, j.getTable())).append(" ").append(jAlias)
                         .append(" ON ").append(normalizedOn);
             }
+        }
+
+        String normalizedWhere = normalizeWhereFragment(source.getWhereClause());
+        if (!normalizedWhere.isEmpty()) {
+            validateReadOnlyFragment(normalizedWhere, "source.whereClause");
         }
 
         // Guard: if all mappings are CONST and base table has no PK, keep 1 non-LOB column so SELECT is valid
@@ -330,13 +397,619 @@ public class SourceSqlBuilder {
                     baseSchema, base.getTable(), totalCandidateCols, aliases.size());
         }
 
+        // Safe PK-verified, type-compatible Source-Lookup LEFT JOIN pushdown (batch execution path only)
+        List<TransformEngine.PushedSourceLookupSpec> pushedSourceLookups = Collections.emptyList();
+        Set<String> pushedSourceLookupKeys = Collections.emptySet();
+        if (!pushableCandidates.isEmpty()) {
+            PushdownAccum pushResult = applySourceLookupJoinPushdown(
+                    pushableCandidates, defaultSchema, conn, inspector, quoter, oracleSource,
+                    knownAliases, sourceTableBindings, sourceBindingsByAliasLower,
+                    normalizedWhere, joinOnFragments,
+                    selectCols, fromClause, aliases, metas, physicalAliasMap, usedPhysicalAliasesLower);
+            pushedSourceLookups = pushResult.specs;
+            pushedSourceLookupKeys = pushResult.keys;
+            if (!pushedSourceLookups.isEmpty()) {
+                log.info("Source-lookup LEFT JOIN pushdown on {}.{}: pushed {} lookup(s) into {} native LEFT JOIN(s)",
+                        baseSchema, base.getTable(), pushedSourceLookups.size(), pushResult.joinCount);
+            }
+        }
+
         StringBuilder sql = new StringBuilder("SELECT ").append(selectCols).append(fromClause);
-        String normalizedWhere = normalizeWhereFragment(source.getWhereClause());
         if (!normalizedWhere.isEmpty()) {
-            validateReadOnlyFragment(normalizedWhere, "source.whereClause");
             sql.append(" WHERE ").append(normalizedWhere);
         }
-        return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases, physicalAliasMap);
+        return new CompiledSourceSql(sql.toString(), aliases, metas, pkAliases, physicalAliasMap,
+                Collections.<String>emptyList(), pushedSourceLookups, pushedSourceLookupKeys);
+    }
+
+    private static final class SourceTableBinding {
+        final String alias;
+        final TableMeta meta;
+        final Map<String, ColumnMeta> colsByLower;
+
+        SourceTableBinding(String alias, TableMeta meta) {
+            this.alias = alias;
+            this.meta = meta;
+            Map<String, ColumnMeta> map = new LinkedHashMap<String, ColumnMeta>();
+            if (meta != null && meta.getColumns() != null) {
+                for (ColumnMeta cm : meta.getColumns()) {
+                    if (cm != null && cm.getName() != null) {
+                        map.putIfAbsent(cm.getName().trim().toLowerCase(Locale.ROOT), cm);
+                    }
+                }
+            }
+            this.colsByLower = map;
+        }
+    }
+
+    private static final class ResolvedSourceCol {
+        final String tableAlias;
+        final ColumnMeta colMeta;
+
+        ResolvedSourceCol(String tableAlias, ColumnMeta colMeta) {
+            this.tableAlias = tableAlias;
+            this.colMeta = colMeta;
+        }
+    }
+
+    private static final class SelectedLookupCol {
+        final String outputLabel;
+        final ColumnMeta colMeta;
+
+        SelectedLookupCol(String outputLabel, ColumnMeta colMeta) {
+            this.outputLabel = outputLabel;
+            this.colMeta = colMeta;
+        }
+    }
+
+    private static final class PushedJoinSlot {
+        final String joinAlias;
+        final Map<String, String> projectedAliasByColLower = new HashMap<String, String>();
+
+        PushedJoinSlot(String joinAlias) {
+            this.joinAlias = joinAlias;
+        }
+    }
+
+    private static final class PushdownAccum {
+        final List<TransformEngine.PushedSourceLookupSpec> specs = new ArrayList<TransformEngine.PushedSourceLookupSpec>();
+        final Set<String> keys = new LinkedHashSet<String>();
+        int joinCount = 0;
+    }
+
+    private static PushdownAccum applySourceLookupJoinPushdown(
+            List<LookupBatchPrefetcher.PushableSourceLookupCandidate> candidates,
+            String defaultSchema,
+            Connection conn,
+            MetadataInspector inspector,
+            SqlQuoter quoter,
+            boolean oracleSource,
+            Set<String> knownAliases,
+            List<SourceTableBinding> sourceTableBindings,
+            Map<String, SourceTableBinding> sourceBindingsByAliasLower,
+            String normalizedWhere,
+            List<String> joinOnFragments,
+            StringBuilder selectCols,
+            StringBuilder fromClause,
+            List<String> aliases,
+            List<ColumnMeta> metas,
+            Map<String, String> physicalAliasMap,
+            Set<String> usedPhysicalAliasesLower) {
+        PushdownAccum accum = new PushdownAccum();
+        if (candidates == null || candidates.isEmpty()) {
+            return accum;
+        }
+        Set<String> unqualifiedWhereAndOnCols = collectUnqualifiedSqlIdentifiers(normalizedWhere, joinOnFragments);
+        Map<String, TableMeta> lkpMetaCache = new HashMap<String, TableMeta>();
+        Map<String, PushedJoinSlot> joinsBySignature = new HashMap<String, PushedJoinSlot>();
+        int nextAliasSeq = 0;
+
+        for (LookupBatchPrefetcher.PushableSourceLookupCandidate cand : candidates) {
+            if (cand == null || cand.getPushKey() == null || cand.getPushKey().trim().isEmpty()) {
+                continue;
+            }
+            String rawTable = cand.getTable() != null ? cand.getTable().trim() : "";
+            List<String> matchCols = cand.getMatchCols();
+            List<String> sourceColRefs = cand.getSourceColRefs();
+            List<String> reqSelectCols = cand.getSelectCols();
+
+            // Invariant 1: 1..4 distinct equality matchCols, matching sourceColRefs, non-empty table & selectCols
+            if (rawTable.isEmpty() || matchCols == null || sourceColRefs == null || reqSelectCols == null
+                    || matchCols.isEmpty() || matchCols.size() > 4
+                    || matchCols.size() != sourceColRefs.size() || reqSelectCols.isEmpty()) {
+                continue;
+            }
+            Set<String> matchColsLower = new LinkedHashSet<String>();
+            boolean validMatchNames = true;
+            for (String mc : matchCols) {
+                if (mc == null || mc.trim().isEmpty() || !matchColsLower.add(mc.trim().toLowerCase(Locale.ROOT))) {
+                    validMatchNames = false;
+                    break;
+                }
+            }
+            if (!validMatchNames) {
+                continue;
+            }
+
+            // Invariant 2: Every sourceColRef resolves unambiguously to baseTable or a declared joins[] table
+            int keyCount = matchCols.size();
+            ResolvedSourceCol[] resolvedSrcCols = new ResolvedSourceCol[keyCount];
+            boolean allSrcResolved = true;
+            for (int k = 0; k < keyCount; k++) {
+                ResolvedSourceCol rsc = resolveSourceColRefUnambiguous(
+                        sourceColRefs.get(k), sourceTableBindings, sourceBindingsByAliasLower);
+                if (rsc == null) {
+                    allSrcResolved = false;
+                    break;
+                }
+                resolvedSrcCols[k] = rsc;
+            }
+            if (!allSrcResolved) {
+                continue;
+            }
+
+            // Invariant 3: Inspect lookup table safely (any metadata error -> skip pushdown, fall back to L1/L2/Batch)
+            String resolvedLkpSchema = resolveSchema(cand.getSchema(), defaultSchema);
+            TableMeta lkpMeta = inspectLookupTableSafe(conn, inspector, resolvedLkpSchema, rawTable, lkpMetaCache);
+            if (lkpMeta == null || lkpMeta.getColumns() == null || lkpMeta.getColumns().isEmpty()) {
+                continue;
+            }
+            String actualLkpTable = (lkpMeta.getTableName() != null && !lkpMeta.getTableName().trim().isEmpty())
+                    ? lkpMeta.getTableName().trim() : rawTable;
+            Map<String, ColumnMeta> lkpColsByLower = new LinkedHashMap<String, ColumnMeta>(lkpMeta.getColumns().size() * 2);
+            for (ColumnMeta cm : lkpMeta.getColumns()) {
+                if (cm != null && cm.getName() != null && !cm.getName().trim().isEmpty()) {
+                    lkpColsByLower.putIfAbsent(cm.getName().trim().toLowerCase(Locale.ROOT), cm);
+                }
+            }
+
+            // Safety guard: never introduce ORA-00918 / ambiguous column errors for unqualified WHERE or joins[].on refs
+            if (!unqualifiedWhereAndOnCols.isEmpty()) {
+                boolean collides = false;
+                for (String lkpColLow : lkpColsByLower.keySet()) {
+                    if (unqualifiedWhereAndOnCols.contains(lkpColLow)) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides) {
+                    log.debug("Skipping source-lookup pushdown on {}.{}: column collides with unqualified WHERE/ON identifier",
+                            resolvedLkpSchema, actualLkpTable);
+                    continue;
+                }
+            }
+
+            // Invariant 4: Mathematically duplicate-free — lkpMeta PK set is non-empty and EXACTLY equals matchCols set
+            List<String> lkpPks = lkpMeta.getPrimaryKeys();
+            if (lkpPks == null || lkpPks.isEmpty()) {
+                continue;
+            }
+            Set<String> pkColsLower = new LinkedHashSet<String>();
+            ColumnMeta firstPkColMeta = null;
+            for (String pk : lkpPks) {
+                if (pk != null && !pk.trim().isEmpty()) {
+                    String pkLow = pk.trim().toLowerCase(Locale.ROOT);
+                    pkColsLower.add(pkLow);
+                    if (firstPkColMeta == null) {
+                        firstPkColMeta = lkpColsByLower.get(pkLow);
+                    }
+                }
+            }
+            if (pkColsLower.isEmpty() || firstPkColMeta == null
+                    || pkColsLower.size() != matchColsLower.size()
+                    || !pkColsLower.equals(matchColsLower)) {
+                continue;
+            }
+
+            // Invariant 5: Cross-dialect type safety on every join key pair AND safe literals on constConditions
+            ColumnMeta[] lkpMatchColMetas = new ColumnMeta[keyCount];
+            boolean allTypesCompatible = true;
+            for (int k = 0; k < keyCount; k++) {
+                ColumnMeta lkpColMeta = lkpColsByLower.get(matchCols.get(k).trim().toLowerCase(Locale.ROOT));
+                if (lkpColMeta == null || !areJoinColumnTypesCompatible(resolvedSrcCols[k].colMeta, lkpColMeta)) {
+                    allTypesCompatible = false;
+                    break;
+                }
+                lkpMatchColMetas[k] = lkpColMeta;
+            }
+            if (!allTypesCompatible) {
+                continue;
+            }
+
+            List<TargetLookupCache.ConstCondition> constConds = cand.getConstConditions();
+            List<ColumnMeta> constColMetas = new ArrayList<ColumnMeta>();
+            List<String> constLiterals = new ArrayList<String>();
+            boolean allConstsSafe = true;
+            if (constConds != null) {
+                for (TargetLookupCache.ConstCondition cc : constConds) {
+                    if (cc == null || cc.getColumn() == null || cc.getColumn().trim().isEmpty()) {
+                        allConstsSafe = false;
+                        break;
+                    }
+                    ColumnMeta ccMeta = lkpColsByLower.get(cc.getColumn().trim().toLowerCase(Locale.ROOT));
+                    String safeLit = ccMeta != null ? formatSafePushdownConstLiteral(cc.getValue(), ccMeta) : null;
+                    if (safeLit == null) {
+                        allConstsSafe = false;
+                        break;
+                    }
+                    constColMetas.add(ccMeta);
+                    constLiterals.add(safeLit);
+                }
+            }
+            if (!allConstsSafe) {
+                continue;
+            }
+
+            // Invariant 6: All requested selectCols (or * expanded <= 64 cols) exist on lkpMeta
+            List<SelectedLookupCol> selectedCols = new ArrayList<SelectedLookupCol>();
+            if (reqSelectCols.size() == 1 && "*".equals(reqSelectCols.get(0))) {
+                if (lkpMeta.getColumns().size() > MAX_PUSHED_SOURCE_LOOKUP_COLS) {
+                    continue;
+                }
+                for (ColumnMeta cm : lkpMeta.getColumns()) {
+                    if (cm != null && cm.getName() != null && !cm.getName().trim().isEmpty()) {
+                        selectedCols.add(new SelectedLookupCol(cm.getName().trim(), cm));
+                    }
+                }
+            } else {
+                if (reqSelectCols.size() > MAX_PUSHED_SOURCE_LOOKUP_COLS) {
+                    continue;
+                }
+                boolean allSelectExist = true;
+                for (String selCol : reqSelectCols) {
+                    if (selCol == null || selCol.trim().isEmpty()) {
+                        allSelectExist = false;
+                        break;
+                    }
+                    String trimmedSel = selCol.trim();
+                    ColumnMeta cm = lkpColsByLower.get(trimmedSel.toLowerCase(Locale.ROOT));
+                    if (cm == null) {
+                        allSelectExist = false;
+                        break;
+                    }
+                    selectedCols.add(new SelectedLookupCol(trimmedSel, cm));
+                }
+                if (!allSelectExist) {
+                    continue;
+                }
+            }
+            if (selectedCols.isEmpty()) {
+                continue;
+            }
+
+            // Deduplicate identical LEFT JOINs across multiple lookups hitting the same table + ON predicate
+            String joinSig = buildPushedJoinSignature(
+                    resolvedLkpSchema, actualLkpTable, resolvedSrcCols, lkpMatchColMetas, constColMetas, constLiterals);
+            PushedJoinSlot slot = joinsBySignature.get(joinSig);
+            if (slot == null) {
+                if (accum.joinCount >= MAX_PUSHED_SOURCE_JOINS) {
+                    continue;
+                }
+                String lkpAlias;
+                do {
+                    lkpAlias = PUSHED_JOIN_ALIAS_PREFIX + (nextAliasSeq++);
+                } while (!knownAliases.add(lkpAlias.toLowerCase(Locale.ROOT)));
+
+                fromClause.append(" LEFT JOIN ")
+                        .append(quoter.qualifyTable(resolvedLkpSchema, actualLkpTable))
+                        .append(" ").append(lkpAlias).append(" ON ");
+                for (int k = 0; k < keyCount; k++) {
+                    if (k > 0) {
+                        fromClause.append(" AND ");
+                    }
+                    fromClause.append(resolvedSrcCols[k].tableAlias).append(".")
+                            .append(quoter.quoteIdentifier(resolvedSrcCols[k].colMeta.getName()))
+                            .append(" = ")
+                            .append(lkpAlias).append(".")
+                            .append(quoter.quoteIdentifier(lkpMatchColMetas[k].getName()));
+                }
+                for (int ci = 0; ci < constColMetas.size(); ci++) {
+                    fromClause.append(" AND ")
+                            .append(lkpAlias).append(".")
+                            .append(quoter.quoteIdentifier(constColMetas.get(ci).getName()))
+                            .append(" = ").append(constLiterals.get(ci));
+                }
+
+                slot = new PushedJoinSlot(lkpAlias);
+                joinsBySignature.put(joinSig, slot);
+                accum.joinCount++;
+            }
+
+            // Project ONLY needed columns + first PK column as presenceCheckAlias (Oracle 30-byte safe physical alias)
+            LinkedHashMap<String, String> outputColToSourceAlias = new LinkedHashMap<String, String>(selectedCols.size() * 2);
+            for (SelectedLookupCol sc : selectedCols) {
+                String logicalAlias = ensurePushedColumnProjected(
+                        slot, sc.colMeta, quoter, oracleSource,
+                        selectCols, aliases, metas, physicalAliasMap, usedPhysicalAliasesLower);
+                if (!outputColToSourceAlias.containsKey(sc.outputLabel)) {
+                    outputColToSourceAlias.put(sc.outputLabel, logicalAlias);
+                }
+            }
+            String presenceCheckAlias = ensurePushedColumnProjected(
+                    slot, firstPkColMeta, quoter, oracleSource,
+                    selectCols, aliases, metas, physicalAliasMap, usedPhysicalAliasesLower);
+
+            accum.specs.add(new TransformEngine.PushedSourceLookupSpec(
+                    cand.isRowMode(),
+                    cand.getOriginalSql(),
+                    cand.getRawArgExprs(),
+                    outputColToSourceAlias,
+                    presenceCheckAlias));
+            accum.keys.add(cand.getPushKey());
+        }
+        return accum;
+    }
+
+    private static String ensurePushedColumnProjected(
+            PushedJoinSlot slot,
+            ColumnMeta colMeta,
+            SqlQuoter quoter,
+            boolean oracleSource,
+            StringBuilder selectCols,
+            List<String> aliases,
+            List<ColumnMeta> metas,
+            Map<String, String> physicalAliasMap,
+            Set<String> usedPhysicalAliasesLower) {
+        String colLow = colMeta.getName().trim().toLowerCase(Locale.ROOT);
+        String existing = slot.projectedAliasByColLower.get(colLow);
+        if (existing != null) {
+            return existing;
+        }
+        String logicalAlias = slot.joinAlias + "." + colMeta.getName();
+        String physicalAlias = resolveProjectionPhysicalAlias(
+                logicalAlias, aliases.size(), oracleSource, usedPhysicalAliasesLower);
+        if (selectCols.length() > 0) {
+            selectCols.append(", ");
+        }
+        selectCols.append(slot.joinAlias).append(".").append(quoter.quoteIdentifier(colMeta.getName()))
+                .append(" AS ").append(quoter.quoteIdentifier(physicalAlias));
+        aliases.add(logicalAlias);
+        physicalAliasMap.put(logicalAlias, physicalAlias);
+        metas.add(colMeta);
+        slot.projectedAliasByColLower.put(colLow, logicalAlias);
+        return logicalAlias;
+    }
+
+    private static ResolvedSourceCol resolveSourceColRefUnambiguous(
+            String rawRef,
+            List<SourceTableBinding> bindings,
+            Map<String, SourceTableBinding> bindingsByAliasLower) {
+        if (rawRef == null) {
+            return null;
+        }
+        String ref = rawRef.trim();
+        if (ref.isEmpty()) {
+            return null;
+        }
+        int dot = ref.indexOf('.');
+        if (dot > 0 && dot < ref.length() - 1) {
+            String aliasLow = ref.substring(0, dot).trim().toLowerCase(Locale.ROOT);
+            String colLow = ref.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+            SourceTableBinding binding = bindingsByAliasLower.get(aliasLow);
+            if (binding == null) {
+                return null;
+            }
+            ColumnMeta cm = binding.colsByLower.get(colLow);
+            return cm != null ? new ResolvedSourceCol(binding.alias, cm) : null;
+        }
+        String colLow = ref.toLowerCase(Locale.ROOT);
+        ResolvedSourceCol found = null;
+        for (SourceTableBinding b : bindings) {
+            ColumnMeta cm = b.colsByLower.get(colLow);
+            if (cm != null) {
+                if (found != null) {
+                    // Ambiguous unqualified column across multiple tables -> skip pushdown
+                    return null;
+                }
+                found = new ResolvedSourceCol(b.alias, cm);
+            }
+        }
+        return found;
+    }
+
+    private static TableMeta inspectLookupTableSafe(
+            Connection conn,
+            MetadataInspector inspector,
+            String resolvedSchema,
+            String rawTable,
+            Map<String, TableMeta> cache) {
+        String cacheKey = (resolvedSchema != null ? resolvedSchema.trim().toLowerCase(Locale.ROOT) : "")
+                + "|" + rawTable.toLowerCase(Locale.ROOT);
+        if (cache.containsKey(cacheKey)) {
+            return cache.get(cacheKey);
+        }
+        TableMeta result = null;
+        try {
+            TableMeta tm = inspector.inspectTable(conn, resolvedSchema, rawTable);
+            if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
+                result = tm;
+            } else {
+                String upper = rawTable.toUpperCase(Locale.ROOT);
+                if (!upper.equals(rawTable)) {
+                    TableMeta upMeta = inspector.inspectTable(conn, resolvedSchema, upper);
+                    if (upMeta != null && upMeta.getColumns() != null && !upMeta.getColumns().isEmpty()) {
+                        result = upMeta;
+                    }
+                }
+                if (result == null) {
+                    String lower = rawTable.toLowerCase(Locale.ROOT);
+                    if (!lower.equals(rawTable) && !lower.equals(upper)) {
+                        TableMeta lowMeta = inspector.inspectTable(conn, resolvedSchema, lower);
+                        if (lowMeta != null && lowMeta.getColumns() != null && !lowMeta.getColumns().isEmpty()) {
+                            result = lowMeta;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ex) {
+            log.debug("Source-lookup pushdown metadata inspection skipped for {}.{}: {}",
+                    resolvedSchema, rawTable, ex.getMessage());
+            result = null;
+        }
+        cache.put(cacheKey, result);
+        return result;
+    }
+
+    private static boolean areJoinColumnTypesCompatible(ColumnMeta srcCol, ColumnMeta lkpCol) {
+        if (srcCol == null || lkpCol == null) {
+            return false;
+        }
+        CanonicalType srcType = srcCol.getCanonicalType();
+        CanonicalType lkpType = lkpCol.getCanonicalType();
+        if (srcType == null || lkpType == null) {
+            return false;
+        }
+        if (isExactNumericJoinType(srcType) && isExactNumericJoinType(lkpType)) {
+            return true;
+        }
+        if (isSafeStringJoinColumn(srcCol) && isSafeStringJoinColumn(lkpCol)) {
+            return isUuidNativeType(srcCol.getNativeType()) == isUuidNativeType(lkpCol.getNativeType());
+        }
+        return false;
+    }
+
+    private static boolean isExactNumericJoinType(CanonicalType ct) {
+        return ct == CanonicalType.TINYINT
+                || ct == CanonicalType.SMALLINT
+                || ct == CanonicalType.INT
+                || ct == CanonicalType.BIGINT
+                || ct == CanonicalType.DECIMAL;
+    }
+
+    private static boolean isNumericConstTargetType(CanonicalType ct) {
+        return isExactNumericJoinType(ct) || ct == CanonicalType.FLOAT || ct == CanonicalType.DOUBLE;
+    }
+
+    private static boolean isSafeStringJoinColumn(ColumnMeta col) {
+        if (col == null || col.getCanonicalType() != CanonicalType.STRING) {
+            return false;
+        }
+        String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
+        if (nt.contains("CLOB") || nt.contains("LONG") || nt.contains("XML")
+                || nt.contains("JSON") || nt.contains("INET") || nt.contains("CIDR")
+                || nt.contains("MACADDR") || nt.contains("BLOB") || nt.contains("BINARY")
+                || nt.contains("RAW") || nt.contains("BYTEA")) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isUuidNativeType(String nativeType) {
+        if (nativeType == null) {
+            return false;
+        }
+        String up = nativeType.trim().toUpperCase(Locale.ROOT);
+        return up.contains("UUID") || up.contains("UNIQUEIDENTIFIER");
+    }
+
+    private static String formatSafePushdownConstLiteral(Object val, ColumnMeta lkpColMeta) {
+        if (val == null || lkpColMeta == null || lkpColMeta.getCanonicalType() == null) {
+            return null;
+        }
+        if (val instanceof String) {
+            if (!isSafeStringJoinColumn(lkpColMeta) || isUuidNativeType(lkpColMeta.getNativeType())) {
+                return null;
+            }
+            String s = (String) val;
+            if (s.indexOf('\0') >= 0 || s.indexOf('\\') >= 0 || s.indexOf('\r') >= 0 || s.indexOf('\n') >= 0) {
+                return null;
+            }
+            return "'" + s.replace("'", "''") + "'";
+        }
+        if (val instanceof Number) {
+            if (!isNumericConstTargetType(lkpColMeta.getCanonicalType())) {
+                return null;
+            }
+            String numStr;
+            if (val instanceof java.math.BigDecimal) {
+                numStr = ((java.math.BigDecimal) val).toPlainString();
+            } else if (val instanceof Byte || val instanceof Short || val instanceof Integer
+                    || val instanceof Long || val instanceof java.math.BigInteger) {
+                numStr = val.toString();
+            } else if (val instanceof Double || val instanceof Float) {
+                double d = ((Number) val).doubleValue();
+                if (Double.isNaN(d) || Double.isInfinite(d)) {
+                    return null;
+                }
+                numStr = java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString();
+            } else {
+                return null;
+            }
+            return SAFE_PLAIN_NUMERIC_LITERAL.matcher(numStr).matches() ? numStr : null;
+        }
+        return null;
+    }
+
+    private static String buildPushedJoinSignature(
+            String resolvedLkpSchema,
+            String actualLkpTable,
+            ResolvedSourceCol[] srcCols,
+            ColumnMeta[] lkpMatchCols,
+            List<ColumnMeta> constColMetas,
+            List<String> constLiterals) {
+        List<String> onParts = new ArrayList<String>(srcCols.length);
+        for (int k = 0; k < srcCols.length; k++) {
+            onParts.add(srcCols[k].tableAlias.toLowerCase(Locale.ROOT) + "."
+                    + srcCols[k].colMeta.getName().toLowerCase(Locale.ROOT) + "="
+                    + lkpMatchCols[k].getName().toLowerCase(Locale.ROOT));
+        }
+        Collections.sort(onParts);
+        List<String> constParts = new ArrayList<String>(constColMetas.size());
+        for (int i = 0; i < constColMetas.size(); i++) {
+            constParts.add(constColMetas.get(i).getName().toLowerCase(Locale.ROOT) + "=" + constLiterals.get(i));
+        }
+        Collections.sort(constParts);
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(resolvedLkpSchema != null ? resolvedLkpSchema.trim().toLowerCase(Locale.ROOT) : "")
+                .append('|').append(actualLkpTable.toLowerCase(Locale.ROOT))
+                .append('|').append(onParts)
+                .append('|').append(constParts);
+        return sb.toString();
+    }
+
+    private static Set<String> collectUnqualifiedSqlIdentifiers(String normalizedWhere, List<String> joinOnFragments) {
+        Set<String> out = new HashSet<String>();
+        collectUnqualifiedSqlIdentifiersInto(normalizedWhere, out);
+        if (joinOnFragments != null) {
+            for (String on : joinOnFragments) {
+                collectUnqualifiedSqlIdentifiersInto(on, out);
+            }
+        }
+        return out;
+    }
+
+    private static void collectUnqualifiedSqlIdentifiersInto(String fragment, Set<String> out) {
+        if (fragment == null || fragment.trim().isEmpty()) {
+            return;
+        }
+        List<SqlToken> tokens = tokenizeSql(fragment);
+        int n = tokens.size();
+        for (int i = 0; i < n; i++) {
+            SqlToken tk = tokens.get(i);
+            if (tk.symbol) {
+                continue;
+            }
+            if (tk.quoted && tk.text.startsWith("'")) {
+                continue;
+            }
+            if (!tk.quoted && !tk.text.isEmpty() && Character.isDigit(tk.text.charAt(0))) {
+                continue;
+            }
+            if (i > 0 && tokens.get(i - 1).symbol && ".".equals(tokens.get(i - 1).text)) {
+                continue;
+            }
+            if (i + 1 < n && tokens.get(i + 1).symbol
+                    && (".".equals(tokens.get(i + 1).text) || "(".equals(tokens.get(i + 1).text))) {
+                continue;
+            }
+            if (!tk.quoted && (SQL_EXPR_KEYWORDS.contains(tk.upper) || SQL_CLAUSE_STOP_KEYWORDS.contains(tk.upper))) {
+                continue;
+            }
+            String unq = unquoteIdent(tk.text).trim();
+            if (!unq.isEmpty()) {
+                out.add(unq.toLowerCase(Locale.ROOT));
+            }
+        }
     }
 
     private static final class ColumnPruningPlan {

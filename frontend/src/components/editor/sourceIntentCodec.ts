@@ -11,7 +11,7 @@ export interface LookupCondition {
   val: string;
 }
 
-export type IdGenType = 'TABLE_SEQ' | 'SEQ_NEXT' | 'SNOWFLAKE' | 'UUID32' | 'UUID';
+export type IdGenType = 'TABLE_SEQ' | 'SEQ_NEXT' | 'SNOWFLAKE' | 'UUID7_32' | 'UUID7' | 'UUID32' | 'UUID';
 
 export type SourceIntent =
   | { kind: 'UNMAPPED' }
@@ -538,6 +538,12 @@ function parseGeneratorCall(raw: string): {
   }
   if (fn === 'snowflake' && call.args.length === 0) {
     return { genType: 'SNOWFLAKE' };
+  }
+  if (fn === 'uuid7_32' && call.args.length === 0) {
+    return { genType: 'UUID7_32' };
+  }
+  if (fn === 'uuid7' && call.args.length === 0) {
+    return { genType: 'UUID7' };
   }
   if (fn === 'uuid32' && call.args.length === 0) {
     return { genType: 'UUID32' };
@@ -1236,28 +1242,30 @@ function parseSingleContextVar(
     const refs = getRefsForVar(nameLower);
     const consumerTargetIndices = collectConsumerTargetIndices(dsl, nameLower, refs);
     const guardValidForConsumers = isGuardedExprValidForConsumers(dsl, guarded, consumerTargetIndices);
-    if (guardValidForConsumers) {
-      const guardedGen = parseGeneratorCall(guarded.expr);
-      if (guardedGen) {
-        return {
-          name,
-          expr,
-          index,
-          kind: 'GEN',
-          gen: guardedGen,
-          routeGuard: guarded.cond,
-        };
-      }
-      if (/^_share_/i.test(name) && isSeqConsumingExpr(guarded.expr)) {
-        return {
-          name,
-          expr,
-          index,
-          kind: 'SHARED_FORMULA',
-          rawFormula: guarded.expr,
-          routeGuard: guarded.cond,
-        };
-      }
+    const guardedGen = parseGeneratorCall(guarded.expr);
+    if (
+      guardedGen &&
+      (guardValidForConsumers ||
+        (consumerTargetIndices.length === 0 && (guarded.isSystemGuard || /^_pk_/i.test(name))))
+    ) {
+      return {
+        name,
+        expr,
+        index,
+        kind: 'GEN',
+        gen: guardedGen,
+        routeGuard: guarded.cond,
+      };
+    }
+    if (guardValidForConsumers && /^_share_/i.test(name) && isSeqConsumingExpr(guarded.expr)) {
+      return {
+        name,
+        expr,
+        index,
+        kind: 'SHARED_FORMULA',
+        rawFormula: guarded.expr,
+        routeGuard: guarded.cond,
+      };
     }
   }
   if (/^_share_/i.test(name)) {
@@ -1496,6 +1504,8 @@ export function summarizeGenExpr(genType: IdGenType, seqCode?: string, seqTarget
   if (genType === 'TABLE_SEQ') return `业务序号 ${seqCode || ''}`.trim();
   if (genType === 'SEQ_NEXT') return `自增 ${seqTargetTable || ''}`.trim();
   if (genType === 'SNOWFLAKE') return '雪花 ID';
+  if (genType === 'UUID7_32') return '32位有序 UUIDv7';
+  if (genType === 'UUID7') return '有序 UUIDv7';
   if (genType === 'UUID32') return '32位 UUID';
   return 'UUID';
 }
@@ -2054,7 +2064,7 @@ export function decodeFieldIntent(
     };
   }
 
-  // E. Direct generator call (tableSeq / seqNext / snowflake / uuid / uuid32)
+  // E. Direct generator call (tableSeq / seqNext / snowflake / uuid7 / uuid7_32 / uuid / uuid32)
   const directGen = parseGeneratorCall(expr);
   if (directGen) {
     return {
@@ -2588,6 +2598,8 @@ function buildGenExpr(intent: Extract<SourceIntent, { kind: 'ID_GEN' }>, fallbac
     return `seqNext(${quoteSingle((intent.seqTargetTable || fallbackTable || 'TARGET_TABLE').trim())})`;
   }
   if (intent.genType === 'SNOWFLAKE') return 'snowflake()';
+  if (intent.genType === 'UUID7_32') return 'uuid7_32()';
+  if (intent.genType === 'UUID7') return 'uuid7()';
   if (intent.genType === 'UUID32') return 'uuid32()';
   return 'uuid()';
 }
@@ -3084,7 +3096,7 @@ export function applyFieldIntent(
         dsl.idMappingOutput.enabled = false;
       }
 
-      // Sync route guard AFTER idMappingOutput is updated so SNOWFLAKE/UUID/UUID32 with idMappingOutput also get guarded
+      // Sync route guard AFTER idMappingOutput is updated so SNOWFLAKE/UUID7/UUID7_32/UUID/UUID32 with idMappingOutput also get guarded
       const guardRes = syncSingleCtxVarRouteGuard(dsl, targetCv);
       if (guardRes.guarded) {
         outcome.routeGuarded = true;

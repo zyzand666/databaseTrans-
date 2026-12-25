@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Button, Card, Drawer, Input, Segmented, Select, Space, Spin, Switch, Table, Tabs, Tooltip, message } from 'antd';
-import { ArrowUpRight, Copy, Database, Download, RefreshCw, Search, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowUpRight, Copy, Database, Download, HardDrive, RefreshCw, Search, ShieldCheck, Zap } from 'lucide-react';
 import type { DryRunResult, LookupDiagnosticsItem } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
 import { copyTextToClipboard } from '../../utils/clipboard';
@@ -476,7 +476,7 @@ export default function DryRunDrawer({
                   查表性能诊断
                 </div>
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                  自动合并批次 <span className="mono">IN</span> 预取与小表全量预热
+                  自动合并批次 <span className="mono">IN</span> 预取、小表内存预热与堆外 <span className="mono">MapDB</span> 索引
                 </span>
               </div>
 
@@ -484,9 +484,12 @@ export default function DryRunDrawer({
                 {activeLookupDiagnostics.map((diag) => {
                   const isSource = diag.side === 'SOURCE';
                   const dbQueries = (diag.batchSqlCount || 0) + (diag.pointSqlCount || 0);
+                  const offHeapHits = diag.offHeapPreloadHits || 0;
+                  const totalPreloadHits = Math.max(diag.preloadHits || 0, offHeapHits);
+                  const inMemoryPreloadHits = Math.max(0, totalPreloadHits - offHeapHits);
                   const totalHits = Math.min(
                     diag.totalRequests,
-                    (diag.cacheHits || 0) + (diag.preloadHits || 0)
+                    (diag.cacheHits || 0) + totalPreloadHits
                   );
                   const hitRatePct =
                     diag.totalRequests > 0
@@ -495,11 +498,18 @@ export default function DryRunDrawer({
                   const hitRateLabel = Number.isInteger(hitRatePct)
                     ? `${hitRatePct}%`
                     : `${hitRatePct.toFixed(1)}%`;
-                  const hasPreload =
-                    (diag.preloadHits || 0) > 0 || (diag.preloadedTables?.length || 0) > 0;
+                  const offHeapTables = (diag.offHeapPreloadedTables || []).filter(Boolean);
+                  const offHeapTableLowerSet = new Set(offHeapTables.map((t) => t.toLowerCase()));
+                  const inMemoryPreloadedTables = (diag.preloadedTables || []).filter(
+                    (t) => Boolean(t) && !offHeapTableLowerSet.has(t.toLowerCase())
+                  );
+                  const hasOffHeapPreload = offHeapHits > 0 || offHeapTables.length > 0;
+                  const hasInMemoryPreload =
+                    inMemoryPreloadHits > 0 || inMemoryPreloadedTables.length > 0;
+                  const hasAnyPreload = hasOffHeapPreload || hasInMemoryPreload;
                   const hasBatchIn =
                     (diag.batchSqlCount || 0) > 0 || (diag.batchPrefetchedKeys || 0) > 0;
-                  const isPurePreload = dbQueries === 0 && (diag.preloadHits || 0) > 0;
+                  const isPurePreload = dbQueries === 0 && totalPreloadHits > 0;
                   const formatMs = (ms: number) =>
                     ms > 0 && ms < 10 ? `${Number(ms.toFixed(1))}ms` : `${Math.round(ms || 0)}ms`;
                   const avgMsText = formatMs(diag.avgQueryMs || 0);
@@ -537,14 +547,20 @@ export default function DryRunDrawer({
                             )}
                             <span>{isSource ? '查老库' : '查新库'}</span>
                           </StatusPill>
-                          {hasPreload && (
+                          {hasInMemoryPreload && (
                             <StatusPill tone="violet">
                               <Zap size={11} strokeWidth={2} />
-                              <span>全量预热</span>
+                              <span>{hasOffHeapPreload ? '内存预热' : '全量预热'}</span>
+                            </StatusPill>
+                          )}
+                          {hasOffHeapPreload && (
+                            <StatusPill tone="violet">
+                              <HardDrive size={11} strokeWidth={2} />
+                              <span>堆外预热 (MapDB)</span>
                             </StatusPill>
                           )}
                           {hasBatchIn && <StatusPill tone="blue">批量预取 IN</StatusPill>}
-                          {!hasPreload && !hasBatchIn && (
+                          {!hasAnyPreload && !hasBatchIn && (
                             <StatusPill tone="neutral">单点查询</StatusPill>
                           )}
                           {diag.slowQueryCount > 0 && (
@@ -561,7 +577,7 @@ export default function DryRunDrawer({
 
                         <Space size={12} wrap style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
                           <Tooltip
-                            title={`批量 IN SQL: ${diag.batchSqlCount} 次（预取 ${diag.batchPrefetchedKeys} 个键）· 单点 SQL: ${diag.pointSqlCount} 次 · 缓存命中: ${diag.cacheHits} · 预热命中: ${diag.preloadHits}`}
+                            title={`批量 IN SQL: ${diag.batchSqlCount} 次（预取 ${diag.batchPrefetchedKeys} 个键）· 单点 SQL: ${diag.pointSqlCount} 次 · 缓存命中: ${diag.cacheHits} · 预热命中: ${totalPreloadHits}${offHeapHits > 0 ? `（含堆外 MapDB 命中 ${offHeapHits}）` : ''}`}
                           >
                             {isPurePreload ? (
                               <span>
@@ -607,7 +623,7 @@ export default function DryRunDrawer({
                           <Tooltip
                             title={
                               isPurePreload
-                                ? `小表预热累计耗时 ${totalMsText}（单次均 ${avgMsText} / 峰 ${maxMsText}），行级查表 0 次 DB 往返`
+                                ? `${hasOffHeapPreload ? '预热累计耗时' : '小表预热累计耗时'} ${totalMsText}（单次均 ${avgMsText} / 峰 ${maxMsText}${hasOffHeapPreload ? '，含堆外 MapDB 索引' : ''}），行级查表 0 次 DB 往返`
                                 : `查库累计耗时 ${totalMsText}`
                             }
                           >
@@ -640,25 +656,38 @@ export default function DryRunDrawer({
                         </Space>
                       </div>
 
-                      {diag.preloadedTables && diag.preloadedTables.length > 0 && (
+                      {(inMemoryPreloadedTables.length > 0 || offHeapTables.length > 0) && (
                         <div
                           style={{
                             display: 'flex',
-                            alignItems: 'center',
-                            flexWrap: 'wrap',
-                            gap: 6,
+                            flexDirection: 'column',
+                            gap: 4,
                             fontSize: 'var(--fs-xs)',
                             color: 'var(--text-muted)',
-                            paddingTop: 2,
+                            paddingTop: 4,
                             borderTop: '1px dashed var(--border-muted)',
                           }}
                         >
-                          <span>已预热小表：</span>
-                          {diag.preloadedTables.map((tbl) => (
-                            <span key={tbl} className="code-inline">
-                              {tbl}
-                            </span>
-                          ))}
+                          {inMemoryPreloadedTables.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                              <span>已预热小表：</span>
+                              {inMemoryPreloadedTables.map((tbl) => (
+                                <span key={tbl} className="code-inline">
+                                  {tbl}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {offHeapTables.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                              <span>堆外预热表 (MapDB)：</span>
+                              {offHeapTables.map((tbl) => (
+                                <span key={tbl} className="code-inline">
+                                  {tbl}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

@@ -16,13 +16,16 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
+  Database,
   FileText,
   Layers,
   Network,
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
   Zap,
@@ -30,16 +33,51 @@ import {
 import { api } from '../api/client';
 import type { EngineTuningConfig, EngineTuningPreset, EngineTuningView } from '../types/migrator';
 import { PageHeader, StatusPill } from '../components/ui/GeistUI';
+import { copyTextToClipboard } from '../utils/clipboard';
 
-type TuningSectionId = 'concurrency' | 'pipeline' | 'features' | 'pool';
+type TuningSectionId = 'concurrency' | 'pipeline' | 'lookup' | 'features' | 'pool';
+
+type NormalizedTuningConfig = Required<EngineTuningConfig>;
 
 type NumericConfigKey = {
-  [K in keyof EngineTuningConfig]: EngineTuningConfig[K] extends number ? K : never;
-}[keyof EngineTuningConfig];
+  [K in keyof NormalizedTuningConfig]: NormalizedTuningConfig[K] extends number ? K : never;
+}[keyof NormalizedTuningConfig];
 
 type BooleanConfigKey = {
-  [K in keyof EngineTuningConfig]: EngineTuningConfig[K] extends boolean ? K : never;
-}[keyof EngineTuningConfig];
+  [K in keyof NormalizedTuningConfig]: NormalizedTuningConfig[K] extends boolean ? K : never;
+}[keyof NormalizedTuningConfig];
+
+const FALLBACK_8C32G_JVM_ARGS =
+  'java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899';
+
+const LOOKUP_DEFAULT_FALLBACKS = {
+  lookupSmallTablePreloadThreshold: 50000,
+  lookupOffHeapPreloadThreshold: 1500000,
+  lookupCacheMaxEntries: 200000,
+  lookupBatchSize: 300,
+  lookupCompositeBatchSize: 150,
+  lookupPreloadMaxTimeMs: 25000,
+  enableSourceLookupJoinPushdown: true,
+} as const;
+
+function normalizeTuningConfig(cfg: EngineTuningConfig): Required<EngineTuningConfig> {
+  return {
+    ...cfg,
+    lookupSmallTablePreloadThreshold:
+      cfg.lookupSmallTablePreloadThreshold ?? LOOKUP_DEFAULT_FALLBACKS.lookupSmallTablePreloadThreshold,
+    lookupOffHeapPreloadThreshold:
+      cfg.lookupOffHeapPreloadThreshold ?? LOOKUP_DEFAULT_FALLBACKS.lookupOffHeapPreloadThreshold,
+    lookupCacheMaxEntries:
+      cfg.lookupCacheMaxEntries ?? LOOKUP_DEFAULT_FALLBACKS.lookupCacheMaxEntries,
+    lookupBatchSize: cfg.lookupBatchSize ?? LOOKUP_DEFAULT_FALLBACKS.lookupBatchSize,
+    lookupCompositeBatchSize:
+      cfg.lookupCompositeBatchSize ?? LOOKUP_DEFAULT_FALLBACKS.lookupCompositeBatchSize,
+    lookupPreloadMaxTimeMs:
+      cfg.lookupPreloadMaxTimeMs ?? LOOKUP_DEFAULT_FALLBACKS.lookupPreloadMaxTimeMs,
+    enableSourceLookupJoinPushdown:
+      cfg.enableSourceLookupJoinPushdown ?? LOOKUP_DEFAULT_FALLBACKS.enableSourceLookupJoinPushdown,
+  };
+}
 
 interface NumericParamMeta {
   key: NumericConfigKey;
@@ -163,6 +201,63 @@ const PIPELINE_PARAMS: NumericParamMeta[] = [
   },
 ];
 
+const LOOKUP_PARAMS: NumericParamMeta[] = [
+  {
+    key: 'lookupSmallTablePreloadThreshold',
+    label: 'L1 内存预热表行数上限',
+    desc: '静态维表行数 ≤ 此值时单遍全量加载至 JVM 内存哈希表，行级反查 0 次 DB 往返（0 表示关闭 L1，范围 0~1,000,000）',
+    min: 0,
+    max: 1000000,
+    step: 10000,
+    unit: '行',
+  },
+  {
+    key: 'lookupOffHeapPreloadThreshold',
+    label: 'L2 堆外 MapDB 预热行数上限',
+    desc: '静态维表超过 L1 但 ≤ 此值时自动溢写至本地堆外 MapDB 哈希索引，几乎不占 JVM 堆（0 表示关闭 L2，范围 0~10,000,000）',
+    min: 0,
+    max: 10000000,
+    step: 50000,
+    unit: '行',
+  },
+  {
+    key: 'lookupPreloadMaxTimeMs',
+    label: '单表预热最长耗时保护',
+    desc: '单张维表预热加载墙钟超时硬上限，超时自动中止并回退批量 IN 预取，防止超大表阻塞启动（范围 3,000~180,000 ms）',
+    min: 3000,
+    max: 180000,
+    step: 1000,
+    unit: 'ms',
+  },
+  {
+    key: 'lookupCacheMaxEntries',
+    label: '热点反查缓存容量',
+    desc: '共享热点反查缓存最大键数，配合 2-Hit 准入过滤器防百万级唯一键冲刷热点（范围 10,000~5,000,000）',
+    min: 10000,
+    max: 5000000,
+    step: 10000,
+    unit: '条',
+  },
+  {
+    key: 'lookupBatchSize',
+    label: '单列批量 IN 预取大小',
+    desc: '未预热大表单列等值反查时每次批次合并 IN 查询的去重键上限（范围 50~500）',
+    min: 50,
+    max: 500,
+    step: 10,
+    unit: '键',
+  },
+  {
+    key: 'lookupCompositeBatchSize',
+    label: '多列组合元组批量 IN 大小',
+    desc: '2~4 列多条件反查使用元组 IN ((?,?),...) 预取时的每批元组上限（自动按列数安全限流，范围 20~300）',
+    min: 20,
+    max: 300,
+    step: 10,
+    unit: '组',
+  },
+];
+
 const FEATURE_PARAMS: BooleanParamMeta[] = [
   {
     key: 'enableAsyncWriter',
@@ -175,6 +270,12 @@ const FEATURE_PARAMS: BooleanParamMeta[] = [
     label: '投影下推（列裁剪）',
     impact: '弱网最高 2.5×',
     desc: '源端 SELECT 仅查询映射/表达式/条件引用的列，宽表自动跳过未映射的 CLOB 与冗余列。',
+  },
+  {
+    key: 'enableSourceLookupJoinPushdown',
+    label: '查老库主键自动下推 LEFT JOIN',
+    impact: '零查库往返',
+    desc: '正式批次自动将按完整主键等值且类型兼容的 sourceRow/sourceSql 查老库规则下推为源库原生 LEFT JOIN（抽样试跑保持原 SQL）。',
   },
   {
     key: 'opengaussAsyncCommit',
@@ -269,10 +370,18 @@ const SECTIONS: Array<{
     keys: PIPELINE_PARAMS.map((p) => p.key),
   },
   {
+    id: 'lookup',
+    title: '查表与预热加速',
+    desc: '配置 L1 内存预热、L2 堆外 MapDB 溢写上限、热点缓存及单列/多列元组批量 IN 预取',
+    badge: '百万级',
+    icon: <Database size={15} strokeWidth={1.8} />,
+    keys: LOOKUP_PARAMS.map((p) => p.key),
+  },
+  {
     id: 'features',
     title: '加速特性开关',
-    desc: '5 项实测验证的架构级零侵入优化特性，支持按部署环境独立启停',
-    badge: '5 项特性',
+    desc: '6 项实测验证的架构级零侵入优化特性，支持按部署环境独立启停',
+    badge: '6 项特性',
     icon: <ShieldCheck size={15} strokeWidth={1.8} />,
     keys: FEATURE_PARAMS.map((p) => p.key),
   },
@@ -289,9 +398,12 @@ const SECTIONS: Array<{
 const ALL_PARAM_LABELS: Record<keyof EngineTuningConfig, { label: string; unit?: string }> = {
   ...Object.fromEntries(CONCURRENCY_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
   ...Object.fromEntries(PIPELINE_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
+  ...Object.fromEntries(LOOKUP_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
   ...Object.fromEntries(FEATURE_PARAMS.map((p) => [p.key, { label: p.label }])),
   ...Object.fromEntries(POOL_PARAMS.map((p) => [p.key, { label: p.label, unit: p.unit }])),
 } as Record<keyof EngineTuningConfig, { label: string; unit?: string }>;
+
+const ALL_PARAM_KEYS = Object.keys(ALL_PARAM_LABELS) as Array<keyof EngineTuningConfig>;
 
 function valueEquals(a: unknown, b: unknown): boolean {
   if (typeof a === 'number' && typeof b === 'number') {
@@ -302,7 +414,26 @@ function valueEquals(a: unknown, b: unknown): boolean {
 
 function configEquals(a?: EngineTuningConfig | null, b?: EngineTuningConfig | null): boolean {
   if (!a || !b) return false;
-  return (Object.keys(a) as Array<keyof EngineTuningConfig>).every((k) => valueEquals(a[k], b[k]));
+  const na = normalizeTuningConfig(a);
+  const nb = normalizeTuningConfig(b);
+  return ALL_PARAM_KEYS.every((k) => valueEquals(na[k], nb[k]));
+}
+
+function formatCompactRows(n?: number): string {
+  const v = n ?? 0;
+  if (v <= 0) return '关闭';
+  if (v >= 10000 && v % 10000 === 0) return `${v / 10000}万`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+  return v.toLocaleString();
+}
+
+function formatHeapSize(mb?: number): string {
+  if (!mb || mb <= 0) return '-';
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+  }
+  return `${mb} MB`;
 }
 
 function formatParamValue(val: number | boolean, unit?: string): string {
@@ -318,9 +449,10 @@ function formatParamValue(val: number | boolean, unit?: string): string {
 
 export default function EngineTuningPage() {
   const [view, setView] = useState<EngineTuningView | null>(null);
-  const [draft, setDraft] = useState<EngineTuningConfig | null>(null);
+  const [draft, setDraft] = useState<Required<EngineTuningConfig> | null>(null);
   const [activeSection, setActiveSection] = useState<TuningSectionId>('concurrency');
   const [showDiffDetails, setShowDiffDetails] = useState(false);
+  const [copiedJvmArgs, setCopiedJvmArgs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -330,7 +462,7 @@ export default function EngineTuningPage() {
     try {
       const data = await api.getEngineTuning();
       setView(data);
-      setDraft({ ...data.current });
+      setDraft(normalizeTuningConfig(data.current));
       setShowDiffDetails(false);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '加载性能调优参数失败');
@@ -343,8 +475,17 @@ export default function EngineTuningPage() {
     void loadTuning();
   }, [loadTuning]);
 
+  const normalizedCurrent = useMemo(
+    () => (view?.current ? normalizeTuningConfig(view.current) : null),
+    [view]
+  );
+  const normalizedDefaults = useMemo(
+    () => (view?.defaults ? normalizeTuningConfig(view.defaults) : null),
+    [view]
+  );
+
   const dirtyEntries = useMemo(() => {
-    if (!view?.current || !draft) return [];
+    if (!normalizedCurrent || !draft) return [];
     const out: Array<{
       key: keyof EngineTuningConfig;
       label: string;
@@ -352,20 +493,20 @@ export default function EngineTuningPage() {
       from: number | boolean;
       to: number | boolean;
     }> = [];
-    for (const k of Object.keys(view.current) as Array<keyof EngineTuningConfig>) {
-      if (!valueEquals(view.current[k], draft[k])) {
+    for (const k of ALL_PARAM_KEYS) {
+      if (!valueEquals(normalizedCurrent[k], draft[k])) {
         const meta = ALL_PARAM_LABELS[k];
         out.push({
           key: k,
           label: meta?.label || k,
           unit: meta?.unit,
-          from: view.current[k],
+          from: normalizedCurrent[k],
           to: draft[k],
         });
       }
     }
     return out;
-  }, [view, draft]);
+  }, [normalizedCurrent, draft]);
 
   const dirtyKeySet = useMemo(() => new Set(dirtyEntries.map((e) => e.key)), [dirtyEntries]);
   const isDirty = dirtyEntries.length > 0;
@@ -389,20 +530,35 @@ export default function EngineTuningPage() {
     return { peakConns, commitRows, memMB, featuresOn, sshSafe };
   }, [draft]);
 
-  const updateField = <K extends keyof EngineTuningConfig>(key: K, value: EngineTuningConfig[K]) => {
+  const updateField = <K extends keyof Required<EngineTuningConfig>>(
+    key: K,
+    value: Required<EngineTuningConfig>[K]
+  ) => {
     setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
 
   const handleApplyPreset = (preset: EngineTuningPreset) => {
-    setDraft({ ...preset.config });
+    setDraft(normalizeTuningConfig(preset.config));
     message.info(`已填充「${preset.name}」参数，可在底部悬浮条预览差异并保存热生效`);
   };
 
   const handleDiscard = () => {
-    if (!view?.current) return;
-    setDraft({ ...view.current });
+    if (!normalizedCurrent) return;
+    setDraft({ ...normalizedCurrent });
     setShowDiffDetails(false);
     message.info('已放弃未保存修改');
+  };
+
+  const handleCopyJvmArgs = async () => {
+    const cmd = view?.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS;
+    const ok = await copyTextToClipboard(cmd);
+    if (ok) {
+      setCopiedJvmArgs(true);
+      message.success('已复制 8C32G 推荐启动命令');
+      window.setTimeout(() => setCopiedJvmArgs(false), 1800);
+    } else {
+      message.error('复制失败，请手动选中复制');
+    }
   };
 
   const handleSave = async () => {
@@ -417,7 +573,7 @@ export default function EngineTuningPage() {
             ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
             : prev
         );
-        setDraft({ ...res.current });
+        setDraft(normalizeTuningConfig(res.current));
         setShowDiffDetails(false);
       } else {
         await loadTuning();
@@ -440,7 +596,7 @@ export default function EngineTuningPage() {
             ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
             : prev
         );
-        setDraft({ ...res.current });
+        setDraft(normalizeTuningConfig(res.current));
         setShowDiffDetails(false);
       } else {
         await loadTuning();
@@ -476,7 +632,7 @@ export default function EngineTuningPage() {
 
   const renderNumericList = (items: NumericParamMeta[]) => {
     if (!draft) return null;
-    const defaults = view?.defaults;
+    const defaults = normalizedDefaults;
     return items.map((item) => {
       const val = draft[item.key];
       const recVal = defaults ? defaults[item.key] : undefined;
@@ -536,7 +692,7 @@ export default function EngineTuningPage() {
                   </span>
                 ) : undefined
               }
-              style={{ width: item.unit ? 136 : 112, flexShrink: 0 }}
+              style={{ width: item.unit ? 148 : 112, flexShrink: 0 }}
             />
           </div>
         </div>
@@ -546,7 +702,7 @@ export default function EngineTuningPage() {
 
   const renderFeatureList = () => {
     if (!draft) return null;
-    const defaults = view?.defaults;
+    const defaults = normalizedDefaults;
     return FEATURE_PARAMS.map((item) => {
       const checked = Boolean(draft[item.key]);
       const recVal = defaults ? Boolean(defaults[item.key]) : true;
@@ -643,6 +799,7 @@ export default function EngineTuningPage() {
       <div className="settings-preset-grid">
         {(view?.presets || []).map((preset) => {
           const active = matchedPresetCode === preset.code;
+          const isTurbo = preset.code === 'DEDICATED_8C32G_TURBO';
           return (
             <button
               key={preset.code}
@@ -654,7 +811,7 @@ export default function EngineTuningPage() {
                 <span style={{ fontWeight: 650, fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}>
                   {preset.name}
                 </span>
-                <StatusPill tone={active ? 'green' : 'neutral'}>
+                <StatusPill tone={active ? 'green' : isTurbo ? 'violet' : 'neutral'}>
                   {active ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <Check size={12} strokeWidth={2.2} /> 当前匹配
@@ -668,9 +825,10 @@ export default function EngineTuningPage() {
                 {preset.description}
               </div>
               <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                {preset.config.maxConcurrentJobs} 任务 · {preset.config.maxConcurrentShards} 分片 · SSH≤
-                {preset.config.sshMaxConcurrentShards} · {preset.config.defaultBatchSize.toLocaleString()}×
-                {preset.config.defaultCommitBatchCount} 批
+                {preset.config.maxConcurrentJobs} 任务 · {preset.config.maxConcurrentShards} 分片 ·{' '}
+                {isTurbo
+                  ? `池${preset.config.maxPoolSize} · L1 ${formatCompactRows(preset.config.lookupSmallTablePreloadThreshold)} / L2 ${formatCompactRows(preset.config.lookupOffHeapPreloadThreshold)}`
+                  : `SSH≤${preset.config.sshMaxConcurrentShards} · ${preset.config.defaultBatchSize.toLocaleString()}×${preset.config.defaultCommitBatchCount} 批`}
               </div>
             </button>
           );
@@ -764,6 +922,13 @@ export default function EngineTuningPage() {
                 </span>
               </div>
               <div className="settings-footprint-row">
+                <span>查表 L1 / L2 预热上限</span>
+                <span className="mono settings-footprint-val">
+                  {formatCompactRows(draft.lookupSmallTablePreloadThreshold)} /{' '}
+                  {formatCompactRows(draft.lookupOffHeapPreloadThreshold)}
+                </span>
+              </div>
+              <div className="settings-footprint-row">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Zap size={12} strokeWidth={1.9} />
                   加速特性开启
@@ -795,6 +960,90 @@ export default function EngineTuningPage() {
                   </Tooltip>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Dedicated 8C32G Production Deployment JVM Advice */}
+          {view && (
+            <div className="settings-footprint-card">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  paddingBottom: 6,
+                  borderBottom: '1px solid var(--border-muted)',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 'var(--fs-xs)',
+                    fontWeight: 650,
+                    color: 'var(--text-primary)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <Server size={13} strokeWidth={1.9} />
+                  独享 8C32G 生产部署 JVM 建议
+                </span>
+                {typeof view.detectedJvmMaxHeapMb === 'number' && view.detectedJvmMaxHeapMb > 0 && (
+                  <StatusPill
+                    tone={view.detectedJvmMaxHeapMb >= 6144 ? 'green' : 'blue'}
+                    dot
+                  >
+                    {view.detectedJvmMaxHeapMb >= 6144 ? '大堆模式' : '轻量堆'}
+                  </StatusPill>
+                )}
+              </div>
+
+              {(typeof view.detectedCpuCores === 'number' || typeof view.detectedJvmMaxHeapMb === 'number') && (
+                <>
+                  <div className="settings-footprint-row">
+                    <span>当前实测 CPU 核数</span>
+                    <span className="mono settings-footprint-val">
+                      {view.detectedCpuCores ?? '-'} 核
+                    </span>
+                  </div>
+                  <div className="settings-footprint-row">
+                    <span>当前 JVM 最大堆</span>
+                    <span className="mono settings-footprint-val">
+                      {formatHeapSize(view.detectedJvmMaxHeapMb)}
+                      {view.detectedJvmMaxHeapMb ? ` (${view.detectedJvmMaxHeapMb.toLocaleString()} MB)` : ''}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                32G 独享服务器推荐 <span className="mono">16G JVM 堆</span>（自动解锁 250 万行{' '}
+                <span className="mono">IdMapStore</span> 热缓存与 4 批合并提交）+ 余下{' '}
+                <span className="mono">16G OS Page Cache</span> 加速堆外 <span className="mono">MapDB</span> L2 索引。
+              </div>
+
+              <div
+                className="terminal-box"
+                style={{
+                  padding: '8px 10px',
+                  fontSize: '11px',
+                  lineHeight: 1.5,
+                  wordBreak: 'break-all',
+                  maxHeight: 112,
+                }}
+              >
+                {view.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS}
+              </div>
+
+              <Button
+                size="small"
+                block
+                icon={copiedJvmArgs ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} strokeWidth={1.9} />}
+                onClick={() => void handleCopyJvmArgs()}
+              >
+                {copiedJvmArgs ? '已复制启动命令' : '一键复制 8C32G 启动命令'}
+              </Button>
             </div>
           )}
         </aside>
@@ -841,6 +1090,18 @@ export default function EngineTuningPage() {
                 <div className="form-section-group" style={{ marginBottom: 0 }}>
                   <div className="form-section-title">脏数据熔断阈值</div>
                   {renderNumericList(PIPELINE_PARAMS.slice(4))}
+                </div>
+              </>
+            )}
+            {activeSection === 'lookup' && (
+              <>
+                <div className="form-section-group">
+                  <div className="form-section-title">维表分层预热（L1 内存 → L2 堆外 MapDB）</div>
+                  {renderNumericList(LOOKUP_PARAMS.slice(0, 3))}
+                </div>
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div className="form-section-title">热点缓存与单列 / 多列元组批量 IN 预取</div>
+                  {renderNumericList(LOOKUP_PARAMS.slice(3))}
                 </div>
               </>
             )}

@@ -204,6 +204,9 @@ export default function SourceIntentPill({
     } else if (intent.genType === 'SNOWFLAKE') {
       tag = '雪花 ID';
       mainText = '全局唯一数字';
+    } else if (intent.genType === 'UUID7_32' || intent.genType === 'UUID7') {
+      tag = 'UUIDv7';
+      mainText = intent.genType === 'UUID7_32' ? '32位有序随机ID' : '36位有序随机ID';
     } else {
       tag = 'UUID';
       mainText = intent.genType === 'UUID32' ? '32位随机字符' : '36位随机字符';

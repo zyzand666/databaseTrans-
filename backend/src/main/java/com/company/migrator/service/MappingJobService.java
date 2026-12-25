@@ -1201,7 +1201,9 @@ public class MappingJobService {
                 || matchesCallPrefix(lower, "seqnext")
                 || matchesCallPrefix(lower, "snowflake")
                 || matchesCallPrefix(lower, "uuid")
-                || matchesCallPrefix(lower, "uuid32");
+                || matchesCallPrefix(lower, "uuid32")
+                || matchesCallPrefix(lower, "uuid7")
+                || matchesCallPrefix(lower, "uuid7_32");
     }
 
     private static boolean matchesCallPrefix(String lowerExpr, String fnName) {

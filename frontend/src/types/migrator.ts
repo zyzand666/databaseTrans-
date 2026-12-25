@@ -437,10 +437,12 @@ export interface LookupDiagnosticsItem {
   totalRequests: number;
   cacheHits: number;
   preloadHits: number;
+  offHeapPreloadHits?: number;
   batchSqlCount: number;
   batchPrefetchedKeys: number;
   pointSqlCount: number;
   preloadedTables: string[];
+  offHeapPreloadedTables?: string[];
   avgQueryMs: number;
   maxQueryMs: number;
   totalQueryMs: number;
@@ -1325,6 +1327,13 @@ export interface EngineTuningConfig {
   sshConnectionTimeoutMs: number;
   sshMinimumIdle: number;
   oracleReadTimeoutMs: number;
+  lookupSmallTablePreloadThreshold?: number;
+  lookupOffHeapPreloadThreshold?: number;
+  lookupCacheMaxEntries?: number;
+  lookupBatchSize?: number;
+  lookupCompositeBatchSize?: number;
+  lookupPreloadMaxTimeMs?: number;
+  enableSourceLookupJoinPushdown?: boolean;
 }
 
 export interface EngineTuningPreset {
@@ -1342,6 +1351,9 @@ export interface EngineTuningView {
   activeBatchRunning: boolean;
   configFilePath: string;
   customized: boolean;
+  detectedCpuCores?: number;
+  detectedJvmMaxHeapMb?: number;
+  recommended8c32gJvmArgs?: string;
 }
 
 export interface EngineTuningUpdateResult {

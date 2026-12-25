@@ -7,12 +7,14 @@ import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.impl.generic.GenericTypeMapper;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.io.IOException;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
+import java.nio.file.Path;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
@@ -55,6 +57,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -78,7 +81,7 @@ import lombok.extern.slf4j.Slf4j;
  * 5. Chunked IN (...) batch prefetch & small-table full memory preload with full diagnostics telemetry.
  */
 @Slf4j
-public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
+public class TargetLookupCache implements TransformEngine.TargetLookupProvider, AutoCloseable {
     private static final Object NULL_SENTINEL = new Object();
     private static final String PARAM_NULL_MARKER = "\u0000NULL";
     private static final String SCHEMA_NONE_SENTINEL = "\u0000NONE";
@@ -88,6 +91,12 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private static final long DEFAULT_SLOW_QUERY_THRESHOLD_MS = 500L;
     private static final int DEFAULT_BATCH_SIZE = 300;
     private static final int MAX_BATCH_SIZE = 500;
+    private static final int DEFAULT_COMPOSITE_BATCH_SIZE = 150;
+    private static final int COMPOSITE_OR_FALLBACK_BATCH_SIZE = 50;
+    private static final long DEFAULT_PRELOAD_MAX_TIME_MS = 25_000L;
+    private static final int SEEN_FILTER_LONGS = 65_536; // 512 KB = 4,194,304 bits
+    private static final int SEEN_FILTER_BIT_MASK = (SEEN_FILTER_LONGS * 64) - 1;
+    private static final long SEEN_FILTER_RESET_THRESHOLD = 1_500_000L;
     private static final int MAX_SQL_ANALYSIS_CACHE = 4096;
     private static final String KEY_COL_ALIAS = "MIG_LKP_KEY_X";
     private static final String KEY_COL_PREFIX = "MIG_LKP_KEY_";
@@ -210,7 +219,8 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     /**
-     * Specification for chunked IN (...) batch prefetching of simple targetRow/targetSql/sourceRow/sourceSql queries.
+     * Specification for chunked IN (...) or composite tuple IN ((?, ?), ...) batch prefetching
+     * of simple targetRow/targetSql/sourceRow/sourceSql queries.
      */
     public static final class BatchQuerySpec {
         private final String originalSql;
@@ -219,11 +229,14 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         private final String rawFromTableSql;
         private final String matchCol;
         private final String rawMatchColSql;
+        private final List<String> matchCols;
+        private final List<String> rawMatchColsSql;
         private final List<String> selectCols;
         private final List<String> rawSelectColsSql;
         private final List<ConstCondition> constConditions;
         private final Object[] templateParams;
         private final int matchParamIndex;
+        private final int[] matchParamIndices;
         private final String orderByCol;
         private final String rawOrderByColSql;
         private final String orderDir;
@@ -242,15 +255,54 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                               String orderByCol,
                               String rawOrderByColSql,
                               String orderDir) {
+            this(originalSql,
+                    schema,
+                    table,
+                    rawFromTableSql,
+                    Collections.singletonList(matchCol),
+                    Collections.singletonList(
+                            (rawMatchColSql != null && !rawMatchColSql.trim().isEmpty()) ? rawMatchColSql.trim() : matchCol),
+                    selectCols,
+                    rawSelectColsSql,
+                    constConditions,
+                    templateParams,
+                    new int[]{matchParamIndex},
+                    orderByCol,
+                    rawOrderByColSql,
+                    orderDir);
+        }
+
+        public BatchQuerySpec(String originalSql,
+                              String schema,
+                              String table,
+                              String rawFromTableSql,
+                              List<String> matchCols,
+                              List<String> rawMatchColsSql,
+                              List<String> selectCols,
+                              List<String> rawSelectColsSql,
+                              List<ConstCondition> constConditions,
+                              Object[] templateParams,
+                              int[] matchParamIndices,
+                              String orderByCol,
+                              String rawOrderByColSql,
+                              String orderDir) {
             this.originalSql = originalSql != null ? originalSql.trim() : "";
             this.schema = schema;
             this.table = table;
             this.rawFromTableSql = (rawFromTableSql != null && !rawFromTableSql.trim().isEmpty())
                     ? rawFromTableSql.trim()
                     : (schema != null && !schema.trim().isEmpty() ? schema.trim() + "." + table : table);
-            this.matchCol = matchCol;
-            this.rawMatchColSql = (rawMatchColSql != null && !rawMatchColSql.trim().isEmpty())
-                    ? rawMatchColSql.trim() : matchCol;
+            this.matchCols = matchCols != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(matchCols))
+                    : Collections.<String>emptyList();
+            List<String> cleanedRawMatchCols = new ArrayList<String>(this.matchCols.size());
+            for (int i = 0; i < this.matchCols.size(); i++) {
+                String raw = (rawMatchColsSql != null && i < rawMatchColsSql.size()) ? rawMatchColsSql.get(i) : null;
+                cleanedRawMatchCols.add((raw != null && !raw.trim().isEmpty()) ? raw.trim() : this.matchCols.get(i));
+            }
+            this.rawMatchColsSql = Collections.unmodifiableList(cleanedRawMatchCols);
+            this.matchCol = !this.matchCols.isEmpty() ? this.matchCols.get(0) : null;
+            this.rawMatchColSql = !this.rawMatchColsSql.isEmpty() ? this.rawMatchColsSql.get(0) : this.matchCol;
             this.selectCols = selectCols != null
                     ? Collections.unmodifiableList(new ArrayList<String>(selectCols))
                     : Collections.singletonList("*");
@@ -261,7 +313,8 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                     ? Collections.unmodifiableList(new ArrayList<ConstCondition>(constConditions))
                     : Collections.<ConstCondition>emptyList();
             this.templateParams = templateParams != null ? templateParams.clone() : new Object[0];
-            this.matchParamIndex = matchParamIndex;
+            this.matchParamIndices = matchParamIndices != null ? matchParamIndices.clone() : new int[0];
+            this.matchParamIndex = this.matchParamIndices.length > 0 ? this.matchParamIndices[0] : -1;
             this.orderByCol = orderByCol;
             this.rawOrderByColSql = (rawOrderByColSql != null && !rawOrderByColSql.trim().isEmpty())
                     ? rawOrderByColSql.trim() : orderByCol;
@@ -274,11 +327,15 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         public String getRawFromTableSql() { return rawFromTableSql; }
         public String getMatchCol() { return matchCol; }
         public String getRawMatchColSql() { return rawMatchColSql; }
+        public List<String> getMatchCols() { return matchCols; }
+        public List<String> getRawMatchColsSql() { return rawMatchColsSql; }
         public List<String> getSelectCols() { return selectCols; }
         public List<String> getRawSelectColsSql() { return rawSelectColsSql; }
         public List<ConstCondition> getConstConditions() { return constConditions; }
         public Object[] getTemplateParams() { return templateParams; }
         public int getMatchParamIndex() { return matchParamIndex; }
+        public int[] getMatchParamIndices() { return matchParamIndices.clone(); }
+        public boolean isComposite() { return matchCols.size() > 1; }
         public String getOrderByCol() { return orderByCol; }
         public String getRawOrderByColSql() { return rawOrderByColSql; }
         public String getOrderDir() { return orderDir; }
@@ -427,10 +484,14 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         private long totalRequests;
         private long cacheHits;
         private long preloadHits;
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+        private long offHeapPreloadHits;
         private long batchSqlCount;
         private long batchPrefetchedKeys;
         private long pointSqlCount;
         private List<String> preloadedTables = new ArrayList<String>();
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        private List<String> offHeapPreloadedTables = new ArrayList<String>();
         private double avgQueryMs;
         private long maxQueryMs;
         private long totalQueryMs;
@@ -448,8 +509,11 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             StringBuilder sb = new StringBuilder(160);
             sb.append('[').append(sideLabel).append("统计] ")
                     .append("请求=").append(totalRequests)
-                    .append(", 预热命中=").append(preloadHits)
-                    .append(", 缓存命中=").append(cacheHits)
+                    .append(", 预热命中=").append(preloadHits);
+            if (offHeapPreloadHits > 0L || (offHeapPreloadedTables != null && !offHeapPreloadedTables.isEmpty())) {
+                sb.append("(含L2堆外=").append(offHeapPreloadHits).append(')');
+            }
+            sb.append(", 缓存命中=").append(cacheHits)
                     .append(String.format(Locale.ROOT, " (总命中率=%.1f%%)", hitRate))
                     .append(", 批量IN=").append(batchSqlCount).append("次(").append(batchPrefetchedKeys).append("键)")
                     .append(", 单点SQL=").append(pointSqlCount).append("次")
@@ -460,6 +524,9 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             if (preloadedTables != null && !preloadedTables.isEmpty()) {
                 sb.append(", 已预热表=").append(preloadedTables);
             }
+            if (offHeapPreloadedTables != null && !offHeapPreloadedTables.isEmpty()) {
+                sb.append(", L2堆外预热表=").append(offHeapPreloadedTables);
+            }
             if (warnings != null && !warnings.isEmpty()) {
                 sb.append(", 诊断提示=").append(warnings);
             }
@@ -467,7 +534,48 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private static final class PreloadedRowTable {
+    private interface PreloadedLookupTable {
+        boolean hasColumn(String colName);
+        CaseInsensitiveRowMap lookupSingle(Object rawKey);
+        CaseInsensitiveRowMap lookupComposite(Object[] rawKeys);
+        boolean isOffHeap();
+        long distinctKeyCount();
+    }
+
+    private static final class OffHeapPreloadedTable implements PreloadedLookupTable {
+        private final OffHeapLookupStore store;
+
+        OffHeapPreloadedTable(OffHeapLookupStore store) {
+            this.store = store;
+        }
+
+        @Override
+        public boolean hasColumn(String colName) {
+            return store.hasColumn(colName);
+        }
+
+        @Override
+        public CaseInsensitiveRowMap lookupSingle(Object rawKey) {
+            return store.lookupSingle(rawKey);
+        }
+
+        @Override
+        public CaseInsensitiveRowMap lookupComposite(Object[] rawKeys) {
+            return store.lookupComposite(rawKeys);
+        }
+
+        @Override
+        public boolean isOffHeap() {
+            return true;
+        }
+
+        @Override
+        public long distinctKeyCount() {
+            return store.getDistinctKeyCount();
+        }
+    }
+
+    private static final class PreloadedRowTable implements PreloadedLookupTable {
         final Map<String, CaseInsensitiveRowMap> byExactKey;
         final Map<String, CaseInsensitiveRowMap> byRtrimKey;
         final Map<String, CaseInsensitiveRowMap> byNumericKey;
@@ -501,14 +609,26 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             this.availableColsLower = availableColsLower;
         }
 
-        boolean hasColumn(String colName) {
+        @Override
+        public boolean hasColumn(String colName) {
             if (allColumns) {
                 return true;
             }
             return colName != null && availableColsLower.contains(colName.trim().toLowerCase(Locale.ROOT));
         }
 
-        CaseInsensitiveRowMap lookupSingle(Object rawKey) {
+        @Override
+        public boolean isOffHeap() {
+            return false;
+        }
+
+        @Override
+        public long distinctKeyCount() {
+            return byExactKey.size();
+        }
+
+        @Override
+        public CaseInsensitiveRowMap lookupSingle(Object rawKey) {
             if (rawKey == null || byExactKey.isEmpty()) {
                 return null;
             }
@@ -559,7 +679,8 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             return null;
         }
 
-        CaseInsensitiveRowMap lookupComposite(Object[] rawKeys) {
+        @Override
+        public CaseInsensitiveRowMap lookupComposite(Object[] rawKeys) {
             if (rawKeys == null || rawKeys.length == 0 || byExactKey.isEmpty()) {
                 return null;
             }
@@ -607,14 +728,14 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     private static final class PreloadedSqlBinding {
-        final PreloadedRowTable table;
+        final PreloadedLookupTable table;
         final int[] matchParamIndices;
         final Object[] templateParams;
         final boolean[] isMatchSlot;
         final List<String> selectCols;
         final boolean fullProjection;
 
-        PreloadedSqlBinding(PreloadedRowTable table, SqlPreloadBindingSpec spec) {
+        PreloadedSqlBinding(PreloadedLookupTable table, SqlPreloadBindingSpec spec) {
             this.table = table;
             this.matchParamIndices = spec.getMatchParamIndices();
             this.templateParams = spec.getTemplateParams();
@@ -690,6 +811,27 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
+    private static final class PendingTuple {
+        final Object[] rawKeys;
+        final String cacheKey;
+        boolean matched;
+
+        PendingTuple(Object[] rawKeys, String cacheKey) {
+            this.rawKeys = rawKeys;
+            this.cacheKey = cacheKey;
+        }
+    }
+
+    private static final class PreloadLoadOutcome {
+        final PreloadedLookupTable table;
+        final int scannedRows;
+
+        PreloadLoadOutcome(PreloadedLookupTable table, int scannedRows) {
+            this.table = table;
+            this.scannedRows = scannedRows;
+        }
+    }
+
     private static final class SqlParamHint {
         final String tableName;
         final String[] paramCols;
@@ -716,15 +858,24 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
     private final Set<String> nonWrappableSqls = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Set<String> nonBatchableSqls = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<String> tupleInUnsupportedSqls = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final ConcurrentHashMap<String, Boolean> sqlNeedsSchemaCache = new ConcurrentHashMap<String, Boolean>();
     private final ConcurrentHashMap<String, Boolean> sqlHasLimitCache = new ConcurrentHashMap<String, Boolean>();
     private final ConcurrentHashMap<String, SqlParamHint> sqlParamHintCache = new ConcurrentHashMap<String, SqlParamHint>();
 
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<PreloadedSqlBinding>> preloadedBySql =
             new ConcurrentHashMap<String, CopyOnWriteArrayList<PreloadedSqlBinding>>();
-    private final ConcurrentHashMap<String, PreloadedRowTable> preloadedByDbLookup =
-            new ConcurrentHashMap<String, PreloadedRowTable>();
+    private final ConcurrentHashMap<String, PreloadedLookupTable> preloadedByDbLookup =
+            new ConcurrentHashMap<String, PreloadedLookupTable>();
     private final Set<String> preloadedTableLabels = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<String> offHeapPreloadedTableLabels = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final CopyOnWriteArrayList<OffHeapLookupStore> offHeapStores = new CopyOnWriteArrayList<OffHeapLookupStore>();
+
+    // GC-friendly two-tier cache: per-thread chunk slot + lock-free 2-hit bloom admission filter for shared hot cache
+    private final ThreadLocal<HashMap<String, Object>> chunkSlot = new ThreadLocal<HashMap<String, Object>>();
+    private volatile AtomicLongArray seenFilter;
+    private final AtomicLong seenFilterInserts = new AtomicLong(0L);
+    private final AtomicBoolean seenFilterResetting = new AtomicBoolean(false);
 
     private volatile String cachedConnDefaultSchema;
     private volatile AtomicBoolean cancelled;
@@ -740,6 +891,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private final AtomicLong totalRequests = new AtomicLong(0L);
     private final AtomicLong cacheHits = new AtomicLong(0L);
     private final AtomicLong preloadHits = new AtomicLong(0L);
+    private final AtomicLong offHeapPreloadHits = new AtomicLong(0L);
     private final AtomicLong batchSqlCount = new AtomicLong(0L);
     private final AtomicLong batchPrefetchedKeys = new AtomicLong(0L);
     private final AtomicLong pointSqlCount = new AtomicLong(0L);
@@ -835,6 +987,54 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     /**
+     * Activates (or resets) the per-thread chunk prefetch slot for the current shard / DryRun thread.
+     * Results prefetched while a chunk scope is active reside in this thread-local slot (zero contention,
+     * zero Old-Gen leak) and only genuinely repeated keys are promoted into the shared hot cache once warm.
+     */
+    public void beginChunkPrefetchScope() {
+        HashMap<String, Object> existing = chunkSlot.get();
+        if (existing == null || existing.size() > 8192) {
+            chunkSlot.set(new HashMap<String, Object>(512));
+        } else {
+            existing.clear();
+        }
+    }
+
+    /**
+     * Clears and removes the per-thread chunk prefetch slot cleanly (must be invoked in finally blocks
+     * so pooled shard threads never retain chunk references).
+     */
+    public void clearChunkPrefetchScope() {
+        HashMap<String, Object> existing = chunkSlot.get();
+        if (existing != null) {
+            existing.clear();
+            chunkSlot.remove();
+        }
+    }
+
+    /**
+     * Idempotently closes and deletes all temporary L2 MapDB off-heap preload stores owned by this cache.
+     */
+    @Override
+    public void close() {
+        clearChunkPrefetchScope();
+        if (!offHeapStores.isEmpty()) {
+            List<OffHeapLookupStore> snapshot = new ArrayList<OffHeapLookupStore>(offHeapStores);
+            offHeapStores.clear();
+            for (int i = 0; i < snapshot.size(); i++) {
+                OffHeapLookupStore store = snapshot.get(i);
+                if (store != null) {
+                    try {
+                        store.close();
+                    } catch (Throwable e) {
+                        log.debug("{} 关闭 L2 堆外预热存储异常已忽略: {}", queryLabel, e.getMessage());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Returns an immutable diagnostics snapshot for UI display and BatchOrchestrator summary logs.
      */
     public LookupDiagnosticsSnapshot snapshotDiagnostics() {
@@ -843,6 +1043,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         long reqs = totalRequests.get();
         long cHits = cacheHits.get();
         long pHits = preloadHits.get();
+        long l2Hits = offHeapPreloadHits.get();
         long bSql = batchSqlCount.get();
         long bKeys = batchPrefetchedKeys.get();
         long ptSql = pointSqlCount.get();
@@ -855,14 +1056,18 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         double avgMs = execs > 0L ? Math.round((totMs * 10.0d) / execs) / 10.0d : 0.0d;
         List<String> preloadedList = new ArrayList<String>(preloadedTableLabels);
         Collections.sort(preloadedList);
+        List<String> offHeapList = new ArrayList<String>(offHeapPreloadedTableLabels);
+        Collections.sort(offHeapList);
 
         snap.setTotalRequests(reqs);
         snap.setCacheHits(cHits);
         snap.setPreloadHits(pHits);
+        snap.setOffHeapPreloadHits(l2Hits);
         snap.setBatchSqlCount(bSql);
         snap.setBatchPrefetchedKeys(bKeys);
         snap.setPointSqlCount(ptSql);
         snap.setPreloadedTables(preloadedList);
+        snap.setOffHeapPreloadedTables(offHeapList);
         snap.setAvgQueryMs(avgMs);
         snap.setMaxQueryMs(maxMs);
         snap.setTotalQueryMs(totMs);
@@ -905,16 +1110,27 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         totalRequests.incrementAndGet();
 
-        // 1. Check small-table full preload first (0 DB queries!)
-        PreloadedRowTable preloaded = findPreloadedDbLookup(t, lc);
+        // 1. Check small/medium-table full preload first (L1 JVM heap or L2 MapDB off-heap, 0 DB queries!)
+        PreloadedLookupTable preloaded = findPreloadedDbLookup(t, lc);
         if (preloaded != null && preloaded.hasColumn(rc)) {
             preloadHits.incrementAndGet();
+            if (preloaded.isOffHeap()) {
+                offHeapPreloadHits.incrementAndGet();
+            }
             CaseInsensitiveRowMap row = preloaded.lookupSingle(keyVal);
             return row != null ? row.get(rc) : null;
         }
 
-        // 2. Check L1 cache
+        // 2. Check per-thread chunk slot (zero lock!) then shared L1 hot cache
         String cacheKey = buildDbLookupCacheKey(t, lc, rc, keyVal);
+        HashMap<String, Object> slot = chunkSlot.get();
+        if (slot != null) {
+            Object slotHit = slot.get(cacheKey);
+            if (slotHit != null) {
+                cacheHits.incrementAndGet();
+                return slotHit == NULL_SENTINEL ? null : slotHit;
+            }
+        }
         Object cached = cache.get(cacheKey);
         if (cached != null) {
             cacheHits.incrementAndGet();
@@ -1005,7 +1221,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
 
             Object toStore = found != null ? found : NULL_SENTINEL;
-            putBounded(cacheKey, toStore);
+            putPrefetched(cacheKey, toStore);
             myFuture.complete(toStore);
             return found;
         } finally {
@@ -1047,13 +1263,16 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         totalRequests.incrementAndGet();
 
-        // 1. Check preloaded small-table index first (0 DB queries!)
+        // 1. Check preloaded small/medium-table index first (L1 JVM heap or L2 MapDB off-heap, 0 DB queries!)
         CopyOnWriteArrayList<PreloadedSqlBinding> preloadedList = preloadedBySql.get(trimmedSql);
         if (preloadedList != null) {
             for (int i = 0; i < preloadedList.size(); i++) {
                 PreloadedSqlBinding binding = preloadedList.get(i);
                 if (binding.matchesConstParams(params)) {
                     preloadHits.incrementAndGet();
+                    if (binding.table.isOffHeap()) {
+                        offHeapPreloadHits.incrementAndGet();
+                    }
                     int[] idxs = binding.matchParamIndices;
                     Object[] keys = new Object[idxs.length];
                     for (int k = 0; k < idxs.length; k++) {
@@ -1080,8 +1299,16 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             return null;
         }
 
-        // 3. Check L1 cache
+        // 3. Check per-thread chunk slot (zero lock!) then shared L1 hot cache
         String cacheKey = buildSqlCacheKey(trimmedSql, params);
+        HashMap<String, Object> slot = chunkSlot.get();
+        if (slot != null) {
+            Object slotHit = slot.get(cacheKey);
+            if (slotHit != null) {
+                cacheHits.incrementAndGet();
+                return slotHit == NULL_SENTINEL ? null : (Map<String, Object>) slotHit;
+            }
+        }
         Object cached = cache.get(cacheKey);
         if (cached != null) {
             cacheHits.incrementAndGet();
@@ -1157,7 +1384,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
 
             Object toStore = foundRow != null ? foundRow : NULL_SENTINEL;
-            putBounded(cacheKey, toStore);
+            putPrefetched(cacheKey, toStore);
             myFuture.complete(toStore);
             return foundRow;
         } finally {
@@ -1275,7 +1502,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         if (!SAFE_IDENT.matcher(t).matches() || !SAFE_IDENT.matcher(lc).matches() || !SAFE_IDENT.matcher(rc).matches()) {
             return 0;
         }
-        PreloadedRowTable preloaded = findPreloadedDbLookup(t, lc);
+        PreloadedLookupTable preloaded = findPreloadedDbLookup(t, lc);
         if (preloaded != null && preloaded.hasColumn(rc)) {
             return 0;
         }
@@ -1285,13 +1512,16 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
 
         // Deduplicate & filter already-cached keys while preserving rawKey -> exact cacheKey mapping
+        HashMap<String, Object> slot = chunkSlot.get();
         Map<String, PendingKey> uniquePending = new LinkedHashMap<String, PendingKey>();
         for (Object keyVal : rawKeys) {
             if (keyVal == null) {
                 continue;
             }
             String cacheKey = buildDbLookupCacheKey(t, lc, rc, keyVal);
-            if (uniquePending.containsKey(cacheKey) || cache.containsKey(cacheKey)) {
+            if (uniquePending.containsKey(cacheKey)
+                    || (slot != null && slot.containsKey(cacheKey))
+                    || cache.containsKey(cacheKey)) {
                 continue;
             }
             uniquePending.put(cacheKey, new PendingKey(keyVal, cacheKey));
@@ -1376,7 +1606,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                                     PendingKey pk = matchedList.get(m);
                                     if (!pk.matched) {
                                         pk.matched = true;
-                                        putBounded(pk.cacheKey, toStore);
+                                        putPrefetched(pk.cacheKey, toStore);
                                     }
                                 }
                             }
@@ -1394,7 +1624,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             for (int i = 0; i < chunk.size(); i++) {
                 PendingKey pk = chunk.get(i);
                 if (!pk.matched) {
-                    putBounded(pk.cacheKey, NULL_SENTINEL);
+                    putPrefetched(pk.cacheKey, NULL_SENTINEL);
                 }
             }
             return chunk.size();
@@ -1449,6 +1679,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             return 0;
         }
 
+        HashMap<String, Object> slot = chunkSlot.get();
         Map<String, PendingKey> uniquePending = new LinkedHashMap<String, PendingKey>();
         Object[] scratchParams = template.clone();
         for (Object keyVal : rawKeys) {
@@ -1457,7 +1688,9 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
             scratchParams[matchIdx] = keyVal;
             String cacheKey = buildSqlCacheKey(trimmedSql, scratchParams);
-            if (uniquePending.containsKey(cacheKey) || cache.containsKey(cacheKey)) {
+            if (uniquePending.containsKey(cacheKey)
+                    || (slot != null && slot.containsKey(cacheKey))
+                    || cache.containsKey(cacheKey)) {
                 continue;
             }
             uniquePending.put(cacheKey, new PendingKey(keyVal, cacheKey));
@@ -1555,7 +1788,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             for (int i = 0; i < chunk.size(); i++) {
                 PendingKey pk = chunk.get(i);
                 if (!pk.matched) {
-                    putBounded(pk.cacheKey, NULL_SENTINEL);
+                    putPrefetched(pk.cacheKey, NULL_SENTINEL);
                 }
             }
             return chunk.size();
@@ -1631,7 +1864,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                                 PendingKey pk = matchedList.get(m);
                                 if (!pk.matched) {
                                     pk.matched = true;
-                                    putBounded(pk.cacheKey, rowMap);
+                                    putPrefetched(pk.cacheKey, rowMap);
                                 }
                             }
                         }
@@ -1679,13 +1912,471 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     /**
-     * Probes row count (up to maxRowsThreshold + 1) and, if small enough, loads the lookup table once into an immutable
-     * memory map so subsequent lookup() / queryRow() / queryScalar() calls hit 0 DB queries for the entire job.
+     * Chunked composite tuple IN ((?, ?), ...) batch prefetch for multi-column (2..4 key cols)
+     * targetRow/targetSql/sourceRow/sourceSql queries.
+     * Transparently falls back to ((col0 = ? AND col1 = ?) OR ...) sub-chunks if an older dialect
+     * rejects row-value tuple IN syntax, before ever marking a query non-batchable.
+     *
+     * @return number of uncached key tuples prefetched from DB
+     */
+    public int prefetchCompositeQueryBatch(BatchQuerySpec spec,
+                                           List<Object[]> rawKeyTuples,
+                                           int compositeBatchSize) {
+        if (spec == null || rawKeyTuples == null || rawKeyTuples.isEmpty() || isCancelled()) {
+            return 0;
+        }
+        List<String> matchCols = spec.getMatchCols();
+        int keyCount = matchCols.size();
+        if (keyCount == 1) {
+            List<Object> singleKeys = new ArrayList<Object>(rawKeyTuples.size());
+            for (int i = 0; i < rawKeyTuples.size(); i++) {
+                Object[] t = rawKeyTuples.get(i);
+                if (t != null && t.length >= 1 && t[0] != null) {
+                    singleKeys.add(t[0]);
+                }
+            }
+            return prefetchSimpleQueryBatch(spec, singleKeys, compositeBatchSize > 0 ? compositeBatchSize : DEFAULT_BATCH_SIZE);
+        }
+        if (keyCount < 2 || keyCount > 4) {
+            return 0;
+        }
+        String trimmedSql = spec.getOriginalSql();
+        if (trimmedSql.isEmpty() || nonBatchableSqls.contains(trimmedSql)) {
+            return 0;
+        }
+        if (cache.get(SQL_ERROR_CACHE_PREFIX + trimmedSql) instanceof CachedQueryError) {
+            return 0;
+        }
+        // Skip if already satisfied by small/medium-table preload
+        CopyOnWriteArrayList<PreloadedSqlBinding> preloadedList = preloadedBySql.get(trimmedSql);
+        if (preloadedList != null) {
+            for (int i = 0; i < preloadedList.size(); i++) {
+                if (preloadedList.get(i).matchesConstParams(spec.getTemplateParams())) {
+                    return 0;
+                }
+            }
+        }
+
+        Object[] template = spec.getTemplateParams();
+        int[] matchIdxs = spec.getMatchParamIndices();
+        if (matchIdxs.length != keyCount) {
+            return 0;
+        }
+        for (int k = 0; k < keyCount; k++) {
+            if (matchIdxs[k] < 0 || matchIdxs[k] >= template.length) {
+                return 0;
+            }
+        }
+
+        // Deduplicate & filter already-cached tuples while computing byte-identical SQL cache keys
+        HashMap<String, Object> slot = chunkSlot.get();
+        Map<String, PendingTuple> uniquePending = new LinkedHashMap<String, PendingTuple>();
+        Object[] scratchParams = template.clone();
+        for (int i = 0; i < rawKeyTuples.size(); i++) {
+            Object[] tuple = rawKeyTuples.get(i);
+            if (tuple == null || tuple.length != keyCount) {
+                continue;
+            }
+            boolean anyNull = false;
+            for (int k = 0; k < keyCount; k++) {
+                if (tuple[k] == null) {
+                    anyNull = true;
+                    break;
+                }
+                scratchParams[matchIdxs[k]] = tuple[k];
+            }
+            if (anyNull) {
+                continue;
+            }
+            String cacheKey = buildSqlCacheKey(trimmedSql, scratchParams);
+            if (uniquePending.containsKey(cacheKey)
+                    || (slot != null && slot.containsKey(cacheKey))
+                    || cache.containsKey(cacheKey)) {
+                continue;
+            }
+            uniquePending.put(cacheKey, new PendingTuple(tuple.clone(), cacheKey));
+        }
+        if (uniquePending.isEmpty()) {
+            return 0;
+        }
+
+        int safeCap = Math.max(10, 900 / keyCount);
+        int cfgBatch = compositeBatchSize > 0 ? compositeBatchSize : DEFAULT_COMPOSITE_BATCH_SIZE;
+        int effectiveBatchSize = Math.min(cfgBatch, safeCap);
+
+        List<PendingTuple> allPending = new ArrayList<PendingTuple>(uniquePending.values());
+        String tableForMeta = spec.getTableForMeta();
+        ColumnMeta[] matchColMetas = new ColumnMeta[keyCount];
+        for (int k = 0; k < keyCount; k++) {
+            matchColMetas[k] = resolveColumnMeta(tableForMeta, matchCols.get(k));
+        }
+        List<ConstCondition> constConds = spec.getConstConditions();
+        ColumnMeta[] constMetas = new ColumnMeta[constConds.size()];
+        for (int i = 0; i < constConds.size(); i++) {
+            constMetas[i] = resolveColumnMeta(tableForMeta, constConds.get(i).getColumn());
+        }
+
+        int totalPrefetched = 0;
+        for (int offset = 0; offset < allPending.size(); offset += effectiveBatchSize) {
+            if (isCancelled() || nonBatchableSqls.contains(trimmedSql)) {
+                break;
+            }
+            int end = Math.min(allPending.size(), offset + effectiveBatchSize);
+            List<PendingTuple> sub = allPending.subList(offset, end);
+            totalPrefetched += executeCompositeQueryBatchChunk(spec, matchColMetas, constMetas, sub);
+        }
+        return totalPrefetched;
+    }
+
+    private int executeCompositeQueryBatchChunk(BatchQuerySpec spec,
+                                                ColumnMeta[] matchColMetas,
+                                                ColumnMeta[] constMetas,
+                                                List<PendingTuple> chunk) {
+        if (chunk.isEmpty() || isCancelled()) {
+            return 0;
+        }
+        String trimmedSql = spec.getOriginalSql();
+        if (tupleInUnsupportedSqls.contains(trimmedSql)) {
+            return executeCompositeOrFallbackChunks(spec, matchColMetas, constMetas, chunk);
+        }
+
+        boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
+        String batchSql = buildCompositeBatchSql(spec, chunk.size(), hasOrderBy, false);
+        try {
+            return runCompositeBatchChunkWithSql(spec, batchSql, matchColMetas, constMetas, chunk, hasOrderBy);
+        } catch (Exception e) {
+            if (isCancelled()) {
+                return 0;
+            }
+            String detail = formatSqlErrorMessage(e);
+            if (isMissingTableError(e)) {
+                nonBatchableSqls.add(trimmedSql);
+                errorCount.incrementAndGet();
+                lastErrorSummary = detail;
+                putBounded(SQL_ERROR_CACHE_PREFIX + trimmedSql, new CachedQueryError(detail));
+                return 0;
+            }
+            if (!isMissingTableOrColumnError(e) && isPermanentSyntaxOrFeatureError(e)) {
+                tupleInUnsupportedSqls.add(trimmedSql);
+                log.debug("{} 组合键元组 IN 语法不兼容，自动切换 OR 分块回退 [table={}, reason={}]: {}",
+                        queryLabel, spec.getRawFromTableSql(), detail, trimmedSql);
+                // Reset matched flags before retrying via OR-disjunction fallback
+                for (int i = 0; i < chunk.size(); i++) {
+                    chunk.get(i).matched = false;
+                }
+                return executeCompositeOrFallbackChunks(spec, matchColMetas, constMetas, chunk);
+            }
+            if (isMissingTableOrColumnError(e)) {
+                nonBatchableSqls.add(trimmedSql);
+            }
+            log.debug("{} 组合键批量预取回退单点查询 [table={}, reason={}]: {}",
+                    queryLabel, spec.getRawFromTableSql(), detail, trimmedSql);
+            return 0;
+        }
+    }
+
+    private int executeCompositeOrFallbackChunks(BatchQuerySpec spec,
+                                                 ColumnMeta[] matchColMetas,
+                                                 ColumnMeta[] constMetas,
+                                                 List<PendingTuple> chunk) {
+        String trimmedSql = spec.getOriginalSql();
+        boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
+        int total = 0;
+        for (int off = 0; off < chunk.size(); off += COMPOSITE_OR_FALLBACK_BATCH_SIZE) {
+            if (isCancelled() || nonBatchableSqls.contains(trimmedSql)) {
+                break;
+            }
+            int end = Math.min(chunk.size(), off + COMPOSITE_OR_FALLBACK_BATCH_SIZE);
+            List<PendingTuple> sub = chunk.subList(off, end);
+            String orSql = buildCompositeBatchSql(spec, sub.size(), hasOrderBy, true);
+            try {
+                total += runCompositeBatchChunkWithSql(spec, orSql, matchColMetas, constMetas, sub, hasOrderBy);
+            } catch (Exception e) {
+                if (!isCancelled()) {
+                    String detail = formatSqlErrorMessage(e);
+                    if (isMissingTableError(e)) {
+                        nonBatchableSqls.add(trimmedSql);
+                        errorCount.incrementAndGet();
+                        lastErrorSummary = detail;
+                        putBounded(SQL_ERROR_CACHE_PREFIX + trimmedSql, new CachedQueryError(detail));
+                    } else if (isPermanentSyntaxOrFeatureError(e) || isMissingTableOrColumnError(e)) {
+                        nonBatchableSqls.add(trimmedSql);
+                    }
+                    log.debug("{} 组合键 OR 分块回退失败，降级单点查询 [table={}, reason={}]: {}",
+                            queryLabel, spec.getRawFromTableSql(), detail, trimmedSql);
+                }
+                break;
+            }
+        }
+        return total;
+    }
+
+    private int runCompositeBatchChunkWithSql(BatchQuerySpec spec,
+                                              String batchSql,
+                                              ColumnMeta[] matchColMetas,
+                                              ColumnMeta[] constMetas,
+                                              List<PendingTuple> chunk,
+                                              boolean hasOrderBy) throws Exception {
+        String trimmedSql = spec.getOriginalSql();
+        boolean needSchemaSwitch = needsSessionSchemaCached(trimmedSql);
+        CompositeKeyMatchIndex matchIndex = new CompositeKeyMatchIndex(
+                chunk, spec.getMatchCols().size(), mysqlCaseInsensitive);
+
+        Semaphore sem = this.queryPermits;
+        boolean acquired = false;
+        try {
+            if (!acquirePermit(sem)) {
+                return 0;
+            }
+            acquired = (sem != null);
+            long startNs = System.nanoTime();
+            boolean cancelledMidQuery = false;
+            try (Connection conn = dsManager.getConnection(targetDs)) {
+                String dbType = targetDs != null ? targetDs.getDbType() : null;
+                String origSchemaToRestore = null;
+                try {
+                    if (needSchemaSwitch) {
+                        origSchemaToRestore = switchSessionSchemaIfNeeded(conn, dbType);
+                    }
+                    try {
+                        cancelledMidQuery = runCompositeBatchStatement(
+                                conn, batchSql, spec, matchColMetas, constMetas, chunk, hasOrderBy, matchIndex);
+                    } catch (SQLException firstEx) {
+                        if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(firstEx)) {
+                            String driftedOrig = healDriftedConnectionSchema(conn, dbType);
+                            if (driftedOrig != null) {
+                                origSchemaToRestore = SCHEMA_NONE_SENTINEL.equals(driftedOrig) ? null : driftedOrig;
+                                cancelledMidQuery = runCompositeBatchStatement(
+                                        conn, batchSql, spec, matchColMetas, constMetas, chunk, hasOrderBy, matchIndex);
+                            } else {
+                                throw firstEx;
+                            }
+                        } else {
+                            throw firstEx;
+                        }
+                    }
+                } finally {
+                    if (origSchemaToRestore != null) {
+                        try {
+                            SourceSqlBuilder.applySessionSchema(conn, dbType, origSchemaToRestore);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } finally {
+                recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+            }
+
+            if (cancelledMidQuery || isCancelled()) {
+                return 0;
+            }
+            batchSqlCount.incrementAndGet();
+            batchPrefetchedKeys.addAndGet(chunk.size());
+            // Negative-cache all unmatched tuples in this chunk
+            for (int i = 0; i < chunk.size(); i++) {
+                PendingTuple pt = chunk.get(i);
+                if (!pt.matched) {
+                    putPrefetched(pt.cacheKey, NULL_SENTINEL);
+                }
+            }
+            return chunk.size();
+        } finally {
+            if (acquired) {
+                sem.release();
+            }
+        }
+    }
+
+    private boolean runCompositeBatchStatement(Connection conn,
+                                               String batchSql,
+                                               BatchQuerySpec spec,
+                                               ColumnMeta[] matchColMetas,
+                                               ColumnMeta[] constMetas,
+                                               List<PendingTuple> chunk,
+                                               boolean hasOrderBy,
+                                               CompositeKeyMatchIndex matchIndex) throws SQLException {
+        int keyCount = spec.getMatchCols().size();
+        try (PreparedStatement ps = conn.prepareStatement(batchSql)) {
+            registerActiveStatement(ps);
+            try {
+                try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(Math.min(1000, Math.max(50, chunk.size()))); } catch (Throwable ignored) {}
+                int pIdx = 1;
+                for (int i = 0; i < chunk.size(); i++) {
+                    Object[] tuple = chunk.get(i).rawKeys;
+                    for (int k = 0; k < keyCount; k++) {
+                        bindParam(ps, pIdx++, tuple[k], matchColMetas[k]);
+                    }
+                }
+                List<ConstCondition> constConds = spec.getConstConditions();
+                for (int i = 0; i < constConds.size(); i++) {
+                    bindParam(ps, pIdx++, constConds.get(i).getValue(), constMetas[i]);
+                }
+                Object[] dbKeys = new Object[keyCount];
+                try (ResultSet rs = ps.executeQuery()) {
+                    ResultSetMetaData rsmd = rs.getMetaData();
+                    int colCount = rsmd.getColumnCount();
+                    int projStart = keyCount + 1;
+                    int projEnd = hasOrderBy ? colCount - 1 : colCount;
+                    int[] keyColTypes = new int[keyCount];
+                    for (int k = 0; k < keyCount; k++) {
+                        keyColTypes[k] = rsmd.getColumnType(k + 1);
+                    }
+                    while (rs.next()) {
+                        if (isCancelled()) {
+                            return true;
+                        }
+                        boolean anyKeyNull = false;
+                        for (int k = 0; k < keyCount; k++) {
+                            Object kv = readCellSafely(rs, k + 1, keyColTypes[k], queryLabel);
+                            if (kv == null) {
+                                anyKeyNull = true;
+                                break;
+                            }
+                            dbKeys[k] = kv;
+                        }
+                        if (anyKeyNull) {
+                            continue;
+                        }
+                        List<PendingTuple> matchedList = matchIndex.match(dbKeys);
+                        if (matchedList != null && !matchedList.isEmpty()) {
+                            boolean anyUnmatched = false;
+                            for (int m = 0; m < matchedList.size(); m++) {
+                                if (!matchedList.get(m).matched) {
+                                    anyUnmatched = true;
+                                    break;
+                                }
+                            }
+                            if (!anyUnmatched) {
+                                continue;
+                            }
+                            CaseInsensitiveRowMap rowMap = readRowAsCaseInsensitiveMap(rs, projStart, projEnd, queryLabel);
+                            for (int m = 0; m < matchedList.size(); m++) {
+                                PendingTuple pt = matchedList.get(m);
+                                if (!pt.matched) {
+                                    pt.matched = true;
+                                    putPrefetched(pt.cacheKey, rowMap);
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                unregisterActiveStatement(ps);
+            }
+        }
+        return false;
+    }
+
+    private static String buildCompositeBatchSql(BatchQuerySpec spec,
+                                                 int tupleCount,
+                                                 boolean hasOrderBy,
+                                                 boolean useOrDisjunction) {
+        List<String> rawMatchCols = spec.getRawMatchColsSql();
+        int keyCount = rawMatchCols.size();
+
+        StringBuilder keySelect = new StringBuilder(keyCount * 32);
+        StringBuilder partitionBy = new StringBuilder(keyCount * 20);
+        for (int k = 0; k < keyCount; k++) {
+            if (k > 0) {
+                keySelect.append(", ");
+                partitionBy.append(", ");
+            }
+            keySelect.append("mig_t.").append(rawMatchCols.get(k)).append(" AS ").append(KEY_COL_PREFIX).append(k);
+            partitionBy.append("mig_t.").append(rawMatchCols.get(k));
+        }
+
+        StringBuilder proj = new StringBuilder();
+        List<String> rawSelect = spec.getRawSelectColsSql();
+        if (rawSelect.size() == 1 && "*".equals(rawSelect.get(0))) {
+            proj.append("mig_t.*");
+        } else {
+            for (int i = 0; i < rawSelect.size(); i++) {
+                if (i > 0) proj.append(", ");
+                proj.append("mig_t.").append(rawSelect.get(i));
+            }
+        }
+
+        StringBuilder where = new StringBuilder(96 + tupleCount * keyCount * 6);
+        if (!useOrDisjunction) {
+            where.append('(');
+            for (int k = 0; k < keyCount; k++) {
+                if (k > 0) where.append(", ");
+                where.append("mig_t.").append(rawMatchCols.get(k));
+            }
+            where.append(") IN (");
+            for (int i = 0; i < tupleCount; i++) {
+                if (i > 0) where.append(", ");
+                where.append('(');
+                for (int k = 0; k < keyCount; k++) {
+                    if (k > 0) where.append(", ");
+                    where.append('?');
+                }
+                where.append(')');
+            }
+            where.append(')');
+        } else {
+            where.append('(');
+            for (int i = 0; i < tupleCount; i++) {
+                if (i > 0) where.append(" OR ");
+                where.append('(');
+                for (int k = 0; k < keyCount; k++) {
+                    if (k > 0) where.append(" AND ");
+                    where.append("mig_t.").append(rawMatchCols.get(k)).append(" = ?");
+                }
+                where.append(')');
+            }
+            where.append(')');
+        }
+
+        for (ConstCondition cc : spec.getConstConditions()) {
+            where.append(" AND mig_t.").append(cc.getRawColumnSql()).append(" = ?");
+        }
+
+        if (!hasOrderBy) {
+            return "SELECT " + keySelect + ", " + proj
+                    + " FROM " + spec.getRawFromTableSql() + " mig_t WHERE " + where;
+        }
+        return "SELECT * FROM (SELECT " + keySelect + ", " + proj
+                + ", ROW_NUMBER() OVER (PARTITION BY " + partitionBy
+                + " ORDER BY mig_t." + spec.getRawOrderByColSql() + " " + spec.getOrderDir() + ") AS " + RN_COL_ALIAS
+                + " FROM " + spec.getRawFromTableSql() + " mig_t WHERE " + where
+                + ") mig_w WHERE mig_w." + RN_COL_ALIAS + " = 1";
+    }
+
+    /**
+     * Streams a small lookup table in a single pass into an immutable L1 JVM memory map (L2 spill disabled).
+     * Backward-compatible 2-arg overload delegating to the adaptive single-pass L1 -> L2 preload engine.
      *
      * @return true if preloaded into memory; false if disabled, exceeds threshold, cancelled, or failed cleanly
      */
     public boolean tryPreloadSmallTable(PreloadSpec spec, int maxRowsThreshold) {
-        if (spec == null || maxRowsThreshold <= 0 || isCancelled()) {
+        return tryPreloadSmallTable(spec, maxRowsThreshold, 0, DEFAULT_PRELOAD_MAX_TIME_MS, null);
+    }
+
+    /**
+     * Single-pass adaptive L1 (JVM HashMap) -> L2 (MapDB off-heap spill) small/medium table preload.
+     *
+     * Behavior:
+     * - Streams the lookup table in ONE SINGLE PASS (no separate COUNT probe scan!) with fetchSize=2000
+     *   and maxRows = max(l1Threshold, l2OffHeapThreshold) + 1.
+     * - Rows 1..l1Threshold are populated directly in fast L1 JVM HashMaps. If the table finishes at <= l1Threshold,
+     *   no off-heap file is ever created.
+     * - On row l1Threshold + 1 (when l2OffHeapThreshold > l1Threshold and offHeapTempDir != null), flushes L1 rows
+     *   into a temporary OffHeapLookupStore, discards L1 maps to free JVM heap immediately, and streams the remaining
+     *   rows directly off-heap.
+     * - If row count exceeds effectiveMax, wall-clock exceeds maxPreloadTimeMs, or cancelled becomes true,
+     *   cancels the PreparedStatement, closes & deletes any temporary L2 store, and returns false cleanly so the job
+     *   proceeds with Batch IN prefetch.
+     *
+     * @return true if preloaded (L1 or L2); false if disabled, exceeded cap/time, cancelled, or failed cleanly
+     */
+    public boolean tryPreloadSmallTable(PreloadSpec spec,
+                                        int l1Threshold,
+                                        int l2OffHeapThreshold,
+                                        long maxPreloadTimeMs,
+                                        Path offHeapTempDir) {
+        if (spec == null || isCancelled()) {
             return false;
         }
         if (spec.getMatchCols().isEmpty()) {
@@ -1694,6 +2385,13 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         if (spec.getSqlBindings().isEmpty() && spec.getDbLookupBindings().isEmpty()) {
             return false;
         }
+        int effectiveL1 = Math.max(0, l1Threshold);
+        boolean allowL2 = l2OffHeapThreshold > 0 && offHeapTempDir != null && l2OffHeapThreshold > effectiveL1;
+        int effectiveMax = allowL2 ? l2OffHeapThreshold : effectiveL1;
+        if (effectiveMax <= 0) {
+            return false;
+        }
+        long effectiveMaxTimeMs = maxPreloadTimeMs > 0L ? maxPreloadTimeMs : DEFAULT_PRELOAD_MAX_TIME_MS;
 
         String fromSql = resolvePreloadFromSql(spec);
         boolean needSchemaSwitch = !spec.isQuoteIdentifiers() && needsSessionSchemaCached("SELECT 1 FROM " + fromSql);
@@ -1716,6 +2414,12 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
         }
 
+        String baseSql = buildPreloadSelectSql(spec, fromSql, constWhere.toString());
+        int maxRowsLimit = (int) Math.min((long) Integer.MAX_VALUE, (long) effectiveMax + 1L);
+        String limitedSql = (targetDialect != null && targetDialect.sqlQuoter() != null)
+                ? targetDialect.sqlQuoter().wrapLimit(baseSql, maxRowsLimit)
+                : baseSql;
+
         Semaphore sem = this.queryPermits;
         boolean acquired = false;
         try {
@@ -1723,6 +2427,9 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                 return false;
             }
             acquired = (sem != null);
+            long wallStartNs = System.nanoTime();
+            long deadlineNs = wallStartNs + effectiveMaxTimeMs * 1_000_000L;
+
             try (Connection conn = dsManager.getConnection(targetDs)) {
                 String dbType = targetDs != null ? targetDs.getDbType() : null;
                 String origSchemaToRestore = null;
@@ -1731,44 +2438,46 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                         origSchemaToRestore = switchSessionSchemaIfNeeded(conn, dbType);
                     }
 
-                    // Step 1: Probe row count up to maxRowsThreshold + 1 (with drift self-healing)
-                    long probeCount;
+                    PreloadLoadOutcome outcome;
                     try {
-                        probeCount = probeSmallTableRowCount(conn, fromSql, constWhere.toString(), constConds, constMetas, maxRowsThreshold);
-                    } catch (SQLException probeEx) {
-                        if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(probeEx)) {
+                        outcome = executeSinglePassPreloadWithWrapFallback(
+                                conn, spec, limitedSql, baseSql, constConds, constMetas,
+                                effectiveL1, effectiveMax, allowL2, maxRowsLimit,
+                                effectiveMaxTimeMs, deadlineNs, offHeapTempDir);
+                    } catch (SQLException firstEx) {
+                        if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(firstEx)) {
                             String driftedOrig = healDriftedConnectionSchema(conn, dbType);
                             if (driftedOrig != null) {
                                 origSchemaToRestore = SCHEMA_NONE_SENTINEL.equals(driftedOrig) ? null : driftedOrig;
-                                probeCount = probeSmallTableRowCount(conn, fromSql, constWhere.toString(), constConds, constMetas, maxRowsThreshold);
+                                outcome = executeSinglePassPreloadWithWrapFallback(
+                                        conn, spec, limitedSql, baseSql, constConds, constMetas,
+                                        effectiveL1, effectiveMax, allowL2, maxRowsLimit,
+                                        effectiveMaxTimeMs, deadlineNs, offHeapTempDir);
                             } else {
-                                throw probeEx;
+                                throw firstEx;
                             }
                         } else {
-                            throw probeEx;
+                            throw firstEx;
                         }
                     }
-                    if (probeCount < 0L || probeCount > maxRowsThreshold || isCancelled()) {
+
+                    if (outcome == null || outcome.table == null || isCancelled()) {
                         return false;
                     }
 
-                    // Step 2: Load full table into memory (or construct empty table if probeCount == 0)
-                    PreloadedRowTable loadedTable;
-                    if (probeCount == 0L) {
-                        loadedTable = buildEmptyPreloadedTable(spec);
-                    } else {
-                        loadedTable = loadPreloadedTableRows(conn, spec, fromSql, constWhere.toString(),
-                                constConds, constMetas, maxRowsThreshold, (int) probeCount);
-                        if (loadedTable == null) {
-                            return false;
-                        }
-                    }
-
-                    // Step 3: Bind preloaded table to all matching SQL & dbLookup callers
-                    registerPreloadedBindings(spec, loadedTable);
+                    registerPreloadedBindings(spec, outcome.table);
                     preloadedTableLabels.add(spec.getDisplayName());
-                    log.info("{} 小表全量预热完成 [table={}, rows={}, distinctKeys={}]",
-                            queryLabel, spec.getDisplayName(), probeCount, loadedTable.byExactKey.size());
+                    long elapsedMs = Math.max(0L, (System.nanoTime() - wallStartNs) / 1_000_000L);
+                    if (outcome.table.isOffHeap()) {
+                        offHeapPreloadedTableLabels.add(spec.getDisplayName());
+                        log.info("{} 中表 L2 堆外预热完成 [table={}, rows={}, distinctKeys={}, elapsedMs={}ms]",
+                                queryLabel, spec.getDisplayName(), outcome.scannedRows,
+                                outcome.table.distinctKeyCount(), elapsedMs);
+                    } else {
+                        log.info("{} 小表 L1 内存预热完成 [table={}, rows={}, distinctKeys={}, elapsedMs={}ms]",
+                                queryLabel, spec.getDisplayName(), outcome.scannedRows,
+                                outcome.table.distinctKeyCount(), elapsedMs);
+                    }
                     return true;
                 } finally {
                     if (origSchemaToRestore != null) {
@@ -1781,7 +2490,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             }
         } catch (Exception e) {
             if (!isCancelled()) {
-                log.debug("{} 小表预热跳过，将使用批量 IN 预取 [table={}, reason={}]",
+                log.debug("{} 表预热跳过，将使用批量 IN 预取 [table={}, reason={}]",
                         queryLabel, spec.getDisplayName(), formatSqlErrorMessage(e));
             }
             return false;
@@ -1792,81 +2501,35 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private long probeSmallTableRowCount(Connection conn,
-                                         String fromSql,
-                                         String constWhere,
-                                         List<ConstCondition> constConds,
-                                         ColumnMeta[] constMetas,
-                                         int maxRowsThreshold) throws SQLException {
-        String baseProbeSql = "SELECT 1 AS c FROM " + fromSql + " mig_t" + constWhere;
-        String limitedProbeSql = (targetDialect != null && targetDialect.sqlQuoter() != null)
-                ? targetDialect.sqlQuoter().wrapLimit(baseProbeSql, maxRowsThreshold + 1)
-                : baseProbeSql;
-        String countSql = "SELECT COUNT(1) FROM (" + limitedProbeSql + ") mig_cnt";
-
-        long startNs = System.nanoTime();
+    private PreloadLoadOutcome executeSinglePassPreloadWithWrapFallback(Connection conn,
+                                                                        PreloadSpec spec,
+                                                                        String limitedSql,
+                                                                        String baseSql,
+                                                                        List<ConstCondition> constConds,
+                                                                        ColumnMeta[] constMetas,
+                                                                        int effectiveL1,
+                                                                        int effectiveMax,
+                                                                        boolean allowL2,
+                                                                        int maxRowsLimit,
+                                                                        long effectiveMaxTimeMs,
+                                                                        long deadlineNs,
+                                                                        Path offHeapTempDir) throws SQLException {
         try {
-            try (PreparedStatement ps = conn.prepareStatement(countSql)) {
-                registerActiveStatement(ps);
-                try {
-                    try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
-                    bindConstParams(ps, 1, constConds, constMetas);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            return rs.getLong(1);
-                        }
-                    }
-                } finally {
-                    unregisterActiveStatement(ps);
-                }
-            } catch (SQLException countEx) {
-                if (isCancelled() || isMissingTableOrColumnError(countEx)) {
-                    throw countEx;
-                }
-                // Fallback: stream SELECT 1 with wrapLimit and stop at maxRowsThreshold + 1
-                try (PreparedStatement ps = conn.prepareStatement(limitedProbeSql)) {
-                    registerActiveStatement(ps);
-                    try {
-                        try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
-                        try { ps.setFetchSize(1000); } catch (Throwable ignored) {}
-                        try { ps.setMaxRows(maxRowsThreshold + 1); } catch (Throwable ignored) {}
-                        bindConstParams(ps, 1, constConds, constMetas);
-                        long cnt = 0L;
-                        try (ResultSet rs = ps.executeQuery()) {
-                            while (rs.next()) {
-                                if (isCancelled()) {
-                                    return -1L;
-                                }
-                                cnt++;
-                                if (cnt > maxRowsThreshold) {
-                                    return cnt;
-                                }
-                            }
-                        }
-                        return cnt;
-                    } finally {
-                        unregisterActiveStatement(ps);
-                    }
-                }
+            return streamSinglePassPreload(conn, spec, limitedSql, constConds, constMetas,
+                    effectiveL1, effectiveMax, allowL2, maxRowsLimit, effectiveMaxTimeMs, deadlineNs, offHeapTempDir);
+        } catch (SQLException ex) {
+            if (!limitedSql.equals(baseSql) && !isCancelled()
+                    && !isMissingTableOrColumnError(ex) && isPermanentSyntaxOrFeatureError(ex)) {
+                return streamSinglePassPreload(conn, spec, baseSql, constConds, constMetas,
+                        effectiveL1, effectiveMax, allowL2, maxRowsLimit, effectiveMaxTimeMs, deadlineNs, offHeapTempDir);
             }
-        } finally {
-            recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+            throw ex;
         }
-        return -1L;
     }
 
-    private PreloadedRowTable loadPreloadedTableRows(Connection conn,
-                                                     PreloadSpec spec,
-                                                     String fromSql,
-                                                     String constWhere,
-                                                     List<ConstCondition> constConds,
-                                                     ColumnMeta[] constMetas,
-                                                     int maxRowsThreshold,
-                                                     int estimatedRows) throws SQLException {
+    private String buildPreloadSelectSql(PreloadSpec spec, String fromSql, String constWhere) {
         int keyCount = spec.getMatchCols().size();
         boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
-        boolean orderDesc = "DESC".equalsIgnoreCase(spec.getOrderDir());
-
         StringBuilder sql = new StringBuilder(128);
         sql.append("SELECT ");
         for (int i = 0; i < keyCount; i++) {
@@ -1897,8 +2560,35 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             sql.append(", mig_t.").append(ordTok).append(" AS ").append(ORD_COL_ALIAS);
         }
         sql.append(" FROM ").append(fromSql).append(" mig_t").append(constWhere);
+        return sql.toString();
+    }
 
-        int initCap = Math.max(16, Math.min(maxRowsThreshold * 2, estimatedRows * 2));
+    private PreloadLoadOutcome streamSinglePassPreload(Connection conn,
+                                                       PreloadSpec spec,
+                                                       String sqlToRun,
+                                                       List<ConstCondition> constConds,
+                                                       ColumnMeta[] constMetas,
+                                                       int effectiveL1,
+                                                       int effectiveMax,
+                                                       boolean allowL2,
+                                                       int maxRowsLimit,
+                                                       long effectiveMaxTimeMs,
+                                                       long deadlineNs,
+                                                       Path offHeapTempDir) throws SQLException {
+        int keyCount = spec.getMatchCols().size();
+        boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
+        boolean orderDesc = "DESC".equalsIgnoreCase(spec.getOrderDir());
+        List<String> selCols = spec.getSelectCols();
+        boolean allCols = selCols.size() == 1 && "*".equals(selCols.get(0));
+        Set<String> availCols = new HashSet<String>();
+        if (!allCols) {
+            for (String c : selCols) {
+                availCols.add(c.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        Set<String> unmodAvailCols = Collections.unmodifiableSet(availCols);
+
+        int initCap = Math.max(16, Math.min(2048, effectiveL1 > 0 ? effectiveL1 : 16));
         Map<String, CaseInsensitiveRowMap> byExact = new HashMap<String, CaseInsensitiveRowMap>(initCap);
         Map<String, CaseInsensitiveRowMap> byRtrim = new HashMap<String, CaseInsensitiveRowMap>();
         Map<String, CaseInsensitiveRowMap> byNumeric = new HashMap<String, CaseInsensitiveRowMap>();
@@ -1912,16 +2602,22 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         Map<String, Object> bestOrdLower = (hasOrderBy && mysqlCaseInsensitive) ? new HashMap<String, Object>(initCap) : null;
         boolean[] keyPartNumeric = new boolean[keyCount];
         boolean[] keyPartTemporal = new boolean[keyCount];
+        boolean l1HadRtrimDiff = false;
 
+        OffHeapLookupStore l2Store = null;
+        boolean l2Committed = false;
         long startNs = System.nanoTime();
-        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+        int rowCount = 0;
+
+        try (PreparedStatement ps = conn.prepareStatement(sqlToRun)) {
             registerActiveStatement(ps);
             try {
-                try { ps.setQueryTimeout(Math.max(queryTimeoutSec, 30)); } catch (Throwable ignored) {}
-                try { ps.setFetchSize(1000); } catch (Throwable ignored) {}
+                int timeoutSec = Math.max(queryTimeoutSec, (int) Math.min(300L, (effectiveMaxTimeMs / 1000L) + 10L));
+                try { ps.setQueryTimeout(timeoutSec); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(Math.min(2000, maxRowsLimit)); } catch (Throwable ignored) {}
+                try { ps.setMaxRows(maxRowsLimit); } catch (Throwable ignored) {}
                 bindConstParams(ps, 1, constConds, constMetas);
 
-                int rowCount = 0;
                 Object[] keyScratch = new Object[keyCount];
                 try (ResultSet rs = ps.executeQuery()) {
                     ResultSetMetaData rsmd = rs.getMetaData();
@@ -1929,17 +2625,60 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                     int projStart = keyCount + 1;
                     int projEnd = hasOrderBy ? totalCols - 1 : totalCols;
                     int ordColIdx = hasOrderBy ? totalCols : -1;
+                    int[] keyColTypes = new int[keyCount];
+                    for (int k = 0; k < keyCount; k++) {
+                        keyColTypes[k] = rsmd.getColumnType(k + 1);
+                    }
+                    int ordColType = hasOrderBy ? rsmd.getColumnType(ordColIdx) : Types.OTHER;
 
                     while (rs.next()) {
-                        if (isCancelled()) {
+                        rowCount++;
+                        if ((rowCount % 1000) == 0) {
+                            if (isCancelled() || System.nanoTime() > deadlineNs) {
+                                cancelQuietly(ps);
+                                log.debug("{} 表预热触发时间上限或取消，回退至批量 IN [table={}, scannedRows={}]",
+                                        queryLabel, spec.getDisplayName(), rowCount);
+                                return null;
+                            }
+                        }
+                        if (rowCount > effectiveMax) {
+                            cancelQuietly(ps);
                             return null;
                         }
-                        if (++rowCount > maxRowsThreshold) {
-                            return null;
+
+                        // Adaptive spill: L1 JVM HashMap -> L2 MapDB off-heap store once rowCount crosses effectiveL1
+                        if (l2Store == null && rowCount > effectiveL1) {
+                            if (!allowL2) {
+                                cancelQuietly(ps);
+                                return null;
+                            }
+                            l2Store = new OffHeapLookupStore(
+                                    offHeapTempDir, keyCount, hasOrderBy, orderDesc,
+                                    mysqlCaseInsensitive, allCols, unmodAvailCols);
+                            if (byExact != null && !byExact.isEmpty()) {
+                                l2Store.importFromL1(
+                                        byExact, byRtrim, byNumeric, byTemporal, byLower,
+                                        bestOrdExact, bestOrdRtrim, bestOrdNumeric, bestOrdTemporal, bestOrdLower,
+                                        keyPartNumeric, keyPartTemporal, l1HadRtrimDiff);
+                            }
+                            // Immediately release L1 heap maps for GC
+                            byExact = null;
+                            byRtrim = null;
+                            byNumeric = null;
+                            byTemporal = null;
+                            byLower = null;
+                            bestOrdExact = null;
+                            bestOrdRtrim = null;
+                            bestOrdNumeric = null;
+                            bestOrdTemporal = null;
+                            bestOrdLower = null;
+                            log.info("{} 预热行数超过 L1 阈值({})，平滑溢出至 L2 堆外 MapDB 哈希索引 [table={}]",
+                                    queryLabel, effectiveL1, spec.getDisplayName());
                         }
+
                         boolean anyKeyNull = false;
                         for (int k = 0; k < keyCount; k++) {
-                            Object kv = readCellSafely(rs, k + 1, rsmd.getColumnType(k + 1), queryLabel);
+                            Object kv = readCellSafely(rs, k + 1, keyColTypes[k], queryLabel);
                             if (kv == null) {
                                 anyKeyNull = true;
                                 break;
@@ -1955,6 +2694,18 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                             continue;
                         }
 
+                        Object ordVal = hasOrderBy ? readCellSafely(rs, ordColIdx, ordColType, queryLabel) : null;
+
+                        if (l2Store != null) {
+                            OffHeapLookupStore.PutPlan putPlan = l2Store.planPut(keyScratch, ordVal);
+                            if (putPlan == null) {
+                                continue;
+                            }
+                            CaseInsensitiveRowMap rowMap = readRowAsCaseInsensitiveMap(rs, projStart, projEnd, queryLabel);
+                            l2Store.applyPut(putPlan, rowMap, ordVal);
+                            continue;
+                        }
+
                         String exactKey = (keyCount == 1)
                                 ? canonicalSingleKey(keyScratch[0])
                                 : buildCompositeKey(keyScratch, false, false);
@@ -1962,11 +2713,8 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                             continue;
                         }
 
-                        Object ordVal = hasOrderBy
-                                ? readCellSafely(rs, ordColIdx, rsmd.getColumnType(ordColIdx), queryLabel) : null;
                         boolean winsExact = shouldReplacePreloadEntry(byExact, bestOrdExact, exactKey, ordVal, hasOrderBy, orderDesc);
 
-                        // Pre-compute secondary keys and check if any secondary bucket would also be updated
                         String rtKey = null;
                         String lowKey = null;
                         String numKey = null;
@@ -1975,6 +2723,9 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                             Object k0 = keyScratch[0];
                             if (k0 instanceof String) {
                                 rtKey = rtrim((String) k0);
+                                if (!rtKey.equals(exactKey)) {
+                                    l1HadRtrimDiff = true;
+                                }
                                 if (mysqlCaseInsensitive) {
                                     lowKey = rtKey.toLowerCase(Locale.ROOT);
                                 }
@@ -1985,6 +2736,9 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                             }
                         } else {
                             rtKey = buildCompositeKey(keyScratch, true, false);
+                            if (rtKey != null && !rtKey.equals(exactKey)) {
+                                l1HadRtrimDiff = true;
+                            }
                             if (mysqlCaseInsensitive) {
                                 lowKey = buildCompositeKey(keyScratch, true, true);
                             }
@@ -2025,27 +2779,47 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             } finally {
                 unregisterActiveStatement(ps);
             }
+
+            if (isCancelled()) {
+                return null;
+            }
+            if (l2Store != null) {
+                l2Store.finishLoading();
+                offHeapStores.add(l2Store);
+                l2Committed = true;
+                return new PreloadLoadOutcome(new OffHeapPreloadedTable(l2Store), rowCount);
+            }
+
+            PreloadedRowTable l1Table = new PreloadedRowTable(
+                    byExact.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byExact),
+                    byRtrim.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byRtrim),
+                    byNumeric.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byNumeric),
+                    byTemporal.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byTemporal),
+                    byLower.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byLower),
+                    keyPartNumeric,
+                    keyPartTemporal,
+                    mysqlCaseInsensitive,
+                    allCols,
+                    unmodAvailCols);
+            return new PreloadLoadOutcome(l1Table, rowCount);
         } finally {
             recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
-        }
-
-        Set<String> availCols = new HashSet<String>();
-        if (!allCols) {
-            for (String c : selCols) {
-                availCols.add(c.trim().toLowerCase(Locale.ROOT));
+            if (l2Store != null && !l2Committed) {
+                try {
+                    l2Store.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
-        return new PreloadedRowTable(
-                Collections.unmodifiableMap(byExact),
-                byRtrim.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byRtrim),
-                byNumeric.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byNumeric),
-                byTemporal.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byTemporal),
-                byLower.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byLower),
-                keyPartNumeric,
-                keyPartTemporal,
-                mysqlCaseInsensitive,
-                allCols,
-                Collections.unmodifiableSet(availCols));
+    }
+
+    private static void cancelQuietly(Statement st) {
+        if (st != null) {
+            try {
+                st.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static boolean shouldReplacePreloadEntry(Map<String, CaseInsensitiveRowMap> map,
@@ -2063,29 +2837,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return isBetterOrderValue(ordVal, bestOrdMap.get(key), orderDesc);
     }
 
-    private PreloadedRowTable buildEmptyPreloadedTable(PreloadSpec spec) {
-        List<String> selCols = spec.getSelectCols();
-        boolean allCols = selCols.size() == 1 && "*".equals(selCols.get(0));
-        Set<String> availCols = new HashSet<String>();
-        if (!allCols) {
-            for (String c : selCols) {
-                availCols.add(c.trim().toLowerCase(Locale.ROOT));
-            }
-        }
-        return new PreloadedRowTable(
-                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
-                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
-                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
-                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
-                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
-                new boolean[spec.getMatchCols().size()],
-                new boolean[spec.getMatchCols().size()],
-                mysqlCaseInsensitive,
-                allCols,
-                Collections.unmodifiableSet(availCols));
-    }
-
-    private void registerPreloadedBindings(PreloadSpec spec, PreloadedRowTable table) {
+    private void registerPreloadedBindings(PreloadSpec spec, PreloadedLookupTable table) {
         for (SqlPreloadBindingSpec b : spec.getSqlBindings()) {
             if (b.getOriginalSql().isEmpty()) {
                 continue;
@@ -2115,7 +2867,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private PreloadedRowTable findPreloadedDbLookup(String tableArg, String lookupCol) {
+    private PreloadedLookupTable findPreloadedDbLookup(String tableArg, String lookupCol) {
         if (preloadedByDbLookup.isEmpty()) {
             return null;
         }
@@ -2377,6 +3129,83 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
             return unquoteSqlIdent(t.substring(0, dotPos)) + "." + unquoteSqlIdent(t.substring(dotPos + 1));
         }
         return unquoteSqlIdent(t);
+    }
+
+    private void putPrefetched(String key, Object value) {
+        HashMap<String, Object> slot = chunkSlot.get();
+        if (slot != null) {
+            slot.put(key, value);
+            int limit = this.maxCacheEntries;
+            int halfLimit = limit > 0 ? Math.max(1, limit / 2) : Integer.MAX_VALUE;
+            if (cache.size() < halfLimit) {
+                putBounded(key, value);
+            } else if (cache.containsKey(key) || recordAndCheckSeen(key)) {
+                putBounded(key, value);
+            }
+            return;
+        }
+        putBounded(key, value);
+    }
+
+    private AtomicLongArray getOrCreateSeenFilter() {
+        AtomicLongArray f = this.seenFilter;
+        if (f != null) {
+            return f;
+        }
+        synchronized (this) {
+            f = this.seenFilter;
+            if (f == null) {
+                f = new AtomicLongArray(SEEN_FILTER_LONGS);
+                this.seenFilter = f;
+            }
+            return f;
+        }
+    }
+
+    private boolean recordAndCheckSeen(String key) {
+        AtomicLongArray filter = getOrCreateSeenFilter();
+        int h1 = mixHash(key.hashCode());
+        int h2 = mixHash(h1 ^ 0x9e3779b9);
+        boolean seen1 = testAndSetBit(filter, h1 & SEEN_FILTER_BIT_MASK);
+        boolean seen2 = testAndSetBit(filter, h2 & SEEN_FILTER_BIT_MASK);
+        if (seen1 && seen2) {
+            return true;
+        }
+        if (seenFilterInserts.incrementAndGet() > SEEN_FILTER_RESET_THRESHOLD
+                && seenFilterResetting.compareAndSet(false, true)) {
+            try {
+                this.seenFilter = new AtomicLongArray(SEEN_FILTER_LONGS);
+                seenFilterInserts.set(0L);
+            } finally {
+                seenFilterResetting.set(false);
+            }
+        }
+        return false;
+    }
+
+    private static boolean testAndSetBit(AtomicLongArray arr, int bitIndex) {
+        int wordIdx = bitIndex >>> 6;
+        long mask = 1L << (bitIndex & 63);
+        long cur = arr.get(wordIdx);
+        if ((cur & mask) != 0L) {
+            return true;
+        }
+        while (!arr.compareAndSet(wordIdx, cur, cur | mask)) {
+            cur = arr.get(wordIdx);
+            if ((cur & mask) != 0L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int mixHash(int h) {
+        h ^= (h >>> 16);
+        h *= 0x85ebca6b;
+        h ^= (h >>> 13);
+        h *= 0xc2b2ae35;
+        h ^= (h >>> 16);
+        return h;
     }
 
     private void putBounded(String key, Object value) {
@@ -2970,7 +3799,241 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private static boolean isTemporalValue(Object v) {
+    private static final class CompositeKeyMatchIndex {
+        private final int keyCount;
+        private final int pivotCol;
+        private final boolean caseInsensitiveFallback;
+        private final Map<String, List<PendingTuple>> byExact = new HashMap<String, List<PendingTuple>>();
+        private final Map<String, List<PendingTuple>> byRtrim = new HashMap<String, List<PendingTuple>>();
+        private final Map<String, List<PendingTuple>> byNumeric = new HashMap<String, List<PendingTuple>>();
+        private final Map<String, List<PendingTuple>> byNumericRawOnly = new HashMap<String, List<PendingTuple>>();
+        private final Map<String, List<PendingTuple>> byTemporal = new HashMap<String, List<PendingTuple>>();
+        private final Map<String, List<PendingTuple>> byLower;
+
+        CompositeKeyMatchIndex(List<PendingTuple> tuples, int keyCount, boolean caseInsensitiveFallback) {
+            this.keyCount = keyCount;
+            this.caseInsensitiveFallback = caseInsensitiveFallback;
+            this.byLower = caseInsensitiveFallback ? new HashMap<String, List<PendingTuple>>() : null;
+
+            // Choose highest-cardinality column as pivot for O(1) candidate lookup
+            int bestCol = 0;
+            int bestDistinct = -1;
+            Set<String> seen = new HashSet<String>(Math.max(16, tuples.size() * 2));
+            for (int c = 0; c < keyCount; c++) {
+                seen.clear();
+                for (int i = 0; i < tuples.size(); i++) {
+                    seen.add(canonicalSingleKey(tuples.get(i).rawKeys[c]));
+                }
+                if (seen.size() > bestDistinct) {
+                    bestDistinct = seen.size();
+                    bestCol = c;
+                    if (bestDistinct == tuples.size()) {
+                        break;
+                    }
+                }
+            }
+            this.pivotCol = bestCol;
+
+            for (int i = 0; i < tuples.size(); i++) {
+                PendingTuple pt = tuples.get(i);
+                Object rk = pt.rawKeys[pivotCol];
+                String exact = canonicalSingleKey(rk);
+                addTupleToMap(byExact, exact, pt);
+                if (rk instanceof String) {
+                    String s = (String) rk;
+                    String rt = rtrim(s);
+                    addTupleToMap(byRtrim, rt, pt);
+                    String num = tryCanonicalNumericString(s);
+                    if (num != null) {
+                        addTupleToMap(byNumeric, num, pt);
+                    }
+                    String tm = tryCanonicalTemporalString(s);
+                    if (tm != null) {
+                        addTupleToMap(byTemporal, tm, pt);
+                    }
+                    if (caseInsensitiveFallback) {
+                        addTupleToMap(byLower, rt.toLowerCase(Locale.ROOT), pt);
+                    }
+                } else if (rk instanceof Number) {
+                    addTupleToMap(byNumeric, exact, pt);
+                    addTupleToMap(byNumericRawOnly, exact, pt);
+                    addTupleToMap(byRtrim, exact, pt);
+                } else if (isTemporalValue(rk)) {
+                    addTupleToMap(byTemporal, exact, pt);
+                }
+            }
+        }
+
+        List<PendingTuple> match(Object[] dbKeys) {
+            if (dbKeys == null || dbKeys.length != keyCount) {
+                return null;
+            }
+            List<PendingTuple> candidates = matchPivot(dbKeys[pivotCol]);
+            if (candidates == null || candidates.isEmpty()) {
+                return null;
+            }
+            if (candidates.size() == 1) {
+                PendingTuple only = candidates.get(0);
+                return otherColumnsMatch(dbKeys, only.rawKeys) ? candidates : null;
+            }
+            List<PendingTuple> matched = null;
+            for (int i = 0; i < candidates.size(); i++) {
+                PendingTuple pt = candidates.get(i);
+                if (otherColumnsMatch(dbKeys, pt.rawKeys)) {
+                    if (matched == null) {
+                        matched = new ArrayList<PendingTuple>(2);
+                    }
+                    matched.add(pt);
+                }
+            }
+            return matched;
+        }
+
+        private boolean otherColumnsMatch(Object[] dbKeys, Object[] pendingKeys) {
+            for (int c = 0; c < keyCount; c++) {
+                if (c == pivotCol) {
+                    continue;
+                }
+                if (!singleValueMatches(dbKeys[c], pendingKeys[c], caseInsensitiveFallback)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private List<PendingTuple> matchPivot(Object dbKey) {
+            if (dbKey == null) {
+                return null;
+            }
+            String exact = canonicalSingleKey(dbKey);
+            List<PendingTuple> primary = byExact.get(exact);
+            if (dbKey instanceof Number) {
+                List<PendingTuple> acc = primary;
+                acc = unionTuples(acc, byNumeric.get(exact));
+                acc = unionTuples(acc, byRtrim.get(exact));
+                return acc;
+            }
+            if (dbKey instanceof String) {
+                String s = (String) dbKey;
+                String rt = rtrim(s);
+                List<PendingTuple> acc = primary;
+                acc = unionTuples(acc, byRtrim.get(rt));
+                if (caseInsensitiveFallback && byLower != null) {
+                    acc = unionTuples(acc, byLower.get(rt.toLowerCase(Locale.ROOT)));
+                }
+                String num = tryCanonicalNumericString(s);
+                if (num != null) {
+                    acc = unionTuples(acc, byNumericRawOnly.get(num));
+                }
+                return acc;
+            }
+            if (isTemporalValue(dbKey)) {
+                return unionTuples(primary, byTemporal.get(exact));
+            }
+            return primary;
+        }
+
+        private static List<PendingTuple> unionTuples(List<PendingTuple> acc, List<PendingTuple> extra) {
+            if (extra == null || extra.isEmpty()) {
+                return acc;
+            }
+            if (acc == null || acc.isEmpty()) {
+                return extra;
+            }
+            boolean allPresent = true;
+            for (int i = 0; i < extra.size(); i++) {
+                if (!containsTupleRef(acc, extra.get(i))) {
+                    allPresent = false;
+                    break;
+                }
+            }
+            if (allPresent) {
+                return acc;
+            }
+            List<PendingTuple> merged = new ArrayList<PendingTuple>(acc.size() + extra.size());
+            merged.addAll(acc);
+            for (int i = 0; i < extra.size(); i++) {
+                PendingTuple pt = extra.get(i);
+                if (!containsTupleRef(merged, pt)) {
+                    merged.add(pt);
+                }
+            }
+            return merged;
+        }
+
+        private static boolean containsTupleRef(List<PendingTuple> list, PendingTuple target) {
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i) == target) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void addTupleToMap(Map<String, List<PendingTuple>> map, String k, PendingTuple pt) {
+            List<PendingTuple> list = map.get(k);
+            if (list == null) {
+                list = new ArrayList<PendingTuple>(2);
+                map.put(k, list);
+            }
+            list.add(pt);
+        }
+
+        private static boolean singleValueMatches(Object dbVal, Object pendingVal, boolean ci) {
+            if (dbVal == null || pendingVal == null) {
+                return false;
+            }
+            if (dbVal instanceof Number) {
+                String dbCanon = canonicalSingleKey(dbVal);
+                if (pendingVal instanceof Number) {
+                    return dbCanon.equals(canonicalSingleKey(pendingVal));
+                }
+                if (pendingVal instanceof String) {
+                    String ps = (String) pendingVal;
+                    if (dbCanon.equals(ps) || dbCanon.equals(rtrim(ps))) {
+                        return true;
+                    }
+                    String pNum = tryCanonicalNumericString(ps);
+                    return pNum != null && dbCanon.equals(pNum);
+                }
+                return dbCanon.equals(canonicalSingleKey(pendingVal));
+            }
+            if (dbVal instanceof String) {
+                String ds = (String) dbVal;
+                String drt = rtrim(ds);
+                if (pendingVal instanceof String) {
+                    String ps = (String) pendingVal;
+                    if (ds.equals(ps)) {
+                        return true;
+                    }
+                    String prt = rtrim(ps);
+                    if (drt.equals(prt)) {
+                        return true;
+                    }
+                    return ci && drt.equalsIgnoreCase(prt);
+                }
+                if (pendingVal instanceof Number) {
+                    String dNum = tryCanonicalNumericString(ds);
+                    return dNum != null && dNum.equals(canonicalSingleKey(pendingVal));
+                }
+                return drt.equals(rtrim(canonicalSingleKey(pendingVal)));
+            }
+            if (isTemporalValue(dbVal)) {
+                String dbCanon = canonicalSingleKey(dbVal);
+                if (isTemporalValue(pendingVal)) {
+                    return dbCanon.equals(canonicalSingleKey(pendingVal));
+                }
+                if (pendingVal instanceof String) {
+                    String pTm = tryCanonicalTemporalString((String) pendingVal);
+                    return pTm != null && dbCanon.equals(pTm);
+                }
+                return dbCanon.equals(canonicalSingleKey(pendingVal));
+            }
+            return canonicalSingleKey(dbVal).equals(canonicalSingleKey(pendingVal));
+        }
+    }
+
+    static boolean isTemporalValue(Object v) {
         return v instanceof Timestamp || v instanceof Date || v instanceof Time
                 || v instanceof java.util.Date
                 || v instanceof LocalDateTime || v instanceof LocalDate || v instanceof LocalTime;
@@ -3051,7 +4114,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         sb.append(s);
     }
 
-    private static String canonicalSingleKey(Object v) {
+    static String canonicalSingleKey(Object v) {
         if (v == null) {
             return "";
         }
@@ -3089,7 +4152,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return String.valueOf(v);
     }
 
-    private static String buildCompositeKey(Object[] keys, boolean trimStrings, boolean lowerStrings) {
+    static String buildCompositeKey(Object[] keys, boolean trimStrings, boolean lowerStrings) {
         StringBuilder sb = new StringBuilder(keys.length * 16);
         for (int i = 0; i < keys.length; i++) {
             if (keys[i] == null) {
@@ -3110,10 +4173,10 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return sb.toString();
     }
 
-    private static String buildAlignedCompositeKey(Object[] keys,
-                                                   boolean[] keyPartNumeric,
-                                                   boolean[] keyPartTemporal,
-                                                   boolean lowerStrings) {
+    static String buildAlignedCompositeKey(Object[] keys,
+                                           boolean[] keyPartNumeric,
+                                           boolean[] keyPartTemporal,
+                                           boolean lowerStrings) {
         StringBuilder sb = new StringBuilder(keys.length * 16);
         for (int i = 0; i < keys.length; i++) {
             Object k = keys[i];
@@ -3146,7 +4209,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return sb.toString();
     }
 
-    private static String rtrim(String s) {
+    static String rtrim(String s) {
         int end = s.length();
         while (end > 0 && s.charAt(end - 1) <= ' ') {
             end--;
@@ -3154,7 +4217,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         return end == s.length() ? s : s.substring(0, end);
     }
 
-    private static String tryCanonicalNumericString(String s) {
+    static String tryCanonicalNumericString(String s) {
         if (s == null) {
             return null;
         }
@@ -3178,7 +4241,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private static String tryCanonicalTemporalString(String s) {
+    static String tryCanonicalTemporalString(String s) {
         if (s == null) {
             return null;
         }
@@ -3215,7 +4278,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean isBetterOrderValue(Object newOrd, Object curOrd, boolean desc) {
+    static boolean isBetterOrderValue(Object newOrd, Object curOrd, boolean desc) {
         if (newOrd == null) {
             return false;
         }

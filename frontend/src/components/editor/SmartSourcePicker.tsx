@@ -130,6 +130,7 @@ const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string }> = [
   { id: 'TABLE_SEQ', title: '业务序列表', desc: '带前缀补零，迁完自动更新' },
   { id: 'SEQ_NEXT', title: '纯数字自增', desc: '按表连续递增' },
   { id: 'SNOWFLAKE', title: '雪花 ID', desc: '全局唯一长数字' },
+  { id: 'UUID7_32', title: '32位有序 UUIDv7', desc: '按时间递增，百万行写主键不裂页' },
   { id: 'UUID32', title: '32位 UUID', desc: '无连字符紧凑随机ID' },
   { id: 'UUID', title: '36位 UUID', desc: '标准带连字符随机ID' },
 ];
@@ -1523,33 +1524,39 @@ export default function SmartSourcePicker({
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {!isTgt && dsl.source?.mode === 'SINGLE' && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 8,
-              padding: '7px 10px',
-              borderRadius: 6,
-              background: 'var(--brand-soft)',
-              border: '1px solid var(--brand-border)',
-              color: 'var(--text-secondary)',
-              fontSize: 'var(--fs-xs)',
-              lineHeight: 1.5,
-            }}
-          >
-            <Zap
-              size={13}
-              strokeWidth={2.1}
-              color="var(--brand-primary)"
-              style={{ flexShrink: 0, marginTop: 2 }}
-            />
-            <span>
-              <strong style={{ color: 'var(--brand-text)' }}>关联方式提示：</strong>
-              若老库两表为 1:1 / N:1 固定关联，建议在顶部来源区使用「多表合并 (JOIN)」，由老库原生 Hash Join 执行（快 100 倍以上）；当前「查老库表」已内置小表全量预热与批量 <span className="mono">IN</span> 预取，适合维表按条件查值。
-            </span>
-          </div>
-        )}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 8,
+            padding: '7px 10px',
+            borderRadius: 6,
+            background: !isTgt && dsl.source?.mode === 'SINGLE' ? 'var(--brand-soft)' : 'var(--bg-group)',
+            border: `1px solid ${!isTgt && dsl.source?.mode === 'SINGLE' ? 'var(--brand-border)' : 'var(--border-default)'}`,
+            color: 'var(--text-secondary)',
+            fontSize: 'var(--fs-xs)',
+            lineHeight: 1.5,
+          }}
+        >
+          <Zap
+            size={13}
+            strokeWidth={2.1}
+            color="var(--brand-primary)"
+            style={{ flexShrink: 0, marginTop: 2 }}
+          />
+          <span>
+            <strong style={{ color: !isTgt && dsl.source?.mode === 'SINGLE' ? 'var(--brand-text)' : 'var(--text-primary)' }}>
+              {isTgt ? '百万行查表加速：' : '百万行关联加速：'}
+            </strong>
+            {!isTgt && (
+              <>
+                按主键等值查老库表在正式批次中会自动下推为原生 <span className="mono">LEFT JOIN</span>（零额外查库）
+                {dsl.source?.mode === 'SINGLE' ? '，非主键固定 1:1/N:1 关联也可在顶部用「多表合并 (JOIN)」；' : '；'}
+              </>
+            )}
+            静态表 <span className="mono">≤5万行</span> 自动内存预热，<span className="mono">5万–150万行</span> 自动溢写本地堆外哈希索引，更大表或多列组合自动走元组批量 <span className="mono">IN</span> 预取。
+          </span>
+        </div>
         {sharedPeerCount > 0 && (
           <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
             <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
@@ -1902,7 +1909,7 @@ export default function SmartSourcePicker({
                     )}
                     <span style={{ color: 'var(--text-muted)' }}>
                       {' '}
-                      注：引擎会自动对齐参数类型并启用批量 IN 预取 / 小表预热。
+                      注：引擎会自动对齐参数类型，按表规模分层加速（≤5万行内存预热 / 5万–150万行堆外哈希索引 / 更大表与多列条件走元组批量 IN 预取）。
                     </span>
                   </span>
                 }
@@ -2826,21 +2833,35 @@ export default function SmartSourcePicker({
               )}
 
               <div className="ssp-gen-grid">
-                {GEN_MODE_CARDS.map((card) => (
-                  <div key={card.id} className={`ssp-gen-card-wrap${genType === card.id ? ' is-selected' : ''}`}>
-                    <button
-                      type="button"
-                      className={`ssp-gen-card${genType === card.id ? ' is-selected' : ''}`}
-                      onClick={() => setGenType(card.id)}
-                    >
-                      <div className="ssp-gen-card-title">{card.title}</div>
-                      <div className="ssp-gen-card-desc">{card.desc}</div>
-                    </button>
-                    <span className="ssp-gen-card-help">
-                      <PickerHelpIcon helpKey={getGenCardHelpKey(card.id)} size={12} placement="bottomRight" />
-                    </span>
-                  </div>
-                ))}
+                {GEN_MODE_CARDS.map((card) => {
+                  const isSelected =
+                    genType === card.id || (card.id === 'UUID7_32' && genType === 'UUID7');
+                  return (
+                    <div key={card.id} className={`ssp-gen-card-wrap${isSelected ? ' is-selected' : ''}`}>
+                      <button
+                        type="button"
+                        className={`ssp-gen-card${isSelected ? ' is-selected' : ''}`}
+                        onClick={() => {
+                          if (!(card.id === 'UUID7_32' && genType === 'UUID7')) {
+                            setGenType(card.id);
+                          }
+                        }}
+                      >
+                        <div className="ssp-gen-card-title">{card.title}</div>
+                        <div className="ssp-gen-card-desc">{card.desc}</div>
+                      </button>
+                      <span className="ssp-gen-card-help">
+                        <PickerHelpIcon
+                          helpKey={getGenCardHelpKey(
+                            card.id === 'UUID7_32' && genType === 'UUID7' ? 'UUID7' : card.id
+                          )}
+                          size={12}
+                          placement="bottomRight"
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
 
               {genType === 'TABLE_SEQ' ? (
@@ -2941,6 +2962,56 @@ export default function SmartSourcePicker({
                     options={targetTableDualOptions}
                     onChange={(v) => setGenSeqTargetTable(v || '')}
                   />
+                </div>
+              ) : genType === 'UUID7_32' || genType === 'UUID7' ? (
+                <div
+                  className="form-section-group"
+                  style={{
+                    padding: '10px 12px',
+                    marginBottom: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      RFC-9562 毫秒级时间递增有序 UUIDv7
+                    </span>
+                    <Segmented
+                      size="small"
+                      value={genType}
+                      onChange={(v) => setGenType(v as IdGenType)}
+                      options={[
+                        { label: <span className="mono">32位紧凑 uuid7_32()</span>, value: 'UUID7_32' },
+                        { label: <span className="mono">36位标准 uuid7()</span>, value: 'UUID7' },
+                      ]}
+                    />
+                  </div>
+                  <div style={{ lineHeight: 1.55 }}>
+                    前 48 位编码毫秒时间戳并在同毫秒内单调递增，百万行批量写入字符主键时保持顺序插入，大幅消除数据库 B-Tree 索引页分裂与写放大。
+                    {genType === 'UUID7' ? (
+                      <>
+                        {' '}
+                        当前输出 36 位带连字符标准格式（<span className="code-inline">uuid7()</span>）。
+                      </>
+                    ) : (
+                      <>
+                        {' '}
+                        当前输出 32 位无连字符紧凑格式（<span className="code-inline">uuid7_32()</span>）。
+                      </>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0, fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>

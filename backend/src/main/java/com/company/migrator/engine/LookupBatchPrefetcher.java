@@ -5,6 +5,7 @@ import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.RowData;
 import com.company.migrator.spi.model.RowSchema;
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -85,6 +86,76 @@ public class LookupBatchPrefetcher {
         }
     }
 
+    /**
+     * Metadata describing a sourceRow(...) / sourceSql(...) lookup candidate eligible for
+     * PK-verified, type-compatible native SQL LEFT JOIN pushdown in SourceSqlBuilder.
+     */
+    public static final class PushableSourceLookupCandidate {
+        private final String pushKey;
+        private final boolean rowMode;
+        private final String originalSql;
+        private final String schema;
+        private final String table;
+        private final List<String> matchCols;
+        private final List<String> sourceColRefs;
+        private final List<String> selectCols;
+        private final List<TargetLookupCache.ConstCondition> constConditions;
+        private final Object[] templateParams;
+        private final int[] matchParamIndices;
+        private final List<String> rawArgExprs;
+
+        public PushableSourceLookupCandidate(String pushKey,
+                                             boolean rowMode,
+                                             String originalSql,
+                                             String schema,
+                                             String table,
+                                             List<String> matchCols,
+                                             List<String> sourceColRefs,
+                                             List<String> selectCols,
+                                             List<TargetLookupCache.ConstCondition> constConditions,
+                                             Object[] templateParams,
+                                             int[] matchParamIndices,
+                                             List<String> rawArgExprs) {
+            this.pushKey = pushKey;
+            this.rowMode = rowMode;
+            this.originalSql = originalSql;
+            this.schema = schema;
+            this.table = table;
+            this.matchCols = Collections.unmodifiableList(new ArrayList<String>(matchCols));
+            this.sourceColRefs = Collections.unmodifiableList(new ArrayList<String>(sourceColRefs));
+            this.selectCols = Collections.unmodifiableList(new ArrayList<String>(selectCols));
+            this.constConditions = Collections.unmodifiableList(new ArrayList<TargetLookupCache.ConstCondition>(constConditions));
+            this.templateParams = templateParams != null ? templateParams.clone() : new Object[0];
+            this.matchParamIndices = matchParamIndices != null ? matchParamIndices.clone() : new int[0];
+            this.rawArgExprs = rawArgExprs != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(rawArgExprs))
+                    : Collections.<String>emptyList();
+        }
+
+        public String getPushKey() { return pushKey; }
+        public boolean isRowMode() { return rowMode; }
+        public String getOriginalSql() { return originalSql; }
+        public String getSchema() { return schema; }
+        public String getTable() { return table; }
+        public List<String> getMatchCols() { return matchCols; }
+        public List<String> getSourceColRefs() { return sourceColRefs; }
+        public List<String> getSelectCols() { return selectCols; }
+        public List<TargetLookupCache.ConstCondition> getConstConditions() { return constConditions; }
+        public Object[] getTemplateParams() { return templateParams.clone(); }
+        public int[] getMatchParamIndices() { return matchParamIndices.clone(); }
+        public List<String> getRawArgExprs() { return rawArgExprs; }
+    }
+
+    private static final class ScopedExpr {
+        final String expr;
+        final boolean pushdownEligibleSlot;
+
+        ScopedExpr(String expr, boolean pushdownEligibleSlot) {
+            this.expr = expr;
+            this.pushdownEligibleSlot = pushdownEligibleSlot;
+        }
+    }
+
     private static final class LookupCallOccurrence {
         final String fnName;
         final List<String> rawArgs;
@@ -122,12 +193,18 @@ public class LookupBatchPrefetcher {
         final String rawOrderByColSql;
         final String orderDir;
 
-        // Source column extraction (1 entry for single-key/dbLookup, 1..4 for composite preload)
+        // Source column extraction (1 entry for single-key/dbLookup, 1..4 for composite preload & composite batch IN)
         final List<ParsedSourceKeyExpr> sourceKeyExprs;
         final int singleSourceColIdx; // >= 0 when resolved against compile-time RowSchema
+        final int[] resolvedSourceColIdxs;
 
-        // Pre-built BatchQuerySpec for single-key simple SQL
+        // Pre-built BatchQuerySpec for single-key & composite (2..4 cols) simple SQL
         final TargetLookupCache.BatchQuerySpec batchQuerySpec;
+
+        // Pushdown tracking (sourceSide SQL descriptors only)
+        final Set<String> pushKeys = new LinkedHashSet<String>();
+        boolean hasNonPushableOccurrence;
+        volatile boolean pushedToJoin;
 
         volatile boolean preloaded;
 
@@ -160,6 +237,7 @@ public class LookupBatchPrefetcher {
             this.orderDir = "ASC";
             this.sourceKeyExprs = Collections.singletonList(keyExpr);
             this.singleSourceColIdx = resolvedColIdx;
+            this.resolvedSourceColIdxs = new int[]{resolvedColIdx};
             this.batchQuerySpec = null;
         }
 
@@ -180,7 +258,7 @@ public class LookupBatchPrefetcher {
                          String rawOrderByColSql,
                          String orderDir,
                          List<ParsedSourceKeyExpr> sourceKeyExprs,
-                         int singleSourceColIdx) {
+                         int[] resolvedSourceColIdxs) {
             this.sourceSide = sourceSide;
             this.dbLookup = false;
             this.schema = schema;
@@ -201,7 +279,8 @@ public class LookupBatchPrefetcher {
             this.rawOrderByColSql = rawOrderByColSql;
             this.orderDir = orderDir;
             this.sourceKeyExprs = Collections.unmodifiableList(new ArrayList<ParsedSourceKeyExpr>(sourceKeyExprs));
-            this.singleSourceColIdx = singleSourceColIdx;
+            this.resolvedSourceColIdxs = resolvedSourceColIdxs != null ? resolvedSourceColIdxs.clone() : new int[0];
+            this.singleSourceColIdx = this.resolvedSourceColIdxs.length > 0 ? this.resolvedSourceColIdxs[0] : -1;
             if (matchCols.size() == 1 && matchParamIndices.length == 1) {
                 this.batchQuerySpec = new TargetLookupCache.BatchQuerySpec(
                         originalSql,
@@ -218,6 +297,22 @@ public class LookupBatchPrefetcher {
                         orderByCol,
                         rawOrderByColSql,
                         orderDir);
+            } else if (matchCols.size() >= 2 && matchCols.size() <= 4 && matchParamIndices.length == matchCols.size()) {
+                this.batchQuerySpec = new TargetLookupCache.BatchQuerySpec(
+                        originalSql,
+                        schema,
+                        table,
+                        rawFromTableSql,
+                        matchCols,
+                        rawMatchColsSql,
+                        selectCols,
+                        rawSelectColsSql,
+                        constConditions,
+                        templateParams,
+                        matchParamIndices,
+                        orderByCol,
+                        rawOrderByColSql,
+                        orderDir);
             } else {
                 this.batchQuerySpec = null;
             }
@@ -230,13 +325,16 @@ public class LookupBatchPrefetcher {
 
     private final boolean hasTargetLookups;
     private final boolean hasSourceLookups;
+    private final boolean hasUnparsedSourceLookups;
     private final List<LookupDescriptor> descriptors;
 
     private LookupBatchPrefetcher(boolean hasTargetLookups,
                                   boolean hasSourceLookups,
+                                  boolean hasUnparsedSourceLookups,
                                   List<LookupDescriptor> descriptors) {
         this.hasTargetLookups = hasTargetLookups;
         this.hasSourceLookups = hasSourceLookups;
+        this.hasUnparsedSourceLookups = hasUnparsedSourceLookups;
         this.descriptors = Collections.unmodifiableList(descriptors);
     }
 
@@ -294,7 +392,7 @@ public class LookupBatchPrefetcher {
      * Compiles a prefetcher for a MappingJobDsl against the given source RowSchema (may be null for lazy resolution).
      */
     public static LookupBatchPrefetcher compile(MappingJobDsl dsl, RowSchema sourceSchema) {
-        return compileExpressions(collectDslExpressions(dsl), sourceSchema);
+        return compileScopedExpressions(collectScopedDslExpressions(dsl), sourceSchema);
     }
 
     /**
@@ -302,18 +400,32 @@ public class LookupBatchPrefetcher {
      */
     public static LookupBatchPrefetcher compileExpressions(List<String> expressions, RowSchema sourceSchema) {
         if (expressions == null || expressions.isEmpty()) {
-            return new LookupBatchPrefetcher(false, false, Collections.<LookupDescriptor>emptyList());
+            return new LookupBatchPrefetcher(false, false, false, Collections.<LookupDescriptor>emptyList());
+        }
+        List<ScopedExpr> scoped = new ArrayList<ScopedExpr>(expressions.size());
+        for (int i = 0; i < expressions.size(); i++) {
+            scoped.add(new ScopedExpr(expressions.get(i), true));
+        }
+        return compileScopedExpressions(scoped, sourceSchema);
+    }
+
+    private static LookupBatchPrefetcher compileScopedExpressions(List<ScopedExpr> expressions, RowSchema sourceSchema) {
+        if (expressions == null || expressions.isEmpty()) {
+            return new LookupBatchPrefetcher(false, false, false, Collections.<LookupDescriptor>emptyList());
         }
         boolean foundTarget = false;
         boolean foundSource = false;
-        List<LookupDescriptor> list = new ArrayList<LookupDescriptor>();
-        Set<String> dedupKeys = new HashSet<String>();
+        boolean foundUnparsedSource = false;
+        Map<String, LookupDescriptor> byDedupKey = new LinkedHashMap<String, LookupDescriptor>();
 
-        for (String expr : expressions) {
-            if (expr == null || expr.trim().isEmpty()) {
+        for (int eIdx = 0; eIdx < expressions.size(); eIdx++) {
+            ScopedExpr se = expressions.get(eIdx);
+            if (se == null || se.expr == null || se.expr.trim().isEmpty()) {
                 continue;
             }
-            List<LookupCallOccurrence> calls = scanLookupCalls(expr);
+            LookupCallOccurrence standaloneSrc = se.pushdownEligibleSlot
+                    ? extractStandaloneSourceLookupCall(se.expr) : null;
+            List<LookupCallOccurrence> calls = scanLookupCalls(se.expr);
             for (int i = 0; i < calls.size(); i++) {
                 LookupCallOccurrence occ = calls.get(i);
                 boolean isSource = "sourceRow".equals(occ.fnName) || "sourceSql".equals(occ.fnName);
@@ -329,15 +441,136 @@ public class LookupBatchPrefetcher {
                 } else {
                     desc = parseSqlLookupDescriptor(isSource, occ.rawArgs, sourceSchema);
                 }
-                if (desc != null) {
-                    String dedupKey = buildDescriptorDedupKey(desc);
-                    if (dedupKeys.add(dedupKey)) {
-                        list.add(desc);
+                if (desc == null) {
+                    if (isSource) {
+                        foundUnparsedSource = true;
+                    }
+                    continue;
+                }
+                String dedupKey = buildDescriptorDedupKey(desc);
+                LookupDescriptor targetDesc = byDedupKey.get(dedupKey);
+                if (targetDesc == null) {
+                    byDedupKey.put(dedupKey, desc);
+                    targetDesc = desc;
+                }
+                if (isSource) {
+                    boolean matchesStandalone = standaloneSrc != null
+                            && calls.size() == 1
+                            && standaloneSrc.fnName.equals(occ.fnName)
+                            && standaloneSrc.rawArgs.equals(occ.rawArgs)
+                            && isDescriptorPushdownEligible(desc);
+                    if (matchesStandalone) {
+                        boolean rowMode = "sourceRow".equals(occ.fnName);
+                        List<String> rawArgExprs = extractRawArgExprs(occ.rawArgs);
+                        targetDesc.pushKeys.add(buildSourcePushKey(rowMode, desc.originalSql, rawArgExprs));
+                    } else {
+                        targetDesc.hasNonPushableOccurrence = true;
                     }
                 }
             }
         }
-        return new LookupBatchPrefetcher(foundTarget, foundSource, list);
+        return new LookupBatchPrefetcher(
+                foundTarget,
+                foundSource,
+                foundUnparsedSource,
+                new ArrayList<LookupDescriptor>(byDedupKey.values()));
+    }
+
+    /**
+     * Extracts clean metadata for all sourceRow(...) / sourceSql(...) lookup expressions in the DSL
+     * that satisfy syntactic pushdown prerequisites (no ORDER BY, no key transform, 1..4 distinct
+     * equality matchCols, standalone/null-guarded/coalesce-wrapped in contextVars or fieldMappings).
+     * SourceSqlBuilder further validates PK uniqueness and cross-dialect column type compatibility.
+     */
+    public static List<PushableSourceLookupCandidate> extractPushableSourceLookups(MappingJobDsl dsl) {
+        if (dsl == null) {
+            return Collections.emptyList();
+        }
+        List<ScopedExpr> scoped = collectScopedDslExpressions(dsl);
+        if (scoped.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, PushableSourceLookupCandidate> candidates = new LinkedHashMap<String, PushableSourceLookupCandidate>();
+        for (int i = 0; i < scoped.size(); i++) {
+            ScopedExpr se = scoped.get(i);
+            if (!se.pushdownEligibleSlot || se.expr == null || se.expr.trim().isEmpty()) {
+                continue;
+            }
+            LookupCallOccurrence standalone = extractStandaloneSourceLookupCall(se.expr);
+            if (standalone == null) {
+                continue;
+            }
+            // Ensure no extra nested lookup calls inside the expression
+            if (scanLookupCalls(se.expr).size() != 1) {
+                continue;
+            }
+            LookupDescriptor desc = parseSqlLookupDescriptor(true, standalone.rawArgs, null);
+            if (!isDescriptorPushdownEligible(desc)) {
+                continue;
+            }
+            boolean rowMode = "sourceRow".equals(standalone.fnName);
+            List<String> rawArgExprs = extractRawArgExprs(standalone.rawArgs);
+            String pushKey = buildSourcePushKey(rowMode, desc.originalSql, rawArgExprs);
+            if (candidates.containsKey(pushKey)) {
+                continue;
+            }
+            List<String> sourceColRefs = new ArrayList<String>(desc.sourceKeyExprs.size());
+            for (int k = 0; k < desc.sourceKeyExprs.size(); k++) {
+                sourceColRefs.add(desc.sourceKeyExprs.get(k).colRef);
+            }
+            candidates.put(pushKey, new PushableSourceLookupCandidate(
+                    pushKey,
+                    rowMode,
+                    desc.originalSql,
+                    desc.schema,
+                    desc.table,
+                    desc.matchCols,
+                    sourceColRefs,
+                    desc.selectCols,
+                    desc.constConditions,
+                    desc.templateParams,
+                    desc.matchParamIndices,
+                    rawArgExprs));
+        }
+        return candidates.isEmpty()
+                ? Collections.<PushableSourceLookupCandidate>emptyList()
+                : Collections.unmodifiableList(new ArrayList<PushableSourceLookupCandidate>(candidates.values()));
+    }
+
+    /**
+     * Marks source-lookup descriptors that were pushed down into native SQL LEFT JOIN by SourceSqlBuilder
+     * so neither preloadSmallTables nor prefetchChunk touches them.
+     */
+    public void markPushedSourceLookups(Set<String> pushedKeys) {
+        if (pushedKeys == null || pushedKeys.isEmpty() || descriptors.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < descriptors.size(); i++) {
+            LookupDescriptor d = descriptors.get(i);
+            if (d.sourceSide && !d.dbLookup && !d.hasNonPushableOccurrence
+                    && !d.pushKeys.isEmpty() && pushedKeys.containsAll(d.pushKeys)) {
+                d.pushedToJoin = true;
+            }
+        }
+    }
+
+    /**
+     * Returns true if any non-pushed source lookup remains active (including complex/unparseable sourceRow/sourceSql).
+     */
+    public boolean hasActiveSourceLookups() {
+        if (!hasSourceLookups) {
+            return false;
+        }
+        if (hasUnparsedSourceLookups) {
+            return true;
+        }
+        for (int i = 0; i < descriptors.size(); i++) {
+            LookupDescriptor d = descriptors.get(i);
+            if (d.sourceSide && !d.pushedToJoin) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean hasAnyLookups() {
@@ -354,7 +587,8 @@ public class LookupBatchPrefetcher {
 
     public boolean hasBatchableLookups() {
         for (int i = 0; i < descriptors.size(); i++) {
-            if (descriptors.get(i).isBatchable()) {
+            LookupDescriptor d = descriptors.get(i);
+            if (!d.pushedToJoin && d.isBatchable()) {
                 return true;
             }
         }
@@ -366,7 +600,21 @@ public class LookupBatchPrefetcher {
     }
 
     /**
-     * Attempts to preload small lookup tables (<= smallTableThreshold rows) into memory once before shard dispatch.
+     * Attempts to preload small lookup tables (<= smallTableThreshold rows) into L1 JVM memory once before shard dispatch.
+     * Backward-compatible 5-arg overload (L2 off-heap spill disabled).
+     */
+    public void preloadSmallTables(TargetLookupCache targetCache,
+                                   TargetLookupCache sourceCache,
+                                   Set<String> activeWriteTargetTablesLower,
+                                   int smallTableThreshold,
+                                   AtomicBoolean cancelled) {
+        preloadSmallTables(targetCache, sourceCache, activeWriteTargetTablesLower,
+                smallTableThreshold, 0, 25_000L, null, cancelled);
+    }
+
+    /**
+     * Attempts to preload small/medium lookup tables using single-pass adaptive L1 JVM heap -> L2 MapDB off-heap spill.
+     * - Skips descriptors already pushed down into SQL LEFT JOIN.
      * - Source lookup tables are always eligible (source DB is read-only).
      * - Target lookup tables are NEVER preloaded if present in activeWriteTargetTablesLower.
      * - Multiple descriptors targeting the same table/key/filter/order are deduplicated and their SELECT columns merged.
@@ -374,9 +622,13 @@ public class LookupBatchPrefetcher {
     public void preloadSmallTables(TargetLookupCache targetCache,
                                    TargetLookupCache sourceCache,
                                    Set<String> activeWriteTargetTablesLower,
-                                   int smallTableThreshold,
+                                   int l1Threshold,
+                                   int l2OffHeapThreshold,
+                                   long preloadMaxTimeMs,
+                                   Path offHeapTempDir,
                                    AtomicBoolean cancelled) {
-        if (smallTableThreshold <= 0 || descriptors.isEmpty()) {
+        boolean allowL2 = l2OffHeapThreshold > 0 && offHeapTempDir != null;
+        if ((l1Threshold <= 0 && !allowL2) || descriptors.isEmpty()) {
             return;
         }
         if (cancelled != null && cancelled.get()) {
@@ -389,7 +641,7 @@ public class LookupBatchPrefetcher {
         Map<String, List<LookupDescriptor>> groups = new LinkedHashMap<String, List<LookupDescriptor>>();
         for (int i = 0; i < descriptors.size(); i++) {
             LookupDescriptor d = descriptors.get(i);
-            if (d.preloaded) {
+            if (d.preloaded || d.pushedToJoin) {
                 continue;
             }
             TargetLookupCache cache = d.sourceSide ? sourceCache : targetCache;
@@ -417,7 +669,8 @@ public class LookupBatchPrefetcher {
                 continue;
             }
             TargetLookupCache.PreloadSpec preloadSpec = buildMergedPreloadSpec(members);
-            boolean ok = cache.tryPreloadSmallTable(preloadSpec, smallTableThreshold);
+            boolean ok = cache.tryPreloadSmallTable(
+                    preloadSpec, l1Threshold, l2OffHeapThreshold, preloadMaxTimeMs, offHeapTempDir);
             if (ok) {
                 for (int i = 0; i < members.size(); i++) {
                     members.get(i).preloaded = true;
@@ -428,13 +681,28 @@ public class LookupBatchPrefetcher {
 
     /**
      * Batch-prefetches lookup values for a chunk of RowData BEFORE per-row transformation runs.
-     * Automatically skips descriptors already satisfied by small-table full preload.
+     * Backward-compatible 6-arg overload using default compositeBatchSize=150.
      */
     public void prefetchChunk(List<RowData> chunk,
                               RowSchema sourceSchema,
                               TargetLookupCache targetCache,
                               TargetLookupCache sourceCache,
                               int batchSize,
+                              AtomicBoolean cancelled) {
+        prefetchChunk(chunk, sourceSchema, targetCache, sourceCache, batchSize, 150, cancelled);
+    }
+
+    /**
+     * Batch-prefetches single-key IN (...) and composite multi-column tuple IN ((?, ?), ...) lookups
+     * for a chunk of RowData BEFORE per-row transformation runs.
+     * Automatically skips descriptors already satisfied by L1/L2 preload or pushed down to SQL LEFT JOIN.
+     */
+    public void prefetchChunk(List<RowData> chunk,
+                              RowSchema sourceSchema,
+                              TargetLookupCache targetCache,
+                              TargetLookupCache sourceCache,
+                              int batchSize,
+                              int compositeBatchSize,
                               AtomicBoolean cancelled) {
         if (chunk == null || chunk.isEmpty() || descriptors.isEmpty()) {
             return;
@@ -447,15 +715,65 @@ public class LookupBatchPrefetcher {
                 break;
             }
             LookupDescriptor desc = descriptors.get(dIdx);
-            if (desc.preloaded || !desc.isBatchable()) {
+            if (desc.preloaded || desc.pushedToJoin || !desc.isBatchable()) {
                 continue;
             }
             TargetLookupCache cache = desc.sourceSide ? sourceCache : targetCache;
             if (cache == null) {
                 continue;
             }
+            if (desc.batchQuerySpec != null && desc.batchQuerySpec.isComposite()) {
+                int keyCount = desc.sourceKeyExprs.size();
+                int[] colIdxs = new int[keyCount];
+                boolean allResolved = true;
+                for (int k = 0; k < keyCount; k++) {
+                    int idx = resolveSourceColIdx(desc, k, desc.sourceKeyExprs.get(k), sourceSchema);
+                    if (idx < 0) {
+                        allResolved = false;
+                        break;
+                    }
+                    colIdxs[k] = idx;
+                }
+                if (!allResolved) {
+                    continue;
+                }
+                List<Object[]> tuples = new ArrayList<Object[]>(chunk.size());
+                for (int r = 0; r < chunk.size(); r++) {
+                    RowData row = chunk.get(r);
+                    if (row == null) {
+                        continue;
+                    }
+                    Object[] vals = row.getValues();
+                    if (vals == null) {
+                        continue;
+                    }
+                    Object[] tuple = new Object[keyCount];
+                    boolean anyNull = false;
+                    for (int k = 0; k < keyCount; k++) {
+                        int cIdx = colIdxs[k];
+                        if (cIdx >= vals.length || vals[cIdx] == null) {
+                            anyNull = true;
+                            break;
+                        }
+                        Object transformed = desc.sourceKeyExprs.get(k).apply(vals[cIdx]);
+                        if (transformed == null) {
+                            anyNull = true;
+                            break;
+                        }
+                        tuple[k] = transformed;
+                    }
+                    if (!anyNull) {
+                        tuples.add(tuple);
+                    }
+                }
+                if (!tuples.isEmpty()) {
+                    cache.prefetchCompositeQueryBatch(desc.batchQuerySpec, tuples, compositeBatchSize);
+                }
+                continue;
+            }
+
             ParsedSourceKeyExpr keyExpr = desc.sourceKeyExprs.get(0);
-            int colIdx = resolveSourceColIdx(desc, keyExpr, sourceSchema);
+            int colIdx = resolveSourceColIdx(desc, 0, keyExpr, sourceSchema);
             if (colIdx < 0) {
                 continue;
             }
@@ -489,34 +807,37 @@ public class LookupBatchPrefetcher {
         }
     }
 
-    private static int resolveSourceColIdx(LookupDescriptor desc, ParsedSourceKeyExpr keyExpr, RowSchema runtimeSchema) {
+    private static int resolveSourceColIdx(LookupDescriptor desc, int keyPos, ParsedSourceKeyExpr keyExpr, RowSchema runtimeSchema) {
         if (runtimeSchema != null) {
             Integer idx = runtimeSchema.indexOf(keyExpr.colRef);
             if (idx != null) {
                 return idx.intValue();
             }
         }
-        return desc.singleSourceColIdx;
+        if (keyPos >= 0 && keyPos < desc.resolvedSourceColIdxs.length) {
+            return desc.resolvedSourceColIdxs[keyPos];
+        }
+        return keyPos == 0 ? desc.singleSourceColIdx : -1;
     }
 
-    private static List<String> collectDslExpressions(MappingJobDsl dsl) {
+    private static List<ScopedExpr> collectScopedDslExpressions(MappingJobDsl dsl) {
         if (dsl == null) {
             return Collections.emptyList();
         }
-        List<String> exprs = new ArrayList<String>();
+        List<ScopedExpr> exprs = new ArrayList<ScopedExpr>();
         if (dsl.getContextVars() != null) {
             for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
                 if (cv != null && cv.getExpr() != null && !cv.getExpr().trim().isEmpty()) {
-                    exprs.add(cv.getExpr());
+                    exprs.add(new ScopedExpr(cv.getExpr(), true));
                 }
             }
         }
         if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()) {
             if (dsl.getIdMappingOutput().getOldKeyExpr() != null && !dsl.getIdMappingOutput().getOldKeyExpr().trim().isEmpty()) {
-                exprs.add(dsl.getIdMappingOutput().getOldKeyExpr());
+                exprs.add(new ScopedExpr(dsl.getIdMappingOutput().getOldKeyExpr(), false));
             }
             if (dsl.getIdMappingOutput().getNewKeyExpr() != null && !dsl.getIdMappingOutput().getNewKeyExpr().trim().isEmpty()) {
-                exprs.add(dsl.getIdMappingOutput().getNewKeyExpr());
+                exprs.add(new ScopedExpr(dsl.getIdMappingOutput().getNewKeyExpr(), false));
             }
         }
         if (dsl.getTargets() != null) {
@@ -526,17 +847,342 @@ public class LookupBatchPrefetcher {
                 }
                 String rc = ts.getRouteCondition();
                 if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
-                    exprs.add(rc);
+                    exprs.add(new ScopedExpr(rc, false));
                 }
                 for (MappingJobDsl.FieldMappingSpec fm : MappingJobDsl.effectiveFieldMappings(ts)) {
                     if (fm != null && "EXPR".equalsIgnoreCase(fm.getMode())
                             && fm.getExpr() != null && !fm.getExpr().trim().isEmpty()) {
-                        exprs.add(fm.getExpr());
+                        exprs.add(new ScopedExpr(fm.getExpr(), true));
                     }
                 }
             }
         }
         return exprs;
+    }
+
+    private static List<String> collectDslExpressions(MappingJobDsl dsl) {
+        List<ScopedExpr> scoped = collectScopedDslExpressions(dsl);
+        if (scoped.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<String>(scoped.size());
+        for (int i = 0; i < scoped.size(); i++) {
+            out.add(scoped.get(i).expr);
+        }
+        return out;
+    }
+
+    private static boolean isDescriptorPushdownEligible(LookupDescriptor desc) {
+        if (desc == null || !desc.sourceSide || desc.dbLookup) {
+            return false;
+        }
+        if (desc.orderByCol != null && !desc.orderByCol.trim().isEmpty()) {
+            return false;
+        }
+        int keyCount = desc.matchCols.size();
+        if (keyCount < 1 || keyCount > 4) {
+            return false;
+        }
+        if (desc.sourceKeyExprs.size() != keyCount || desc.matchParamIndices.length != keyCount) {
+            return false;
+        }
+        Set<String> seenMatchCols = new HashSet<String>(keyCount * 2);
+        for (int k = 0; k < keyCount; k++) {
+            if (!seenMatchCols.add(desc.matchCols.get(k).trim().toLowerCase(Locale.ROOT))) {
+                return false;
+            }
+            if (desc.sourceKeyExprs.get(k).transform != KeyTransform.NONE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<String> extractRawArgExprs(List<String> rawArgs) {
+        if (rawArgs == null || rawArgs.size() <= 1) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<String>(rawArgs.size() - 1);
+        for (int i = 1; i < rawArgs.size(); i++) {
+            out.add(rawArgs.get(i).trim());
+        }
+        return out;
+    }
+
+    static String buildSourcePushKey(boolean rowMode, String originalSql, List<String> rawArgExprs) {
+        StringBuilder sb = new StringBuilder((originalSql != null ? originalSql.length() : 0) + 48);
+        sb.append(rowMode ? "ROW|" : "SQL|").append(originalSql != null ? originalSql.trim() : "");
+        if (rawArgExprs != null) {
+            for (int i = 0; i < rawArgExprs.size(); i++) {
+                sb.append('\u0001').append(rawArgExprs.get(i).trim());
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Unwraps standalone sourceRow/sourceSql expressions matching the exact 4 pushdown shapes
+     * compiled by TransformEngine.tryCompilePushedSourceLookup():
+     *   A) direct: sourceRow(...) | sourceSql(...)
+     *   B) single nil-guard ternary: col != nil [&& ...] ? call : nil  |  col == nil ? nil : call
+     *   C) single outer fallback (sourceSql ONLY): fb(sourceSql(...), lit) | fb(<nil-guard ternary with : nil>, lit)
+     *   D) single outer nil-guard ternary around fallback with identical literal (sourceSql ONLY):
+     *      col != nil [&& ...] ? fb(sourceSql(...), lit) : lit  |  col == nil ? lit : fb(sourceSql(...), lit)
+     * where fb is case-insensitive coalesce / ifNull / ifBlank and lit is nil or a static literal.
+     * Rejects nested ternaries, double fallbacks, fallbacks on sourceRow, and non-matching guards so
+     * a lookup is NEVER marked pushedToJoin=true unless TransformEngine is guaranteed to intercept it.
+     */
+    private static LookupCallOccurrence extractStandaloneSourceLookupCall(String rawExpr) {
+        if (rawExpr == null) {
+            return null;
+        }
+        String cur = stripOuterParens(rawExpr.trim());
+        if (cur.isEmpty() || (!cur.contains("sourceRow") && !cur.contains("sourceSql"))) {
+            return null;
+        }
+
+        List<String> guardedCols = null;
+        boolean hasFallback = false;
+
+        // Step 1: Check optional outer fallback wrapper (Shape C): fb(<inner>, <staticLit>)
+        LookupCallOccurrence outerCall = parseExactTopLevelCall(cur);
+        if (outerCall != null && isFallbackFnName(outerCall.fnName)) {
+            if (outerCall.rawArgs.size() != 2) {
+                return null;
+            }
+            String defArg = stripOuterParens(outerCall.rawArgs.get(1).trim());
+            if (!"nil".equals(defArg) && tryParseAviatorConstant(defArg) == null) {
+                return null;
+            }
+            hasFallback = true;
+            cur = stripOuterParens(outerCall.rawArgs.get(0).trim());
+        }
+
+        // Step 2: Check optional single nil-guard ternary (Shapes B, C-inner, D)
+        String[] ternary = splitTopLevelTernary(cur);
+        if (ternary != null) {
+            String cond = stripOuterParens(ternary[0].trim());
+            String thenPart = stripOuterParens(ternary[1].trim());
+            String elsePart = stripOuterParens(ternary[2].trim());
+
+            String callBranch;
+            String fallbackBranch;
+            List<String> notNilCols = parseAllNotNilGuardCols(cond);
+            if (notNilCols != null && !notNilCols.isEmpty()) {
+                guardedCols = notNilCols;
+                callBranch = thenPart;
+                fallbackBranch = elsePart;
+            } else {
+                String eqNilCol = parseSingleEqNilGuardCol(cond);
+                if (eqNilCol == null) {
+                    return null;
+                }
+                guardedCols = Collections.singletonList(eqNilCol);
+                callBranch = elsePart;
+                fallbackBranch = thenPart;
+            }
+
+            if ("nil".equals(fallbackBranch)) {
+                cur = callBranch;
+            } else if (!hasFallback && tryParseAviatorConstant(fallbackBranch) != null) {
+                // Shape D: outer nil-guard ternary wrapping inner fb(sourceSql(...), sameLit)
+                LookupCallOccurrence innerFb = parseExactTopLevelCall(callBranch);
+                if (innerFb == null || !isFallbackFnName(innerFb.fnName) || innerFb.rawArgs.size() != 2) {
+                    return null;
+                }
+                String innerDef = stripOuterParens(innerFb.rawArgs.get(1).trim());
+                if (!fallbackBranch.equals(innerDef)) {
+                    return null;
+                }
+                hasFallback = true;
+                cur = stripOuterParens(innerFb.rawArgs.get(0).trim());
+            } else {
+                return null;
+            }
+        }
+
+        // Step 3: Inner expression MUST now be an exact top-level sourceRow(...) or sourceSql(...) call
+        LookupCallOccurrence lookupCall = parseExactTopLevelCall(cur);
+        if (lookupCall == null) {
+            return null;
+        }
+        boolean isSourceRow = "sourceRow".equals(lookupCall.fnName);
+        boolean isSourceSql = "sourceSql".equals(lookupCall.fnName);
+        if (!isSourceRow && !isSourceSql) {
+            return null;
+        }
+        // TransformEngine never allows coalesce/ifNull/ifBlank fallback wrappers on sourceRow
+        if (isSourceRow && hasFallback) {
+            return null;
+        }
+        if (guardedCols != null && !allGuardedColsPresentInArgs(guardedCols, lookupCall.rawArgs)) {
+            return null;
+        }
+        return lookupCall;
+    }
+
+    private static boolean isFallbackFnName(String fnName) {
+        return "coalesce".equalsIgnoreCase(fnName)
+                || "ifNull".equalsIgnoreCase(fnName)
+                || "ifBlank".equalsIgnoreCase(fnName);
+    }
+
+    private static boolean allGuardedColsPresentInArgs(List<String> guardedCols, List<String> rawArgs) {
+        if (rawArgs == null || rawArgs.size() <= 1) {
+            return false;
+        }
+        Set<String> argColsLower = new HashSet<String>(rawArgs.size() * 2);
+        for (int i = 1; i < rawArgs.size(); i++) {
+            String a = stripOuterParens(rawArgs.get(i).trim());
+            if (SOURCE_COL_PATH.matcher(a).matches()) {
+                argColsLower.add(a.toLowerCase(Locale.ROOT));
+            }
+        }
+        for (int i = 0; i < guardedCols.size(); i++) {
+            if (!argColsLower.contains(guardedCols.get(i).toLowerCase(Locale.ROOT))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static LookupCallOccurrence parseExactTopLevelCall(String expr) {
+        int len = expr.length();
+        if (len < 3) {
+            return null;
+        }
+        int i = 0;
+        if (!(Character.isLetter(expr.charAt(0)) || expr.charAt(0) == '_' || expr.charAt(0) == '$')) {
+            return null;
+        }
+        while (i < len && (Character.isLetterOrDigit(expr.charAt(i)) || expr.charAt(i) == '_' || expr.charAt(i) == '$')) {
+            i++;
+        }
+        String fnName = expr.substring(0, i);
+        int openParen = skipAviatorWsAndComments(expr, i);
+        if (openParen >= len || expr.charAt(openParen) != '(') {
+            return null;
+        }
+        int closeParen = findMatchingCloseParen(expr, openParen);
+        if (closeParen < 0) {
+            return null;
+        }
+        int after = skipAviatorWsAndComments(expr, closeParen + 1);
+        if (after != len) {
+            return null;
+        }
+        String argBody = expr.substring(openParen + 1, closeParen);
+        return new LookupCallOccurrence(fnName, splitTopLevelArgs(argBody));
+    }
+
+    private static String[] splitTopLevelTernary(String expr) {
+        int len = expr.length();
+        int depth = 0;
+        int qPos = -1;
+        int nestedTernary = 0;
+        for (int i = 0; i < len; i++) {
+            char c = expr.charAt(i);
+            if (c == '\'' || c == '"') {
+                i = skipAviatorString(expr, i) - 1;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth = Math.max(0, depth - 1);
+            } else if (depth == 0) {
+                if (c == '?') {
+                    if (qPos < 0) {
+                        qPos = i;
+                    } else {
+                        nestedTernary++;
+                    }
+                } else if (c == ':' && qPos >= 0) {
+                    if (nestedTernary == 0) {
+                        return new String[]{
+                                expr.substring(0, qPos),
+                                expr.substring(qPos + 1, i),
+                                expr.substring(i + 1)
+                        };
+                    }
+                    nestedTernary--;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<String> parseAllNotNilGuardCols(String cond) {
+        List<String> parts = splitTopLevelByAmpAmp(cond);
+        if (parts.isEmpty()) {
+            return null;
+        }
+        List<String> cols = new ArrayList<String>(parts.size());
+        for (int i = 0; i < parts.size(); i++) {
+            String p = stripOuterParens(parts.get(i).trim());
+            int neq = p.indexOf("!=");
+            if (neq <= 0) {
+                return null;
+            }
+            String lhs = p.substring(0, neq).trim();
+            String rhs = p.substring(neq + 2).trim();
+            if ("nil".equals(rhs) && SOURCE_COL_PATH.matcher(lhs).matches()) {
+                cols.add(lhs);
+            } else if ("nil".equals(lhs) && SOURCE_COL_PATH.matcher(rhs).matches()) {
+                cols.add(rhs);
+            } else {
+                return null;
+            }
+        }
+        return cols;
+    }
+
+    private static String parseSingleEqNilGuardCol(String cond) {
+        String p = stripOuterParens(cond.trim());
+        int eq = p.indexOf("==");
+        if (eq <= 0) {
+            return null;
+        }
+        String lhs = p.substring(0, eq).trim();
+        String rhs = p.substring(eq + 2).trim();
+        if ("nil".equals(rhs) && SOURCE_COL_PATH.matcher(lhs).matches()) {
+            return lhs;
+        }
+        if ("nil".equals(lhs) && SOURCE_COL_PATH.matcher(rhs).matches()) {
+            return rhs;
+        }
+        return null;
+    }
+
+    private static List<String> splitTopLevelByAmpAmp(String s) {
+        List<String> out = new ArrayList<String>(2);
+        int len = s.length();
+        int depth = 0;
+        int segStart = 0;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '\'' || c == '"') {
+                i = skipAviatorString(s, i) - 1;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth = Math.max(0, depth - 1);
+            } else if (depth == 0 && c == '&' && i + 1 < len && s.charAt(i + 1) == '&') {
+                String seg = s.substring(segStart, i).trim();
+                if (!seg.isEmpty()) {
+                    out.add(seg);
+                }
+                segStart = i + 2;
+                i++;
+            }
+        }
+        String tail = s.substring(segStart).trim();
+        if (!tail.isEmpty()) {
+            out.add(tail);
+        }
+        return out;
     }
 
     private static LookupDescriptor parseDbLookupDescriptor(List<String> rawArgs, RowSchema sourceSchema) {
@@ -754,16 +1400,15 @@ public class LookupBatchPrefetcher {
             return null;
         }
 
-        int singleColIdx = -1;
+        int[] resolvedColIdxs = new int[sourceKeyExprs.size()];
+        Arrays.fill(resolvedColIdxs, -1);
         if (sourceSchema != null) {
             for (int k = 0; k < sourceKeyExprs.size(); k++) {
                 Integer idx = sourceSchema.indexOf(sourceKeyExprs.get(k).colRef);
                 if (idx == null) {
                     return null;
                 }
-                if (k == 0) {
-                    singleColIdx = idx.intValue();
-                }
+                resolvedColIdxs[k] = idx.intValue();
             }
         }
 
@@ -789,7 +1434,7 @@ public class LookupBatchPrefetcher {
                 rawOrderByCol,
                 orderDir,
                 sourceKeyExprs,
-                singleColIdx);
+                resolvedColIdxs);
     }
 
     private static TargetLookupCache.PreloadSpec buildMergedPreloadSpec(List<LookupDescriptor> members) {

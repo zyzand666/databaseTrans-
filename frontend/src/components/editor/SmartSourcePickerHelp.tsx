@@ -39,6 +39,8 @@ export type PickerHelpKey =
   | 'GEN_TABLE_SEQ'
   | 'GEN_SEQ_NEXT'
   | 'GEN_SNOWFLAKE'
+  | 'GEN_UUID7_32'
+  | 'GEN_UUID7'
   | 'GEN_UUID32'
   | 'GEN_UUID'
   | 'GEN_PAD_WIDTH'
@@ -89,6 +91,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     tips: [
       '只换主表新主键请用「关联主表 ID」，速度更快。',
       '如果被查的新表也是本项目迁入的，记得勾选「自动先跑它再跑本表」。',
+      '百万行自动加速：静态新库表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
     ],
   },
   TAB_SOURCE_LOOKUP: {
@@ -98,7 +101,10 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     what: '按条件单独去老库查另一张表，不用强行拼主表 JOIN。',
     when: '要查老库参数表、汇率表，或从 1:N 历史明细里按时间取最新一条（用 JOIN 会让主表行数翻倍）时使用。',
     example: '按币种去老库汇率表按日期倒序取最新汇率。',
-    tips: ['两张大表 1:1 关联且要取很多字段时，建议用左侧「多表 JOIN」。'],
+    tips: [
+      '按主键等值查老库表在正式批次中会自动下推为原生 LEFT JOIN；非主键 1:1 大表关联建议使用顶部「多表合并 (JOIN)」。',
+      '静态维表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
+    ],
   },
   TAB_ID_GEN: {
     title: '自动生成 ID',
@@ -106,7 +112,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     tone: 'violet',
     what: '每迁移一行，自动生成一个新的主键 ID 或业务编号。',
     when: '新表要重新编主键，或按新规则生成带前缀补零的业务单号时使用。',
-    example: '如 ORD-000001、连续自增数字、雪花 ID、UUID',
+    example: '如 ORD-000001、连续自增数字、雪花 ID、有序 UUIDv7 / UUID',
     tips: ['后面还有子表要关联本表时，务必勾选「让其他子表能关联这个新主键」。'],
   },
   TAB_CONST_EXPR: {
@@ -245,6 +251,26 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     what: '自动生成全局唯一的 19 位长数字 ID（如 2133216583739363329）。',
     when: '新表采用分布式长整型主键、不依赖数据库自增时使用。',
   },
+  GEN_UUID7_32: {
+    title: '32 位有序 UUIDv7',
+    badge: '时间递增 · 防裂页',
+    tone: 'violet',
+    what: '按 RFC-9562 标准生成毫秒级时间递增的 32 位无连字符有序 UUID（uuid7_32()）。',
+    when: '百万级大表采用字符型主键、希望顺序写入避免数据库 B-Tree 索引页分裂与写放大时优先选用。',
+    example: '0195a3f28c107a4b9e12f08c4d3e2a1b',
+    tips: [
+      '相比随机 UUIDv4（uuid32），按时间单调递增，批量落盘吞吐更稳定、索引碎片更少。',
+      '如需带连字符格式，可在下方切换为 36 位标准有序 UUIDv7（uuid7()）。',
+    ],
+  },
+  GEN_UUID7: {
+    title: '36 位有序 UUIDv7',
+    badge: 'RFC-9562 标准',
+    tone: 'violet',
+    what: '按 RFC-9562 标准生成毫秒级时间递增的 36 位带连字符有序 UUID（uuid7()）。',
+    when: '新表主键要求标准 36 位 UUID 格式，同时希望百万行写入保持顺序插入、避免 B-Tree 页分裂时使用。',
+    example: '0195a3f2-8c10-7a4b-9e12-f08c4d3e2a1b',
+  },
   GEN_UUID32: {
     title: '32 位 UUID',
     badge: '无横杠字符ID',
@@ -298,6 +324,8 @@ const ID_GEN_HELP_MAP: Record<IdGenType, PickerHelpKey> = {
   TABLE_SEQ: 'GEN_TABLE_SEQ',
   SEQ_NEXT: 'GEN_SEQ_NEXT',
   SNOWFLAKE: 'GEN_SNOWFLAKE',
+  UUID7_32: 'GEN_UUID7_32',
+  UUID7: 'GEN_UUID7',
   UUID32: 'GEN_UUID32',
   UUID: 'GEN_UUID',
 };
@@ -441,11 +469,11 @@ const SELECTION_GUIDE_ROWS: SelectionGuideRow[] = [
   {
     key: 'id_gen',
     need: '给新表生成新主键或带前缀补零的业务单号',
-    example: '如：ORD-000001、自增数字、雪花 ID、UUID',
+    example: '如：ORD-000001、自增数字、雪花 ID、有序 UUIDv7',
     tab: 'ID_GEN',
     tabLabel: '自动生成ID',
     tone: 'violet',
-    highlight: '5 种方式 · 序列表自动回写',
+    highlight: '6 种方式 · 含时间有序 UUIDv7',
   },
   {
     key: 'const_expr',
@@ -560,7 +588,7 @@ export function PickerSelectionGuideTrigger({ activeTab, onPickTab }: PickerSele
                 <b>「关联主表ID」 vs 「查新库表」</b>：换主表新主键选「关联主表ID」（最快）；查新表其他业务字段、多条件或按时间取最新一条选「查新库表」。
               </li>
               <li>
-                <b>「业务序列表」 vs 「纯数字自增」 vs 「雪花 ID」</b>：带前缀补零且新系统继续发号选「业务序列表」；连续数字自增选「纯数字自增」；19 位长数字唯一 ID 选「雪花 ID」。
+                <b>「业务序列表」 vs 「纯数字自增」 vs 「雪花 ID / 有序 UUIDv7」</b>：带前缀补零且新系统继续发号选「业务序列表」；连续数字自增选「纯数字自增」；长数字唯一 ID 选「雪花 ID」；百万行字符主键优先选「32位有序 UUIDv7」（避免 B-Tree 裂页）。
               </li>
               <li>
                 <b>「字典翻译」怎么选？</b>：先在「老表字段」里选中源列，点上方「字典翻译」即可切换。

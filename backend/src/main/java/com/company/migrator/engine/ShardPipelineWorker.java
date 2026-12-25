@@ -46,10 +46,16 @@ public class ShardPipelineWorker {
     private static final WriteTask WRITE_POISON_PILL = new WriteTask(null, null, null);
     private static final int LOB_MAX_BATCH_SIZE = 500;
     private static final int LOB_MAX_FETCH_SIZE = 500;
+    private static final long LARGE_HEAP_THRESHOLD_MB = 6144L;
     private static final int DEFAULT_MAX_COMMIT_BATCH_COUNT = 2;
+    private static final int LARGE_HEAP_MAX_COMMIT_BATCH_COUNT = 4;
     private static final int WIDE_TABLE_COL_THRESHOLD = 30;
     private static final int WIDE_TABLE_MAX_CELLS_PER_BATCH = 300_000;
+    private static final int LARGE_HEAP_WIDE_TABLE_MAX_CELLS_PER_BATCH = 600_000;
     private static final int MAX_COMBINED_COMMIT_ROWS = 20_000;
+    private static final int LARGE_HEAP_MAX_COMBINED_COMMIT_ROWS = 50_000;
+    private static final int DEFAULT_CHUNK_LIMIT = 500;
+    private static final int LARGE_HEAP_CHUNK_LIMIT = 1000;
 
     public static class ShardMetrics {
         public final AtomicLong readRows = new AtomicLong(0);
@@ -68,6 +74,7 @@ public class ShardPipelineWorker {
         private ShardMetrics metrics;
         private LookupBatchPrefetcher lookupPrefetcher;
         private int lookupBatchSize = 300;
+        private int lookupCompositeBatchSize = 150;
 
         public int getCommitBatchCount() { return commitBatchCount; }
         public void setCommitBatchCount(int commitBatchCount) { this.commitBatchCount = Math.max(1, commitBatchCount); }
@@ -87,6 +94,10 @@ public class ShardPipelineWorker {
         public void setLookupPrefetcher(LookupBatchPrefetcher lookupPrefetcher) { this.lookupPrefetcher = lookupPrefetcher; }
         public int getLookupBatchSize() { return lookupBatchSize; }
         public void setLookupBatchSize(int lookupBatchSize) { this.lookupBatchSize = lookupBatchSize > 0 ? lookupBatchSize : 300; }
+        public int getLookupCompositeBatchSize() { return lookupCompositeBatchSize; }
+        public void setLookupCompositeBatchSize(int lookupCompositeBatchSize) {
+            this.lookupCompositeBatchSize = lookupCompositeBatchSize > 0 ? lookupCompositeBatchSize : 150;
+        }
     }
 
     private static final class WriteTask {
@@ -179,14 +190,19 @@ public class ShardPipelineWorker {
         if (dirtySink != null) {
             dirtySink.setCancelledFlag(cancelled);
         }
+        final long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+        final boolean largeHeap = maxHeapMb >= LARGE_HEAP_THRESHOLD_MB;
+        final int maxCommitBatchCount = largeHeap ? LARGE_HEAP_MAX_COMMIT_BATCH_COUNT : DEFAULT_MAX_COMMIT_BATCH_COUNT;
+        final int maxCombinedCommitRows = largeHeap ? LARGE_HEAP_MAX_COMBINED_COMMIT_ROWS : MAX_COMBINED_COMMIT_ROWS;
+        final int wideTableMaxCells = largeHeap ? LARGE_HEAP_WIDE_TABLE_MAX_CELLS_PER_BATCH : WIDE_TABLE_MAX_CELLS_PER_BATCH;
         final boolean hasLobColumns = detectLobColumns(compiledSource, dsl, targetColMetasByTargetId);
         final int maxColumnCount = detectMaxColumnCount(compiledSource, dsl);
         final boolean isWideTable = maxColumnCount > WIDE_TABLE_COL_THRESHOLD;
         final int effectiveFetchSize = hasLobColumns ? Math.min(Math.max(100, fetchSize), LOB_MAX_FETCH_SIZE) : Math.max(200, fetchSize);
         final int effectiveQueueCap = hasLobColumns ? Math.min(Math.max(2, queueCapacity), 4) : Math.max(4, queueCapacity);
-        final int chunkLimit = hasLobColumns ? 100 : (isWideTable ? 250 : 500);
+        final int chunkLimit = hasLobColumns ? 100 : (isWideTable ? 250 : (largeHeap ? LARGE_HEAP_CHUNK_LIMIT : DEFAULT_CHUNK_LIMIT));
         final int effectiveCommitCount = hasLobColumns
-                ? 1 : Math.min(DEFAULT_MAX_COMMIT_BATCH_COUNT, Math.max(1, opts.getCommitBatchCount()));
+                ? 1 : Math.min(maxCommitBatchCount, Math.max(1, opts.getCommitBatchCount()));
         if (hasLobColumns) {
             log.info("Detected mapped CLOB/BLOB/TEXT columns on shard #{}; auto-throttling fetchSize={}, batchSize<={}, queueCap={}, chunk={}",
                     shardSpec.getShardIndex(), effectiveFetchSize, LOB_MAX_BATCH_SIZE, effectiveQueueCap, chunkLimit);
@@ -303,6 +319,12 @@ public class ShardPipelineWorker {
         final Map<String, TableWriteSession> sessions = new LinkedHashMap<String, TableWriteSession>();
         final Map<String, List<TargetRow>> buffers = new LinkedHashMap<String, List<TargetRow>>();
         final Map<String, Integer> flushThresholds = new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+        final TargetLookupCache targetLookupCache =
+                (transformCtx != null && transformCtx.getTargetLookup() instanceof TargetLookupCache)
+                        ? (TargetLookupCache) transformCtx.getTargetLookup() : null;
+        final TargetLookupCache sourceLookupCache =
+                (transformCtx != null && transformCtx.getSourceLookup() instanceof TargetLookupCache)
+                        ? (TargetLookupCache) transformCtx.getSourceLookup() : null;
         final boolean singleTargetSession = dsl.getTargets().size() == 1;
         final boolean useAsyncWriter = opts.isEnableAsyncWriter() && opts.getWriterExecutor() != null;
         final BlockingQueue<WriteTask> writeQueue = useAsyncWriter
@@ -362,9 +384,9 @@ public class ShardPipelineWorker {
                 int colCount = Math.max(orderedCols.size(),
                         compiledSource != null && compiledSource.getColumnAliases() != null
                                 ? compiledSource.getColumnAliases().size() : 0);
-                int triggerSize = Math.min(MAX_COMBINED_COMMIT_ROWS, Math.max(bs, bs * effectiveCommitCount));
+                int triggerSize = Math.min(maxCombinedCommitRows, Math.max(bs, bs * effectiveCommitCount));
                 if (!hasLobColumns && colCount > WIDE_TABLE_COL_THRESHOLD) {
-                    int wideCap = Math.max(500, WIDE_TABLE_MAX_CELLS_PER_BATCH / colCount);
+                    int wideCap = Math.max(500, wideTableMaxCells / colCount);
                     if (wideCap < triggerSize) {
                         triggerSize = wideCap;
                         log.info("Wide table detected ({} cols) on shard #{} target {}; adapting flush triggerSize={}",
@@ -415,16 +437,13 @@ public class ShardPipelineWorker {
             // 3. Consume chunks -> batch prefetch lookups -> transform -> dispatch micro-batches (sync or async double-buffered)
             TransformEngine.PreparedTransformPlan preparedPlan = null;
             TransformEngine.ReusableRowEnv reusableEnv = null;
-            final TargetLookupCache targetLookupCache =
-                    (transformCtx != null && transformCtx.getTargetLookup() instanceof TargetLookupCache)
-                            ? (TargetLookupCache) transformCtx.getTargetLookup() : null;
-            final TargetLookupCache sourceLookupCache =
-                    (transformCtx != null && transformCtx.getSourceLookup() instanceof TargetLookupCache)
-                            ? (TargetLookupCache) transformCtx.getSourceLookup() : null;
             LookupBatchPrefetcher lookupPrefetcher = opts.getLookupPrefetcher();
             final int lookupBatchSize = opts.getLookupBatchSize() > 0 ? opts.getLookupBatchSize() : 300;
-            boolean hasAnyLookups = (lookupPrefetcher != null && lookupPrefetcher.hasAnyLookups())
-                    || ((targetLookupCache != null || sourceLookupCache != null) && LookupBatchPrefetcher.hasAnyLookups(dsl));
+            final int lookupCompositeBatchSize = opts.getLookupCompositeBatchSize() > 0 ? opts.getLookupCompositeBatchSize() : 150;
+            boolean hasAnyLookups = (lookupPrefetcher != null
+                    && (lookupPrefetcher.hasTargetLookups() || lookupPrefetcher.hasActiveSourceLookups()))
+                    || (lookupPrefetcher == null && (targetLookupCache != null || sourceLookupCache != null)
+                    && LookupBatchPrefetcher.hasAnyLookups(dsl));
             final TransformEngine.TargetRowSink rowSink = new TransformEngine.TargetRowSink() {
                 @Override
                 public void accept(String targetKey, TargetRow targetRow) {
@@ -452,135 +471,158 @@ public class ShardPipelineWorker {
                 RowSchema rowSchema = schemaRef.get();
                 if (preparedPlan == null && rowSchema != null) {
                     preparedPlan = transformEngine.preparePlan(
-                            rowSchema, dsl, targetColMetasByTargetId, opts.isEnableClientNotNullPrecheck());
+                            rowSchema, dsl, targetColMetasByTargetId,
+                            opts.isEnableClientNotNullPrecheck(),
+                            compiledSource != null ? compiledSource.getPushedSourceLookups() : null);
                     reusableEnv = preparedPlan.newReusableEnv();
                 }
                 if (lookupPrefetcher == null && rowSchema != null
                         && (targetLookupCache != null || sourceLookupCache != null) && hasAnyLookups) {
                     lookupPrefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
-                    hasAnyLookups = lookupPrefetcher.hasAnyLookups();
+                    if (compiledSource != null && !compiledSource.getPushedSourceLookupKeys().isEmpty()) {
+                        lookupPrefetcher.markPushedSourceLookups(compiledSource.getPushedSourceLookupKeys());
+                    }
+                    hasAnyLookups = lookupPrefetcher.hasTargetLookups() || lookupPrefetcher.hasActiveSourceLookups();
                 }
-                if (lookupPrefetcher != null && rowSchema != null && !chunk.isEmpty()
-                        && (targetLookupCache != null || sourceLookupCache != null)) {
-                    if (paused.get() && !hasCommitted.get()) {
-                        stopBeforeCommit.set(true);
-                        metrics.pausedBeforeCommit = true;
-                        break;
+                boolean chunkScopeActive = false;
+                if (!chunk.isEmpty() && (targetLookupCache != null || sourceLookupCache != null)) {
+                    if (targetLookupCache != null) {
+                        targetLookupCache.beginChunkPrefetchScope();
                     }
-                    if (!cancelled.get() && !writerAborted.get() && !dirtySink.isFused()) {
-                        lookupPrefetcher.prefetchChunk(
-                                chunk, rowSchema, targetLookupCache, sourceLookupCache, lookupBatchSize, cancelled);
+                    if (sourceLookupCache != null) {
+                        sourceLookupCache.beginChunkPrefetchScope();
                     }
+                    chunkScopeActive = true;
                 }
-
-                long chunkRead = 0L;
-                long lastReadFlushMs = hasAnyLookups ? System.currentTimeMillis() : 0L;
-                for (int rIdx = 0; rIdx < chunk.size(); rIdx++) {
-                    RowData row = chunk.get(rIdx);
-                    chunk.set(rIdx, null);
-                    if (cancelled.get() || writerAborted.get() || dirtySink.isFused()) {
-                        break;
-                    }
-                    if (paused.get() && !hasCommitted.get()) {
-                        stopBeforeCommit.set(true);
-                        metrics.pausedBeforeCommit = true;
-                        break;
-                    }
-                    chunkRead++;
-                    try {
-                        transformEngine.transformRowInto(
-                                row, rowSchema, dsl, targetColMetasByTargetId,
-                                tgtDialect.typeMapper(), transformCtx, preparedPlan, reusableEnv, rowSink);
-
-                        boolean anyThresholdHit = false;
-                        boolean firstLookupFlush = hasAnyLookups && !hasCommitted.get();
-                        for (Map.Entry<String, List<TargetRow>> entry : buffers.entrySet()) {
-                            String tKey = entry.getKey();
-                            List<TargetRow> buf = entry.getValue();
-                            int triggerSize = flushThresholds.get(tKey).intValue();
-                            int effectiveTrigger = firstLookupFlush ? Math.min(triggerSize, 1000) : triggerSize;
-                            if (buf.size() >= effectiveTrigger) {
-                                anyThresholdHit = true;
-                                break;
-                            }
+                try {
+                    if (lookupPrefetcher != null && rowSchema != null && !chunk.isEmpty()
+                            && (targetLookupCache != null || sourceLookupCache != null)) {
+                        if (paused.get() && !hasCommitted.get()) {
+                            stopBeforeCommit.set(true);
+                            metrics.pausedBeforeCommit = true;
+                            break;
                         }
-                        if (anyThresholdHit) {
-                            if (paused.get() && !hasCommitted.get()) {
-                                stopBeforeCommit.set(true);
-                                metrics.pausedBeforeCommit = true;
-                            } else {
-                                hasCommitted.set(true);
-                                // Flush ALL non-empty targets in declared order (dsl.targets order) so parent tables
-                                // always flush & commit before child tables in 1:N multi-target jobs (preventing FK violations).
-                                for (Map.Entry<String, List<TargetRow>> entry : buffers.entrySet()) {
-                                    String tKey = entry.getKey();
-                                    List<TargetRow> buf = entry.getValue();
-                                    if (buf.isEmpty()) {
-                                        continue;
-                                    }
-                                    int triggerSize = flushThresholds.get(tKey).intValue();
-                                    if (useAsyncWriter) {
-                                        // Swap ownership for zero-copy double buffering
-                                        entry.setValue(new ArrayList<TargetRow>(Math.min(triggerSize, 4096)));
-                                        if (!offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), buf),
-                                                cancelled, stopBeforeCommit, writerAborted, dirtySink)) {
-                                            releaseRowBuffer(buf);
-                                            break;
+                        if (!cancelled.get() && !writerAborted.get() && !dirtySink.isFused()) {
+                            lookupPrefetcher.prefetchChunk(
+                                    chunk, rowSchema, targetLookupCache, sourceLookupCache,
+                                    lookupBatchSize, lookupCompositeBatchSize, cancelled);
+                        }
+                    }
+
+                    long chunkRead = 0L;
+                    long lastReadFlushMs = hasAnyLookups ? System.currentTimeMillis() : 0L;
+                    for (int rIdx = 0; rIdx < chunk.size(); rIdx++) {
+                        RowData row = chunk.get(rIdx);
+                        chunk.set(rIdx, null);
+                        if (cancelled.get() || writerAborted.get() || dirtySink.isFused()) {
+                            break;
+                        }
+                        if (paused.get() && !hasCommitted.get()) {
+                            stopBeforeCommit.set(true);
+                            metrics.pausedBeforeCommit = true;
+                            break;
+                        }
+                        chunkRead++;
+                        try {
+                            transformEngine.transformRowInto(
+                                    row, rowSchema, dsl, targetColMetasByTargetId,
+                                    tgtDialect.typeMapper(), transformCtx, preparedPlan, reusableEnv, rowSink);
+
+                            boolean anyThresholdHit = false;
+                            boolean firstLookupFlush = hasAnyLookups && !hasCommitted.get();
+                            for (Map.Entry<String, List<TargetRow>> entry : buffers.entrySet()) {
+                                String tKey = entry.getKey();
+                                List<TargetRow> buf = entry.getValue();
+                                int triggerSize = flushThresholds.get(tKey).intValue();
+                                int effectiveTrigger = firstLookupFlush ? Math.min(triggerSize, 1000) : triggerSize;
+                                if (buf.size() >= effectiveTrigger) {
+                                    anyThresholdHit = true;
+                                    break;
+                                }
+                            }
+                            if (anyThresholdHit) {
+                                if (paused.get() && !hasCommitted.get()) {
+                                    stopBeforeCommit.set(true);
+                                    metrics.pausedBeforeCommit = true;
+                                } else {
+                                    hasCommitted.set(true);
+                                    // Flush ALL non-empty targets in declared order (dsl.targets order) so parent tables
+                                    // always flush & commit before child tables in 1:N multi-target jobs (preventing FK violations).
+                                    for (Map.Entry<String, List<TargetRow>> entry : buffers.entrySet()) {
+                                        String tKey = entry.getKey();
+                                        List<TargetRow> buf = entry.getValue();
+                                        if (buf.isEmpty()) {
+                                            continue;
                                         }
-                                    } else {
-                                        flushBuffer(tKey, sessions.get(tKey), buf, flushThresholds,
-                                                dirtySink, metrics, liveBatchWrite, liveBatchDirty);
+                                        int triggerSize = flushThresholds.get(tKey).intValue();
+                                        if (useAsyncWriter) {
+                                            // Swap ownership for zero-copy double buffering
+                                            entry.setValue(new ArrayList<TargetRow>(Math.min(triggerSize, 4096)));
+                                            if (!offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), buf),
+                                                    cancelled, stopBeforeCommit, writerAborted, dirtySink)) {
+                                                releaseRowBuffer(buf);
+                                                break;
+                                            }
+                                        } else {
+                                            flushBuffer(tKey, sessions.get(tKey), buf, flushThresholds,
+                                                    dirtySink, metrics, liveBatchWrite, liveBatchDirty);
+                                        }
                                     }
                                 }
                             }
+                            if (stopBeforeCommit.get() || writerAborted.get()) {
+                                break;
+                            }
+                        } catch (TransformEngine.TransformRowException trEx) {
+                            if (chunkRead > 0L) {
+                                flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
+                                chunkRead = 0L;
+                                if (hasAnyLookups) {
+                                    lastReadFlushMs = System.currentTimeMillis();
+                                }
+                            }
+                            metrics.dirtyRows.incrementAndGet();
+                            if (liveBatchDirty != null) {
+                                liveBatchDirty.incrementAndGet();
+                            }
+                            String pk = rowSchema != null ? rowSchema.extractSourcePk(row) : row.getSourcePk();
+                            dirtySink.onDirtyRow(trEx.getTargetTable(),
+                                    new TargetRow(pk, row.toMap(rowSchema), trEx.getPartialValues()),
+                                    "TRANSFORM", trEx.getErrorType(), trEx.getMessage());
+                        } catch (Exception transformEx) {
+                            if (chunkRead > 0L) {
+                                flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
+                                chunkRead = 0L;
+                                if (hasAnyLookups) {
+                                    lastReadFlushMs = System.currentTimeMillis();
+                                }
+                            }
+                            metrics.dirtyRows.incrementAndGet();
+                            if (liveBatchDirty != null) {
+                                liveBatchDirty.incrementAndGet();
+                            }
+                            String firstTable = dsl.getTargets().isEmpty() ? "UNKNOWN" : dsl.getTargets().get(0).getTable();
+                            String pk = rowSchema != null ? rowSchema.extractSourcePk(row) : row.getSourcePk();
+                            dirtySink.onDirtyRow(firstTable, new TargetRow(pk, row.toMap(rowSchema), null),
+                                    "TRANSFORM", "TRANSFORM_ERR", transformEx.getMessage());
                         }
-                        if (stopBeforeCommit.get() || writerAborted.get()) {
-                            break;
-                        }
-                    } catch (TransformEngine.TransformRowException trEx) {
-                        if (chunkRead > 0L) {
-                            flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
-                            chunkRead = 0L;
-                            if (hasAnyLookups) {
-                                lastReadFlushMs = System.currentTimeMillis();
+                        if (hasAnyLookups && chunkRead > 0L) {
+                            long now = System.currentTimeMillis();
+                            if (chunkRead >= 50L || (now - lastReadFlushMs) >= 1000L) {
+                                flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
+                                chunkRead = 0L;
+                                lastReadFlushMs = now;
                             }
                         }
-                        metrics.dirtyRows.incrementAndGet();
-                        if (liveBatchDirty != null) {
-                            liveBatchDirty.incrementAndGet();
-                        }
-                        String pk = rowSchema != null ? rowSchema.extractSourcePk(row) : row.getSourcePk();
-                        dirtySink.onDirtyRow(trEx.getTargetTable(),
-                                new TargetRow(pk, row.toMap(rowSchema), trEx.getPartialValues()),
-                                "TRANSFORM", trEx.getErrorType(), trEx.getMessage());
-                    } catch (Exception transformEx) {
-                        if (chunkRead > 0L) {
-                            flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
-                            chunkRead = 0L;
-                            if (hasAnyLookups) {
-                                lastReadFlushMs = System.currentTimeMillis();
-                            }
-                        }
-                        metrics.dirtyRows.incrementAndGet();
-                        if (liveBatchDirty != null) {
-                            liveBatchDirty.incrementAndGet();
-                        }
-                        String firstTable = dsl.getTargets().isEmpty() ? "UNKNOWN" : dsl.getTargets().get(0).getTable();
-                        String pk = rowSchema != null ? rowSchema.extractSourcePk(row) : row.getSourcePk();
-                        dirtySink.onDirtyRow(firstTable, new TargetRow(pk, row.toMap(rowSchema), null),
-                                "TRANSFORM", "TRANSFORM_ERR", transformEx.getMessage());
                     }
-                    if (hasAnyLookups && chunkRead > 0L) {
-                        long now = System.currentTimeMillis();
-                        if (chunkRead >= 50L || (now - lastReadFlushMs) >= 1000L) {
-                            flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
-                            chunkRead = 0L;
-                            lastReadFlushMs = now;
-                        }
+                    if (chunkRead > 0L) {
+                        flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
                     }
-                }
-                if (chunkRead > 0L) {
-                    flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
+                } finally {
+                    if (chunkScopeActive) {
+                        clearChunkScopeQuietly(targetLookupCache);
+                        clearChunkScopeQuietly(sourceLookupCache);
+                    }
                 }
                 if (stopBeforeCommit.get() || cancelled.get() || writerAborted.get() || dirtySink.isFused()) {
                     break;
@@ -663,6 +705,8 @@ public class ShardPipelineWorker {
             }
             return metrics;
         } finally {
+            clearChunkScopeQuietly(targetLookupCache);
+            clearChunkScopeQuietly(sourceLookupCache);
             queue.clear();
             if (!readerFuture.isDone()) {
                 readerFuture.cancel(true);
@@ -716,6 +760,15 @@ public class ShardPipelineWorker {
                     s.close();
                 } catch (Exception ignored) {
                 }
+            }
+        }
+    }
+
+    private static void clearChunkScopeQuietly(TargetLookupCache cache) {
+        if (cache != null) {
+            try {
+                cache.clearChunkPrefetchScope();
+            } catch (Exception ignored) {
             }
         }
     }
