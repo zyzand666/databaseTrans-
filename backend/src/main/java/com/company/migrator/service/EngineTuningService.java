@@ -36,6 +36,8 @@ public class EngineTuningService {
     private static final String TUNING_FILE = "engine-tuning.json";
     private static final String RECOMMENDED_8C32G_JVM_ARGS =
             "java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899";
+    private static final String RECOMMENDED_WINDOWS_JVM_ARGS =
+            "java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899";
 
     private final MigratorProperties properties;
     private final WorkDirManager workDirManager;
@@ -80,6 +82,12 @@ public class EngineTuningService {
         }
         try {
             String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            if (json.startsWith("\uFEFF")) {
+                json = json.substring(1);
+            }
+            if (json.trim().isEmpty()) {
+                return;
+            }
             JsonNode tree = objectMapper.readTree(json);
             EngineTuningConfig saved = objectMapper.readValue(json, EngineTuningConfig.class);
             if (saved != null) {
@@ -115,7 +123,9 @@ public class EngineTuningService {
             view.setCustomized(Files.exists(getConfigFile()));
             view.setDetectedCpuCores(Runtime.getRuntime().availableProcessors());
             view.setDetectedJvmMaxHeapMb(Runtime.getRuntime().maxMemory() / (1024L * 1024L));
+            view.setDetectedOsName(detectOsName());
             view.setRecommended8c32gJvmArgs(RECOMMENDED_8C32G_JVM_ARGS);
+            view.setRecommendedWindowsJvmArgs(RECOMMENDED_WINDOWS_JVM_ARGS);
             return view;
         }
     }
@@ -186,19 +196,42 @@ public class EngineTuningService {
     }
 
     private void persistToFile(EngineTuningConfig cfg) {
+        Path tmp = null;
         try {
             Path dir = workDirManager.getWorkDir();
             if (!Files.exists(dir)) {
                 Files.createDirectories(dir);
             }
             Path target = getConfigFile();
-            Path tmp = dir.resolve(TUNING_FILE + ".tmp");
+            tmp = dir.resolve(TUNING_FILE + ".tmp");
             String json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(cfg);
-            Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            Files.write(tmp, bytes);
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.io.IOException moveEx) {
+                // Windows NTFS / antivirus scanners can briefly lock target on rename; fallback to in-place UTF-8 write
+                Files.write(target, bytes);
+                Files.deleteIfExists(tmp);
+            }
         } catch (Exception ex) {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (Exception ignore) {
+                    // best effort
+                }
+            }
             throw new BizException(ErrorCode.ENGINE_ERR, "持久化性能调优配置失败: " + ex.getMessage(), ex);
         }
+    }
+
+    private static String detectOsName() {
+        String os = System.getProperty("os.name");
+        if (os == null || os.trim().isEmpty()) {
+            return "Unknown";
+        }
+        return os.trim();
     }
 
     private boolean isPoolConfigChanged(EngineTuningConfig req) {
@@ -220,7 +253,8 @@ public class EngineTuningService {
         checkRange("合并提交批次数", c.getDefaultCommitBatchCount(), 1, 10);
         checkRange("读转背压队列深度", c.getDefaultQueueCapacity(), 4, 64);
         checkRange("默认最大脏数据熔断条数", c.getDefaultMaxDirtyRows(), 1, 1000000);
-        if (c.getDefaultMaxDirtyRatio() <= 0.0 || c.getDefaultMaxDirtyRatio() > 1.0) {
+        double dirtyRatio = c.getDefaultMaxDirtyRatio();
+        if (Double.isNaN(dirtyRatio) || Double.isInfinite(dirtyRatio) || dirtyRatio <= 0.0 || dirtyRatio > 1.0) {
             throw new BizException(ErrorCode.INVALID_PARAM, "默认脏数据熔断比例必须在 (0, 1] 之间");
         }
         checkRange("数据源连接池最大连接数", c.getMaxPoolSize(), 10, 128);
@@ -552,7 +586,9 @@ public class EngineTuningService {
         private boolean customized;
         private int detectedCpuCores;
         private long detectedJvmMaxHeapMb;
+        private String detectedOsName;
         private String recommended8c32gJvmArgs;
+        private String recommendedWindowsJvmArgs;
     }
 
     @Data

@@ -87,8 +87,8 @@ final class Jdk8SafeMmapVolume extends Volume {
     }
 
     private final File file;
-    private final RandomAccessFile raf;
-    private final FileChannel fileChannel;
+    private RandomAccessFile raf;
+    private FileChannel fileChannel;
     private final int sliceShift;
     private final int sliceSize;
     private final int sliceSizeModMask;
@@ -117,9 +117,21 @@ final class Jdk8SafeMmapVolume extends Volume {
             if (target > 0L) {
                 ensureAvailable(target);
             }
-        } catch (IOException e) {
+        } catch (Throwable t) {
             close();
-            throw new DBException.VolumeIOError(e);
+            if (t instanceof DBException) {
+                throw (DBException) t;
+            }
+            if (t instanceof IOException) {
+                throw new DBException.VolumeIOError((IOException) t);
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            throw new DBException.VolumeIOError(new IOException(t));
         }
     }
 
@@ -197,7 +209,18 @@ final class Jdk8SafeMmapVolume extends Volume {
     }
 
     private MappedByteBuffer getSlice(long offset) {
-        return slices[(int) (offset >>> sliceShift)];
+        if (isClosed()) {
+            throw new DBException.VolumeClosed("Volume already closed: " + file);
+        }
+        int idx = (int) (offset >>> sliceShift);
+        MappedByteBuffer[] cur = this.slices;
+        if (idx < 0 || idx >= cur.length) {
+            if (isClosed()) {
+                throw new DBException.VolumeClosed("Volume already closed: " + file);
+            }
+            throw new DBException.VolumeEOF("Offset out of mapped range: " + offset);
+        }
+        return cur[idx];
     }
 
     @Override
@@ -205,24 +228,50 @@ final class Jdk8SafeMmapVolume extends Volume {
         if (offset <= 0L) {
             return;
         }
-        int neededSlices = (int) (((offset - 1L) >>> sliceShift) + 1L);
+        if (isClosed()) {
+            throw new DBException.VolumeClosed("Volume already closed: " + file);
+        }
+        long neededLong = ((offset - 1L) >>> sliceShift) + 1L;
+        if (neededLong > Integer.MAX_VALUE) {
+            throw new DBException.VolumeIOError(new IOException("Requested offset exceeds max slice count: " + offset));
+        }
+        int neededSlices = (int) neededLong;
         if (neededSlices <= slices.length) {
             return;
         }
         growLock.lock();
         try {
+            if (isClosed()) {
+                throw new DBException.VolumeClosed("Volume already closed: " + file);
+            }
             MappedByteBuffer[] cur = this.slices;
             if (neededSlices <= cur.length) {
                 return;
             }
             MappedByteBuffer[] next = Arrays.copyOf(cur, neededSlices);
-            for (int i = cur.length; i < neededSlices; i++) {
-                long mapPos = ((long) i) << sliceShift;
-                next[i] = fileChannel.map(FileChannel.MapMode.READ_WRITE, mapPos, sliceSize);
+            int mappedUpTo = cur.length;
+            try {
+                for (int i = cur.length; i < neededSlices; i++) {
+                    long mapPos = ((long) i) << sliceShift;
+                    next[i] = fileChannel.map(FileChannel.MapMode.READ_WRITE, mapPos, sliceSize);
+                    mappedUpTo = i + 1;
+                }
+                this.slices = next;
+            } catch (Throwable t) {
+                for (int j = cur.length; j < mappedUpTo; j++) {
+                    unmapQuietly(next[j]);
+                }
+                if (t instanceof IOException) {
+                    throw new DBException.VolumeIOError((IOException) t);
+                }
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
+                if (t instanceof RuntimeException) {
+                    throw (RuntimeException) t;
+                }
+                throw new DBException.VolumeIOError(new IOException(t));
             }
-            this.slices = next;
-        } catch (IOException e) {
-            throw new DBException.VolumeIOError(e);
         } finally {
             growLock.unlock();
         }
@@ -233,6 +282,9 @@ final class Jdk8SafeMmapVolume extends Volume {
         int neededSlices = (size <= 0L) ? 0 : (int) (((size - 1L) >>> sliceShift) + 1L);
         growLock.lock();
         try {
+            if (isClosed()) {
+                return;
+            }
             MappedByteBuffer[] cur = this.slices;
             if (neededSlices < cur.length) {
                 MappedByteBuffer[] next = Arrays.copyOf(cur, neededSlices);
@@ -288,7 +340,7 @@ final class Jdk8SafeMmapVolume extends Volume {
             return;
         }
         int pos = (int) (offset & sliceSizeModMask);
-        if (pos + srcSize <= sliceSize) {
+        if ((long) pos + (long) srcSize <= (long) sliceSize) {
             ByteBuffer dup = getSlice(offset).duplicate();
             ((Buffer) dup).position(pos);
             dup.put(src, srcPos, srcSize);
@@ -321,7 +373,7 @@ final class Jdk8SafeMmapVolume extends Volume {
             return;
         }
         int pos = (int) (offset & sliceSizeModMask);
-        if (pos + rem <= sliceSize) {
+        if ((long) pos + (long) rem <= (long) sliceSize) {
             ByteBuffer dup = getSlice(offset).duplicate();
             ((Buffer) dup).position(pos);
             dup.put(buf);
@@ -375,7 +427,7 @@ final class Jdk8SafeMmapVolume extends Volume {
             return;
         }
         int pos = (int) (offset & sliceSizeModMask);
-        if (pos + dstSize <= sliceSize) {
+        if ((long) pos + (long) dstSize <= (long) sliceSize) {
             ByteBuffer dup = getSlice(offset).duplicate();
             ((Buffer) dup).position(pos);
             dup.get(dst, dstPos, dstSize);
@@ -428,15 +480,23 @@ final class Jdk8SafeMmapVolume extends Volume {
         if (syncDisabled || isClosed()) {
             return;
         }
-        MappedByteBuffer[] cur = this.slices;
-        for (int i = 0; i < cur.length; i++) {
-            MappedByteBuffer b = cur[i];
-            if (b != null) {
-                try {
-                    b.force();
-                } catch (Throwable ignored) {
+        growLock.lock();
+        try {
+            if (isClosed()) {
+                return;
+            }
+            MappedByteBuffer[] cur = this.slices;
+            for (int i = 0; i < cur.length; i++) {
+                MappedByteBuffer b = cur[i];
+                if (b != null) {
+                    try {
+                        b.force();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
+        } finally {
+            growLock.unlock();
         }
     }
 

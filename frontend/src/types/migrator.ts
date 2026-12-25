@@ -1353,7 +1353,9 @@ export interface EngineTuningView {
   customized: boolean;
   detectedCpuCores?: number;
   detectedJvmMaxHeapMb?: number;
+  detectedOsName?: string;
   recommended8c32gJvmArgs?: string;
+  recommendedWindowsJvmArgs?: string;
 }
 
 export interface EngineTuningUpdateResult {

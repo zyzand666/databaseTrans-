@@ -5347,6 +5347,10 @@ button.shard-cell {
   align-items: start;
 }
 
+.settings-shell--tuning {
+  grid-template-columns: 286px minmax(0, 1fr);
+}
+
 .settings-aside {
   position: sticky;
   top: calc(var(--header-h) + 18px);
@@ -5356,7 +5360,8 @@ button.shard-cell {
 }
 
 @media (max-width: 992px) {
-  .settings-shell {
+  .settings-shell,
+  .settings-shell--tuning {
     grid-template-columns: 1fr;
     gap: 14px;
   }
@@ -5450,6 +5455,101 @@ button.shard-cell {
 .settings-footprint-val {
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.tuning-guardrail-banner {
+  background: var(--status-amber-soft);
+  border: 1px solid var(--status-amber-border);
+  border-radius: var(--radius-lg);
+  padding: 13px 16px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  box-shadow: var(--shadow-xs);
+}
+
+.tuning-guardrail-banner-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tuning-guardrail-icon {
+  color: var(--status-amber);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.tuning-guardrail-title {
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  color: var(--status-amber-text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.tuning-guardrail-desc {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.tuning-env-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+}
+
+.tuning-env-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.tuning-env-btn:hover {
+  color: var(--text-primary);
+}
+
+.tuning-env-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--brand-text);
+  border-color: var(--brand-border);
+  box-shadow: var(--shadow-xs);
+  font-weight: 650;
+}
+
+.tuning-env-btn:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+}
+
+@media (max-width: 720px) {
+  .tuning-guardrail-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 .settings-preset-grid {

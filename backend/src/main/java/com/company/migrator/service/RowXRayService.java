@@ -95,7 +95,7 @@ public class RowXRayService {
     private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
     private static final Pattern SEQ_NEXT_PATTERN = Pattern.compile("\\b(?:seqNext|tableSeq)\\s*\\(");
     private static final Pattern SNOWFLAKE_PATTERN = Pattern.compile("\\bsnowflake\\s*\\(");
-    private static final Pattern UUID_PATTERN = Pattern.compile("\\buuid(?:32)?\\s*\\(");
+    private static final Pattern UUID_PATTERN = Pattern.compile("\\buuid(?:7(?:_32)?|32)?\\s*\\(");
     private static final Pattern NOW_PATTERN = Pattern.compile("\\bnow\\s*\\(");
     private static final Pattern CTX_VAR_REF_PATTERN = Pattern.compile("^\\$ctx\\.([A-Za-z0-9_]+)$");
     private static final Pattern PG_DEFAULT_CAST_PATTERN = Pattern.compile("::[A-Za-z0-9_\\s\"()\\[\\]]+$");

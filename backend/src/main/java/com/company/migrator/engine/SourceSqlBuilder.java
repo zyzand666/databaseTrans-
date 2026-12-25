@@ -819,32 +819,28 @@ public class SourceSqlBuilder {
             return cache.get(cacheKey);
         }
         TableMeta result = null;
-        try {
-            TableMeta tm = inspector.inspectTable(conn, resolvedSchema, rawTable);
-            if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
-                result = tm;
-            } else {
-                String upper = rawTable.toUpperCase(Locale.ROOT);
-                if (!upper.equals(rawTable)) {
-                    TableMeta upMeta = inspector.inspectTable(conn, resolvedSchema, upper);
-                    if (upMeta != null && upMeta.getColumns() != null && !upMeta.getColumns().isEmpty()) {
-                        result = upMeta;
-                    }
-                }
-                if (result == null) {
-                    String lower = rawTable.toLowerCase(Locale.ROOT);
-                    if (!lower.equals(rawTable) && !lower.equals(upper)) {
-                        TableMeta lowMeta = inspector.inspectTable(conn, resolvedSchema, lower);
-                        if (lowMeta != null && lowMeta.getColumns() != null && !lowMeta.getColumns().isEmpty()) {
-                            result = lowMeta;
-                        }
-                    }
-                }
+        String upper = rawTable.toUpperCase(Locale.ROOT);
+        String lower = rawTable.toLowerCase(Locale.ROOT);
+        String[] candidates = new String[]{
+                rawTable,
+                upper.equals(rawTable) ? null : upper,
+                (lower.equals(rawTable) || lower.equals(upper)) ? null : lower
+        };
+        for (int i = 0; i < candidates.length; i++) {
+            String candidateTable = candidates[i];
+            if (candidateTable == null) {
+                continue;
             }
-        } catch (Throwable ex) {
-            log.debug("Source-lookup pushdown metadata inspection skipped for {}.{}: {}",
-                    resolvedSchema, rawTable, ex.getMessage());
-            result = null;
+            try {
+                TableMeta tm = inspector.inspectTable(conn, resolvedSchema, candidateTable);
+                if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
+                    result = tm;
+                    break;
+                }
+            } catch (Throwable ex) {
+                log.debug("Source-lookup pushdown metadata probe failed for {}.{}: {}",
+                        resolvedSchema, candidateTable, ex.getMessage());
+            }
         }
         cache.put(cacheKey, result);
         return result;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -12,6 +12,7 @@ import {
   message,
 } from 'antd';
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   ChevronDown,
@@ -20,7 +21,9 @@ import {
   Cpu,
   Database,
   FileText,
+  Laptop,
   Layers,
+  Monitor,
   Network,
   RefreshCw,
   RotateCcw,
@@ -36,6 +39,7 @@ import { PageHeader, StatusPill } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
 
 type TuningSectionId = 'concurrency' | 'pipeline' | 'lookup' | 'features' | 'pool';
+type StartupEnvTab = 'linux_8c32g' | 'windows';
 
 type NormalizedTuningConfig = Required<EngineTuningConfig>;
 
@@ -49,6 +53,11 @@ type BooleanConfigKey = {
 
 const FALLBACK_8C32G_JVM_ARGS =
   'java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899';
+
+const FALLBACK_WINDOWS_JVM_ARGS =
+  'java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899';
+
+const HIGH_MEMORY_HEAP_THRESHOLD_MB = 8192;
 
 const LOOKUP_DEFAULT_FALLBACKS = {
   lookupSmallTablePreloadThreshold: 50000,
@@ -451,8 +460,10 @@ export default function EngineTuningPage() {
   const [view, setView] = useState<EngineTuningView | null>(null);
   const [draft, setDraft] = useState<Required<EngineTuningConfig> | null>(null);
   const [activeSection, setActiveSection] = useState<TuningSectionId>('concurrency');
+  const [startupEnvTab, setStartupEnvTab] = useState<StartupEnvTab>('linux_8c32g');
+  const envTabInitializedRef = useRef(false);
   const [showDiffDetails, setShowDiffDetails] = useState(false);
-  const [copiedJvmArgs, setCopiedJvmArgs] = useState(false);
+  const [copiedJvmEnv, setCopiedJvmEnv] = useState<StartupEnvTab | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -464,6 +475,15 @@ export default function EngineTuningPage() {
       setView(data);
       setDraft(normalizeTuningConfig(data.current));
       setShowDiffDetails(false);
+      if (!envTabInitializedRef.current) {
+        envTabInitializedRef.current = true;
+        const isWin = Boolean(data.detectedOsName && /win/i.test(data.detectedOsName));
+        const isLowHeap =
+          typeof data.detectedJvmMaxHeapMb === 'number' &&
+          data.detectedJvmMaxHeapMb > 0 &&
+          data.detectedJvmMaxHeapMb < HIGH_MEMORY_HEAP_THRESHOLD_MB;
+        setStartupEnvTab(isWin || isLowHeap ? 'windows' : 'linux_8c32g');
+      }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '加载性能调优参数失败');
     } finally {
@@ -517,6 +537,43 @@ export default function EngineTuningPage() {
     return hit ? hit.code : '';
   }, [view, draft]);
 
+  const isWindowsRuntime = useMemo(
+    () => Boolean(view?.detectedOsName && /win/i.test(view.detectedOsName)),
+    [view?.detectedOsName]
+  );
+
+  const lowHeapGuardrail = useMemo(() => {
+    if (!view || !draft) return null;
+    const heapMb = view.detectedJvmMaxHeapMb;
+    if (typeof heapMb !== 'number' || heapMb <= 0 || heapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB) {
+      return null;
+    }
+    const isTurboPreset = matchedPresetCode === 'DEDICATED_8C32G_TURBO';
+    const reasons: string[] = [];
+    if (isTurboPreset) {
+      reasons.push('已选「8C32G 独享服务器极限模式」');
+    }
+    if (draft.maxPoolSize >= 64) {
+      reasons.push(`连接池上限 ${draft.maxPoolSize}（≥64）`);
+    }
+    if (draft.lookupSmallTablePreloadThreshold >= 200000) {
+      reasons.push(`L1 内存预热 ${formatCompactRows(draft.lookupSmallTablePreloadThreshold)}行（≥20万）`);
+    }
+    if (draft.lookupCacheMaxEntries >= 500000) {
+      reasons.push(`热点缓存 ${formatCompactRows(draft.lookupCacheMaxEntries)}条（≥50万）`);
+    }
+    if (reasons.length === 0) {
+      return null;
+    }
+    const heapGbLabel = (heapMb / 1024).toFixed(1);
+    return {
+      heapMb,
+      heapGbLabel,
+      isTurboPreset,
+      reasons,
+    };
+  }, [view, draft, matchedPresetCode]);
+
   const footprint = useMemo(() => {
     if (!draft) return null;
     const peakConns = Math.min(draft.maxPoolSize, draft.maxConcurrentShards * 2 + 2);
@@ -549,15 +606,32 @@ export default function EngineTuningPage() {
     message.info('已放弃未保存修改');
   };
 
-  const handleCopyJvmArgs = async () => {
-    const cmd = view?.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS;
+  const handleCopyJvmArgs = async (targetEnv: StartupEnvTab) => {
+    const cmd =
+      targetEnv === 'windows'
+        ? view?.recommendedWindowsJvmArgs || FALLBACK_WINDOWS_JVM_ARGS
+        : view?.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS;
     const ok = await copyTextToClipboard(cmd);
     if (ok) {
-      setCopiedJvmArgs(true);
-      message.success('已复制 8C32G 推荐启动命令');
-      window.setTimeout(() => setCopiedJvmArgs(false), 1800);
+      setCopiedJvmEnv(targetEnv);
+      message.success(
+        targetEnv === 'windows' ? '已复制 Windows 本机启动命令' : '已复制 8C32G 服务器启动命令'
+      );
+      window.setTimeout(() => {
+        setCopiedJvmEnv((prev) => (prev === targetEnv ? null : prev));
+      }, 1800);
     } else {
       message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const handleFallbackToBalanced = () => {
+    const balanced = view?.presets.find((p) => p.code === 'PRODUCTION_OPTIMAL');
+    if (balanced) {
+      handleApplyPreset(balanced);
+    } else if (normalizedDefaults) {
+      setDraft({ ...normalizedDefaults });
+      message.info('已切换为「生产均衡最优（默认）」参数');
     }
   };
 
@@ -570,7 +644,12 @@ export default function EngineTuningPage() {
       if (res.current) {
         setView((prev) =>
           prev
-            ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
+            ? {
+                ...prev,
+                current: res.current,
+                activeBatchRunning: res.activeBatchRunning,
+                customized: true,
+              }
             : prev
         );
         setDraft(normalizeTuningConfig(res.current));
@@ -593,7 +672,12 @@ export default function EngineTuningPage() {
       if (res.current) {
         setView((prev) =>
           prev
-            ? { ...prev, current: res.current, activeBatchRunning: res.activeBatchRunning }
+            ? {
+                ...prev,
+                current: res.current,
+                activeBatchRunning: res.activeBatchRunning,
+                customized: false,
+              }
             : prev
         );
         setDraft(normalizeTuningConfig(res.current));
@@ -835,8 +919,39 @@ export default function EngineTuningPage() {
         })}
       </div>
 
+      {/* Low-Hardware / Windows Desktop Guardrail Banner (non-blocking) */}
+      {lowHeapGuardrail && (
+        <div className="tuning-guardrail-banner" role="alert">
+          <div className="tuning-guardrail-banner-body">
+            <AlertTriangle size={17} strokeWidth={2} className="tuning-guardrail-icon" />
+            <div style={{ minWidth: 0 }}>
+              <div className="tuning-guardrail-title">
+                <span>
+                  低堆内存安全护栏：当前 JVM 最大堆仅{' '}
+                  <span className="mono">{lowHeapGuardrail.heapGbLabel} GB</span>（&lt; 8 GB）
+                </span>
+                <StatusPill tone="amber" mono>
+                  {view?.detectedOsName || '当前主机'} · {view?.detectedCpuCores ?? '-'}C
+                </StatusPill>
+              </div>
+              <div className="tuning-guardrail-desc">
+                触发项：<span className="mono">{lowHeapGuardrail.reasons.join(' / ')}</span>。
+                在普通 Windows 办公电脑或低堆环境中直接保存 8C32G 极限配置，可能触发堆内存 OOM
+                或耗尽数据库连接池；建议 Windows 本机保持「生产均衡最优（默认）」，或先按左侧启动命令调大{' '}
+                <span className="mono">-Xmx</span> 后再启用（若确为预览或即将迁移至 8C32G 服务器，仍可直接保存）。
+              </div>
+            </div>
+          </div>
+          <Space size={8} style={{ flexShrink: 0 }}>
+            <Button size="small" onClick={handleFallbackToBalanced}>
+              切回生产均衡最优
+            </Button>
+          </Space>
+        </div>
+      )}
+
       {/* Vercel / Linear Sidebar Settings Layout */}
-      <div className="settings-shell">
+      <div className="settings-shell settings-shell--tuning">
         <aside className="settings-aside">
           <nav className="settings-nav-card" aria-label="引擎性能调优分组">
             <div className="settings-nav-heading">调优参数分组</div>
@@ -963,7 +1078,7 @@ export default function EngineTuningPage() {
             </div>
           )}
 
-          {/* Dedicated 8C32G Production Deployment JVM Advice */}
+          {/* Dual-Environment Startup & Runtime Card (8C32G Linux Server | Windows Local PC) */}
           {view && (
             <div className="settings-footprint-card">
               <div
@@ -986,64 +1101,143 @@ export default function EngineTuningPage() {
                     gap: 6,
                   }}
                 >
-                  <Server size={13} strokeWidth={1.9} />
-                  独享 8C32G 生产部署 JVM 建议
+                  <Monitor size={13} strokeWidth={1.9} />
+                  双环境部署与 JVM 启动命令
                 </span>
                 {typeof view.detectedJvmMaxHeapMb === 'number' && view.detectedJvmMaxHeapMb > 0 && (
                   <StatusPill
-                    tone={view.detectedJvmMaxHeapMb >= 6144 ? 'green' : 'blue'}
+                    tone={view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB ? 'green' : 'blue'}
                     dot
                   >
-                    {view.detectedJvmMaxHeapMb >= 6144 ? '大堆模式' : '轻量堆'}
+                    {view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB
+                      ? '高内存服务器'
+                      : isWindowsRuntime
+                      ? '本机桌面环境'
+                      : '标准/轻量堆'}
                   </StatusPill>
                 )}
               </div>
 
-              {(typeof view.detectedCpuCores === 'number' || typeof view.detectedJvmMaxHeapMb === 'number') && (
-                <>
-                  <div className="settings-footprint-row">
-                    <span>当前实测 CPU 核数</span>
-                    <span className="mono settings-footprint-val">
-                      {view.detectedCpuCores ?? '-'} 核
-                    </span>
-                  </div>
-                  <div className="settings-footprint-row">
-                    <span>当前 JVM 最大堆</span>
-                    <span className="mono settings-footprint-val">
-                      {formatHeapSize(view.detectedJvmMaxHeapMb)}
-                      {view.detectedJvmMaxHeapMb ? ` (${view.detectedJvmMaxHeapMb.toLocaleString()} MB)` : ''}
-                    </span>
-                  </div>
-                </>
-              )}
-
-              <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                32G 独享服务器推荐 <span className="mono">16G JVM 堆</span>（自动解锁 250 万行{' '}
-                <span className="mono">IdMapStore</span> 热缓存与 4 批合并提交）+ 余下{' '}
-                <span className="mono">16G OS Page Cache</span> 加速堆外 <span className="mono">MapDB</span> L2 索引。
+              <div className="settings-footprint-row">
+                <span>当前操作系统</span>
+                <span className="mono settings-footprint-val" style={{ textAlign: 'right' }}>
+                  {view.detectedOsName || '未知'}
+                </span>
+              </div>
+              <div className="settings-footprint-row">
+                <span>当前实测 CPU</span>
+                <span className="mono settings-footprint-val">
+                  {view.detectedCpuCores ?? '-'} 核
+                </span>
+              </div>
+              <div className="settings-footprint-row">
+                <span>当前 JVM 最大堆</span>
+                <span className="mono settings-footprint-val">
+                  {formatHeapSize(view.detectedJvmMaxHeapMb)}
+                  {view.detectedJvmMaxHeapMb
+                    ? ` (${view.detectedJvmMaxHeapMb.toLocaleString()} MB)`
+                    : ''}
+                </span>
               </div>
 
               <div
-                className="terminal-box"
-                style={{
-                  padding: '8px 10px',
-                  fontSize: '11px',
-                  lineHeight: 1.5,
-                  wordBreak: 'break-all',
-                  maxHeight: 112,
-                }}
+                className="tuning-env-switch"
+                role="tablist"
+                aria-label="部署环境启动命令切换"
               >
-                {view.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={startupEnvTab === 'linux_8c32g'}
+                  className={`tuning-env-btn${startupEnvTab === 'linux_8c32g' ? ' is-active' : ''}`}
+                  onClick={() => setStartupEnvTab('linux_8c32g')}
+                >
+                  <Server size={12} strokeWidth={1.9} />
+                  <span>内网 8C32G 服务器</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={startupEnvTab === 'windows'}
+                  className={`tuning-env-btn${startupEnvTab === 'windows' ? ' is-active' : ''}`}
+                  onClick={() => setStartupEnvTab('windows')}
+                >
+                  <Laptop size={12} strokeWidth={1.9} />
+                  <span>Windows 本机运行</span>
+                </button>
               </div>
 
-              <Button
-                size="small"
-                block
-                icon={copiedJvmArgs ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} strokeWidth={1.9} />}
-                onClick={() => void handleCopyJvmArgs()}
-              >
-                {copiedJvmArgs ? '已复制启动命令' : '一键复制 8C32G 启动命令'}
-              </Button>
+              {startupEnvTab === 'linux_8c32g' ? (
+                <>
+                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                    32G 独享服务器推荐 <span className="mono">-Xms8g -Xmx16g</span>，余下{' '}
+                    <span className="mono">16G OS Page Cache</span> 专供堆外{' '}
+                    <span className="mono">MapDB</span> L2 索引与 <span className="mono">IdMapStore</span>{' '}
+                    高速缓存，可拉满 50 万 L1 / 500 万 L2 预热。
+                  </div>
+                  <div
+                    className="terminal-box"
+                    style={{
+                      padding: '8px 10px',
+                      fontSize: '11px',
+                      lineHeight: 1.5,
+                      wordBreak: 'break-all',
+                      maxHeight: 112,
+                    }}
+                  >
+                    {view.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS}
+                  </div>
+                  <Button
+                    size="small"
+                    block
+                    icon={
+                      copiedJvmEnv === 'linux_8c32g' ? (
+                        <Check size={12} strokeWidth={2.2} />
+                      ) : (
+                        <Copy size={12} strokeWidth={1.9} />
+                      )
+                    }
+                    onClick={() => void handleCopyJvmArgs('linux_8c32g')}
+                  >
+                    {copiedJvmEnv === 'linux_8c32g' ? '已复制 8C32G 启动命令' : '复制 8C32G 服务器启动命令'}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                    16G 办公机推荐 <span className="mono">-Xms1g -Xmx4g</span>（8G 内存 PC 建议改用{' '}
+                    <span className="mono">-Xmx2g</span>）并保持「生产均衡最优」；堆外{' '}
+                    <span className="mono">MapDB</span> L2 与 <span className="mono">IdMapStore</span>{' '}
+                    自动适配小堆并在批次结束后干净释放 Windows NTFS 文件锁。
+                  </div>
+                  <div
+                    className="terminal-box"
+                    style={{
+                      padding: '8px 10px',
+                      fontSize: '11px',
+                      lineHeight: 1.5,
+                      wordBreak: 'break-all',
+                      maxHeight: 112,
+                    }}
+                  >
+                    {view.recommendedWindowsJvmArgs || FALLBACK_WINDOWS_JVM_ARGS}
+                  </div>
+                  <Button
+                    size="small"
+                    block
+                    icon={
+                      copiedJvmEnv === 'windows' ? (
+                        <Check size={12} strokeWidth={2.2} />
+                      ) : (
+                        <Copy size={12} strokeWidth={1.9} />
+                      )
+                    }
+                    onClick={() => void handleCopyJvmArgs('windows')}
+                  >
+                    {copiedJvmEnv === 'windows' ? '已复制 Windows 启动命令' : '复制 Windows 本机启动命令'}
+                  </Button>
+                </>
+              )}
             </div>
           )}
         </aside>

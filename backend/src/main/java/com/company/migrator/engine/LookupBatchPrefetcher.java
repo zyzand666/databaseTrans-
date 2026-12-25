@@ -753,16 +753,20 @@ public class LookupBatchPrefetcher {
                         int cIdx = colIdxs[k];
                         if (cIdx >= vals.length || vals[cIdx] == null) {
                             anyNull = true;
-                            break;
+                            tuple[k] = null;
+                            continue;
                         }
                         Object transformed = desc.sourceKeyExprs.get(k).apply(vals[cIdx]);
                         if (transformed == null) {
                             anyNull = true;
-                            break;
+                            tuple[k] = null;
+                            continue;
                         }
                         tuple[k] = transformed;
                     }
-                    if (!anyNull) {
+                    if (anyNull) {
+                        cache.cacheNullQueryKeyMiss(desc.batchQuerySpec, tuple);
+                    } else {
                         tuples.add(tuple);
                     }
                 }
@@ -778,6 +782,7 @@ public class LookupBatchPrefetcher {
                 continue;
             }
             List<Object> keys = new ArrayList<Object>(chunk.size());
+            boolean sawNullKey = false;
             for (int r = 0; r < chunk.size(); r++) {
                 RowData row = chunk.get(r);
                 if (row == null) {
@@ -785,16 +790,23 @@ public class LookupBatchPrefetcher {
                 }
                 Object[] vals = row.getValues();
                 if (vals == null || colIdx >= vals.length) {
+                    sawNullKey = true;
                     continue;
                 }
                 Object raw = vals[colIdx];
                 if (raw == null) {
+                    sawNullKey = true;
                     continue;
                 }
                 Object transformed = keyExpr.apply(raw);
                 if (transformed != null) {
                     keys.add(transformed);
+                } else {
+                    sawNullKey = true;
                 }
+            }
+            if (sawNullKey && !desc.dbLookup && desc.batchQuerySpec != null) {
+                cache.cacheNullQueryKeyMiss(desc.batchQuerySpec, new Object[]{null});
             }
             if (keys.isEmpty()) {
                 continue;

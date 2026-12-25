@@ -577,7 +577,7 @@ export default function DryRunDrawer({
 
                         <Space size={12} wrap style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
                           <Tooltip
-                            title={`批量 IN SQL: ${diag.batchSqlCount} 次（预取 ${diag.batchPrefetchedKeys} 个键）· 单点 SQL: ${diag.pointSqlCount} 次 · 缓存命中: ${diag.cacheHits} · 预热命中: ${totalPreloadHits}${offHeapHits > 0 ? `（含堆外 MapDB 命中 ${offHeapHits}）` : ''}`}
+                            title={`批量 IN SQL: ${diag.batchSqlCount || 0} 次（预取 ${diag.batchPrefetchedKeys || 0} 个键）· 单点 SQL: ${diag.pointSqlCount || 0} 次 · 缓存命中: ${diag.cacheHits || 0} · 预热命中: ${totalPreloadHits}${offHeapHits > 0 ? `（含堆外 MapDB 命中 ${offHeapHits}）` : ''}`}
                           >
                             {isPurePreload ? (
                               <span>

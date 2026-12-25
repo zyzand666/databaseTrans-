@@ -27,6 +27,7 @@ public class IdMapStore implements AutoCloseable {
     private static final String META_KINDS_MAP_NAME = "__idmap_meta_kinds";
     private static final long ONE_GB = 1024L * 1024L * 1024L;
     private static final long HEAP_TIER_MID_BYTES = 3L * ONE_GB;
+    private static final long HEAP_TIER_SLICE_BYTES = 4L * ONE_GB;
     private static final long HEAP_TIER_ALLOC_BYTES = 6L * ONE_GB;
     private static final long HEAP_TIER_HIGH_BYTES = 8L * ONE_GB;
     private static final int READ_CACHE_CAP_SMALL_HEAP = 300_000;
@@ -56,14 +57,22 @@ public class IdMapStore implements AutoCloseable {
     }
 
     public IdMapStore(Path batchDir, int readCacheCapacity) {
+        this(batchDir, readCacheCapacity, resolveSliceShift(Runtime.getRuntime().maxMemory()));
+    }
+
+    IdMapStore(Path batchDir, int readCacheCapacity, int sliceShift) {
+        DB openedDb = null;
         try {
             Files.createDirectories(batchDir);
             File dbFile = batchDir.resolve("idmap.db").toFile();
             long maxHeapBytes = Runtime.getRuntime().maxMemory();
             long allocStartBytes = resolveAllocateStartSize(maxHeapBytes);
             long allocIncBytes = resolveAllocateIncrement(maxHeapBytes);
-            this.db = Jdk8SafeMmapVolume.openDb(
-                    dbFile, allocStartBytes, allocIncBytes, 32, false, false);
+            // Use weak-reference JVM shutdown hook so abandoned instances never pin strong DB/mmap refs in MapDB's static map,
+            // while live pooled IdMapStore instances are still flushed & closed cleanly on JVM shutdown.
+            openedDb = Jdk8SafeMmapVolume.openDb(
+                    dbFile, sliceShift, allocStartBytes, allocIncBytes, 32, false, true);
+            this.db = openedDb;
             this.metaKinds = this.db.hashMap(META_KINDS_MAP_NAME, Serializer.STRING, Serializer.STRING)
                     .valueInline()
                     .createOrOpen();
@@ -78,9 +87,26 @@ public class IdMapStore implements AutoCloseable {
             this.readCacheCapacity = Math.max(0, readCacheCapacity);
             this.readCache = new ConcurrentHashMap<String, Object>(
                     Math.min(4096, Math.max(64, this.readCacheCapacity)));
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (openedDb != null) {
+                try {
+                    if (!openedDb.isClosed()) {
+                        openedDb.close();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (e instanceof Error) {
+                throw (Error) e;
+            }
             throw new IllegalStateException("Failed to initialize MapDB IdMapStore at " + batchDir, e);
         }
+    }
+
+    static int resolveSliceShift(long maxHeapBytes) {
+        return maxHeapBytes >= HEAP_TIER_SLICE_BYTES
+                ? Jdk8SafeMmapVolume.DEFAULT_SLICE_SHIFT
+                : Jdk8SafeMmapVolume.TEMP_LOOKUP_SLICE_SHIFT;
     }
 
     static int resolveAutoReadCacheCapacity(long maxHeapBytes) {

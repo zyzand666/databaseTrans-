@@ -2890,6 +2890,8 @@ export function applyFieldIntent(
     fm.constVal = intent.constVal;
     fm.sourceCol = undefined;
     fm.expr = undefined;
+    fm.dictCode = undefined;
+    fm.transforms = [];
   } else if (intent.kind === 'RAW_EXPR') {
     const prevSharedFormulaCtx =
       prevIntent.kind === 'RAW_EXPR' && prevIntent.backedByCtxVar ? prevIntent.backedByCtxVar : undefined;
@@ -2907,6 +2909,7 @@ export function applyFieldIntent(
       fm.expr = `$ctx.${canonicalName}`;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       if (existingCv) {
         const nextRaw = intent.expr.trim();
         existingCv.expr = nextRaw;
@@ -2923,6 +2926,7 @@ export function applyFieldIntent(
       fm.expr = intent.expr;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
     }
   } else if (intent.kind === 'PARENT_PK') {
     const keyExpr = intent.trimKey ? `trim(${intent.localCol.trim()})` : intent.localCol.trim();
@@ -2932,6 +2936,7 @@ export function applyFieldIntent(
     fm.expr = fb !== undefined ? `coalesce(${call}, ${fb})` : call;
     fm.sourceCol = undefined;
     fm.constVal = undefined;
+    fm.dictCode = undefined;
     maybeAddDependsOn();
   } else if (intent.kind === 'SHARED_SPLIT_PK') {
     // Reuse ANY sibling non-exploded target's ID_GEN / RAW_EXPR / $ctx field via row-level $ctx
@@ -3026,6 +3031,7 @@ export function applyFieldIntent(
     fm.expr = `$ctx.${varName}`;
     fm.sourceCol = undefined;
     fm.constVal = undefined;
+    fm.dictCode = undefined;
     outcome.mergedIntoCtxVar = varName;
 
     // Synchronize route guard across ALL consumers (handles newly hoisted & legacy existing $ctx vars,
@@ -3074,6 +3080,7 @@ export function applyFieldIntent(
       fm.expr = `$ctx.${varName}`;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = varName;
 
       if (effectiveExpose) {
@@ -3114,6 +3121,7 @@ export function applyFieldIntent(
       fm.expr = rawGenExpr;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
     }
 
     if (opts.isTargetPkCol && target.pkStrategy?.mode === 'KEEP_SOURCE') {
@@ -3181,6 +3189,7 @@ export function applyFieldIntent(
       fm.expr = buildCtxColAccessExpr(prevBackedCtx, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = prevBackedCtx;
       if (isTarget) maybeAddDependsOn();
       finalizeCleanupAndGuardSync();
@@ -3230,6 +3239,10 @@ export function applyFieldIntent(
       fm.expr = buildCtxColAccessExpr(matchedCtxDef.name, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
+      if (prevBackedCtx && matchedCtxDef.name.toLowerCase() === prevBackedCtx.toLowerCase()) {
+        outcome.splitFromSharedCtx = undefined;
+      }
       outcome.mergedIntoCtxVar = matchedCtxDef.name;
       if (isTarget) maybeAddDependsOn();
       finalizeCleanupAndGuardSync();
@@ -3281,6 +3294,7 @@ export function applyFieldIntent(
       fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = varName;
       if (isTarget) maybeAddDependsOn();
       finalizeCleanupAndGuardSync();
@@ -3309,6 +3323,7 @@ export function applyFieldIntent(
       fm.expr = `dbLookup(${args.join(', ')})`;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
     } else if (canUseDirectSourceSql && (!prevBackedCtx || prevPeers.length > 0)) {
       const fullTable = effSchema ? `${effSchema}.${intent.table.trim()}` : intent.table.trim();
       const whereParts = validConds.map((c) => `${c.col.trim()} = ?`);
@@ -3325,6 +3340,7 @@ export function applyFieldIntent(
       fm.expr = fb !== undefined ? `coalesce(${guarded}, ${fb})` : guarded;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
     } else {
       // Use $ctx targetRow/sourceRow (reuse old varName if this field was its sole owner!)
       const reuseOldVar = prevBackedCtx && prevPeers.length === 0 ? prevBackedCtx : undefined;
@@ -3349,6 +3365,7 @@ export function applyFieldIntent(
       fm.expr = buildCtxColAccessExpr(varName, intent.returnCol, intent.defaultVal, intent.defaultValIsNumeric);
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = varName;
     }
     if (isTarget) maybeAddDependsOn();
@@ -3385,6 +3402,7 @@ export function applyFieldIntent(
       );
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = varName;
     } else {
       const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
@@ -3392,6 +3410,7 @@ export function applyFieldIntent(
       fm.expr = fb !== undefined ? `coalesce(${call}, ${fb})` : call;
       fm.sourceCol = undefined;
       fm.constVal = undefined;
+      fm.dictCode = undefined;
     }
     if (isTarget) maybeAddDependsOn();
   }

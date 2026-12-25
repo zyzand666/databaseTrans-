@@ -154,8 +154,11 @@ public class OffHeapLookupStore implements AutoCloseable {
             this.bestOrderMap = hasOrderBy
                     ? this.db.hashMap("lkp_ord", Serializer.STRING, Serializer.BYTE_ARRAY).create()
                     : null;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             closeQuietlyOnInitFailure();
+            if (e instanceof Error) {
+                throw (Error) e;
+            }
             throw new IllegalStateException("Failed to initialize OffHeapLookupStore in " + tempDir, e);
         }
     }
@@ -708,6 +711,26 @@ public class OffHeapLookupStore implements AutoCloseable {
                 }
             } catch (Exception e) {
                 f.deleteOnExit();
+            }
+        }
+        Path parent = dbFilePath.getParent();
+        Path namePath = dbFilePath.getFileName();
+        if (parent != null && namePath != null && Files.isDirectory(parent)) {
+            String prefix = namePath.toString() + ".";
+            try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(parent)) {
+                for (Path p : ds) {
+                    Path fn = p.getFileName();
+                    if (fn != null && fn.toString().startsWith(prefix) && Files.isRegularFile(p)) {
+                        try {
+                            if (!Files.deleteIfExists(p)) {
+                                p.toFile().deleteOnExit();
+                            }
+                        } catch (Exception ignored) {
+                            p.toFile().deleteOnExit();
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
             }
         }
     }

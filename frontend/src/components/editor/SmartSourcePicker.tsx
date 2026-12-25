@@ -126,11 +126,11 @@ const TAB_ITEMS: Array<{ id: PickerTab; label: string; desc: string; icon: React
   { id: 'CONST_EXPR', label: '固定值 / 公式', desc: '常量与自定义', icon: <Code2 size={14} strokeWidth={1.9} /> },
 ];
 
-const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string }> = [
+const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string; badge?: string }> = [
   { id: 'TABLE_SEQ', title: '业务序列表', desc: '带前缀补零，迁完自动更新' },
   { id: 'SEQ_NEXT', title: '纯数字自增', desc: '按表连续递增' },
   { id: 'SNOWFLAKE', title: '雪花 ID', desc: '全局唯一长数字' },
-  { id: 'UUID7_32', title: '32位有序 UUIDv7', desc: '按时间递增，百万行写主键不裂页' },
+  { id: 'UUID7_32', title: '32位有序 UUIDv7', desc: '按时间递增，百万行写主键不裂页', badge: '推荐' },
   { id: 'UUID32', title: '32位 UUID', desc: '无连字符紧凑随机ID' },
   { id: 'UUID', title: '36位 UUID', desc: '标准带连字符随机ID' },
 ];
@@ -1142,6 +1142,7 @@ export default function SmartSourcePicker({
       conditions: item.conditions.map((c) => ({ ...c })),
       orderByCol: item.orderByCol || '',
       orderDir: item.orderDir || 'DESC',
+      returnCol: '',
     }));
     // Suggest returnCol matching current target column name if present
     const loader = isTgt ? loadTargetTableColumns : loadSourceTableColumns;
@@ -1153,7 +1154,11 @@ export default function SmartSourcePicker({
             (c) => c.name.toLowerCase() === (field.targetCol || '').toLowerCase()
           );
           if (exact) {
-            setDraft((prev) => ({ ...prev, returnCol: exact.name }));
+            setDraft((prev) =>
+              prev.table.toLowerCase() === item.table.toLowerCase() && !prev.returnCol
+                ? { ...prev, returnCol: exact.name }
+                : prev
+            );
           }
         })
         .catch(() => {});
@@ -1614,7 +1619,36 @@ export default function SmartSourcePicker({
           <Segmented
             size="small"
             value={draft.visualOrSql}
-            onChange={(v) => setDraft((prev) => ({ ...prev, visualOrSql: v as 'VISUAL' | 'SQL' }))}
+            onChange={(v) => {
+              const nextMode = v as 'VISUAL' | 'SQL';
+              setDraft((prev) => {
+                if (nextMode === 'SQL' && !prev.sqlText.trim() && prev.table.trim()) {
+                  const defaultSideSchema = isTgt ? targetSchema : sourceSchema;
+                  const effSchema = prev.schema.trim() || defaultSideSchema?.trim();
+                  const fullTbl = effSchema ? `${effSchema}.${prev.table.trim()}` : prev.table.trim();
+                  const selCol = prev.returnCol.trim() || '*';
+                  const validConds = prev.conditions.filter((c) => c.col.trim() && c.val.trim());
+                  const whereSql = validConds.length
+                    ? ` WHERE ${validConds.map((c) => `${c.col.trim()} = ?`).join(' AND ')}`
+                    : '';
+                  const orderSql = prev.orderByCol.trim()
+                    ? ` ORDER BY ${prev.orderByCol.trim()} ${prev.orderDir || 'DESC'}`
+                    : '';
+                  const seedArgs = validConds.map((c) =>
+                    c.valType === 'SOURCE_COL'
+                      ? c.val.trim()
+                      : `'${c.val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+                  );
+                  return {
+                    ...prev,
+                    visualOrSql: nextMode,
+                    sqlText: `SELECT ${selCol} FROM ${fullTbl}${whereSql}${orderSql}`,
+                    sqlArgs: seedArgs,
+                  };
+                }
+                return { ...prev, visualOrSql: nextMode };
+              });
+            }}
             options={[
               { label: '表单选表', value: 'VISUAL' },
               { label: '手写 SQL', value: 'SQL' },
@@ -2834,27 +2868,39 @@ export default function SmartSourcePicker({
 
               <div className="ssp-gen-grid">
                 {GEN_MODE_CARDS.map((card) => {
-                  const isSelected =
-                    genType === card.id || (card.id === 'UUID7_32' && genType === 'UUID7');
+                  const isUuid736 = card.id === 'UUID7_32' && genType === 'UUID7';
+                  const isSelected = genType === card.id || isUuid736;
+                  const displayTitle = isUuid736 ? '36位有序 UUIDv7' : card.title;
                   return (
                     <div key={card.id} className={`ssp-gen-card-wrap${isSelected ? ' is-selected' : ''}`}>
                       <button
                         type="button"
                         className={`ssp-gen-card${isSelected ? ' is-selected' : ''}`}
                         onClick={() => {
-                          if (!(card.id === 'UUID7_32' && genType === 'UUID7')) {
+                          if (!isUuid736) {
                             setGenType(card.id);
                           }
                         }}
                       >
-                        <div className="ssp-gen-card-title">{card.title}</div>
+                        <div
+                          className="ssp-gen-card-title"
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}
+                        >
+                          <span>{displayTitle}</span>
+                          {card.badge && (
+                            <StatusPill
+                              tone="violet"
+                              style={{ fontSize: 10, padding: '0 5px', lineHeight: 1.45, fontWeight: 600 }}
+                            >
+                              {card.badge}
+                            </StatusPill>
+                          )}
+                        </div>
                         <div className="ssp-gen-card-desc">{card.desc}</div>
                       </button>
                       <span className="ssp-gen-card-help">
                         <PickerHelpIcon
-                          helpKey={getGenCardHelpKey(
-                            card.id === 'UUID7_32' && genType === 'UUID7' ? 'UUID7' : card.id
-                          )}
+                          helpKey={getGenCardHelpKey(isUuid736 ? 'UUID7' : card.id)}
                           size={12}
                           placement="bottomRight"
                         />
@@ -2908,13 +2954,19 @@ export default function SmartSourcePicker({
                       </Col>
                     </Row>
                     {(() => {
-                      const entry = sortedSeqEntries.find((e) => e.code === genSeqCode);
+                      const entry = sortedSeqEntries.find(
+                        (e) => e.code.toLowerCase() === (genSeqCode || '').trim().toLowerCase()
+                      );
                       if (!entry) return null;
+                      const previewText =
+                        genPadWidth && genPadWidth > 0 && entry.nextPreview !== undefined && entry.nextPreview !== null
+                          ? `${entry.prefix || ''}${String(entry.nextPreview).padStart(genPadWidth, '0')}`
+                          : entry.formattedNextPreview || String(entry.nextPreview);
                       return (
                         <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
                           <span>下一个号：</span>
                           <StatusPill tone="violet" mono>
-                            {entry.formattedNextPreview || String(entry.nextPreview)}
+                            {previewText}
                           </StatusPill>
                           {genPadWidth && genPadWidth > 0 && (
                             <StatusPill tone="blue" mono>

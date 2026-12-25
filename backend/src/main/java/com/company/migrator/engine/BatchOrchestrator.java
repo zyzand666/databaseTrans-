@@ -1208,7 +1208,7 @@ public class BatchOrchestrator {
                             }
                         }
                     }
-                    Path offHeapTempDir = workDirManager.getWorkDir().resolve("tmp");
+                    Path offHeapTempDir = workDirManager.getTmpDir();
                     try {
                         Files.createDirectories(offHeapTempDir);
                     } catch (Exception dirEx) {

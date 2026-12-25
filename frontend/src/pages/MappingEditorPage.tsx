@@ -2263,7 +2263,11 @@ export default function MappingEditorPage() {
       return changed ? next : prev;
     });
 
-    if (toBatch.length === 0) return;
+    if (toBatch.length === 0) {
+      batchValidateSeqRef.current += 1;
+      lastValidatedExprSigRef.current = '';
+      return;
+    }
     const batchSig = toBatch.map((b) => `${b.key}\u0000${b.mode}\u0000${b.expr}`).join('\u0001');
     if (batchSig === lastValidatedExprSigRef.current) return;
 
@@ -2277,6 +2281,7 @@ export default function MappingEditorPage() {
           if (seq !== batchValidateSeqRef.current || !resMap) return;
           const cacheEntries: Array<{ expr: string; result: CachedBatchExprValidation }> = [];
           const latestCols = srcColumnsRef.current;
+          const latestDsl = dslRef.current;
           setExprValidations((prev) => {
             let changed = false;
             const next = { ...prev };
@@ -2284,6 +2289,19 @@ export default function MappingEditorPage() {
               const r = resMap[item.key];
               if (!r) return;
               cacheEntries.push({ expr: item.expr, result: r });
+              // Guard against applying stale async validation after row mode/expr already changed
+              if (item.key.startsWith('fm:') && latestDsl) {
+                const [, tIdxStr, rowUid] = item.key.split(':');
+                const liveTgt = latestDsl.targets?.[Number(tIdxStr)];
+                const liveFm = liveTgt?.fieldMappings?.find((f) => getRowUid(f) === rowUid);
+                if (!liveFm || (liveFm.mode || '').toUpperCase() !== 'EXPR' || (liveFm.expr || '').trim() !== item.expr) {
+                  if (item.key in next) {
+                    delete next[item.key];
+                    changed = true;
+                  }
+                  return;
+                }
+              }
               const evaluated = evaluateBatchResult(r, { ...item.ctx, sourceColumns: latestCols });
               if (!evaluated) {
                 if (item.key in next) {
@@ -2831,7 +2849,7 @@ export default function MappingEditorPage() {
     const selSet = new Set(selectedFieldUids.filter((u) => visibleRowUidSetRef.current.has(u)));
     if (selSet.size === 0) return;
     let removed = 0;
-    updateDsl((d) => {
+    const next = updateDsl((d) => {
       const before = d.targets[activeTargetIdx]?.fieldMappings || [];
       const kept = before.filter((row) => {
         if (selSet.has(getRowUid(row))) {
@@ -2846,6 +2864,21 @@ export default function MappingEditorPage() {
       }
       return d;
     });
+    if (next && removed > 0) {
+      setDebouncedDsl(next);
+      setExprValidations((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        selSet.forEach((u) => {
+          const k = `fm:${activeTargetIdx}:${u}`;
+          if (k in copy) {
+            delete copy[k];
+            changed = true;
+          }
+        });
+        return changed ? copy : prev;
+      });
+    }
     setSelectedFieldUids((prev) => prev.filter((u) => !selSet.has(u)));
     if (removed > 0) {
       message.success(`已删除 ${removed} 行字段映射（可按 Ctrl+Z 立即撤销）`);
@@ -3463,7 +3496,8 @@ export default function MappingEditorPage() {
 
   const handleVisualConnectField = useCallback(
     (sourceCol: string, targetIdx: number, targetCol: string) => {
-      updateDsl((draft) => {
+      let clearedUid: string | null = null;
+      const next = updateDsl((draft) => {
         const tgt = draft.targets[targetIdx];
         if (!tgt) return draft;
         const existIdx = tgt.fieldMappings.findIndex(
@@ -3474,11 +3508,10 @@ export default function MappingEditorPage() {
         );
         if (existIdx >= 0) {
           const cur = tgt.fieldMappings[existIdx];
-          tgt.fieldMappings[existIdx] = {
-            ...cur,
-            mode: cur.mode === 'DICT' ? 'DICT' : 'DIRECT',
-            sourceCol,
-          };
+          clearedUid = getRowUid(cur);
+          const nextMode: FieldMappingSpec['mode'] = cur.mode === 'DICT' ? 'DICT' : 'DIRECT';
+          detachFieldFromRichIntent(draft, targetIdx, existIdx, nextMode);
+          tgt.fieldMappings[existIdx].sourceCol = sourceCol;
         } else {
           tgt.fieldMappings.push({
             targetCol,
@@ -3490,6 +3523,18 @@ export default function MappingEditorPage() {
         }
         return draft;
       });
+      if (next) {
+        setDebouncedDsl(next);
+      }
+      if (clearedUid) {
+        const key = `fm:${targetIdx}:${clearedUid}`;
+        setExprValidations((prev) => {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+      }
       setActiveTargetIdx(targetIdx);
       message.success(`已连线：${sourceCol} → ${targetCol}`);
     },
@@ -3503,35 +3548,72 @@ export default function MappingEditorPage() {
       patch: Partial<FieldMappingSpec>,
       options?: { groupKey?: string }
     ) => {
-      updateDsl(
+      let changedUid: string | null = null;
+      let shouldClearExprVal = false;
+      const next = updateDsl(
         (draft) => {
           const tgt = draft.targets[targetIdx];
           if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
-          const nextRow: FieldMappingSpec = { ...tgt.fieldMappings[rowIdx], ...patch };
-          if ('remark' in patch) {
-            const trimmed = patch.remark?.trim();
+          changedUid = getRowUid(tgt.fieldMappings[rowIdx]);
+          if ('mode' in patch && patch.mode) {
+            const res = detachFieldFromRichIntent(draft, targetIdx, rowIdx, patch.mode);
+            if (patch.mode !== 'EXPR' || res.detachedFromRichIntent) {
+              shouldClearExprVal = true;
+            }
+          }
+          const { mode: _modeHandled, ...restPatch } = patch;
+          const nextRow: FieldMappingSpec = { ...tgt.fieldMappings[rowIdx], ...restPatch };
+          if ('remark' in restPatch) {
+            const trimmed = restPatch.remark?.trim();
             nextRow.remark = trimmed ? trimmed : undefined;
           }
-          if ('remarkUpdatedAt' in patch) {
-            nextRow.remarkUpdatedAt = patch.remarkUpdatedAt || undefined;
+          if ('remarkUpdatedAt' in restPatch) {
+            nextRow.remarkUpdatedAt = restPatch.remarkUpdatedAt || undefined;
           }
           tgt.fieldMappings[rowIdx] = nextRow;
           return draft;
         },
         options
       );
+      if (next && !options?.groupKey) {
+        setDebouncedDsl(next);
+      }
+      if (shouldClearExprVal && changedUid) {
+        const key = `fm:${targetIdx}:${changedUid}`;
+        setExprValidations((prev) => {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+      }
     },
     [updateDsl]
   );
 
   const handleVisualDeleteField = useCallback(
     (targetIdx: number, rowIdx: number) => {
-      updateDsl((draft) => {
+      let removedUid: string | null = null;
+      const next = updateDsl((draft) => {
         const tgt = draft.targets[targetIdx];
         if (!tgt || !tgt.fieldMappings[rowIdx]) return draft;
+        removedUid = getRowUid(tgt.fieldMappings[rowIdx]);
         tgt.fieldMappings.splice(rowIdx, 1);
+        cleanupManagedContextVarsAfterTargetRemoval(draft);
         return draft;
       });
+      if (next) {
+        setDebouncedDsl(next);
+      }
+      if (removedUid) {
+        const key = `fm:${targetIdx}:${removedUid}`;
+        setExprValidations((prev) => {
+          if (!(key in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+      }
       message.info('已断开该字段连线（可按 Ctrl+Z 撤销）');
     },
     [updateDsl]
@@ -5779,7 +5861,7 @@ export default function MappingEditorPage() {
   const handleGridChangeMode = useCallback(
     (uid: string, mode: FieldMappingSpec['mode']) => {
       let detached = false;
-      updateDsl((d) => {
+      const next = updateDsl((d) => {
         const tgt = d.targets?.[activeTargetIdx];
         if (!tgt) return d;
         const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === uid);
@@ -5788,13 +5870,17 @@ export default function MappingEditorPage() {
         detached = res.detachedFromRichIntent;
         return d;
       });
+      if (next) {
+        // Flush immediately so row validation status updates on the same frame (no 220ms stale error flash)
+        setDebouncedDsl(next);
+      }
       if (mode !== 'EXPR' || detached) {
         const key = `fm:${activeTargetIdx}:${uid}`;
         setExprValidations((prev) => {
           if (!(key in prev)) return prev;
-          const next = { ...prev };
-          delete next[key];
-          return next;
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
         });
       }
     },
@@ -5803,7 +5889,8 @@ export default function MappingEditorPage() {
 
   const handleGridChangeSourceCol = useCallback(
     (uid: string, val: string | undefined) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, sourceCol: val }));
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, sourceCol: val }));
+      if (next) setDebouncedDsl(next);
     },
     [activeTargetIdx, updateFieldByUid]
   );
@@ -5843,7 +5930,7 @@ export default function MappingEditorPage() {
       if (!smartPickerUid) return;
       const targetUid = smartPickerUid;
       let outcome: ReturnType<typeof applyFieldIntent> = {};
-      updateDsl((d) => {
+      const next = updateDsl((d) => {
         const tgt = d.targets?.[activeTargetIdx];
         if (!tgt) return d;
         const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === targetUid);
@@ -5851,12 +5938,16 @@ export default function MappingEditorPage() {
         outcome = applyFieldIntent(d, activeTargetIdx, fIdx, intent, opts);
         return d;
       });
+      if (next) {
+        // Flush debouncedDsl immediately so stale FIELD_EXPR_EMPTY / source errors clear on the same frame
+        setDebouncedDsl(next);
+      }
       const key = `fm:${activeTargetIdx}:${targetUid}`;
       setExprValidations((prev) => {
         if (!(key in prev)) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
       });
       const notes: string[] = [];
       if (outcome.addedDependsOn) {
@@ -5886,7 +5977,7 @@ export default function MappingEditorPage() {
     (sourceCol?: string) => {
       if (!smartPickerUid) return;
       const uid = smartPickerUid;
-      updateDsl((d) => {
+      const next = updateDsl((d) => {
         const tgt = d.targets?.[activeTargetIdx];
         if (!tgt) return d;
         const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === uid);
@@ -5897,12 +5988,15 @@ export default function MappingEditorPage() {
         }
         return d;
       });
+      if (next) {
+        setDebouncedDsl(next);
+      }
       const key = `fm:${activeTargetIdx}:${uid}`;
       setExprValidations((prev) => {
         if (!(key in prev)) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
       });
       window.setTimeout(() => {
         fieldGridRef.current?.focusCell(uid, 'clean');
@@ -5943,7 +6037,7 @@ export default function MappingEditorPage() {
 
   const handleGridChangeTargetCol = useCallback(
     (uid: string, val: string) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => {
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => {
         const trimmedVal = (val || '').trim();
         if (!trimmedVal) {
           const nextRow: FieldMappingSpec = {
@@ -5975,20 +6069,23 @@ export default function MappingEditorPage() {
         }
         return nextRow;
       });
+      if (next) setDebouncedDsl(next);
     },
     [activeTargetIdx, updateFieldByUid]
   );
 
   const handleGridChangeTransforms = useCallback(
     (uid: string, val: string[]) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, transforms: val }));
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, transforms: val }));
+      if (next) setDebouncedDsl(next);
     },
     [activeTargetIdx, updateFieldByUid]
   );
 
   const handleGridChangeDictCode = useCallback(
     (uid: string, val: string | undefined) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, dictCode: val }));
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, dictCode: val }));
+      if (next) setDebouncedDsl(next);
     },
     [activeTargetIdx, updateFieldByUid]
   );
@@ -6004,7 +6101,8 @@ export default function MappingEditorPage() {
 
   const handleGridChangeExceedLen = useCallback(
     (uid: string, val: 'ERROR' | 'TRUNCATE') => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, onExceedLen: val }));
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, onExceedLen: val }));
+      if (next) setDebouncedDsl(next);
     },
     [activeTargetIdx, updateFieldByUid]
   );
@@ -6039,7 +6137,15 @@ export default function MappingEditorPage() {
 
   const handleGridApplyFlashFill = useCallback(
     (uid: string, patch: Partial<FieldMappingSpec>, summaryLabel: string) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, ...patch }));
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => ({ ...row, ...patch }));
+      if (next) setDebouncedDsl(next);
+      const key = `fm:${activeTargetIdx}:${uid}`;
+      setExprValidations((prev) => {
+        if (!(key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
       message.success(`魔术填充已应用：${summaryLabel}（可按 Ctrl+Z 撤销）`);
     },
     [activeTargetIdx, updateFieldByUid]
@@ -6047,7 +6153,7 @@ export default function MappingEditorPage() {
 
   const handleGridApplyProfileTransforms = useCallback(
     (uid: string, rules: string[]) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => {
+      const next = updateFieldByUid(activeTargetIdx, uid, (row) => {
         const cur = Array.isArray(row.transforms) ? [...row.transforms] : [];
         rules.forEach((r) => {
           if (!cur.some((x) => x.toUpperCase() === r.toUpperCase())) {
@@ -6056,6 +6162,7 @@ export default function MappingEditorPage() {
         });
         return { ...row, transforms: cur };
       });
+      if (next) setDebouncedDsl(next);
       message.success(`已追加画像推荐清洗：${rules.join(' + ')}`);
     },
     [activeTargetIdx, updateFieldByUid]
@@ -6129,7 +6236,7 @@ export default function MappingEditorPage() {
 
   const handleGridDeleteRow = useCallback(
     (uid: string) => {
-      updateDsl((d) => {
+      const next = updateDsl((d) => {
         const list = d.targets[activeTargetIdx]?.fieldMappings;
         if (!list) return d;
         const idx = list.findIndex((fm) => getRowUid(fm) === uid);
@@ -6137,6 +6244,16 @@ export default function MappingEditorPage() {
         list.splice(idx, 1);
         cleanupManagedContextVarsAfterTargetRemoval(d);
         return d;
+      });
+      if (next) {
+        setDebouncedDsl(next);
+      }
+      const key = `fm:${activeTargetIdx}:${uid}`;
+      setExprValidations((prev) => {
+        if (!(key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
       });
       setSelectedFieldUids((prev) => (prev.includes(uid) ? prev.filter((x) => x !== uid) : prev));
     },
@@ -9362,13 +9479,35 @@ export default function MappingEditorPage() {
                                             onConfirm={() => {
                                               setDeleteTargetPopOpen(false);
                                               setOpenStrategyPopover(null);
+                                              const removedIdx = activeTargetIdx;
                                               const next = updateDsl((d) => {
-                                                d.targets.splice(activeTargetIdx, 1);
+                                                d.targets.splice(removedIdx, 1);
                                                 cleanupManagedContextVarsAfterTargetRemoval(d);
                                                 return d;
                                               });
                                               if (next) {
-                                                setActiveTargetIdx(Math.max(0, Math.min(activeTargetIdx, next.targets.length - 1)));
+                                                setDebouncedDsl(next);
+                                                setExprValidations((prev) => {
+                                                  const remapped: Record<string, ExprValidationEntry> = {};
+                                                  Object.entries(prev).forEach(([k, val]) => {
+                                                    if (k.startsWith('fm:')) {
+                                                      const parts = k.split(':');
+                                                      const tIdx = Number(parts[1]);
+                                                      if (tIdx === removedIdx) return;
+                                                      const nextTIdx = tIdx > removedIdx ? tIdx - 1 : tIdx;
+                                                      remapped[`fm:${nextTIdx}:${parts.slice(2).join(':')}`] = val;
+                                                    } else if (k.startsWith('rc:')) {
+                                                      const tIdx = Number(k.slice(3));
+                                                      if (tIdx === removedIdx) return;
+                                                      const nextTIdx = tIdx > removedIdx ? tIdx - 1 : tIdx;
+                                                      remapped[`rc:${nextTIdx}`] = val;
+                                                    } else {
+                                                      remapped[k] = val;
+                                                    }
+                                                  });
+                                                  return remapped;
+                                                });
+                                                setActiveTargetIdx(Math.max(0, Math.min(removedIdx, next.targets.length - 1)));
                                                 void refreshTargetColumns(project, next.targets);
                                               }
                                             }}

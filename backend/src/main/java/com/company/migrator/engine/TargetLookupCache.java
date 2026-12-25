@@ -87,6 +87,13 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
     private static final String SCHEMA_NONE_SENTINEL = "\u0000NONE";
     private static final String SCHEMA_DRIFTED_SENTINEL = "\u0000DRIFTED";
     private static final int DEFAULT_MAX_CACHE_ENTRIES = 200_000;
+    private static final long ONE_GB_BYTES = 1024L * 1024L * 1024L;
+    private static final long LOW_HEAP_GUARD_BYTES = 3L * ONE_GB_BYTES;
+    private static final long HIGH_HEAP_NO_CAP_BYTES = 8L * ONE_GB_BYTES;
+    private static final int LOW_HEAP_MAX_L1_PRELOAD = 50_000;
+    private static final int MID_HEAP_MAX_L1_PRELOAD = 200_000;
+    private static final int LOW_HEAP_MAX_CACHE_ENTRIES = 200_000;
+    private static final int MID_HEAP_MAX_CACHE_ENTRIES = 500_000;
     private static final int DEFAULT_QUERY_TIMEOUT_SEC = 15;
     private static final long DEFAULT_SLOW_QUERY_THRESHOLD_MS = 500L;
     private static final int DEFAULT_BATCH_SIZE = 300;
@@ -955,7 +962,13 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
         this.unregisterStmt = unregisterStmt;
         this.queryPermits = maxConcurrentQueries > 0 ? new Semaphore(maxConcurrentQueries) : null;
         if (maxCacheEntries > 0) {
-            this.maxCacheEntries = maxCacheEntries;
+            long maxHeapBytes = Runtime.getRuntime().maxMemory();
+            int clamped = clampCacheMaxEntriesForHeap(maxCacheEntries, maxHeapBytes);
+            if (clamped < maxCacheEntries) {
+                log.warn("[低堆内存保护] 当前 JVM 最大堆仅 {}MB，已将 {} 热点缓存上限从 {} 自动收敛至 {}，防止 Windows/小堆环境 OOM（>=8GB 堆不限流）",
+                        maxHeapBytes / (1024L * 1024L), queryLabel, maxCacheEntries, clamped);
+            }
+            this.maxCacheEntries = clamped;
         }
         if (queryTimeoutSec > 0) {
             this.queryTimeoutSec = queryTimeoutSec;
@@ -964,6 +977,48 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
             this.slowQueryThresholdMs = slowQueryThresholdMs;
         }
         return this;
+    }
+
+    /**
+     * Heap-proportional guard for L1 in-memory lookup preload threshold:
+     * - >= 8GB max heap (e.g. 8C32G dedicated server): zero cap (runs full 500k+ L1);
+     * - 3GB..8GB heap: cap at 200,000 rows;
+     * - < 3GB heap (e.g. Windows desktop default 1-2GB): cap at 50,000 rows so excess spills smoothly to L2 MapDB.
+     */
+    static int clampL1PreloadThresholdForHeap(int requested, long maxHeapBytes) {
+        if (requested <= 0) {
+            return 0;
+        }
+        if (maxHeapBytes >= HIGH_HEAP_NO_CAP_BYTES) {
+            return requested;
+        }
+        if (maxHeapBytes >= LOW_HEAP_GUARD_BYTES) {
+            return Math.min(requested, MID_HEAP_MAX_L1_PRELOAD);
+        }
+        return Math.min(requested, LOW_HEAP_MAX_L1_PRELOAD);
+    }
+
+    /**
+     * Heap-proportional guard for in-memory lookup cache max entries:
+     * - >= 8GB max heap: zero cap (runs full 1M+ cache);
+     * - 3GB..8GB heap: cap at 500,000 entries;
+     * - < 3GB heap: cap at 200,000 entries to prevent OOM on Windows PCs accidentally importing 8C32G presets.
+     */
+    static int clampCacheMaxEntriesForHeap(int requested, long maxHeapBytes) {
+        if (requested <= 0) {
+            return requested;
+        }
+        if (maxHeapBytes >= HIGH_HEAP_NO_CAP_BYTES) {
+            return requested;
+        }
+        if (maxHeapBytes >= LOW_HEAP_GUARD_BYTES) {
+            return Math.min(requested, MID_HEAP_MAX_CACHE_ENTRIES);
+        }
+        return Math.min(requested, LOW_HEAP_MAX_CACHE_ENTRIES);
+    }
+
+    int getEffectiveMaxCacheEntries() {
+        return this.maxCacheEntries;
     }
 
     /**
@@ -1642,6 +1697,46 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
                 sem.release();
             }
         }
+    }
+
+    /**
+     * Negative-caches a pure-equality lookup call whose match key(s) contain null inside the active
+     * thread-local chunk slot so queryRow() short-circuits to null with zero wasted "WHERE col = NULL" DB round-trips.
+     */
+    void cacheNullQueryKeyMiss(BatchQuerySpec spec, Object[] partialMatchTuple) {
+        if (spec == null || partialMatchTuple == null) {
+            return;
+        }
+        HashMap<String, Object> slot = chunkSlot.get();
+        if (slot == null) {
+            return;
+        }
+        String trimmedSql = spec.getOriginalSql();
+        if (trimmedSql.isEmpty()) {
+            return;
+        }
+        Object[] template = spec.getTemplateParams();
+        int[] matchIdxs = spec.getMatchParamIndices();
+        if (matchIdxs.length == 0 || matchIdxs.length != partialMatchTuple.length) {
+            return;
+        }
+        Object[] scratch = template.clone();
+        boolean hasNull = false;
+        for (int k = 0; k < matchIdxs.length; k++) {
+            int idx = matchIdxs[k];
+            if (idx < 0 || idx >= scratch.length) {
+                return;
+            }
+            if (partialMatchTuple[k] == null) {
+                hasNull = true;
+            }
+            scratch[idx] = partialMatchTuple[k];
+        }
+        if (!hasNull) {
+            return;
+        }
+        String cacheKey = buildSqlCacheKey(trimmedSql, scratch);
+        slot.put(cacheKey, NULL_SENTINEL);
     }
 
     /**
@@ -2385,7 +2480,13 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
         if (spec.getSqlBindings().isEmpty() && spec.getDbLookupBindings().isEmpty()) {
             return false;
         }
-        int effectiveL1 = Math.max(0, l1Threshold);
+        int requestedL1 = Math.max(0, l1Threshold);
+        long maxHeapBytes = Runtime.getRuntime().maxMemory();
+        int effectiveL1 = clampL1PreloadThresholdForHeap(requestedL1, maxHeapBytes);
+        if (effectiveL1 < requestedL1) {
+            log.warn("[低堆内存保护] 当前 JVM 最大堆仅 {}MB，已将 {} [{}] L1 内存预热阈值从 {} 自动收敛至 {}（超出部分将平滑溢出至 L2 堆外 MapDB，防止 OOM；>=8GB 堆不限流）",
+                    maxHeapBytes / (1024L * 1024L), queryLabel, spec.getDisplayName(), requestedL1, effectiveL1);
+        }
         boolean allowL2 = l2OffHeapThreshold > 0 && offHeapTempDir != null && l2OffHeapThreshold > effectiveL1;
         int effectiveMax = allowL2 ? l2OffHeapThreshold : effectiveL1;
         if (effectiveMax <= 0) {
@@ -2633,7 +2734,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider, 
 
                     while (rs.next()) {
                         rowCount++;
-                        if ((rowCount % 1000) == 0) {
+                        if ((rowCount & 255) == 0) {
                             if (isCancelled() || System.nanoTime() > deadlineNs) {
                                 cancelQuietly(ps);
                                 log.debug("{} 表预热触发时间上限或取消，回退至批量 IN [table={}, scannedRows={}]",

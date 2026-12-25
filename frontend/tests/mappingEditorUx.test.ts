@@ -2322,3 +2322,594 @@ test('PARENT_PK decode enriches parent metadata from IdMapProviderVo list', () =
   assert.equal(dec.parentJobName, '主订单迁移');
   assert.equal(dec.parentTargetTable, 'T_ORDER');
 });
+
+// ===========================================================================
+// 4. Exhaustive Stress & Regression Tests (All 6+1 ID Gen Types, Payload Cleanliness,
+//    1:3 Split + Route Conditions, 4-Column Composite Lookup, Row-Explode + Lookup,
+//    Empty-EXPR -> Lookup Instant Validation Clear, DryRun Mixed/Zero-Hit Diagnostics)
+// ===========================================================================
+
+test('All 7 ID_GEN variants (TABLE_SEQ, SEQ_NEXT, SNOWFLAKE, UUID7_32, UUID7, UUID32, UUID) round-trip & detach cleanly', () => {
+  const variants: Array<{
+    intent: Extract<SourceIntent, { kind: 'ID_GEN' }>;
+    expectedDirectExpr: string;
+  }> = [
+    {
+      intent: { kind: 'ID_GEN', genType: 'TABLE_SEQ', seqCode: 'ORD_SEQ', padWidth: 8, exposeForChildren: false },
+      expectedDirectExpr: "tableSeq('ORD_SEQ', 8)",
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'TABLE_SEQ', seqCode: 'ORD_SEQ', exposeForChildren: false },
+      expectedDirectExpr: "tableSeq('ORD_SEQ')",
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'SEQ_NEXT', seqTargetTable: 'T_ORDER', exposeForChildren: false },
+      expectedDirectExpr: "seqNext('T_ORDER')",
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'SNOWFLAKE', exposeForChildren: false },
+      expectedDirectExpr: 'snowflake()',
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'UUID7_32', exposeForChildren: false },
+      expectedDirectExpr: 'uuid7_32()',
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'UUID7', exposeForChildren: false },
+      expectedDirectExpr: 'uuid7()',
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'UUID32', exposeForChildren: false },
+      expectedDirectExpr: 'uuid32()',
+    },
+    {
+      intent: { kind: 'ID_GEN', genType: 'UUID', exposeForChildren: false },
+      expectedDirectExpr: 'uuid()',
+    },
+  ];
+
+  for (const v of variants) {
+    const dsl = makeDsl([
+      makeTarget('T_ORDER', [
+        { targetCol: 'ID', mode: 'DICT', sourceCol: 'OLD_ID', dictCode: 'STALE_DICT', transforms: ['TRIM'] },
+      ]),
+    ]);
+
+    // Direct mode
+    applyFieldIntent(dsl, 0, 0, v.intent, { isTargetPkCol: true });
+    const fm = dsl.targets[0].fieldMappings[0];
+    assert.equal(fm.mode, 'EXPR');
+    assert.equal(fm.expr, v.expectedDirectExpr);
+    assert.equal(fm.dictCode, undefined, `${v.intent.genType}: clears stale dictCode`);
+    assert.equal(dsl.targets[0].pkStrategy.mode, 'EXPR');
+
+    const dec = decodeFieldIntent(dsl, 0, 0, fm);
+    assert.equal(dec.kind, 'ID_GEN');
+    assert.equal(dec.genType, v.intent.genType);
+    assert.equal(dec.seqCode, v.intent.seqCode);
+    assert.equal(dec.padWidth, v.intent.padWidth);
+    assert.equal(dec.seqTargetTable, v.intent.seqTargetTable);
+    assert.equal(dec.exposeForChildren, false);
+
+    // Expose for children -> hoists to $ctx._pk_t_order + enables idMappingOutput
+    applyFieldIntent(
+      dsl,
+      0,
+      0,
+      { ...v.intent, exposeForChildren: true, oldKeyCol: 'OLD_ID', trimOldKey: true, domain: 'MAP_ORD' },
+      { isTargetPkCol: true }
+    );
+    assert.equal(fm.expr, '$ctx._pk_t_order');
+    assert.equal(dsl.contextVars.length, 1);
+    assert.equal(dsl.contextVars[0].expr, v.expectedDirectExpr);
+    assert.equal(dsl.idMappingOutput?.enabled, true);
+
+    // Detach to CONST -> clears expr, transforms, GCs _pk_t_order & disables idMappingOutput
+    const detachRes = detachFieldFromRichIntent(dsl, 0, 0, 'CONST');
+    assert.equal(detachRes.detachedFromRichIntent, true);
+    assert.equal(detachRes.gcClearedCtxVar, '_pk_t_order');
+    assert.equal(detachRes.disabledIdMappingOutput, true);
+    assert.equal(fm.mode, 'CONST');
+    assert.equal(fm.expr, undefined);
+    assert.deepEqual(fm.transforms, []);
+    assert.equal(dsl.contextVars.length, 0);
+    assert.equal(dsl.idMappingOutput?.enabled, false);
+  }
+});
+
+test('Payload Cleanliness: applyFieldIntent CONST clears hidden transforms & dictCode; DICT -> DIRECT preserves dictCode', () => {
+  // 1. DICT row with transforms -> apply CONST via SmartSourcePicker
+  const dsl = makeDsl([
+    makeTarget('T_ORDER', [
+      {
+        targetCol: 'STATUS',
+        mode: 'DICT',
+        sourceCol: 'OLD_STATUS',
+        dictCode: 'DICT_STATUS',
+        transforms: ['TRIM', 'UPPER'],
+      },
+    ]),
+  ]);
+
+  // Changing sourceCol while in DICT keeps DICT mode & dictCode
+  applyFieldIntent(dsl, 0, 0, { kind: 'DIRECT', sourceCol: 'NEW_OLD_STATUS' });
+  assert.equal(dsl.targets[0].fieldMappings[0].mode, 'DICT');
+  assert.equal(dsl.targets[0].fieldMappings[0].sourceCol, 'NEW_OLD_STATUS');
+  assert.equal(dsl.targets[0].fieldMappings[0].dictCode, 'DICT_STATUS');
+
+  // Switching to CONST via applyFieldIntent MUST clear transforms & dictCode & sourceCol & expr
+  applyFieldIntent(dsl, 0, 0, { kind: 'CONST', constVal: '1' });
+  const fm = dsl.targets[0].fieldMappings[0];
+  assert.equal(fm.mode, 'CONST');
+  assert.equal(fm.constVal, '1');
+  assert.deepEqual(fm.transforms, [], 'CONST mode must clear hidden transforms');
+  assert.equal(fm.dictCode, undefined, 'CONST mode must clear stale dictCode');
+  assert.equal(fm.sourceCol, undefined);
+  assert.equal(fm.expr, undefined);
+
+  // Switching from DICT to TARGET_LOOKUP / SOURCE_LOOKUP / RAW_EXPR / PARENT_PK clears dictCode
+  const intentsToCheck: SourceIntent[] = [
+    {
+      kind: 'TARGET_LOOKUP',
+      table: 'T_DEPT',
+      conditions: [{ col: 'ID', valType: 'SOURCE_COL', val: 'DEPT_ID' }],
+      returnCol: 'NAME',
+    },
+    {
+      kind: 'SOURCE_LOOKUP',
+      table: 'OLD_DEPT',
+      conditions: [{ col: 'ID', valType: 'SOURCE_COL', val: 'DEPT_ID' }],
+      returnCol: 'NAME',
+    },
+    { kind: 'PARENT_PK', domain: 'MAP_CUST', localCol: 'CUST_ID', trimKey: false },
+    { kind: 'RAW_EXPR', expr: 'upper(CODE)' },
+  ];
+  for (const nextIntent of intentsToCheck) {
+    const d = makeDsl([
+      makeTarget('T_ORDER', [
+        { targetCol: 'COL', mode: 'DICT', sourceCol: 'SRC', dictCode: 'GHOST_DICT' },
+      ]),
+    ]);
+    applyFieldIntent(d, 0, 0, nextIntent);
+    assert.equal(
+      d.targets[0].fieldMappings[0].dictCode,
+      undefined,
+      `${nextIntent.kind} must clear stale dictCode`
+    );
+  }
+});
+
+test('1:3 Split Stress: shared _pk_*, _lkp_*, _src_* across 3 targets, SELF_ONLY returnCol reuse, detaching & target removal', () => {
+  const dsl = makeDsl([
+    makeTarget(
+      'T_MAIN',
+      [
+        { targetCol: 'ID', mode: 'DIRECT' },
+        { targetCol: 'DEPT_NAME', mode: 'DIRECT' },
+        { targetCol: 'OLD_RATE', mode: 'DIRECT' },
+      ],
+      { routeCondition: "BIZ == 'A'" }
+    ),
+    makeTarget(
+      'T_DETAIL',
+      [
+        { targetCol: 'MAIN_ID', mode: 'DIRECT' },
+        { targetCol: 'DEPT_CODE', mode: 'DIRECT' },
+        { targetCol: 'OLD_CCY', mode: 'DIRECT' },
+      ],
+      { routeCondition: "BIZ == 'B'" }
+    ),
+    makeTarget(
+      'T_AUDIT',
+      [
+        { targetCol: 'REF_ID', mode: 'DIRECT' },
+        { targetCol: 'DEPT_MGR', mode: 'DIRECT' },
+      ],
+      { routeCondition: "BIZ == 'C'" }
+    ),
+  ]);
+
+  // 1. T_MAIN generates PK (tableSeq + exposeForChildren) -> guarded by BIZ == 'A'
+  applyFieldIntent(
+    dsl,
+    0,
+    0,
+    { kind: 'ID_GEN', genType: 'TABLE_SEQ', seqCode: 'MAIN', exposeForChildren: true, oldKeyCol: 'OLD_ID', domain: 'MAP_MAIN' },
+    { isTargetPkCol: true }
+  );
+  // T_DETAIL & T_AUDIT share T_MAIN's PK -> union guard across A || B || C
+  applyFieldIntent(dsl, 1, 0, { kind: 'SHARED_SPLIT_PK', ctxVarName: '_pk_t_main' });
+  applyFieldIntent(dsl, 2, 0, { kind: 'SHARED_SPLIT_PK', ctxVarName: '_pk_t_main' });
+  const pkVar = dsl.contextVars.find((c) => c.name === '_pk_t_main');
+  assert.ok(pkVar);
+  assert.equal(pkVar.expr, "isTruthy((BIZ == 'A') || (BIZ == 'B') || (BIZ == 'C')) ? (tableSeq('MAIN')) : nil");
+
+  // 2. Shared TARGET_LOOKUP across all 3 targets (T_DEPT)
+  const deptConds = [{ col: 'ID', valType: 'SOURCE_COL' as const, val: 'DEPT_ID' }];
+  applyFieldIntent(dsl, 0, 1, { kind: 'TARGET_LOOKUP', table: 'T_DEPT', conditions: deptConds, returnCol: 'DEPT_NAME' });
+  applyFieldIntent(dsl, 1, 1, { kind: 'TARGET_LOOKUP', table: 'T_DEPT', conditions: deptConds, returnCol: 'DEPT_CODE' });
+  applyFieldIntent(dsl, 2, 1, { kind: 'TARGET_LOOKUP', table: 'T_DEPT', conditions: deptConds, returnCol: 'MGR' });
+  assert.ok(dsl.contextVars.some((c) => c.name === '_lkp_t_dept'));
+
+  // 3. Shared SOURCE_LOOKUP across T_MAIN and T_DETAIL (OLD_FX)
+  const fxConds = [{ col: 'CCY', valType: 'SOURCE_COL' as const, val: 'CURRENCY' }];
+  applyFieldIntent(dsl, 0, 2, { kind: 'SOURCE_LOOKUP', table: 'OLD_FX', conditions: fxConds, returnCol: 'RATE' });
+  applyFieldIntent(dsl, 1, 2, { kind: 'SOURCE_LOOKUP', table: 'OLD_FX', conditions: fxConds, returnCol: 'CCY_NAME' });
+  assert.ok(dsl.contextVars.some((c) => c.name === '_src_old_fx'));
+
+  // 4. SELF_ONLY editing ONLY returnCol on shared _lkp_t_dept merges back cleanly (no misleading splitFromSharedCtx)
+  const sameCondEdit = applyFieldIntent(
+    dsl,
+    2,
+    1,
+    { kind: 'TARGET_LOOKUP', table: 'T_DEPT', conditions: deptConds, returnCol: 'MGR_PHONE' },
+    { sharedEditScope: 'SELF_ONLY' }
+  );
+  assert.equal(sameCondEdit.mergedIntoCtxVar, '_lkp_t_dept');
+  assert.equal(sameCondEdit.splitFromSharedCtx, undefined, 'Re-merging into same $ctx must not claim split');
+
+  // 5. Delete target T_AUDIT (index 2) -> union guard shrinks to A || B; _lkp_t_dept preserved for T_MAIN & T_DETAIL
+  dsl.targets.splice(2, 1);
+  cleanupManagedContextVarsAfterTargetRemoval(dsl);
+  assert.equal(
+    dsl.contextVars.find((c) => c.name === '_pk_t_main')?.expr,
+    "isTruthy((BIZ == 'A') || (BIZ == 'B')) ? (tableSeq('MAIN')) : nil"
+  );
+  assert.ok(dsl.contextVars.some((c) => c.name === '_lkp_t_dept'));
+
+  // 6. Delete T_DETAIL (index 1) -> union guard shrinks to A; _src_old_fx preserved for T_MAIN
+  dsl.targets.splice(1, 1);
+  cleanupManagedContextVarsAfterTargetRemoval(dsl);
+  assert.equal(
+    dsl.contextVars.find((c) => c.name === '_pk_t_main')?.expr,
+    "isTruthy(BIZ == 'A') ? (tableSeq('MAIN')) : nil"
+  );
+  assert.ok(dsl.contextVars.some((c) => c.name === '_src_old_fx'));
+
+  // 7. Detach all 3 fields on last remaining target T_MAIN -> ALL managed $ctx GCed & idMappingOutput disabled
+  detachFieldFromRichIntent(dsl, 0, 0, 'DIRECT');
+  detachFieldFromRichIntent(dsl, 0, 1, 'DIRECT');
+  detachFieldFromRichIntent(dsl, 0, 2, 'DIRECT');
+  assert.deepEqual(dsl.contextVars, [], 'All managed $ctx vars cleaned up when last consumer detaches');
+  assert.equal(dsl.idMappingOutput?.enabled, false);
+});
+
+test('Composite 4-column lookup (2 source + 2 const + orderBy + fallback) reuse & sibling switch-out', () => {
+  const dsl = makeDsl([
+    makeTarget('T_ORDER', [
+      { targetCol: 'DIM_NAME', mode: 'DIRECT' },
+      { targetCol: 'DIM_LEVEL', mode: 'DIRECT' },
+    ]),
+  ]);
+
+  const compositeConds = [
+    { col: 'ORG_ID', valType: 'SOURCE_COL' as const, val: 't0.ORG_ID' },
+    { col: 'BIZ_CODE', valType: 'SOURCE_COL' as const, val: 't0.BIZ_CODE' },
+    { col: 'DEL_FLAG', valType: 'CONST' as const, val: '0' },
+    { col: 'TENANT', valType: 'CONST' as const, val: 'T01' },
+  ];
+
+  // Field 0 creates _lkp_t_dim (4 conditions + orderBy)
+  const out0 = applyFieldIntent(
+    dsl,
+    0,
+    0,
+    {
+      kind: 'TARGET_LOOKUP',
+      table: 'T_DIM',
+      conditions: compositeConds,
+      orderByCol: 'EFF_DATE',
+      orderDir: 'DESC',
+      returnCol: 'DIM_NAME',
+      defaultVal: '未匹配',
+    },
+    { targetSchema: 'NEW_SCH' }
+  );
+  assert.equal(out0.mergedIntoCtxVar, '_lkp_t_dim');
+  assert.equal(dsl.contextVars.length, 1);
+
+  // Field 1 with same 4 conditions (in different order!) auto-merges into _lkp_t_dim
+  const out1 = applyFieldIntent(
+    dsl,
+    0,
+    1,
+    {
+      kind: 'TARGET_LOOKUP',
+      table: 'T_DIM',
+      conditions: [compositeConds[3], compositeConds[1], compositeConds[2], compositeConds[0]],
+      orderByCol: 'EFF_DATE',
+      orderDir: 'DESC',
+      returnCol: 'DIM_LEVEL',
+      defaultVal: '0',
+      defaultValIsNumeric: true,
+    },
+    { targetSchema: 'NEW_SCH' }
+  );
+  assert.equal(out1.mergedIntoCtxVar, '_lkp_t_dim');
+  assert.equal(dsl.contextVars.length, 1);
+  assert.ok(dsl.contextVars[0].expr.includes('SELECT DIM_NAME, DIM_LEVEL FROM NEW_SCH.T_DIM'));
+
+  // Decode both fields back with full fidelity
+  const dec0 = decodeFieldIntent(dsl, 0, 0, dsl.targets[0].fieldMappings[0]);
+  assert.equal(dec0.kind, 'TARGET_LOOKUP');
+  assert.equal(dec0.conditions.length, 4);
+  assert.equal(dec0.orderByCol, 'EFF_DATE');
+  assert.equal(dec0.orderDir, 'DESC');
+  assert.equal(dec0.defaultVal, '未匹配');
+  assert.equal(dec0.sharedPeerCount, 1);
+
+  const dec1 = decodeFieldIntent(dsl, 0, 1, dsl.targets[0].fieldMappings[1]);
+  assert.equal(dec1.kind, 'TARGET_LOOKUP');
+  assert.equal(dec1.defaultVal, '0');
+  assert.equal(dec1.defaultValIsNumeric, true);
+
+  // Switch Field 0 out to DIRECT -> Field 1 remains intact on _lkp_t_dim
+  const det0 = detachFieldFromRichIntent(dsl, 0, 0, 'DIRECT');
+  assert.equal(det0.detachedFromRichIntent, true);
+  assert.equal(det0.gcClearedCtxVar, undefined);
+  assert.equal(dsl.contextVars.length, 1);
+  const dec1After = decodeFieldIntent(dsl, 0, 1, dsl.targets[0].fieldMappings[1]);
+  assert.equal(dec1After.kind, 'TARGET_LOOKUP');
+  assert.equal(dec1After.sharedPeerCount, 0);
+  assert.equal(dec1After.returnCol, 'DIM_LEVEL');
+});
+
+test('Row-explode with UUIDv7 PK + TARGET_LOOKUP + SOURCE_LOOKUP validates cleanly & excludes exploded target from split sharing', () => {
+  const dsl = makeDsl([
+    makeTarget(
+      'T_MAIN',
+      [{ targetCol: 'ID', mode: 'EXPR', expr: 'uuid7_32()' }],
+      { pkStrategy: { mode: 'EXPR', autoSyncSeq: false } }
+    ),
+    makeTarget(
+      'T_EXPLODE_ITEMS',
+      [
+        { targetCol: 'ID', mode: 'DIRECT' },
+        { targetCol: 'TAG_VAL', mode: 'EXPR', expr: 'tagItem' },
+        { targetCol: 'DEPT_NAME', mode: 'DIRECT' },
+        { targetCol: 'OLD_LABEL', mode: 'DIRECT' },
+      ],
+      {
+        pkStrategy: { mode: 'EXPR', autoSyncSeq: false },
+        rowExplode: {
+          enabled: true,
+          mode: 'SPLIT_STR',
+          sourceCols: ['TAGS'],
+          delimiter: ',',
+          itemAlias: 'tagItem',
+          skipEmpty: true,
+        },
+      }
+    ),
+  ]);
+
+  // Apply uuid7_32() PK (even with exposeForChildren: true -> must NOT hoist!), TARGET_LOOKUP, SOURCE_LOOKUP
+  applyFieldIntent(dsl, 1, 0, { kind: 'ID_GEN', genType: 'UUID7_32', exposeForChildren: true }, { isTargetPkCol: true });
+  applyFieldIntent(dsl, 1, 2, {
+    kind: 'TARGET_LOOKUP',
+    table: 'T_DEPT',
+    conditions: [
+      { col: 'ID', valType: 'SOURCE_COL', val: 'DEPT_ID' },
+      { col: 'STATUS', valType: 'CONST', val: '1' },
+    ],
+    returnCol: 'DEPT_NAME',
+  });
+  applyFieldIntent(dsl, 1, 3, {
+    kind: 'SOURCE_LOOKUP',
+    table: 'OLD_DICT',
+    conditions: [{ col: 'CODE', valType: 'SOURCE_COL', val: 'TYPE_CODE' }],
+    returnCol: 'LABEL',
+  });
+
+  assert.equal(dsl.targets[1].fieldMappings[0].expr, 'uuid7_32()');
+  assert.equal(dsl.idMappingOutput, undefined);
+
+  // Exploded target must be excluded as a share source for T_MAIN
+  const discovery = discoverShareableSplitFields(dsl, 0, 0);
+  assert.equal(discovery.candidates.length, 0);
+  assert.equal(discovery.excludedExplodeTables.length, 1);
+  assert.equal(discovery.excludedExplodeTables[0].table, 'T_EXPLODE_ITEMS');
+
+  // Full validator run -> 0 errors, 0 warnings!
+  const valRes = validateMappingDsl({
+    dsl,
+    srcColumns: [
+      { name: 'OLD_ID', canonicalType: 'STRING', nativeType: 'VARCHAR2', length: 32 },
+      { name: 'TAGS', canonicalType: 'STRING', nativeType: 'VARCHAR2', length: 200 },
+      { name: 'DEPT_ID', canonicalType: 'STRING', nativeType: 'VARCHAR2', length: 32 },
+      { name: 'TYPE_CODE', canonicalType: 'STRING', nativeType: 'VARCHAR2', length: 32 },
+    ],
+    targetColsMap: {
+      T_MAIN: [makeColMeta('ID', { primaryKey: true, nullable: false, length: 36 })],
+      T_EXPLODE_ITEMS: [
+        makeColMeta('ID', { primaryKey: true, nullable: false, length: 36 }),
+        makeColMeta('TAG_VAL', { nullable: false, length: 64 }),
+        makeColMeta('DEPT_NAME', { nullable: true, length: 64 }),
+        makeColMeta('OLD_LABEL', { nullable: true, length: 64 }),
+      ],
+    },
+    unionTableColsMap: {},
+    tgtTables: [
+      { schema: 'PUBLIC', tableName: 'T_MAIN' },
+      { schema: 'PUBLIC', tableName: 'T_EXPLODE_ITEMS' },
+    ],
+    dicts: [],
+  });
+  assert.deepEqual(valRes.errors, []);
+  assert.deepEqual(valRes.warnings, []);
+});
+
+test('Regression: Empty EXPR validation error (FIELD_EXPR_EMPTY) clears immediately on applying lookup / mode switch', () => {
+  const srcColumns = [
+    { name: 'OLD_DEPT_ID', canonicalType: 'STRING', nativeType: 'VARCHAR2', length: 32 },
+  ];
+  const targetColsMap: Record<string, ColumnMeta[]> = {
+    T_ORDER: [makeColMeta('DEPT_NAME', { nullable: true, length: 64 })],
+  };
+  const tgtTables = [{ schema: 'PUBLIC', tableName: 'T_ORDER' }];
+
+  const dsl = makeDsl([
+    makeTarget('T_ORDER', [{ targetCol: 'DEPT_NAME', mode: 'EXPR', expr: '' }]),
+  ]);
+
+  const before = validateMappingDsl({
+    dsl,
+    srcColumns,
+    targetColsMap,
+    unionTableColsMap: {},
+    tgtTables,
+    dicts: [],
+  });
+  assert.ok(
+    before.errors.some((e) => e.code === 'FIELD_EXPR_EMPTY'),
+    'Empty EXPR must produce FIELD_EXPR_EMPTY'
+  );
+
+  // Apply TARGET_LOOKUP -> immediately clears FIELD_EXPR_EMPTY (0 errors)
+  applyFieldIntent(dsl, 0, 0, {
+    kind: 'TARGET_LOOKUP',
+    table: 'T_DEPT',
+    conditions: [{ col: 'ID', valType: 'SOURCE_COL', val: 'OLD_DEPT_ID' }],
+    returnCol: 'DEPT_NAME',
+  });
+  const afterLookup = validateMappingDsl({
+    dsl,
+    srcColumns,
+    targetColsMap,
+    unionTableColsMap: {},
+    tgtTables,
+    dicts: [],
+  });
+  assert.deepEqual(afterLookup.errors, [], 'Applying lookup must immediately resolve FIELD_EXPR_EMPTY');
+
+  // Switch back to empty EXPR -> FIELD_EXPR_EMPTY appears again; switch to CONST -> clears immediately
+  detachFieldFromRichIntent(dsl, 0, 0, 'EXPR');
+  const afterEmpty = validateMappingDsl({
+    dsl,
+    srcColumns,
+    targetColsMap,
+    unionTableColsMap: {},
+    tgtTables,
+    dicts: [],
+  });
+  assert.ok(afterEmpty.errors.some((e) => e.code === 'FIELD_EXPR_EMPTY'));
+
+  detachFieldFromRichIntent(dsl, 0, 0, 'CONST');
+  const afterConst = validateMappingDsl({
+    dsl,
+    srcColumns,
+    targetColsMap,
+    unionTableColsMap: {},
+    tgtTables,
+    dicts: [],
+  });
+  assert.deepEqual(afterConst.errors, []);
+});
+
+test('DryRunDrawer: 0-hit point queries, chunk batch IN, mixed SOURCE+TARGET diagnostics & null-safe tooltips', () => {
+  // 1. 0 hits (pure point queries)
+  const htmlZeroHits = renderDryRunDiagnosticsHtml([
+    {
+      side: 'TARGET',
+      totalRequests: 5,
+      cacheHits: 0,
+      preloadHits: 0,
+      offHeapPreloadHits: 0,
+      batchSqlCount: 0,
+      batchPrefetchedKeys: 0,
+      pointSqlCount: 5,
+      preloadedTables: [],
+      offHeapPreloadedTables: [],
+      avgQueryMs: 3.2,
+      maxQueryMs: 6.5,
+      totalQueryMs: 16,
+      slowQueryCount: 0,
+      errorCount: 0,
+      warnings: [],
+    },
+  ]);
+  assert.ok(htmlZeroHits.includes('>0%<'));
+  assert.ok(htmlZeroHits.includes('单点查询'));
+  assert.ok(htmlZeroHits.includes('实际查库'));
+
+  // 2. Mixed SOURCE (chunk batch IN) + TARGET (L1 + L2 off-heap)
+  const htmlMixed = renderDryRunDiagnosticsHtml([
+    {
+      side: 'SOURCE',
+      totalRequests: 150,
+      cacheHits: 120,
+      preloadHits: 0,
+      offHeapPreloadHits: 0,
+      batchSqlCount: 3,
+      batchPrefetchedKeys: 150,
+      pointSqlCount: 0,
+      preloadedTables: [],
+      offHeapPreloadedTables: [],
+      avgQueryMs: 8.4,
+      maxQueryMs: 14,
+      totalQueryMs: 25,
+      slowQueryCount: 0,
+      errorCount: 0,
+      warnings: [],
+    },
+    {
+      side: 'TARGET',
+      totalRequests: 100,
+      cacheHits: 10,
+      preloadHits: 70,
+      offHeapPreloadHits: 50,
+      batchSqlCount: 1,
+      batchPrefetchedKeys: 20,
+      pointSqlCount: 0,
+      preloadedTables: ['T_SMALL', 'T_BIG'],
+      offHeapPreloadedTables: ['T_BIG'],
+      avgQueryMs: 1.1,
+      maxQueryMs: 3.0,
+      totalQueryMs: 11,
+      slowQueryCount: 0,
+      errorCount: 1,
+      warnings: [],
+    },
+  ]);
+  assert.ok(htmlMixed.includes('查老库'));
+  assert.ok(htmlMixed.includes('查新库'));
+  assert.ok(htmlMixed.includes('批量预取 IN'));
+  assert.ok(htmlMixed.includes('堆外预热 (MapDB)'));
+  assert.ok(htmlMixed.includes('>80%<'));
+  assert.ok(htmlMixed.includes('异常 1'));
+  assert.ok(htmlMixed.includes('[查新库] 查表失败 1 次'));
+  const extractDiagSlice = (html: string) => {
+    const start = html.indexOf('查表性能诊断');
+    const end = html.indexOf('生成的老库查询 SQL');
+    assert.ok(start >= 0 && end > start, 'Diagnostics section must be present');
+    return html.slice(start, end);
+  };
+  const mixedDiagSlice = extractDiagSlice(htmlMixed);
+  assert.ok(!mixedDiagSlice.includes('undefined'), 'Diagnostics HTML/tooltips must never contain literal undefined');
+  assert.ok(!mixedDiagSlice.includes('NaN'), 'Diagnostics HTML/tooltips must never contain NaN');
+
+  // 3. Partial legacy payload with undefined optional fields -> zero NaN / undefined
+  const htmlPartial = renderDryRunDiagnosticsHtml([
+    {
+      side: 'TARGET',
+      totalRequests: 10,
+      cacheHits: undefined as unknown as number,
+      preloadHits: undefined as unknown as number,
+      batchSqlCount: undefined as unknown as number,
+      batchPrefetchedKeys: undefined as unknown as number,
+      pointSqlCount: 2,
+      preloadedTables: [],
+      avgQueryMs: undefined as unknown as number,
+      maxQueryMs: undefined as unknown as number,
+      totalQueryMs: undefined as unknown as number,
+      slowQueryCount: 0,
+      errorCount: 0,
+      warnings: [],
+    },
+  ]);
+  const partialDiagSlice = extractDiagSlice(htmlPartial);
+  assert.ok(partialDiagSlice.includes('>0%<'));
+  assert.ok(partialDiagSlice.includes('批量 IN SQL: 0 次（预取 0 个键）· 单点 SQL: 2 次 · 缓存命中: 0'));
+  assert.ok(!partialDiagSlice.includes('NaN'));
+  assert.ok(!partialDiagSlice.includes('undefined'));
+});
