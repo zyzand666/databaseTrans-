@@ -3,6 +3,8 @@
 > 面向信创替代、老系统重构与政企核心库平滑割接的**一站式高性能异构数据库可视化迁移平台**。  
 > 以**单 Fat JAR（内嵌 React 前端 + 零外部中间件依赖）**交付，支持 **Oracle / 达梦 DM8 / openGauss / GaussDB / PostgreSQL / MySQL / H2** 之间的百万/千万级全量与增量并行迁移、全拓扑结构改造（1:1 / 1:N / N:1 / M:N / 行炸裂 / UNION / 自定义 SQL）、**零代码来源列智能拾取器**（含**同表目标字段联动推导 `$tgt` 与查库目标列条件**）、**项目级业务序列表发号与有序 UUIDv7**、**迁前/迁后双阶段清洗 SQL**、实时样例调试、零提交沙盒试跑（Dry-Run）、全库极值雷区体检、隐式主外键嗅探、Excel 双向协同编排、字段审阅标旗追踪、DAG 编排、脏数据闭环修复、分桶指纹二分核验 / 单行 X 光追踪以及原生 **MCP Server（AI 助手协同配置）**。
 
+> **团队共建 / AI 辅助开发必读**：本项目已进入成熟稳定共建期，所有新加入同事及任何外部 AI 编程助手（Claude Code / Cursor / Codex / Antigravity 等）在修改代码前，**请务必先阅读 [团队共建与 AI 辅助开发守护指南（AGENT_DEV_GUIDE.md）](AGENT_DEV_GUIDE.md)**（含红/黄/绿模块风险分级、表映射核心红线、JDK 8 兼容、性能守护、打包重启及多人 Git 协作规范）。
+
 ---
 
 ## 目录
@@ -181,6 +183,7 @@ flowchart LR
 ```text
 databaseTrans/
 ├── pom.xml                             # Maven 父 POM
+├── AGENT_DEV_GUIDE.md                  # 团队共建与 AI 辅助开发守护指南（红/黄/绿风险分级、核心红线与协作规范，必读）
 ├── AGENTS.md                           # 前端 Linear/Catalyst 视觉规范、打包重启、管控库演进与 Git 规范
 ├── README.md                           # 项目说明文档
 ├── docs/
@@ -403,6 +406,7 @@ npm run dev
 - **运行后端全量测试**：`mvn test`（包含 **38 个测试类、289 个单元、性能基准与端到端集成测试**，全面覆盖：同表 `$tgt` 联动推导与百万行快路径、百万级引擎与 JDK8 堆外 Mmap、查库批量预取与小表预热、Pre/Post-SQL 双阶段护栏、1 拆多表共享与防跳号守卫、业务序列表发号回写、6×6 异构 DDL 矩阵、类型转换、NULL 兜底、UNION 对齐、智能匹配、Excel 双向协同、字段审阅标旗、隐式外键嗅探、分桶指纹核对、单行 X 光追踪、AES-GCM 加密与完整 H2 端到端迁移）
 - **前端类型与构建检查**：`cd frontend && npx tsc --noEmit && npm run build`
 - **相关文档**：
+  - **[团队共建与 AI 辅助开发守护指南（新同事 & AI 必读）](AGENT_DEV_GUIDE.md)**
   - [开发、Linear/Catalyst 视觉、打包与 Git 交付规范](AGENTS.md)
   - [系统架构设计 v1](docs/design-v1.md)
   - [详细设计说明书](docs/detailed-design.md)
