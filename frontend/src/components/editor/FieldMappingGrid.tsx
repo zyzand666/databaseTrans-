@@ -61,6 +61,7 @@ import FieldReviewPopover, {
 import { formatReviewTimestamp } from '../../utils/reviewTime';
 import InlineDictControl from './InlineDictControl';
 import InlineSampleCell from './InlineSampleCell';
+import { computeTargetTableInlineSamples } from './inlineSampleEval';
 import type { MappingValidationIssue } from './mappingValidator';
 import type { QuickDictSeedItem } from './QuickDictCreateModal';
 import SourceProfileBadge from './SourceProfileBadge';
@@ -127,6 +128,7 @@ export interface FieldMappingGridProps {
   dictLookupMap: Map<string, Map<string, string>>;
   targetExprContextData: ExpressionCompletionContextData;
   exprSampleRows?: Record<string, unknown>[];
+  sampleTargetRows?: Record<string, unknown>[];
   projectId?: string;
   isJoinMode: boolean;
   stripNul: boolean;
@@ -179,6 +181,25 @@ export interface FieldMappingGridProps {
 
 const EMPTY_ISSUES: MappingValidationIssue[] = [];
 const UNMAPPED_INTENT: SourceIntent = { kind: 'UNMAPPED' };
+
+function mergeTargetRowValues(
+  serverRow: Record<string, unknown> | undefined,
+  computedMap: Record<string, unknown>
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const computedLower = new Set(Object.keys(computedMap).map((k) => k.toLowerCase()));
+  if (serverRow) {
+    for (const [k, v] of Object.entries(serverRow)) {
+      if (!computedLower.has(k.toLowerCase())) {
+        out[k] = v;
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(computedMap)) {
+    out[k] = v;
+  }
+  return out;
+}
 
 function renderCompactCellMessages(
   issues: MappingValidationIssue[],
@@ -277,6 +298,7 @@ interface FieldMappingRowProps {
   dictLookupMap: Map<string, Map<string, string>>;
   targetExprContextData: ExpressionCompletionContextData;
   exprSampleRows?: Record<string, unknown>[];
+  sampleTargetRows?: Record<string, unknown>[];
   projectId?: string;
   isJoinMode: boolean;
   stripNul: boolean;
@@ -367,6 +389,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   dictLookupMap,
   targetExprContextData,
   exprSampleRows,
+  sampleTargetRows,
   projectId,
   isJoinMode,
   stripNul,
@@ -746,6 +769,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                   explodeItemAlias={targetExprContextData.explodeItemAlias ?? null}
                   rowTransforms={fm.transforms}
                   sampleRows={exprSampleRows}
+                  sampleTargetRows={sampleTargetRows}
                   projectId={projectId}
                   allowClear
                   autoFocus
@@ -1489,6 +1513,7 @@ const FieldMappingGrid = React.memo(
     dictLookupMap,
     targetExprContextData,
     exprSampleRows,
+    sampleTargetRows,
     projectId,
     isJoinMode,
     stripNul,
@@ -1593,6 +1618,44 @@ const FieldMappingGrid = React.memo(
   const globalCtxSig = `${contextVarsSig}\u001d${idMappingOutputSummary}\u001d${ctxUsageSig}`;
 
   const dslCtxIndex = useMemo(() => buildDslCtxIndex(dsl), [dsl]);
+
+  // Topological inline sample computation across ALL field mappings of the active target table
+  // so `$tgt.<COL>` chains (A -> B -> C) update instantaneously even when grid rows are filtered.
+  const fullTargetFieldMappings = dsl?.targets?.[activeTargetIdx]?.fieldMappings;
+  const computedTargetTableSamples = useMemo(() => {
+    if (!inlineSampleEnabled || !hasSampleRows || !activeSampleSourceRow) return null;
+    const fms = fullTargetFieldMappings ?? rows.map((r) => r.fm);
+    if (fms.length === 0) return null;
+    return computeTargetTableInlineSamples(fms, {
+      sourceRow: activeSampleSourceRow,
+      serverTargetRow: activeSampleTargetRow,
+      serverColErrorMap: activeSampleColErrorMap,
+      targetColMetaMap,
+      dictLookupMap,
+      stripNul,
+    });
+  }, [
+    inlineSampleEnabled,
+    hasSampleRows,
+    activeSampleSourceRow,
+    fullTargetFieldMappings,
+    rows,
+    activeSampleTargetRow,
+    activeSampleColErrorMap,
+    targetColMetaMap,
+    dictLookupMap,
+    stripNul,
+  ]);
+
+  const effectiveSampleTargetRow = useMemo(() => {
+    if (!computedTargetTableSamples) return activeSampleTargetRow;
+    return mergeTargetRowValues(activeSampleTargetRow, computedTargetTableSamples.targetValueMap);
+  }, [activeSampleTargetRow, computedTargetTableSamples]);
+
+  const rowExprSampleTargetRows = useMemo(() => {
+    if (sampleTargetRows && sampleTargetRows.length > 0) return sampleTargetRows;
+    return effectiveSampleTargetRow ? [effectiveSampleTargetRow] : undefined;
+  }, [sampleTargetRows, effectiveSampleTargetRow]);
 
   const decodedIntentByUid = useMemo(() => {
     const cache = intentCacheRef.current;
@@ -2069,6 +2132,7 @@ const FieldMappingGrid = React.memo(
                       dictLookupMap={dictLookupMap}
                       targetExprContextData={targetExprContextData}
                       exprSampleRows={exprSampleRows}
+                      sampleTargetRows={rowExprSampleTargetRows}
                       projectId={projectId}
                       isJoinMode={isJoinMode}
                       stripNul={stripNul}
@@ -2076,7 +2140,7 @@ const FieldMappingGrid = React.memo(
                       inlineSampleLoading={inlineSampleLoading}
                       hasSampleRows={hasSampleRows}
                       activeSampleSourceRow={activeSampleSourceRow}
-                      activeSampleTargetRow={activeSampleTargetRow}
+                      activeSampleTargetRow={effectiveSampleTargetRow}
                       activeSampleExplodedRows={activeSampleExplodedRows}
                       activeSampleSkippedByRoute={activeSampleSkippedByRoute}
                       sampleVersion={sampleVersion}

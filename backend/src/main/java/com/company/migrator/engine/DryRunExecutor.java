@@ -97,7 +97,7 @@ public class DryRunExecutor {
             List<Map<String, Object>> rows,
             Map<String, Map<String, String>> dicts,
             List<MappingJobDsl.ContextVarSpec> contextVars) {
-        return evalExpressionSandbox(project, null, targetDs, expr, mode, rows, dicts, contextVars);
+        return evalExpressionSandbox(project, null, targetDs, expr, mode, rows, dicts, contextVars, null);
     }
 
     public List<TransformEngine.ExprEvalItem> evalExpressionSandbox(
@@ -109,6 +109,19 @@ public class DryRunExecutor {
             List<Map<String, Object>> rows,
             Map<String, Map<String, String>> dicts,
             List<MappingJobDsl.ContextVarSpec> contextVars) {
+        return evalExpressionSandbox(project, sourceDs, targetDs, expr, mode, rows, dicts, contextVars, null);
+    }
+
+    public List<TransformEngine.ExprEvalItem> evalExpressionSandbox(
+            MigProject project,
+            MigDatasource sourceDs,
+            MigDatasource targetDs,
+            String expr,
+            String mode,
+            List<Map<String, Object>> rows,
+            Map<String, Map<String, String>> dicts,
+            List<MappingJobDsl.ContextVarSpec> contextVars,
+            List<Map<String, Object>> targetRows) {
         boolean needsTargetLookup = containsFunctionCall(expr, "dbLookup")
                 || containsFunctionCall(expr, "targetSql")
                 || containsFunctionCall(expr, "targetRow")
@@ -167,7 +180,9 @@ public class DryRunExecutor {
             if (needsIdLookup) {
                 dryIdMap = openDryRunIdMapStore(project != null ? project.getId() : null);
             }
-            return transformEngine.evalExpressionSandbox(expr, mode, rows, dicts, contextVars, lookupCache, sourceLookupCache, dryIdMap, tableSeqManager);
+            return transformEngine.evalExpressionSandbox(
+                    expr, mode, rows, dicts, contextVars,
+                    lookupCache, sourceLookupCache, dryIdMap, tableSeqManager, targetRows);
         } finally {
             clearChunkScopeQuietly(lookupCache);
             clearChunkScopeQuietly(sourceLookupCache);
@@ -311,7 +326,6 @@ public class DryRunExecutor {
             }
             RowSchema rowSchema = new RowSchema(colNames, colTypes);
             result.setSourceColumns(colNames);
-            TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
 
             List<RowData> bufferedRows = new ArrayList<RowData>(maxRows);
             for (int idx = 0; idx < maxRows; idx++) {
@@ -322,6 +336,11 @@ public class DryRunExecutor {
                 }
                 bufferedRows.add(row);
                 result.getSourceRows().add(rawMap != null ? new LinkedHashMap<String, Object>(rawMap) : new LinkedHashMap<String, Object>());
+            }
+
+            TransformEngine.PreparedTransformPlan plan = preparePlanWithTargetDepCheck(rowSchema, dsl, targetColMetas, result);
+            if (plan == null) {
+                return result;
             }
 
             if (!bufferedRows.isEmpty()) {
@@ -356,6 +375,7 @@ public class DryRunExecutor {
         MetadataInspector cachedSrcInspector = buildCachedSourceInspector(
                 sourceDs.getId(), project.getSourceSchema(), dsl.getSource(), srcDialect.metadataInspector());
 
+        boolean planOk = false;
         try (Connection srcConn = dsManager.getConnection(sourceDs)) {
             MappingJobDsl.SourceSpec effectiveSource = dsl.getSource();
             boolean applyOuterSniper = false;
@@ -438,7 +458,7 @@ public class DryRunExecutor {
             try {
                 boolean isCustomSqlMode = effectiveSource != null && "CUSTOM_SQL".equalsIgnoreCase(effectiveSource.getMode());
                 try {
-                    runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                    planOk = runDryRunSampleQuery(srcConn, sampleSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
                             ctx, sandboxWrite, sandboxRowsByTarget, result);
                 } catch (Exception sampleEx) {
                     if (isCustomSqlMode && !applyOuterSniper
@@ -453,7 +473,7 @@ public class DryRunExecutor {
                             tp.setSkippedCount(0);
                         }
                         result.setSampleSql(baseSql);
-                        runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
+                        planOk = runDryRunSampleQuery(srcConn, baseSql, limit, compiled, dsl, targetColMetas, srcDialect, tgtDialect,
                                 ctx, sandboxWrite, sandboxRowsByTarget, result);
                     } else {
                         throw sampleEx;
@@ -469,7 +489,7 @@ public class DryRunExecutor {
             }
         }
 
-        if (sandboxWrite) {
+        if (sandboxWrite && planOk) {
             runZeroCommitSandboxWrite(project, targetDs, tgtDialect, dsl, targetColMetas, sandboxRowsByTarget, limit, result);
         }
         return result;
@@ -485,16 +505,16 @@ public class DryRunExecutor {
         }
     }
 
-    private void runDryRunSampleQuery(Connection srcConn, String sampleSql, int limit,
-                                      SourceSqlBuilder.CompiledSourceSql compiled,
-                                      MappingJobDsl dsl,
-                                      Map<String, List<ColumnMeta>> targetColMetas,
-                                      DbDialect srcDialect,
-                                      DbDialect tgtDialect,
-                                      TransformEngine.TransformContext ctx,
-                                      boolean sandboxWrite,
-                                      Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
-                                      DryRunResult result) throws Exception {
+    private boolean runDryRunSampleQuery(Connection srcConn, String sampleSql, int limit,
+                                         SourceSqlBuilder.CompiledSourceSql compiled,
+                                         MappingJobDsl dsl,
+                                         Map<String, List<ColumnMeta>> targetColMetas,
+                                         DbDialect srcDialect,
+                                         DbDialect tgtDialect,
+                                         TransformEngine.TransformContext ctx,
+                                         boolean sandboxWrite,
+                                         Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
+                                         DryRunResult result) throws Exception {
         RowSchema rowSchema;
         List<RowData> bufferedRows = new ArrayList<RowData>(Math.min(limit, 64));
         try (Statement st = srcConn.createStatement()) {
@@ -527,7 +547,10 @@ public class DryRunExecutor {
             }
         }
 
-        TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+        TransformEngine.PreparedTransformPlan plan = preparePlanWithTargetDepCheck(rowSchema, dsl, targetColMetas, result);
+        if (plan == null) {
+            return false;
+        }
         if (!bufferedRows.isEmpty()) {
             TargetLookupCache targetCache =
                     (ctx != null && ctx.getTargetLookup() instanceof TargetLookupCache)
@@ -559,6 +582,63 @@ public class DryRunExecutor {
                 clearChunkScopeQuietly(sourceCache);
             }
         }
+        return true;
+    }
+
+    private TransformEngine.PreparedTransformPlan preparePlanWithTargetDepCheck(
+            RowSchema rowSchema,
+            MappingJobDsl dsl,
+            Map<String, List<ColumnMeta>> targetColMetas,
+            DryRunResult result) {
+        TransformEngine.TargetDependencyResult depRes = TransformEngine.validateDslTargetDependencies(dsl);
+        if (depRes != null && !depRes.isValid()) {
+            for (TransformEngine.TargetDependencyIssue issue : depRes.getIssues()) {
+                if (issue == null) {
+                    continue;
+                }
+                RowError err = new RowError();
+                err.setRowIndex(-1);
+                err.setSource("TARGET_DEP");
+                String matchedTargetId = resolveTargetIdByLabel(dsl, issue.getTargetTable());
+                if (matchedTargetId != null) {
+                    err.setTargetId(matchedTargetId);
+                    if (issue.getTargetCol() != null && !issue.getTargetCol().trim().isEmpty()) {
+                        err.setColumnName(issue.getTargetCol().trim());
+                    }
+                }
+                err.setMessage(issue.getMessage());
+                result.getErrors().add(err);
+            }
+            return null;
+        }
+        try {
+            return transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+        } catch (IllegalArgumentException planEx) {
+            RowError err = new RowError();
+            err.setRowIndex(-1);
+            err.setSource("PLAN_CHECK");
+            err.setMessage(planEx.getMessage() != null ? planEx.getMessage() : planEx.toString());
+            result.getErrors().add(err);
+            return null;
+        }
+    }
+
+    private static String resolveTargetIdByLabel(MappingJobDsl dsl, String targetLabel) {
+        if (dsl == null || dsl.getTargets() == null || targetLabel == null || targetLabel.trim().isEmpty()) {
+            return null;
+        }
+        String label = targetLabel.trim();
+        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+            if (ts == null) {
+                continue;
+            }
+            String tKey = ts.getTargetId() != null ? ts.getTargetId() : ts.getTable();
+            if ((ts.getTable() != null && label.equalsIgnoreCase(ts.getTable().trim()))
+                    || (ts.getTargetId() != null && label.equalsIgnoreCase(ts.getTargetId().trim()))) {
+                return tKey;
+            }
+        }
+        return null;
     }
 
     private int resolveLookupBatchSize() {
@@ -1027,9 +1107,42 @@ public class DryRunExecutor {
 
     private static String inferColumnFromTransformError(String msg, List<MappingJobDsl.FieldMappingSpec> fms) {
         if (msg == null || msg.isEmpty()) return null;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([A-Za-z0-9_]+)\\]").matcher(msg);
-        if (m.find()) {
-            return m.group(1);
+        Map<String, String> mappedColsLower = new HashMap<String, String>();
+        if (fms != null) {
+            for (MappingJobDsl.FieldMappingSpec fm : fms) {
+                if (MappingJobDsl.hasTargetCol(fm)) {
+                    String c = fm.getTargetCol().trim();
+                    mappedColsLower.putIfAbsent(c.toLowerCase(java.util.Locale.ROOT), c);
+                }
+            }
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\\[([A-Za-z0-9_\\u4e00-\\u9fa5.$]+)\\]")
+                .matcher(msg);
+        String firstPlainBracket = null;
+        while (m.find()) {
+            String token = m.group(1);
+            if (token == null || token.isEmpty()) continue;
+            if (token.startsWith("$tgt.") || token.startsWith("$ctx.")) {
+                continue;
+            }
+            String candidate = token;
+            int dot = token.lastIndexOf('.');
+            if (dot > 0 && dot < token.length() - 1) {
+                candidate = token.substring(dot + 1);
+            }
+            if (!mappedColsLower.isEmpty()) {
+                String matched = mappedColsLower.get(candidate.toLowerCase(java.util.Locale.ROOT));
+                if (matched != null) {
+                    return matched;
+                }
+            }
+            if (firstPlainBracket == null && token.indexOf('.') < 0 && token.indexOf('$') < 0) {
+                firstPlainBracket = token;
+            }
+        }
+        if (firstPlainBracket != null) {
+            return firstPlainBracket;
         }
         return inferColumnFromDbError(msg, fms);
     }

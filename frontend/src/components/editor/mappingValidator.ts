@@ -2,6 +2,7 @@ import type { ColumnMeta, DictGroupVo, MappingJobDsl, TableSummary } from '../..
 import type { ExprSourceColumn } from './expressionCompletions';
 import { utf8ByteLength } from './inlineSampleEval';
 import { analyzePostSqlStatic } from './postSqlValidator';
+import { extractTargetColRefs } from './sourceIntentCodec';
 
 export type ValidationSeverity = 'error' | 'warning';
 
@@ -597,6 +598,17 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           }
         }
       }
+      const cvTgtRefs = extractTargetColRefs(cv.expr);
+      if (cvTgtRefs.length > 0) {
+        push(
+          'error',
+          'TARGET_REF_INVALID_SCOPE',
+          label,
+          `变量「$ctx.${name || idx + 1}」禁止引用本表目标列「$tgt.${cvTgtRefs[0]}」`,
+          `$tgt. 仅可在目标表字段映射公式中引用同表目标字段，公共临时变量在目标字段计算前求值，不能引用 $tgt.。`,
+          { area: 'source_advanced', field: 'contextVars', index: idx }
+        );
+      }
     }
   });
 
@@ -637,6 +649,17 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
               { area: 'source_advanced', field: 'idMappingOutput' }
             );
           }
+        }
+        const idTgtRefs = extractTargetColRefs(exprText);
+        if (idTgtRefs.length > 0) {
+          push(
+            'error',
+            'TARGET_REF_INVALID_SCOPE',
+            '新旧主键对照',
+            `「${fieldTitle}」禁止引用本表目标列「$tgt.${idTgtRefs[0]}」`,
+            `$tgt. 仅可在目标表字段映射公式中引用同表目标字段，新旧主键对照不支持引用 $tgt.。`,
+            { area: 'source_advanced', field: 'idMappingOutput' }
+          );
         }
       }
     }
@@ -731,6 +754,17 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
             { area: 'target', targetIdx: tIdx, field: 'routeCondition' }
           );
         }
+      }
+      const rcTgtRefs = extractTargetColRefs(rc);
+      if (rcTgtRefs.length > 0) {
+        push(
+          'error',
+          'TARGET_REF_INVALID_SCOPE',
+          tScope,
+          `条件写入禁止引用本表目标列「$tgt.${rcTgtRefs[0]}」`,
+          `条件写入（routeCondition）在目标字段计算之前执行，不能引用 $tgt. 目标列，请改用老表字段或 $ctx 变量。`,
+          { area: 'target', targetIdx: tIdx, field: 'routeCondition' }
+        );
       }
     }
 
@@ -851,6 +885,17 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
     });
 
     const mappedTargetCols = new Set<string>();
+    const targetColDisplayByLower = new Map<string, string>();
+    const tgtDepsByColLower = new Map<string, { rowIdx: number; targetCol: string; deps: string[] }>();
+    fms.forEach((fm) => {
+      const tc = (fm.targetCol || '').trim();
+      if (tc) {
+        const low = tc.toLowerCase();
+        if (!targetColDisplayByLower.has(low)) {
+          targetColDisplayByLower.set(low, tc);
+        }
+      }
+    });
     const validTargetRowCount = fms.filter((fm) => Boolean((fm.targetCol || '').trim())).length;
     if (validTargetRowCount === 0) {
       push(
@@ -1047,6 +1092,37 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
                 `请先在左侧「公共临时变量」中声明 ${refName}，或检查变量名拼写。`,
                 { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
               );
+            }
+          }
+          const tgtRefs = extractTargetColRefs(exprStr);
+          if (tgtRefs.length > 0) {
+            const validDeps: string[] = [];
+            for (const refCol of tgtRefs) {
+              const refLow = refCol.toLowerCase();
+              if (tcLower && refLow === tcLower) {
+                push(
+                  'error',
+                  'TARGET_DERIVE_SELF_REF',
+                  rowScope,
+                  `目标列「${tcRaw}」禁止引用自身「$tgt.${refCol}」`,
+                  `字段公式中引用了自身 $tgt.${refCol}，会导致自循环依赖，请改选本表其他目标列或老表字段。`,
+                  { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
+                );
+              } else if (!rowsByTargetCol.has(refLow)) {
+                push(
+                  rowSeverity,
+                  'TARGET_DERIVE_MISSING_COL',
+                  rowScope,
+                  `${rowLabel}引用了未映射的本表目标列「$tgt.${refCol}」`,
+                  `本表当前字段映射中不存在目标列「${refCol}」，请先为该列配置映射或修改 $tgt. 引用。`,
+                  { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
+                );
+              } else if (tcLower && !validDeps.includes(refLow)) {
+                validDeps.push(refLow);
+              }
+            }
+            if (tcLower && validDeps.length > 0 && !tgtDepsByColLower.has(tcLower)) {
+              tgtDepsByColLower.set(tcLower, { rowIdx: rIdx, targetCol: tcRaw, deps: validDeps });
             }
           }
           if (explodeAliasWordRe && explodeAliasWordRe.test(exprStr)) {
@@ -1443,6 +1519,80 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
         }
       }
     });
+
+    // 3e-2. Same-table $tgt. dependency cycle detection (Kahn + shortest-cycle DFS path)
+    if (tgtDepsByColLower.size > 0) {
+      const inDegree = new Map<string, number>();
+      const dependents = new Map<string, string[]>();
+      const allNodes = new Set<string>();
+      tgtDepsByColLower.forEach((entry, colLow) => {
+        allNodes.add(colLow);
+        entry.deps.forEach((d) => allNodes.add(d));
+      });
+      allNodes.forEach((n) => {
+        inDegree.set(n, tgtDepsByColLower.get(n)?.deps.length || 0);
+        dependents.set(n, []);
+      });
+      tgtDepsByColLower.forEach((entry, colLow) => {
+        entry.deps.forEach((depLow) => {
+          dependents.get(depLow)!.push(colLow);
+        });
+      });
+
+      const queue: string[] = [];
+      inDegree.forEach((deg, n) => {
+        if (deg === 0) queue.push(n);
+      });
+      while (queue.length > 0) {
+        const u = queue.shift()!;
+        for (const v of dependents.get(u) || []) {
+          const nextDeg = (inDegree.get(v) || 0) - 1;
+          inDegree.set(v, nextDeg);
+          if (nextDeg === 0) queue.push(v);
+        }
+      }
+
+      const findCyclePath = (startLow: string): string[] | null => {
+        const startName = targetColDisplayByLower.get(startLow) || startLow;
+        const visited = new Set<string>();
+        const q: Array<{ node: string; path: string[] }> = [];
+        for (const d of tgtDepsByColLower.get(startLow)?.deps || []) {
+          if (d === startLow) return [startName, startName];
+          if (!visited.has(d)) {
+            visited.add(d);
+            q.push({ node: d, path: [startName, targetColDisplayByLower.get(d) || d] });
+          }
+        }
+        while (q.length > 0) {
+          const { node, path } = q.shift()!;
+          for (const nxt of tgtDepsByColLower.get(node)?.deps || []) {
+            if (nxt === startLow) {
+              return [...path, startName];
+            }
+            if (!visited.has(nxt)) {
+              visited.add(nxt);
+              q.push({ node: nxt, path: [...path, targetColDisplayByLower.get(nxt) || nxt] });
+            }
+          }
+        }
+        return null;
+      };
+
+      tgtDepsByColLower.forEach((entry, colLow) => {
+        if ((inDegree.get(colLow) || 0) <= 0) return;
+        const cyclePath = findCyclePath(colLow);
+        if (!cyclePath) return;
+        const pathText = cyclePath.join(' → ');
+        push(
+          'error',
+          'TARGET_DERIVE_CYCLE',
+          `${tScope} · 第 ${entry.rowIdx + 1} 行`,
+          `目标列「${entry.targetCol}」存在本表循环依赖（${pathText}）`,
+          `同表目标字段联动构成闭环：${pathText}，运行时无法确定计算先后顺序，请断开环中任意一列的 $tgt. 引用。`,
+          { area: 'field_mapping', targetIdx: tIdx, rowIdx: entry.rowIdx, colField: 'source' }
+        );
+      });
+    }
 
     // 3f. Unused explode alias check
     if (t.rowExplode?.enabled && explodeAlias && IDENTIFIER_RE.test(explodeAlias) && !explodeAliasUsed) {

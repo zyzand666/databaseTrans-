@@ -97,6 +97,8 @@ export interface ExpressionEditorProps {
   contextData: ExpressionCompletionContextData;
   /** Optional real sample rows for interactive sandbox testing in multiline modal */
   sampleRows?: Record<string, unknown>[];
+  /** Optional computed target-table sample rows for $tgt.<COL> sandbox testing */
+  sampleTargetRows?: Record<string, unknown>[];
   projectId?: string;
   /** Optional target column metadata for sandbox output type & byte-length overflow diagnostics */
   targetColMeta?: { name: string; dataType?: string; length?: number; maxByteLen?: number } | null;
@@ -350,6 +352,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     placeholder = '',
     contextData,
     sampleRows,
+    sampleTargetRows,
     projectId,
     targetColMeta,
     explodeItemAlias,
@@ -727,7 +730,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value, contextData.mode, validateOnMount]);
 
-  // Re-run local unknown-variable check when source columns / contextVars update
+  // Re-run local unknown-variable check when source columns / contextVars / targetColumns update
   useEffect(() => {
     const trimmed = (value ?? '').trim();
     if (!trimmed || (contextData.mode === 'condition' && trimmed.toLowerCase() === 'true')) return;
@@ -736,7 +739,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       applyValidation(evaluateResultWithContext(cached));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contextData.sourceColumns, contextData.contextVars, contextData.explodeItemAlias]);
+  }, [contextData.sourceColumns, contextData.contextVars, contextData.explodeItemAlias, contextData.targetColumns]);
 
   // Live validation inside expandable multiline modal
   useEffect(() => {
@@ -859,14 +862,19 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
   const handleRunSandboxEval = async () => {
     const trimmed = modalDraft.trim();
     if (!trimmed) return;
-    const baseRows = (sampleRows && sampleRows.length > 0 ? sampleRows.slice(0, 5) : [{}]).map((r, idx) => {
-      const merged: Record<string, unknown> = { ...r };
+    const rowCount = Math.max(
+      1,
+      Math.min(5, Math.max(sampleRows?.length || 0, sampleTargetRows?.length || 0))
+    );
+    const baseRows = Array.from({ length: rowCount }, (_, idx) => {
+      const merged: Record<string, unknown> = { ...(sampleRows?.[idx] || {}) };
       if (effectiveExplodeAlias && !lookupRowValue(merged, effectiveExplodeAlias).found) {
         merged[effectiveExplodeAlias] = `sample_item_${idx + 1}`;
       }
       if (idx === sandboxRowIdx) {
         const existingKeys = Object.keys(merged);
         Object.entries(sandboxOverrides).forEach(([k, v]) => {
+          if (k.toLowerCase().startsWith('$tgt.')) return;
           const resolvedVal = v === '__NULL__' ? null : v;
           merged[k] = resolvedVal;
           const kLow = k.toLowerCase();
@@ -882,15 +890,47 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       }
       return merged;
     });
+
+    const hasTgtOverrides = Object.keys(sandboxOverrides).some((k) =>
+      k.toLowerCase().startsWith('$tgt.')
+    );
+    const baseTargetRows =
+      (sampleTargetRows && sampleTargetRows.length > 0) || hasTgtOverrides
+        ? Array.from({ length: rowCount }, (_, idx) => {
+            const mergedTgt: Record<string, unknown> = { ...(sampleTargetRows?.[idx] || {}) };
+            if (idx === sandboxRowIdx) {
+              const existingKeys = Object.keys(mergedTgt);
+              Object.entries(sandboxOverrides).forEach(([k, v]) => {
+                if (!k.toLowerCase().startsWith('$tgt.')) return;
+                const colKey = k.slice(5).trim();
+                if (!colKey) return;
+                const resolvedVal = v === '__NULL__' ? null : v;
+                mergedTgt[colKey] = resolvedVal;
+                const colLow = colKey.toLowerCase();
+                for (const ek of existingKeys) {
+                  if (ek.toLowerCase() === colLow) {
+                    mergedTgt[ek] = resolvedVal;
+                  }
+                }
+              });
+            }
+            return mergedTgt;
+          })
+        : undefined;
+
     setSandboxLoading(true);
     try {
-      const res = await api.evalExprSandbox({
+      const payload: Parameters<typeof api.evalExprSandbox>[0] & {
+        targetRows?: Record<string, unknown>[];
+      } = {
         expr: trimmed,
         mode: contextData.mode,
         projectId,
         rows: baseRows,
         contextVars: contextData.contextVars?.filter((cv) => cv.name?.trim() && cv.expr?.trim()),
-      });
+        ...(baseTargetRows ? { targetRows: baseTargetRows } : {}),
+      };
+      const res = await api.evalExprSandbox(payload);
       setSandboxResults(res.results || []);
     } catch (e: unknown) {
       setSandboxResults([{ ok: false, error: e instanceof Error ? e.message : '试算失败' }]);
@@ -953,12 +993,34 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       : allColChips
     : [];
 
+  const sandboxSampleCount = Math.min(
+    5,
+    Math.max(sampleRows?.length || 0, sampleTargetRows?.length || 0)
+  );
   const activeSandboxRow = sampleRows?.[sandboxRowIdx];
+  const activeSandboxTargetRow = sampleTargetRows?.[sandboxRowIdx];
   const referencedVars = modalValidation.variables.filter((v) => !v.startsWith('$') && !['string', 'math', 'seq'].includes(v));
+  const referencedTgtVars = (() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addTgt = (raw: string) => {
+      const low = raw.toLowerCase();
+      if (!low.startsWith('$tgt.') || low.length <= 5 || seen.has(low)) return;
+      seen.add(low);
+      out.push(raw);
+    };
+    modalValidation.variables.forEach(addTgt);
+    const re = /\$tgt\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(modalDraft)) !== null) {
+      addTgt(`$tgt.${m[1]}`);
+    }
+    return out;
+  })();
   const sandboxEditableKeys = (() => {
     const base =
-      referencedVars.length > 0
-        ? referencedVars.slice(0, 6)
+      referencedTgtVars.length > 0 || referencedVars.length > 0
+        ? [...referencedTgtVars, ...referencedVars].slice(0, 6)
         : activeSandboxRow
           ? Object.keys(activeSandboxRow).slice(0, 4)
           : [];
@@ -1174,9 +1236,9 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                 <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
                   实时公式沙盒试算（真实 Aviator 引擎）
                 </span>
-                {sampleRows && sampleRows.length > 1 && (
+                {sandboxSampleCount > 1 && (
                   <Space size={4}>
-                    {sampleRows.slice(0, 5).map((_, idx) => (
+                    {Array.from({ length: sandboxSampleCount }, (_, idx) => (
                       <button
                         key={idx}
                         type="button"
@@ -1255,8 +1317,9 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
               </div>
             )}
 
-            {/* Variable Watch Strip: displays referenced source vars + resolved $ctx values on active sample row */}
+            {/* Variable Watch Strip: displays referenced source vars, $tgt vars & resolved $ctx values on active sample row */}
             {(referencedVars.length > 0 ||
+              referencedTgtVars.length > 0 ||
               effectiveExplodeAlias ||
               (sandboxResults[sandboxRowIdx]?.ctxValues && Object.keys(sandboxResults[sandboxRowIdx].ctxValues!).length > 0) ||
               (sandboxResults[sandboxRowIdx]?.ctxErrors && Object.keys(sandboxResults[sandboxRowIdx].ctxErrors!).length > 0)) && (
@@ -1273,6 +1336,37 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                 }}
               >
                 <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>变量监视 (样本 #{sandboxRowIdx + 1})：</span>
+                {referencedTgtVars.slice(0, 8).map((vName) => {
+                  const colName = vName.slice(5);
+                  const tgtHit = lookupRowValue(activeSandboxTargetRow, colName);
+                  const val =
+                    vName in sandboxOverrides
+                      ? sandboxOverrides[vName] === '__NULL__'
+                        ? null
+                        : sandboxOverrides[vName]
+                      : tgtHit.found
+                        ? tgtHit.value
+                        : undefined;
+                  const typeTag = val === null || val === undefined ? 'nil' : typeof val;
+                  const display = val === null || val === undefined ? 'NULL' : String(val);
+                  return (
+                    <span
+                      key={vName}
+                      className="mono"
+                      style={{
+                        padding: '1px 6px',
+                        borderRadius: 4,
+                        background: 'var(--brand-soft)',
+                        border: '1px solid var(--brand-border)',
+                        color: 'var(--brand-text)',
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>{vName}</span>=
+                      <span>{display.length > 20 ? `${display.slice(0, 20)}…` : display}</span>
+                      <span style={{ opacity: 0.72, marginLeft: 3 }}>({typeTag})</span>
+                    </span>
+                  );
+                })}
                 {referencedVars.slice(0, 8).map((vName) => {
                   const rowHit = lookupRowValue(activeSandboxRow, vName);
                   const val =
@@ -1385,10 +1479,13 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                   边界值微调（输入 <span className="mono">__NULL__</span> 测空值）：
                 </span>
                 {sandboxEditableKeys.map((colKey) => {
-                  const rowHit = lookupRowValue(activeSandboxRow, colKey);
+                  const isTgtKey = colKey.toLowerCase().startsWith('$tgt.');
+                  const rowHit = isTgtKey
+                    ? lookupRowValue(activeSandboxTargetRow, colKey.slice(5))
+                    : lookupRowValue(activeSandboxRow, colKey);
                   const rawOrig = rowHit.found
                     ? rowHit.value
-                    : effectiveExplodeAlias && colKey.toLowerCase() === effectiveExplodeAlias.toLowerCase()
+                    : !isTgtKey && effectiveExplodeAlias && colKey.toLowerCase() === effectiveExplodeAlias.toLowerCase()
                       ? `sample_item_${sandboxRowIdx + 1}`
                       : undefined;
                   const origText = rawOrig === null || rawOrig === undefined ? '__NULL__' : String(rawOrig);
@@ -1532,6 +1629,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                     'concat(col1, col2)',
                     "coalesce(col, 'default')",
                     "decode(col, '1', '启用', '0', '停用', '未知')",
+                    "inList(col, 'A', 'B')",
                     "ifBlank(col, 'default')",
                     'substr(col, 0, 6)',
                     'round(col, 2)',
@@ -1559,6 +1657,35 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
                 </button>
               ))}
             </div>
+
+            {contextData.targetColumns && contextData.targetColumns.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxHeight: 72, overflowY: 'auto' }}>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
+                  本表目标字段 ($tgt)：
+                </span>
+                {contextData.targetColumns
+                  .filter((tc) => tc.name?.trim())
+                  .map((tc) => (
+                    <Tooltip
+                      key={`tgt_${tc.name}`}
+                      title={tc.comment ? `$tgt.${tc.name}：${tc.comment}` : `$tgt.${tc.name}`}
+                    >
+                      <button
+                        type="button"
+                        className="route-cond-col-chip mono"
+                        style={{
+                          background: 'var(--brand-soft)',
+                          borderColor: 'var(--brand-border)',
+                          color: 'var(--brand-text)',
+                        }}
+                        onClick={() => handleModalInsert(`$tgt.${tc.name}`)}
+                      >
+                        $tgt.{tc.name}
+                      </button>
+                    </Tooltip>
+                  ))}
+              </div>
+            )}
 
             {contextData.contextVars && contextData.contextVars.length > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

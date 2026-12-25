@@ -2266,7 +2266,7 @@ public class MappingJobService {
                                                               String expr,
                                                               String mode,
                                                               List<Map<String, Object>> rows) {
-        return evalExprSandbox(projectId, expr, mode, rows, null);
+        return evalExprSandbox(projectId, expr, mode, rows, null, null);
     }
 
     public List<TransformEngine.ExprEvalItem> evalExprSandbox(Long projectId,
@@ -2274,6 +2274,15 @@ public class MappingJobService {
                                                               String mode,
                                                               List<Map<String, Object>> rows,
                                                               List<MappingJobDsl.ContextVarSpec> contextVars) {
+        return evalExprSandbox(projectId, expr, mode, rows, contextVars, null);
+    }
+
+    public List<TransformEngine.ExprEvalItem> evalExprSandbox(Long projectId,
+                                                              String expr,
+                                                              String mode,
+                                                              List<Map<String, Object>> rows,
+                                                              List<MappingJobDsl.ContextVarSpec> contextVars,
+                                                              List<Map<String, Object>> targetRows) {
         Map<String, Map<String, String>> dicts = projectId != null
                 ? dictService.loadProjectDicts(projectId)
                 : Collections.<String, Map<String, String>>emptyMap();
@@ -2284,12 +2293,14 @@ public class MappingJobService {
                         ? datasourceService.getEntityRaw(project.getSourceDsId()) : null;
                 MigDatasource tgtDs = project.getTargetDsId() != null
                         ? datasourceService.getEntityRaw(project.getTargetDsId()) : null;
-                return dryRunExecutor.evalExpressionSandbox(project, srcDs, tgtDs, expr, mode, rows, dicts, contextVars);
+                return dryRunExecutor.evalExpressionSandbox(
+                        project, srcDs, tgtDs, expr, mode, rows, dicts, contextVars, targetRows);
             } catch (Exception ignored) {
                 // Fall back to pure in-memory sandbox if project/source/target DS lookup fails
             }
         }
-        return exprValidator.evalExpressionSandbox(expr, mode, rows, dicts, contextVars);
+        return exprValidator.evalExpressionSandbox(
+                expr, mode, rows, dicts, contextVars, null, null, null, null, targetRows);
     }
 
     /**
@@ -3044,6 +3055,12 @@ public class MappingJobService {
 
             // Validate enabled Post-SQLs strictly (single safe DML/ANALYZE statement only)
             validateTargetPostSqlsStatic(t, tLabel);
+        }
+
+        // 5. Same-table target field derivation ($tgt.<COL>) DAG & scope validation
+        TransformEngine.TargetDependencyResult targetDepRes = TransformEngine.validateDslTargetDependencies(dsl);
+        if (targetDepRes != null && !targetDepRes.isValid()) {
+            throw new BizException(ErrorCode.DSL_INVALID, targetDepRes.getFirstError());
         }
     }
 

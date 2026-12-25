@@ -7,11 +7,68 @@ import type {
 
 export interface LookupCondition {
   col: string;
-  valType: 'SOURCE_COL' | 'CONST';
+  valType: 'SOURCE_COL' | 'TARGET_COL' | 'CONST';
   val: string;
 }
 
 export type IdGenType = 'TABLE_SEQ' | 'SEQ_NEXT' | 'SNOWFLAKE' | 'UUID7_32' | 'UUID7' | 'UUID32' | 'UUID';
+
+export type DeriveConditionOp =
+  | 'EQ'
+  | 'NEQ'
+  | 'IN'
+  | 'GT'
+  | 'GTE'
+  | 'LT'
+  | 'LTE'
+  | 'CONTAINS'
+  | 'STARTS_WITH'
+  | 'ENDS_WITH'
+  | 'IS_BLANK'
+  | 'IS_NOT_BLANK';
+
+export type DeriveOutputKind = 'CONST' | 'NULL' | 'SELF_TGT' | 'SOURCE_COL' | 'TARGET_COL' | 'EXPR';
+
+export interface DeriveOutputSpec {
+  kind: DeriveOutputKind;
+  value?: string;
+  isNumeric?: boolean;
+}
+
+export interface DeriveRuleBranch {
+  id: string;
+  op: DeriveConditionOp;
+  matchValues: string[];
+  matchIsNumeric?: boolean;
+  output: DeriveOutputSpec;
+}
+
+export interface TargetDeriveIntent {
+  kind: 'TARGET_DERIVE';
+  targetCol: string;
+  deriveMode: 'RULES' | 'DICT' | 'DIRECT' | 'EXPR';
+  rules?: DeriveRuleBranch[];
+  elseOutput?: DeriveOutputSpec;
+  dictCode?: string;
+  dictDefaultVal?: string;
+  dictDefaultIsNumeric?: boolean;
+  expr?: string;
+}
+
+export interface DerivableTargetField {
+  fieldIdx: number;
+  targetCol: string;
+  comment?: string;
+  nativeType?: string;
+  canonicalType?: string;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  primaryKey?: boolean;
+  sourceSummary: string;
+  wouldCycle: boolean;
+  cycleReason?: string;
+}
 
 export type SourceIntent =
   | { kind: 'UNMAPPED' }
@@ -104,6 +161,7 @@ export type SourceIntent =
       backedByCtxVar?: string;
       routeGuarded?: boolean;
     }
+  | TargetDeriveIntent
   | {
       kind: 'RAW_EXPR';
       expr: string;
@@ -201,7 +259,7 @@ export interface DetachFieldModeOutcome {
 
 /**
  * Returns true when a decoded SourceIntent renders as a rich visual pill
- * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 共享公式) rather than a plain field/const/raw formula.
+ * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 联动本表 / 共享公式) rather than a plain field/const/raw formula.
  */
 export function isRichSourceIntent(intent: SourceIntent): boolean {
   return (
@@ -212,6 +270,7 @@ export function isRichSourceIntent(intent: SourceIntent): boolean {
     intent.kind === 'SOURCE_LOOKUP' ||
     intent.kind === 'SOURCE_LOOKUP_SQL' ||
     intent.kind === 'ID_GEN' ||
+    intent.kind === 'TARGET_DERIVE' ||
     (intent.kind === 'RAW_EXPR' && Boolean(intent.backedByCtxVar))
   );
 }
@@ -504,12 +563,12 @@ function unwrapNilGuard(raw: string): { expr: string; guardedCols?: Set<string> 
   const guardedCols = new Set<string>();
   for (const part of parts) {
     const clause = part.trim();
-    const mLeft = /^([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)\s*!=\s*nil$/.exec(clause);
+    const mLeft = /^(\$?[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)\s*!=\s*nil$/.exec(clause);
     if (mLeft) {
       guardedCols.add(mLeft[1].toLowerCase());
       continue;
     }
-    const mRight = /^nil\s*!=\s*([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)$/.exec(clause);
+    const mRight = /^nil\s*!=\s*(\$?[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*)$/.exec(clause);
     if (mRight) {
       guardedCols.add(mRight[1].toLowerCase());
       continue;
@@ -631,7 +690,10 @@ function parseSimpleLookupSql(sql: string, boundArgs: string[]): ParsedSimpleSql
       if (rhs === '?') {
         if (argIdx >= boundArgs.length) return null;
         const arg = boundArgs[argIdx++].trim();
-        if (isQuotedString(arg)) {
+        const tgtArgMatch = /^\$tgt\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)$/i.exec(arg);
+        if (tgtArgMatch) {
+          conditions.push({ col, valType: 'TARGET_COL', val: tgtArgMatch[1] });
+        } else if (isQuotedString(arg)) {
           conditions.push({ col, valType: 'CONST', val: unquoteString(arg) });
         } else if (IDENT_PATH_RE.test(arg)) {
           conditions.push({ col, valType: 'SOURCE_COL', val: arg });
@@ -690,18 +752,18 @@ function parseLookupCall(raw: string): ParsedLookupCall | null {
   const args = call.args.slice(1);
   const simple = parseSimpleLookupSql(sql, args);
 
-  // If a nil-guard ternary was unwrapped, verify the guarded variable set matches the lookup's SOURCE_COL params EXACTLY
+  // If a nil-guard ternary was unwrapped, verify the guarded variable set matches the lookup's SOURCE_COL / TARGET_COL params EXACTLY
   if (guardedCols) {
     if (!simple) return null;
-    const boundSourceCols = new Set(
+    const boundVarCols = new Set(
       simple.conditions
-        .filter((c) => c.valType === 'SOURCE_COL')
-        .map((c) => c.val.trim().toLowerCase())
+        .filter((c) => c.valType === 'SOURCE_COL' || c.valType === 'TARGET_COL')
+        .map((c) => (c.valType === 'TARGET_COL' ? `$tgt.${c.val.trim()}` : c.val.trim()).toLowerCase())
     );
     if (
-      boundSourceCols.size === 0 ||
-      boundSourceCols.size !== guardedCols.size ||
-      !Array.from(guardedCols).every((col) => boundSourceCols.has(col))
+      boundVarCols.size === 0 ||
+      boundVarCols.size !== guardedCols.size ||
+      !Array.from(guardedCols).every((col) => boundVarCols.has(col))
     ) {
       return null;
     }
@@ -1031,6 +1093,613 @@ function computeEffectiveGuardCondition(
 }
 
 const CTX_VAR_REF_GLOBAL_RE = /\$ctx\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)/gi;
+const TGT_COL_REF_GLOBAL_RE = /\$tgt\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)/gi;
+const DIRECT_TGT_COL_RE = /^\$tgt\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)$/i;
+const NUMERIC_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+
+/**
+ * Extracts all `$tgt.<COL>` target column names referenced in an expression (ignoring string literals).
+ * Preserves first-seen order and deduplicates case-insensitively.
+ */
+export function extractTargetColRefs(expr?: string): string[] {
+  if (!expr || !/\$tgt\./i.test(expr)) return [];
+  const stripped = stripStringLiterals(expr);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  TGT_COL_REF_GLOBAL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TGT_COL_REF_GLOBAL_RE.exec(stripped)) !== null) {
+    const idx = m.index;
+    if (idx > 0 && /[A-Za-z0-9_$]/.test(stripped[idx - 1])) {
+      continue;
+    }
+    const col = m[1];
+    const low = col.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(col);
+    }
+  }
+  return out;
+}
+
+function formatDeriveMatchLiteral(val: string, isNumeric?: boolean): string {
+  const trimmed = (val ?? '').trim();
+  if (isNumeric && NUMERIC_LITERAL_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return quoteSingle(val ?? '');
+}
+
+function formatDeriveOutputExpr(spec: DeriveOutputSpec | undefined, selfTgtCol: string): string {
+  if (!spec || spec.kind === 'NULL') return 'nil';
+  if (spec.kind === 'SELF_TGT') return `$tgt.${selfTgtCol}`;
+  if (spec.kind === 'SOURCE_COL') {
+    const col = (spec.value || '').trim();
+    return col || 'nil';
+  }
+  if (spec.kind === 'TARGET_COL') {
+    const col = (spec.value || '').trim();
+    return col ? `$tgt.${col}` : 'nil';
+  }
+  if (spec.kind === 'EXPR') {
+    const raw = (spec.value || '').trim();
+    return raw ? `(${raw})` : 'nil';
+  }
+  const v = spec.value ?? '';
+  if (spec.isNumeric && NUMERIC_LITERAL_RE.test(v.trim())) {
+    return v.trim();
+  }
+  return quoteSingle(v);
+}
+
+function buildDeriveRuleCondExpr(colRef: string, rule: DeriveRuleBranch): string {
+  const op = rule.op;
+  const firstVal = rule.matchValues?.[0] ?? '';
+  const firstTrimmed = firstVal.trim();
+
+  if (op === 'IS_BLANK') return `isBlank(${colRef})`;
+  if (op === 'IS_NOT_BLANK') return `isNotBlank(${colRef})`;
+
+  if (op === 'IN') {
+    const vals = (rule.matchValues || []).filter((v) => v !== undefined && v !== null && v !== '');
+    if (vals.length === 0) return 'false';
+    const litArgs = vals.map((v) => formatDeriveMatchLiteral(v, rule.matchIsNumeric)).join(', ');
+    return `inList(${colRef}, ${litArgs})`;
+  }
+
+  if (op === 'EQ') {
+    if (rule.matchIsNumeric && NUMERIC_LITERAL_RE.test(firstTrimmed)) {
+      return `(toDecimal(${colRef}) != nil && toDecimal(${colRef}) == ${firstTrimmed})`;
+    }
+    return `(${colRef} != nil && str(${colRef}) == ${quoteSingle(firstVal)})`;
+  }
+
+  if (op === 'NEQ') {
+    if (rule.matchIsNumeric && NUMERIC_LITERAL_RE.test(firstTrimmed)) {
+      return `(toDecimal(${colRef}) == nil || toDecimal(${colRef}) != ${firstTrimmed})`;
+    }
+    return `(${colRef} == nil || str(${colRef}) != ${quoteSingle(firstVal)})`;
+  }
+
+  if (op === 'GT' || op === 'GTE' || op === 'LT' || op === 'LTE') {
+    const sym = op === 'GT' ? '>' : op === 'GTE' ? '>=' : op === 'LT' ? '<' : '<=';
+    const numLit = NUMERIC_LITERAL_RE.test(firstTrimmed) ? firstTrimmed : '0';
+    return `(toDecimal(${colRef}) != nil && toDecimal(${colRef}) ${sym} ${numLit})`;
+  }
+
+  if (op === 'CONTAINS') {
+    return `(${colRef} != nil && string.contains(str(${colRef}), ${quoteSingle(firstVal)}))`;
+  }
+  if (op === 'STARTS_WITH') {
+    return `(${colRef} != nil && string.startsWith(str(${colRef}), ${quoteSingle(firstVal)}))`;
+  }
+  if (op === 'ENDS_WITH') {
+    return `(${colRef} != nil && string.endsWith(str(${colRef}), ${quoteSingle(firstVal)}))`;
+  }
+
+  return `(${colRef} != nil && str(${colRef}) == ${quoteSingle(firstVal)})`;
+}
+
+/**
+ * Generates the canonical Aviator expression for a `TargetDeriveIntent`.
+ * - `DIRECT` -> `$tgt.<A>`
+ * - `DICT`   -> `dict('<dictCode>', $tgt.<A>[, <fallback>])`
+ * - `RULES`  -> `decode($tgt.<A>, k1, v1, ...[, elseOut])` when all rules are single-value non-empty EQ;
+ *               otherwise clean nested ternary chain with zero-Aviator fast-path compatible predicates.
+ * - `EXPR`   -> `intent.expr?.trim() || '$tgt.' + intent.targetCol`
+ */
+export function buildTargetDeriveExpr(intent: TargetDeriveIntent): string {
+  const targetCol = (intent.targetCol || '').trim();
+  const colRef = targetCol ? `$tgt.${targetCol}` : '$tgt.COL';
+
+  if (intent.deriveMode === 'DIRECT') {
+    return colRef;
+  }
+
+  if (intent.deriveMode === 'DICT') {
+    const code = (intent.dictCode || '').trim();
+    const hasDef = intent.dictDefaultVal !== undefined && intent.dictDefaultVal !== '';
+    const fb = hasDef ? formatFallbackLiteral(intent.dictDefaultVal, intent.dictDefaultIsNumeric) : undefined;
+    return fb !== undefined
+      ? `dict(${quoteSingle(code)}, ${colRef}, ${fb})`
+      : `dict(${quoteSingle(code)}, ${colRef})`;
+  }
+
+  if (intent.deriveMode === 'EXPR') {
+    return intent.expr?.trim() || colRef;
+  }
+
+  // deriveMode === 'RULES'
+  const rules = intent.rules || [];
+  if (rules.length === 0) {
+    if (intent.elseOutput && intent.elseOutput.kind !== 'NULL') {
+      return formatDeriveOutputExpr(intent.elseOutput, targetCol);
+    }
+    return colRef;
+  }
+
+  const canUseDecode = rules.every(
+    (r) =>
+      r.op === 'EQ' &&
+      Array.isArray(r.matchValues) &&
+      r.matchValues.length === 1 &&
+      (r.matchValues[0] || '').trim() !== ''
+  );
+
+  if (canUseDecode) {
+    const args: string[] = [colRef];
+    for (const r of rules) {
+      args.push(formatDeriveMatchLiteral(r.matchValues[0], r.matchIsNumeric));
+      args.push(formatDeriveOutputExpr(r.output, targetCol));
+    }
+    if (intent.elseOutput && intent.elseOutput.kind !== 'NULL') {
+      args.push(formatDeriveOutputExpr(intent.elseOutput, targetCol));
+    }
+    return `decode(${args.join(', ')})`;
+  }
+
+  let acc = formatDeriveOutputExpr(intent.elseOutput, targetCol);
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const condExpr = buildDeriveRuleCondExpr(colRef, rules[i]);
+    const outExpr = formatDeriveOutputExpr(rules[i].output, targetCol);
+    acc = i === rules.length - 1 ? `${condExpr} ? ${outExpr} : ${acc}` : `${condExpr} ? ${outExpr} : (${acc})`;
+  }
+  return acc;
+}
+
+function splitTopLevelBinaryOp(raw: string, op: '&&' | '||'): string[] {
+  const s = raw.trim();
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (depth === 0 && s.slice(i, i + 2) === op) {
+      out.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() || out.length > 0) {
+    out.push(cur.trim());
+  }
+  return out;
+}
+
+function splitTopLevelCompare(
+  raw: string
+): { lhs: string; op: '==' | '!=' | '>=' | '<=' | '>' | '<'; rhs: string } | null {
+  const s = raw.trim();
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth === 0) {
+      const two = s.slice(i, i + 2);
+      if (two === '==' || two === '!=' || two === '>=' || two === '<=') {
+        return { lhs: s.slice(0, i).trim(), op: two, rhs: s.slice(i + 2).trim() };
+      }
+      if ((ch === '>' || ch === '<') && s[i + 1] !== '=') {
+        return { lhs: s.slice(0, i).trim(), op: ch, rhs: s.slice(i + 1).trim() };
+      }
+    }
+  }
+  return null;
+}
+
+function parseDirectTgtCol(raw: string): string | null {
+  const m = DIRECT_TGT_COL_RE.exec(raw.trim());
+  return m ? m[1] : null;
+}
+
+function parseWrappedTgtArg(raw: string, allowedWrappers: string[]): { col: string; wrapper?: string } | null {
+  const s = raw.trim();
+  const direct = parseDirectTgtCol(s);
+  if (direct) return { col: direct };
+  const call = parseTopLevelCall(s);
+  if (call && call.args.length === 1 && allowedWrappers.includes(call.fn)) {
+    const inner = parseDirectTgtCol(call.args[0]);
+    if (inner) return { col: inner, wrapper: call.fn };
+  }
+  return null;
+}
+
+function parseDeriveOutputSpec(raw: string, selfTgtCol: string): DeriveOutputSpec {
+  const s = raw.trim();
+  if (!s || s === 'nil' || s === 'null') {
+    return { kind: 'NULL' };
+  }
+  if (isQuotedString(s)) {
+    return { kind: 'CONST', value: unquoteString(s) };
+  }
+  if (NUMERIC_LITERAL_RE.test(s)) {
+    return { kind: 'CONST', value: s, isNumeric: true };
+  }
+  const tgtCol = parseDirectTgtCol(s);
+  if (tgtCol) {
+    if (tgtCol.toLowerCase() === selfTgtCol.toLowerCase()) {
+      return { kind: 'SELF_TGT' };
+    }
+    return { kind: 'TARGET_COL', value: tgtCol };
+  }
+  if (IDENT_PATH_RE.test(s) && s !== 'true' && s !== 'false') {
+    return { kind: 'SOURCE_COL', value: s };
+  }
+  return { kind: 'EXPR', value: stripOuterParens(s) };
+}
+
+function parseDeriveConditionClause(
+  condRaw: string
+): { targetCol: string; op: DeriveConditionOp; matchValues: string[]; matchIsNumeric?: boolean } | null {
+  const cleaned = stripOuterParens(condRaw.trim());
+  if (!cleaned) return null;
+
+  // 1. Direct function predicates: isBlank / isNotBlank / inList / string.contains|startsWith|endsWith
+  const directCall = parseTopLevelCall(cleaned);
+  if (directCall) {
+    if (directCall.fn === 'isBlank' && directCall.args.length === 1) {
+      const col = parseDirectTgtCol(directCall.args[0]);
+      if (col) return { targetCol: col, op: 'IS_BLANK', matchValues: [] };
+    }
+    if (directCall.fn === 'isNotBlank' && directCall.args.length === 1) {
+      const col = parseDirectTgtCol(directCall.args[0]);
+      if (col) return { targetCol: col, op: 'IS_NOT_BLANK', matchValues: [] };
+    }
+    if (directCall.fn === 'inList' && directCall.args.length >= 2) {
+      const col = parseDirectTgtCol(directCall.args[0]);
+      if (col) {
+        const vals: string[] = [];
+        let allNumeric = true;
+        for (let i = 1; i < directCall.args.length; i++) {
+          const arg = directCall.args[i].trim();
+          if (isQuotedString(arg)) {
+            vals.push(unquoteString(arg));
+            allNumeric = false;
+          } else if (NUMERIC_LITERAL_RE.test(arg)) {
+            vals.push(arg);
+          } else {
+            return null;
+          }
+        }
+        return {
+          targetCol: col,
+          op: 'IN',
+          matchValues: vals,
+          ...(allNumeric && vals.length > 0 ? { matchIsNumeric: true } : {}),
+        };
+      }
+    }
+    if (
+      (directCall.fn === 'string.contains' ||
+        directCall.fn === 'string.startsWith' ||
+        directCall.fn === 'string.endsWith') &&
+      directCall.args.length === 2 &&
+      isQuotedString(directCall.args[1])
+    ) {
+      const wrapped = parseWrappedTgtArg(directCall.args[0], ['str']);
+      if (wrapped) {
+        const op: DeriveConditionOp =
+          directCall.fn === 'string.contains'
+            ? 'CONTAINS'
+            : directCall.fn === 'string.startsWith'
+              ? 'STARTS_WITH'
+              : 'ENDS_WITH';
+        return { targetCol: wrapped.col, op, matchValues: [unquoteString(directCall.args[1])] };
+      }
+    }
+  }
+
+  // Helper to parse comparison on $tgt.A (wrapped in str/toDecimal or bare)
+  const parseCompareOnCol = (
+    cmpRaw: string,
+    expectedColLower?: string
+  ): { targetCol: string; op: DeriveConditionOp; matchValues: string[]; matchIsNumeric?: boolean } | null => {
+    const cmp = splitTopLevelCompare(stripOuterParens(cmpRaw));
+    if (!cmp) return null;
+    const lhsWrapped = parseWrappedTgtArg(cmp.lhs, ['str', 'toDecimal', 'decimal']);
+    if (!lhsWrapped) return null;
+    if (expectedColLower && lhsWrapped.col.toLowerCase() !== expectedColLower) return null;
+
+    const rhs = cmp.rhs.trim();
+    if (cmp.op === '==' || cmp.op === '!=') {
+      const op: DeriveConditionOp = cmp.op === '==' ? 'EQ' : 'NEQ';
+      if (isQuotedString(rhs) && lhsWrapped.wrapper !== 'toDecimal' && lhsWrapped.wrapper !== 'decimal') {
+        return { targetCol: lhsWrapped.col, op, matchValues: [unquoteString(rhs)] };
+      }
+      if (NUMERIC_LITERAL_RE.test(rhs)) {
+        return { targetCol: lhsWrapped.col, op, matchValues: [rhs], matchIsNumeric: true };
+      }
+      return null;
+    }
+
+    if (NUMERIC_LITERAL_RE.test(rhs)) {
+      const op: DeriveConditionOp =
+        cmp.op === '>' ? 'GT' : cmp.op === '>=' ? 'GTE' : cmp.op === '<' ? 'LT' : 'LTE';
+      return { targetCol: lhsWrapped.col, op, matchValues: [rhs], matchIsNumeric: true };
+    }
+    return null;
+  };
+
+  // 2. Guarded `&&` form: `$tgt.A != nil && <predicate>` or `toDecimal($tgt.A) != nil && <numeric predicate>`
+  const andParts = splitTopLevelBinaryOp(cleaned, '&&');
+  if (andParts.length === 2) {
+    const guardCmp = splitTopLevelCompare(stripOuterParens(andParts[0]));
+    const guardSubject =
+      guardCmp && guardCmp.op === '!='
+        ? guardCmp.rhs.trim() === 'nil'
+          ? guardCmp.lhs
+          : guardCmp.lhs.trim() === 'nil'
+            ? guardCmp.rhs
+            : null
+        : null;
+    const guardWrapped = guardSubject
+      ? parseWrappedTgtArg(guardSubject, ['toDecimal', 'decimal'])
+      : null;
+    if (guardWrapped) {
+      const guardCol = guardWrapped.col;
+      const rhsCleaned = stripOuterParens(andParts[1]);
+      if (!guardWrapped.wrapper) {
+        const strCall = parseTopLevelCall(rhsCleaned);
+        if (
+          strCall &&
+          (strCall.fn === 'string.contains' ||
+            strCall.fn === 'string.startsWith' ||
+            strCall.fn === 'string.endsWith') &&
+          strCall.args.length === 2 &&
+          isQuotedString(strCall.args[1])
+        ) {
+          const wrapped = parseWrappedTgtArg(strCall.args[0], ['str']);
+          if (wrapped && wrapped.col.toLowerCase() === guardCol.toLowerCase()) {
+            const op: DeriveConditionOp =
+              strCall.fn === 'string.contains'
+                ? 'CONTAINS'
+                : strCall.fn === 'string.startsWith'
+                  ? 'STARTS_WITH'
+                  : 'ENDS_WITH';
+            return { targetCol: guardCol, op, matchValues: [unquoteString(strCall.args[1])] };
+          }
+        }
+      }
+      const cmpRes = parseCompareOnCol(rhsCleaned, guardCol.toLowerCase());
+      if (cmpRes && cmpRes.op !== 'NEQ' && (!guardWrapped.wrapper || cmpRes.matchIsNumeric)) {
+        return cmpRes;
+      }
+    }
+  }
+
+  // 3. Guarded `||` form for NEQ: `$tgt.A == nil || str($tgt.A) != 'v'` or `toDecimal($tgt.A) == nil || toDecimal($tgt.A) != num`
+  const orParts = splitTopLevelBinaryOp(cleaned, '||');
+  if (orParts.length === 2) {
+    const guardCmp = splitTopLevelCompare(stripOuterParens(orParts[0]));
+    const guardSubject =
+      guardCmp && guardCmp.op === '=='
+        ? guardCmp.rhs.trim() === 'nil'
+          ? guardCmp.lhs
+          : guardCmp.lhs.trim() === 'nil'
+            ? guardCmp.rhs
+            : null
+        : null;
+    const guardWrapped = guardSubject
+      ? parseWrappedTgtArg(guardSubject, ['toDecimal', 'decimal'])
+      : null;
+    if (guardWrapped) {
+      const cmpRes = parseCompareOnCol(orParts[1], guardWrapped.col.toLowerCase());
+      if (cmpRes && cmpRes.op === 'NEQ' && (!guardWrapped.wrapper || cmpRes.matchIsNumeric)) {
+        return cmpRes;
+      }
+    }
+  }
+
+  // 4. Unguarded comparison fallback: $tgt.A == '1', $tgt.A >= 100, etc.
+  return parseCompareOnCol(cleaned);
+}
+
+function decodeTargetDeriveExpr(rawExpr: string): TargetDeriveIntent | null {
+  const expr = rawExpr.trim();
+  const refs = extractTargetColRefs(expr);
+  if (refs.length === 0) return null;
+
+  // F1. DIRECT: $tgt.<COL>
+  const directCol = parseDirectTgtCol(expr);
+  if (directCol) {
+    return { kind: 'TARGET_DERIVE', targetCol: directCol, deriveMode: 'DIRECT' };
+  }
+
+  // F2. DICT: dict('CODE', $tgt.<COL>[, fallbackLiteral])
+  const topCall = parseTopLevelCall(expr);
+  if (
+    topCall &&
+    topCall.fn === 'dict' &&
+    (topCall.args.length === 2 || topCall.args.length === 3) &&
+    isQuotedString(topCall.args[0])
+  ) {
+    const col = parseDirectTgtCol(topCall.args[1]);
+    if (col) {
+      const dictCode = unquoteString(topCall.args[0]);
+      if (topCall.args.length === 2) {
+        return { kind: 'TARGET_DERIVE', targetCol: col, deriveMode: 'DICT', dictCode };
+      }
+      const rawDef = topCall.args[2].trim();
+      if (rawDef === 'nil' || rawDef === 'null') {
+        return { kind: 'TARGET_DERIVE', targetCol: col, deriveMode: 'DICT', dictCode };
+      }
+      const fb = parseFallbackLiteralInfo(rawDef);
+      if (fb !== undefined) {
+        return {
+          kind: 'TARGET_DERIVE',
+          targetCol: col,
+          deriveMode: 'DICT',
+          dictCode,
+          dictDefaultVal: fb.value,
+          ...(fb.isNumeric ? { dictDefaultIsNumeric: true } : {}),
+        };
+      }
+    }
+  }
+
+  // F3. RULES via decode($tgt.<COL>, k1, v1, k2, v2[, elseOut])
+  if (topCall && topCall.fn === 'decode' && topCall.args.length >= 3) {
+    const col = parseDirectTgtCol(topCall.args[0]);
+    if (col) {
+      const rest = topCall.args.slice(1);
+      const pairCount = Math.floor(rest.length / 2);
+      const hasElse = rest.length % 2 === 1;
+      const rules: DeriveRuleBranch[] = [];
+      let allValid = pairCount > 0;
+      for (let i = 0; i < pairCount; i++) {
+        const kRaw = rest[i * 2].trim();
+        const vRaw = rest[i * 2 + 1].trim();
+        let matchVal: string;
+        let matchIsNumeric = false;
+        if (isQuotedString(kRaw)) {
+          matchVal = unquoteString(kRaw);
+        } else if (NUMERIC_LITERAL_RE.test(kRaw)) {
+          matchVal = kRaw;
+          matchIsNumeric = true;
+        } else {
+          allValid = false;
+          break;
+        }
+        rules.push({
+          id: `rule_${i + 1}`,
+          op: 'EQ',
+          matchValues: [matchVal],
+          ...(matchIsNumeric ? { matchIsNumeric: true } : {}),
+          output: parseDeriveOutputSpec(vRaw, col),
+        });
+      }
+      if (allValid) {
+        const elseOutput: DeriveOutputSpec = hasElse
+          ? parseDeriveOutputSpec(rest[rest.length - 1], col)
+          : { kind: 'NULL' };
+        return {
+          kind: 'TARGET_DERIVE',
+          targetCol: col,
+          deriveMode: 'RULES',
+          rules,
+          elseOutput,
+        };
+      }
+    }
+  }
+
+  // F4. RULES via nested ternary chain testing the same $tgt.<COL>
+  const firstTern = splitTopLevelTernary(stripOuterParens(expr));
+  if (firstTern) {
+    const rules: DeriveRuleBranch[] = [];
+    let primaryCol: string | null = null;
+    let cur: string = expr;
+    let validChain = true;
+
+    while (true) {
+      const tern = splitTopLevelTernary(stripOuterParens(cur));
+      if (!tern) break;
+      const parsedCond = parseDeriveConditionClause(tern.cond);
+      if (!parsedCond) {
+        validChain = false;
+        break;
+      }
+      if (!primaryCol) {
+        primaryCol = parsedCond.targetCol;
+      } else if (parsedCond.targetCol.toLowerCase() !== primaryCol.toLowerCase()) {
+        validChain = false;
+        break;
+      }
+      rules.push({
+        id: `rule_${rules.length + 1}`,
+        op: parsedCond.op,
+        matchValues: parsedCond.matchValues,
+        ...(parsedCond.matchIsNumeric ? { matchIsNumeric: true } : {}),
+        output: parseDeriveOutputSpec(tern.whenTrue, primaryCol),
+      });
+      cur = tern.whenFalse.trim();
+    }
+
+    if (validChain && primaryCol && rules.length > 0 && !splitTopLevelTernary(stripOuterParens(cur))) {
+      return {
+        kind: 'TARGET_DERIVE',
+        targetCol: primaryCol,
+        deriveMode: 'RULES',
+        rules,
+        elseOutput: parseDeriveOutputSpec(cur, primaryCol),
+      };
+    }
+  }
+
+  // F5. EXPR fallback (any other expression referencing $tgt.*)
+  return {
+    kind: 'TARGET_DERIVE',
+    targetCol: refs[0],
+    deriveMode: 'EXPR',
+    expr,
+  };
+}
 
 function extractCtxVarRefsFromExpr(expr: string): string[] {
   if (!expr || !expr.includes('$ctx.')) return [];
@@ -2003,13 +2672,20 @@ export function decodeFieldIntent(
     const keyArg = dbLkpCall.args[2].trim();
     const retCol = unquoteString(dbLkpCall.args[3]);
     const defInfo = dbLkpCall.args[4] ? parseFallbackLiteralInfo(dbLkpCall.args[4]) : undefined;
+    const tgtArgMatch = DIRECT_TGT_COL_RE.exec(keyArg);
     const isConstVal = isQuotedString(keyArg);
-    if (isConstVal || IDENT_PATH_RE.test(keyArg)) {
+    if (tgtArgMatch || isConstVal || IDENT_PATH_RE.test(keyArg)) {
       return {
         kind: 'TARGET_LOOKUP',
         table,
         schema,
-        conditions: [{ col: matchCol, valType: isConstVal ? 'CONST' : 'SOURCE_COL', val: isConstVal ? unquoteString(keyArg) : keyArg }],
+        conditions: [
+          {
+            col: matchCol,
+            valType: tgtArgMatch ? 'TARGET_COL' : isConstVal ? 'CONST' : 'SOURCE_COL',
+            val: tgtArgMatch ? tgtArgMatch[1] : isConstVal ? unquoteString(keyArg) : keyArg,
+          },
+        ],
         returnCol: retCol,
         defaultVal: defInfo?.value,
         ...(defInfo?.isNumeric ? { defaultValIsNumeric: true } : {}),
@@ -2075,6 +2751,12 @@ export function decodeFieldIntent(
       seqTargetTable: directGen.seqTargetTable,
       exposeForChildren: false,
     };
+  }
+
+  // F. Same-table target field derivation ($tgt.<COL> — DIRECT / DICT / RULES / EXPR)
+  const targetDerive = decodeTargetDeriveExpr(expr);
+  if (targetDerive) {
+    return targetDerive;
   }
 
   return { kind: 'RAW_EXPR', expr };
@@ -2165,6 +2847,8 @@ export function discoverReusableLookups(
       if (fm.mode !== 'EXPR' || !fm.expr) return;
       const intent = decodeFieldIntent(dsl, tIdx, fIdx, fm, [], idx);
       if (intent.kind === kind && intent.table) {
+        // Lookups referencing $tgt. cannot be hoisted/shared via $ctx
+        if (intent.conditions.some((c) => c.valType === 'TARGET_COL')) return;
         const sig = lookupSignature(kind, intent.table, intent.conditions, intent.orderByCol, intent.orderDir, intent.schema);
         if (!seen.has(sig)) {
           seen.set(sig, {
@@ -2183,6 +2867,169 @@ export function discoverReusableLookups(
   });
 
   return Array.from(seen.values());
+}
+
+function summarizeDerivableFieldSource(
+  dsl: MappingJobDsl,
+  targetIdx: number,
+  fieldIdx: number,
+  fm: FieldMappingSpec,
+  providers: IdMapProviderVo[],
+  idx: DslCtxIndex
+): string {
+  const mode = fm.mode === 'TRANSFORM' ? 'DIRECT' : (fm.mode || 'DIRECT');
+  if (mode === 'DICT') {
+    return fm.dictCode?.trim() ? `字典: ${fm.dictCode.trim()}` : '字典翻译';
+  }
+  if (mode === 'CONST') {
+    const cv = fm.constVal ?? '';
+    return cv !== '' ? `固定值: ${cv.length > 18 ? `${cv.slice(0, 18)}…` : cv}` : '固定值';
+  }
+  if (mode === 'DIRECT') {
+    return fm.sourceCol?.trim() ? `老表: ${fm.sourceCol.trim()}` : '未映射';
+  }
+  const dec = decodeFieldIntent(dsl, targetIdx, fieldIdx, fm, providers, idx);
+  if (dec.kind === 'PARENT_PK') {
+    return `关联主表: ${dec.parentTargetTable || dec.domain}`;
+  }
+  if (dec.kind === 'SHARED_SPLIT_PK') {
+    return dec.primaryTable
+      ? `共用拆表: ${dec.primaryTable}.${dec.primaryTargetCol || 'ID'}`
+      : '共用主键';
+  }
+  if (dec.kind === 'TARGET_LOOKUP') {
+    return `查新库: ${dec.table}.${dec.returnCol}`;
+  }
+  if (dec.kind === 'TARGET_LOOKUP_SQL') {
+    return `查新库(SQL)${dec.tableHint ? `: ${dec.tableHint}` : ''}`;
+  }
+  if (dec.kind === 'SOURCE_LOOKUP') {
+    return `查老库: ${dec.table}.${dec.returnCol}`;
+  }
+  if (dec.kind === 'SOURCE_LOOKUP_SQL') {
+    return `查老库(SQL)${dec.tableHint ? `: ${dec.tableHint}` : ''}`;
+  }
+  if (dec.kind === 'ID_GEN') {
+    return `生成ID: ${summarizeGenExpr(dec.genType, dec.seqCode, dec.seqTargetTable)}`;
+  }
+  if (dec.kind === 'TARGET_DERIVE') {
+    return `联动本表: ${dec.targetCol}`;
+  }
+  if (dec.kind === 'RAW_EXPR' && dec.expr?.trim()) {
+    return `公式: ${summarizeFormulaExpr(dec.expr)}`;
+  }
+  return '未映射';
+}
+
+/**
+ * Lists all other effective mapped target columns in `dsl.targets[targetIdx]` (excluding `fieldIdx` itself
+ * and blank `targetCol`), computing transitive `$tgt.` dependencies to mark `wouldCycle: true` (with exact
+ * `cycleReason`) for any column that directly or transitively depends on the current column.
+ */
+export function discoverDerivableTargetFields(
+  dsl: MappingJobDsl | null | undefined,
+  targetIdx: number,
+  fieldIdx: number,
+  targetColsMap?: Record<string, ColumnMeta[]>,
+  providers: IdMapProviderVo[] = [],
+  ctxIndex?: DslCtxIndex
+): DerivableTargetField[] {
+  const target = dsl?.targets?.[targetIdx];
+  if (!dsl || !target || !Array.isArray(target.fieldMappings)) return [];
+
+  const idx = ctxIndex && ctxIndex.dsl === dsl ? ctxIndex : buildDslCtxIndex(dsl);
+  const fms = target.fieldMappings;
+  const colMetas = (target.table && targetColsMap?.[target.table]) || [];
+  const colMetaMap = new Map<string, ColumnMeta>();
+  colMetas.forEach((c) => colMetaMap.set(c.name.toLowerCase(), c));
+
+  const curFm = fms[fieldIdx];
+  const curColRaw = (curFm?.targetCol || '').trim();
+  const curColLower = curColRaw.toLowerCase();
+
+  // Map canonical column names & direct $tgt. dependency edges: colLower -> referenced target colLower list
+  const canonicalNameByLower = new Map<string, string>();
+  const depsByLower = new Map<string, string[]>();
+
+  fms.forEach((fm) => {
+    const tc = (fm.targetCol || '').trim();
+    if (!tc) return;
+    const low = tc.toLowerCase();
+    if (!canonicalNameByLower.has(low)) {
+      canonicalNameByLower.set(low, tc);
+    }
+    if (fm.mode === 'EXPR' && fm.expr?.trim()) {
+      const refs = extractTargetColRefs(fm.expr);
+      if (refs.length > 0) {
+        const existing = depsByLower.get(low) || [];
+        refs.forEach((r) => {
+          const rLow = r.toLowerCase();
+          if (!existing.includes(rLow)) existing.push(rLow);
+        });
+        depsByLower.set(low, existing);
+      }
+    }
+  });
+
+  // BFS from candidateLow to curColLower: if reachable, making curCol depend on candidate creates a cycle
+  const findPathToCurrent = (startLow: string): string[] | null => {
+    if (!curColLower) return null;
+    const visited = new Set<string>([startLow]);
+    const queue: Array<{ node: string; path: string[] }> = [
+      { node: startLow, path: [canonicalNameByLower.get(startLow) || startLow] },
+    ];
+    while (queue.length > 0) {
+      const { node, path } = queue.shift()!;
+      const nexts = depsByLower.get(node) || [];
+      for (const nxt of nexts) {
+        if (nxt === curColLower) {
+          return [...path, curColRaw];
+        }
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push({ node: nxt, path: [...path, canonicalNameByLower.get(nxt) || nxt] });
+        }
+      }
+    }
+    return null;
+  };
+
+  const results: DerivableTargetField[] = [];
+  const seenCols = new Set<string>();
+
+  fms.forEach((fm, fIdx) => {
+    if (fIdx === fieldIdx) return;
+    const colRaw = (fm.targetCol || '').trim();
+    if (!colRaw) return;
+    const colLow = colRaw.toLowerCase();
+    if (curColLower && colLow === curColLower) return;
+    if (seenCols.has(colLow)) return;
+    seenCols.add(colLow);
+
+    const meta = colMetaMap.get(colLow);
+    const cyclePath = findPathToCurrent(colLow);
+    const wouldCycle = Boolean(cyclePath);
+    const cycleReason = cyclePath
+      ? `会造成循环依赖：${[curColRaw, ...cyclePath].join(' → ')}`
+      : undefined;
+
+    results.push({
+      fieldIdx: fIdx,
+      targetCol: colRaw,
+      comment: meta?.comment,
+      nativeType: meta?.nativeType,
+      canonicalType: meta?.canonicalType,
+      length: meta?.length,
+      precision: meta?.precision,
+      scale: meta?.scale,
+      primaryKey: meta?.primaryKey,
+      sourceSummary: summarizeDerivableFieldSource(dsl, targetIdx, fIdx, fm, providers, idx),
+      wouldCycle,
+      cycleReason,
+    });
+  });
+
+  return results;
 }
 
 /**
@@ -2300,8 +3147,8 @@ export function discoverShareableSplitFields(
       if (dec.kind === 'RAW_EXPR') {
         const formulaText = (dec.expr || '').trim();
         if (!formulaText) return;
-        // Skip expressions referencing explode-only runtime variables
-        if (/(\$explodeIdx|\$explodeCol)\b/.test(formulaText)) return;
+        // Skip expressions referencing explode-only or target-row-only ($tgt.) runtime variables
+        if (/(\$explodeIdx|\$explodeCol)\b/.test(formulaText) || extractTargetColRefs(formulaText).length > 0) return;
 
         // Check if it's a direct custom $ctx var reference
         const directCtx = parseDirectCtxAccess(formulaText);
@@ -2892,6 +3739,12 @@ export function applyFieldIntent(
     fm.expr = undefined;
     fm.dictCode = undefined;
     fm.transforms = [];
+  } else if (intent.kind === 'TARGET_DERIVE') {
+    fm.mode = 'EXPR';
+    fm.expr = buildTargetDeriveExpr(intent);
+    fm.sourceCol = undefined;
+    fm.constVal = undefined;
+    fm.dictCode = undefined;
   } else if (intent.kind === 'RAW_EXPR') {
     const prevSharedFormulaCtx =
       prevIntent.kind === 'RAW_EXPR' && prevIntent.backedByCtxVar ? prevIntent.backedByCtxVar : undefined;
@@ -3139,6 +3992,47 @@ export function applyFieldIntent(
     const scope = opts.sharedEditScope || 'SELF_ONLY';
     const prevPeers = prevBackedCtx ? countCtxFieldRefs(dsl, prevBackedCtx.toLowerCase(), targetIdx, fieldIdx) : [];
 
+    // CRITICAL: Lookups whose conditions reference `$tgt.<COL>` MUST NEVER be hoisted into `$ctx`
+    // (because `$ctx` evaluates before target columns). Always emit direct `targetSql` / `sourceSql` on `fm.expr`!
+    const hasTargetColCond = validConds.some((c) => c.valType === 'TARGET_COL');
+    if (hasTargetColCond) {
+      if (prevBackedCtx && prevPeers.length > 0) {
+        outcome.splitFromSharedCtx = true;
+      }
+      const fn = isTarget ? 'targetSql' : 'sourceSql';
+      const fullTable = effSchema ? `${effSchema}.${intent.table.trim()}` : intent.table.trim();
+      const whereParts = validConds.map((c) => `${c.col.trim()} = ?`);
+      const args = validConds.map((c) =>
+        c.valType === 'TARGET_COL'
+          ? `$tgt.${c.val.trim()}`
+          : c.valType === 'SOURCE_COL'
+            ? c.val.trim()
+            : quoteSingle(c.val)
+      );
+      const orderSql = intent.orderByCol?.trim()
+        ? ` ORDER BY ${intent.orderByCol.trim()} ${intent.orderDir || 'DESC'}`
+        : '';
+      const sql = `SELECT ${intent.returnCol.trim()} FROM ${fullTable}${whereParts.length ? ` WHERE ${whereParts.join(' AND ')}` : ''}${orderSql}`;
+      const call = `${fn}(${quoteDouble(sql)}${args.length ? `, ${args.join(', ')}` : ''})`;
+      const guards = Array.from(
+        new Set(
+          validConds
+            .filter((c) => c.valType === 'SOURCE_COL' || c.valType === 'TARGET_COL')
+            .map((c) => `${c.valType === 'TARGET_COL' ? `$tgt.${c.val.trim()}` : c.val.trim()} != nil`)
+        )
+      );
+      const guarded = guards.length > 0 ? `${guards.join(' && ')} ? ${call} : nil` : call;
+      const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
+      fm.mode = 'EXPR';
+      fm.expr = fb !== undefined ? `coalesce(${guarded}, ${fb})` : guarded;
+      fm.sourceCol = undefined;
+      fm.constVal = undefined;
+      fm.dictCode = undefined;
+      if (isTarget) maybeAddDependsOn();
+      finalizeCleanupAndGuardSync();
+      return outcome;
+    }
+
     // Case 1: User explicitly chose ALL_SHARED when editing a shared $ctx lookup -> update existing $ctx in place!
     if (prevBackedCtx && prevPeers.length > 0 && scope === 'ALL_SHARED') {
       const existingCv = dsl.contextVars.find((c) => c.name.trim().toLowerCase() === prevBackedCtx.toLowerCase());
@@ -3371,15 +4265,18 @@ export function applyFieldIntent(
     if (isTarget) maybeAddDependsOn();
   } else if (intent.kind === 'TARGET_LOOKUP_SQL' || intent.kind === 'SOURCE_LOOKUP_SQL') {
     const isTarget = intent.kind === 'TARGET_LOOKUP_SQL';
-    const fn = isTarget
-      ? (intent.isRowMode ? 'targetRow' : 'targetSql')
-      : (intent.isRowMode ? 'sourceRow' : 'sourceSql');
     const args = (intent.args || []).map((a) => a.trim()).filter(Boolean);
-    const call = `${fn}(${quoteDouble(intent.sql.trim())}${args.length ? `, ${args.join(', ')}` : ''})`;
+    const hasTargetColRef =
+      args.some((a) => extractTargetColRefs(a).length > 0) ||
+      extractTargetColRefs(intent.sql).length > 0;
     const scope = opts.sharedEditScope || 'SELF_ONLY';
     const prevPeers = prevBackedCtx ? countCtxFieldRefs(dsl, prevBackedCtx.toLowerCase(), targetIdx, fieldIdx) : [];
 
-    if (intent.isRowMode || prevBackedCtx) {
+    if (!hasTargetColRef && (intent.isRowMode || prevBackedCtx)) {
+      const fn = isTarget
+        ? (intent.isRowMode ? 'targetRow' : 'targetSql')
+        : (intent.isRowMode ? 'sourceRow' : 'sourceSql');
+      const call = `${fn}(${quoteDouble(intent.sql.trim())}${args.length ? `, ${args.join(', ')}` : ''})`;
       const canUpdateInPlace = prevBackedCtx && (prevPeers.length === 0 || scope === 'ALL_SHARED');
       const varName = canUpdateInPlace
         ? prevBackedCtx
@@ -3405,6 +4302,11 @@ export function applyFieldIntent(
       fm.dictCode = undefined;
       outcome.mergedIntoCtxVar = varName;
     } else {
+      if (hasTargetColRef && prevBackedCtx && prevPeers.length > 0) {
+        outcome.splitFromSharedCtx = true;
+      }
+      const fn = isTarget ? 'targetSql' : 'sourceSql';
+      const call = `${fn}(${quoteDouble(intent.sql.trim())}${args.length ? `, ${args.join(', ')}` : ''})`;
       const fb = formatFallbackLiteral(intent.defaultVal, intent.defaultValIsNumeric);
       fm.mode = 'EXPR';
       fm.expr = fb !== undefined ? `coalesce(${call}, ${fb})` : call;

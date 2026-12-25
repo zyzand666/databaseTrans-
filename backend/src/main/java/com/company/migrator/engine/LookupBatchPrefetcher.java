@@ -40,6 +40,7 @@ public class LookupBatchPrefetcher {
     private static final Pattern SAFE_SQL_IDENT = Pattern.compile("^[`\"A-Za-z0-9_$\u4e00-\u9fa5]+$");
     private static final Pattern SAFE_SQL_TABLE = Pattern.compile("^[`\"A-Za-z0-9_.$\u4e00-\u9fa5]+$");
     private static final Pattern SOURCE_COL_PATH = Pattern.compile("^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*(?:\\.[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)?$");
+    private static final Pattern TGT_COL_PATH = Pattern.compile("^\\$tgt\\.[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*$");
     private static final Pattern KEY_TRANSFORM_CALL = Pattern.compile("^(trim|upper|lower)\\s*\\((.+)\\)$");
     private static final Pattern INT_LITERAL = Pattern.compile("^[+-]?\\d+$");
     private static final Pattern DECIMAL_LITERAL = Pattern.compile("^[+-]?\\d+\\.\\d+[Mm]?$");
@@ -62,10 +63,12 @@ public class LookupBatchPrefetcher {
     private static final class ParsedSourceKeyExpr {
         final String colRef;
         final KeyTransform transform;
+        final boolean targetDerived;
 
-        ParsedSourceKeyExpr(String colRef, KeyTransform transform) {
+        ParsedSourceKeyExpr(String colRef, KeyTransform transform, boolean targetDerived) {
             this.colRef = colRef;
             this.transform = transform;
+            this.targetDerived = targetDerived;
         }
 
         Object apply(Object val) {
@@ -195,6 +198,7 @@ public class LookupBatchPrefetcher {
 
         // Source column extraction (1 entry for single-key/dbLookup, 1..4 for composite preload & composite batch IN)
         final List<ParsedSourceKeyExpr> sourceKeyExprs;
+        final boolean hasTargetDerivedKey;
         final int singleSourceColIdx; // >= 0 when resolved against compile-time RowSchema
         final int[] resolvedSourceColIdxs;
 
@@ -236,6 +240,7 @@ public class LookupBatchPrefetcher {
             this.rawOrderByColSql = null;
             this.orderDir = "ASC";
             this.sourceKeyExprs = Collections.singletonList(keyExpr);
+            this.hasTargetDerivedKey = keyExpr != null && keyExpr.targetDerived;
             this.singleSourceColIdx = resolvedColIdx;
             this.resolvedSourceColIdxs = new int[]{resolvedColIdx};
             this.batchQuerySpec = null;
@@ -279,6 +284,14 @@ public class LookupBatchPrefetcher {
             this.rawOrderByColSql = rawOrderByColSql;
             this.orderDir = orderDir;
             this.sourceKeyExprs = Collections.unmodifiableList(new ArrayList<ParsedSourceKeyExpr>(sourceKeyExprs));
+            boolean anyTargetDerived = false;
+            for (int k = 0; k < this.sourceKeyExprs.size(); k++) {
+                if (this.sourceKeyExprs.get(k).targetDerived) {
+                    anyTargetDerived = true;
+                    break;
+                }
+            }
+            this.hasTargetDerivedKey = anyTargetDerived;
             this.resolvedSourceColIdxs = resolvedSourceColIdxs != null ? resolvedSourceColIdxs.clone() : new int[0];
             this.singleSourceColIdx = this.resolvedSourceColIdxs.length > 0 ? this.resolvedSourceColIdxs[0] : -1;
             if (matchCols.size() == 1 && matchParamIndices.length == 1) {
@@ -319,6 +332,9 @@ public class LookupBatchPrefetcher {
         }
 
         boolean isBatchable() {
+            if (hasTargetDerivedKey) {
+                return false;
+            }
             return dbLookup || batchQuerySpec != null;
         }
     }
@@ -885,7 +901,7 @@ public class LookupBatchPrefetcher {
     }
 
     private static boolean isDescriptorPushdownEligible(LookupDescriptor desc) {
-        if (desc == null || !desc.sourceSide || desc.dbLookup) {
+        if (desc == null || !desc.sourceSide || desc.dbLookup || desc.hasTargetDerivedKey) {
             return false;
         }
         if (desc.orderByCol != null && !desc.orderByCol.trim().isEmpty()) {
@@ -1220,7 +1236,7 @@ public class LookupBatchPrefetcher {
             return null;
         }
         int colIdx = -1;
-        if (sourceSchema != null) {
+        if (!keyExpr.targetDerived && sourceSchema != null) {
             Integer idx = sourceSchema.indexOf(keyExpr.colRef);
             if (idx == null) {
                 return null;
@@ -1416,6 +1432,9 @@ public class LookupBatchPrefetcher {
         Arrays.fill(resolvedColIdxs, -1);
         if (sourceSchema != null) {
             for (int k = 0; k < sourceKeyExprs.size(); k++) {
+                if (sourceKeyExprs.get(k).targetDerived) {
+                    continue;
+                }
                 Integer idx = sourceSchema.indexOf(sourceKeyExprs.get(k).colRef);
                 if (idx == null) {
                     return null;
@@ -1845,7 +1864,7 @@ public class LookupBatchPrefetcher {
             return null;
         }
         String s = stripOuterParens(raw.trim());
-        if (s.isEmpty() || s.startsWith("$") || "nil".equals(s) || "true".equals(s) || "false".equals(s)) {
+        if (s.isEmpty() || "nil".equals(s) || "true".equals(s) || "false".equals(s)) {
             return null;
         }
         KeyTransform transform = KeyTransform.NONE;
@@ -1858,13 +1877,19 @@ public class LookupBatchPrefetcher {
             else if ("lower".equals(fn)) transform = KeyTransform.LOWER;
             s = inner;
         }
-        if (s.isEmpty() || s.startsWith("$") || "nil".equals(s) || "true".equals(s) || "false".equals(s)) {
+        if (s.isEmpty() || "nil".equals(s) || "true".equals(s) || "false".equals(s)) {
+            return null;
+        }
+        if (TGT_COL_PATH.matcher(s).matches()) {
+            return new ParsedSourceKeyExpr(s, transform, true);
+        }
+        if (s.startsWith("$")) {
             return null;
         }
         if (!SOURCE_COL_PATH.matcher(s).matches()) {
             return null;
         }
-        return new ParsedSourceKeyExpr(s, transform);
+        return new ParsedSourceKeyExpr(s, transform, false);
     }
 
     private static Object tryParseAviatorConstant(String raw) {

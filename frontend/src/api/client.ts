@@ -805,6 +805,7 @@ export const api = {
     projectId?: string;
     rows?: Record<string, unknown>[];
     contextVars?: Array<{ name: string; expr: string }>;
+    targetRows?: Record<string, unknown>[];
   }) =>
     unwrap<{ results: Array<{ ok: boolean; value?: string; error?: string; ctxValues?: Record<string, string | null>; ctxErrors?: Record<string, string> }> }>(
       http.post('/jobs/eval-expr', payload)

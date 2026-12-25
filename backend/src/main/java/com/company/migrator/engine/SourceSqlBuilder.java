@@ -1061,6 +1061,7 @@ public class SourceSqlBuilder {
         ignoredVars.add("true");
         ignoredVars.add("false");
         ignoredVars.add("$ctx");
+        ignoredVars.add("$tgt");
         ignoredVars.add("$explodeidx");
         ignoredVars.add("$explodecol");
 
@@ -1133,7 +1134,9 @@ public class SourceSqlBuilder {
             }
             String trimmed = v.trim();
             String lower = trimmed.toLowerCase();
-            if (ignoredVars.contains(lower) || lower.startsWith("$ctx.") || lower.startsWith("__")) {
+            if (ignoredVars.contains(lower) || lower.startsWith("$ctx.")
+                    || "$tgt".equals(lower) || lower.startsWith("$tgt.")
+                    || lower.startsWith("__")) {
                 continue;
             }
             int dot = trimmed.indexOf('.');

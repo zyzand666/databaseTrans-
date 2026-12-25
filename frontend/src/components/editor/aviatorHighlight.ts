@@ -50,7 +50,7 @@ export const aviatorLanguage = StreamLanguage.define({
       return 'punctuation';
     }
 
-    // $ctx special variable
+    // $ctx / $tgt / $explode special variables
     if (stream.match(/^\$[A-Za-z_][A-Za-z0-9_]*/)) {
       return 'specialVar';
     }

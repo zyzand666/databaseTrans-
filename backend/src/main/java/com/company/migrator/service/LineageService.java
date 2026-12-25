@@ -55,6 +55,8 @@ public class LineageService {
     private static final Pattern QUOTED_LITERAL_PATTERN =
             Pattern.compile("'([^'\\\\]|\\\\.|'')*'|\"([^\"\\\\]|\\\\.|\"\")*\"");
     private static final Pattern CTX_VAR_PATTERN = Pattern.compile("\\$ctx\\.([A-Za-z_][A-Za-z0-9_]*)");
+    private static final Pattern TGT_VAR_PATTERN =
+            Pattern.compile("\\$tgt\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)");
     private static final Pattern QUALIFIED_COL_PATTERN =
             Pattern.compile("(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)\\.([A-Za-z_][A-Za-z0-9_]*)");
     private static final Pattern BARE_IDENT_PATTERN =
@@ -497,6 +499,13 @@ public class LineageService {
 
                     List<MappingJobDsl.FieldMappingSpec> fms = tgt.getFieldMappings();
                     if (fms == null) continue;
+                    Map<String, String> mappedTargetColCanonical = new HashMap<String, String>();
+                    for (MappingJobDsl.FieldMappingSpec fmScan : fms) {
+                        if (fmScan != null && notBlank(fmScan.getTargetCol())) {
+                            String tc = fmScan.getTargetCol().trim();
+                            mappedTargetColCanonical.putIfAbsent(tc.toLowerCase(), tc);
+                        }
+                    }
                     for (MappingJobDsl.FieldMappingSpec fm : fms) {
                         if (fm == null || !notBlank(fm.getTargetCol())) continue;
                         jobFieldCount++;
@@ -577,10 +586,41 @@ public class LineageService {
                                 }
                             }
 
+                            // Extract intra-target-table $tgt.<COL> derivation references
+                            Map<String, String> referencedTgtColsByLower = new LinkedHashMap<String, String>();
+                            Matcher exprTgtM = TGT_VAR_PATTERN.matcher(exprNoQuotes);
+                            while (exprTgtM.find()) {
+                                String rawRefCol = exprTgtM.group(1);
+                                if (!notBlank(rawRefCol)) continue;
+                                String refLow = rawRefCol.trim().toLowerCase();
+                                if (!referencedTgtColsByLower.containsKey(refLow)) {
+                                    String canonical = mappedTargetColCanonical.get(refLow);
+                                    if (canonical == null) {
+                                        LineageColumnNode existingNode = tgtAcc.columnsByLower.get(refLow);
+                                        canonical = (existingNode != null && notBlank(existingNode.getName()))
+                                                ? existingNode.getName() : rawRefCol.trim();
+                                    }
+                                    referencedTgtColsByLower.put(refLow, canonical);
+                                }
+                            }
+
                             LinkedHashMap<String, TracedSourceRef> traced = new LinkedHashMap<String, TracedSourceRef>();
                             traceExpressionSources(expr, primarySourceTable, aliasToTable, bareColToTable,
                                     unionAliasToSources, ctxVarExprs, explodeEnabled, explodeAlias, explodeSourceRefs,
                                     "EXPR", new HashSet<String>(), traced);
+
+                            for (String refTgtCol : referencedTgtColsByLower.values()) {
+                                tgtAcc.ensureColumn(refTgtCol).mappedCount++;
+                                LineageFieldEdge deriveEdge = buildBaseEdge(edgeSeq++, job, tgt, tgtTable, targetCol, fm, mode,
+                                        condActive ? routeCond : null, explodeEnabled);
+                                deriveEdge.setSourceTable(tgtTable);
+                                deriveEdge.setSourceCol(refTgtCol);
+                                deriveEdge.setReferenceKind("TARGET_DERIVE");
+                                if (!exprIdDomains.isEmpty()) {
+                                    deriveEdge.setIdMapDomain(exprIdDomains.iterator().next());
+                                }
+                                fieldEdges.add(deriveEdge);
+                            }
 
                             if (traced.isEmpty()) {
                                 if (exprIdDomains.isEmpty() && !exprSourceLookupTables.isEmpty()) {
@@ -594,7 +634,7 @@ public class LineageService {
                                         edge.setReferenceKind("SOURCE_LOOKUP");
                                         fieldEdges.add(edge);
                                     }
-                                } else {
+                                } else if (referencedTgtColsByLower.isEmpty()) {
                                     LineageFieldEdge edge = buildBaseEdge(edgeSeq++, job, tgt, tgtTable, targetCol, fm, mode,
                                             condActive ? routeCond : null, explodeEnabled);
                                     edge.setSourceTable("__RULE__");
@@ -843,6 +883,7 @@ public class LineageService {
             LinkedHashMap<String, TracedSourceRef> out) {
         if (!notBlank(expr)) return;
         String stripped = QUOTED_LITERAL_PATTERN.matcher(expr).replaceAll(" ");
+        stripped = TGT_VAR_PATTERN.matcher(stripped).replaceAll(" ");
 
         Matcher ctxMatcher = CTX_VAR_PATTERN.matcher(stripped);
         while (ctxMatcher.find()) {
@@ -870,7 +911,8 @@ public class LineageService {
         while (qualMatcher.find()) {
             String alias = qualMatcher.group(1);
             String col = qualMatcher.group(2);
-            if ("$ctx".equalsIgnoreCase(alias) || "ctx".equalsIgnoreCase(alias)) continue;
+            if ("$ctx".equalsIgnoreCase(alias) || "ctx".equalsIgnoreCase(alias)
+                    || "$tgt".equalsIgnoreCase(alias)) continue;
             String tbl = aliasToTable.get(alias.toLowerCase());
             if (tbl != null) {
                 putTraced(out, tbl, col, defaultKind);

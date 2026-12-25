@@ -483,6 +483,10 @@ public class MappingJobController {
             Pattern.compile("目标列\\s*\\[([A-Za-z0-9_$#]+)\\.([A-Za-z0-9_$#]+)(?:\\([^\\]]*\\))?\\]");
     private static final Pattern TARGET_TABLE_MISSING_COL_PATTERN =
             Pattern.compile("目标表\\s*\\[([A-Za-z0-9_$#]+)\\]\\s*中不存在列\\s*\\[([A-Za-z0-9_$#]+)\\]");
+    private static final Pattern TARGET_TABLE_FIELD_BRACKET_PATTERN =
+            Pattern.compile("目标表\\s*\\[([A-Za-z0-9_$#\\u4e00-\\u9fa5]+)\\]\\s*字段\\s*\\[([A-Za-z0-9_$#\\u4e00-\\u9fa5]+)\\]");
+    private static final Pattern TARGET_TABLE_CYCLE_COL_PATTERN =
+            Pattern.compile("目标表\\s*\\[([A-Za-z0-9_$#\\u4e00-\\u9fa5]+)\\]\\s*目标字段存在循环(?:引用|依赖)[：:]\\s*([A-Za-z0-9_$#\\u4e00-\\u9fa5]+)");
     private static final Pattern GENERIC_BRACKET_TABLE_COL_PATTERN =
             Pattern.compile("\\[([A-Za-z0-9_$#]+)\\.([A-Za-z0-9_$#]+)(?:\\([^\\]]*\\))?\\]");
     private static final Pattern TARGET_TABLE_ONLY_PATTERN =
@@ -497,10 +501,21 @@ public class MappingJobController {
         boolean isTableSeqUnconfigured = isTableSeqMsg && (msg.contains("尚未启用") || msg.contains("未配置"));
         boolean isTableSeqInvalidArg = isTableSeqMsg
                 && (msg.contains("参数") || msg.contains("补零宽度") || msg.contains("超出合法范围") || msg.contains("不能为空") || msg.contains("非法"));
+        boolean isTgtCycle = msg.contains("循环引用") || msg.contains("循环依赖");
+        boolean isTgtSelfRef = msg.contains("自引用");
+        boolean isTgtInvalidScope = msg.contains("$tgt")
+                && (msg.contains("仅可在") || msg.contains("禁止引用 $tgt"));
+        boolean isTgtMissingCol = msg.contains("$tgt")
+                && (msg.contains("未映射") || msg.contains("不存在"));
+        boolean isTgtDepErr = isTgtCycle || isTgtSelfRef || isTgtInvalidScope || isTgtMissingCol;
         boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失")
-                || isTableSeqUnconfigured || isTableSeqInvalidArg;
+                || isTableSeqUnconfigured || isTableSeqInvalidArg || isTgtDepErr;
         String code = isTableSeqUnconfigured ? "TABLE_SEQ_UNCONFIGURED"
                 : isTableSeqInvalidArg ? "TABLE_SEQ_INVALID_ARG"
+                : isTgtCycle ? "TARGET_DERIVE_CYCLE"
+                : isTgtSelfRef ? "TARGET_DERIVE_SELF_REF"
+                : isTgtInvalidScope ? "TARGET_REF_INVALID_SCOPE"
+                : isTgtMissingCol ? "TARGET_DERIVE_MISSING_COL"
                 : msg.contains("idLookup") ? "ID_LOOKUP_DEP"
                 : msg.contains("dict") ? "DICT_MISSING"
                 : msg.contains("$ctx") ? "CTX_UNDECLARED"
@@ -514,6 +529,16 @@ public class MappingJobController {
             item.put("suggestion", "请在项目工作台顶部点击「业务序列表」，启用并配置目标库序列表、编码列与当前值列");
         } else if (isTableSeqInvalidArg) {
             item.put("suggestion", "请修正 tableSeq 参数：第 1 参数为非空序列编码，可选第 2 参数为 0..64 的整数补零宽度");
+        } else if (isTgtDepErr) {
+            if ("TARGET_DERIVE_CYCLE".equals(code)) {
+                item.put("suggestion", "请打破同表目标字段间的循环依赖（例如改由老表原列或公共临时变量 $ctx 推导）");
+            } else if ("TARGET_DERIVE_SELF_REF".equals(code)) {
+                item.put("suggestion", "目标字段公式不能通过 $tgt 引用自身，请改引用其他目标列或老表原列");
+            } else if ("TARGET_REF_INVALID_SCOPE".equals(code)) {
+                item.put("suggestion", "$tgt.<列名> 仅支持在目标表字段映射公式中使用；公共变量、路由条件与主键对照请改用老表列或 $ctx 变量");
+            } else {
+                item.put("suggestion", "请确认 $tgt 引用的目标列已配置在同一目标表的有效字段映射中");
+            }
         }
 
         extractTargetLocation(msg, dsl, item);
@@ -563,6 +588,20 @@ public class MappingJobController {
         }
 
         m = TARGET_TABLE_MISSING_COL_PATTERN.matcher(msg);
+        if (m.find()) {
+            item.put("targetTable", m.group(1));
+            item.put("targetCol", m.group(2));
+            return;
+        }
+
+        m = TARGET_TABLE_FIELD_BRACKET_PATTERN.matcher(msg);
+        if (m.find()) {
+            item.put("targetTable", m.group(1));
+            item.put("targetCol", m.group(2));
+            return;
+        }
+
+        m = TARGET_TABLE_CYCLE_COL_PATTERN.matcher(msg);
         if (m.find()) {
             item.put("targetTable", m.group(1));
             item.put("targetCol", m.group(2));
@@ -627,7 +666,8 @@ public class MappingJobController {
         }
         return "contextVars".equalsIgnoreCase(prefix)
                 || "idMappingOutput".equalsIgnoreCase(prefix)
-                || "$ctx".equalsIgnoreCase(prefix);
+                || "$ctx".equalsIgnoreCase(prefix)
+                || "$tgt".equalsIgnoreCase(prefix);
     }
 
     @PostMapping("/api/jobs/auto-match")
@@ -659,8 +699,10 @@ public class MappingJobController {
         String mode = req != null && req.getMode() != null ? req.getMode() : "expr";
         Long projectId = req != null ? req.getProjectId() : null;
         List<Map<String, Object>> rows = req != null ? req.getRows() : null;
+        List<Map<String, Object>> targetRows = req != null ? req.getTargetRows() : null;
         List<MappingJobDsl.ContextVarSpec> contextVars = req != null ? req.getContextVars() : null;
-        List<TransformEngine.ExprEvalItem> results = mappingJobService.evalExprSandbox(projectId, expr, mode, rows, contextVars);
+        List<TransformEngine.ExprEvalItem> results = mappingJobService.evalExprSandbox(
+                projectId, expr, mode, rows, contextVars, targetRows);
         Map<String, Object> out = new LinkedHashMap<String, Object>();
         out.put("results", results);
         return Result.ok(out);
@@ -1197,6 +1239,7 @@ public class MappingJobController {
         private String expr;
         private String mode = "expr";
         private List<Map<String, Object>> rows;
+        private List<Map<String, Object>> targetRows;
         private List<MappingJobDsl.ContextVarSpec> contextVars;
     }
 

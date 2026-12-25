@@ -1,4 +1,5 @@
 import type { ColumnMeta, DictGroupVo, FieldMappingSpec } from '../../types/migrator';
+import { extractTargetColRefs } from './sourceIntentCodec';
 
 export interface FormattedSampleVal {
   text: string;
@@ -593,6 +594,666 @@ function applyTransformPipeline(
   return { value: val, byteTruncated };
 }
 
+// =========================================================================
+// Instant client-side evaluator for `$tgt.<COL>` derivation expressions
+// =========================================================================
+
+const EVAL_DIRECT_TGT_RE = /^\$tgt\.([A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_\u4e00-\u9fa5]*)$/i;
+const EVAL_IDENT_PATH_RE = /^[A-Za-z_\u4e00-\u9fa5][A-Za-z0-9_.\u4e00-\u9fa5]*$/;
+const EVAL_STRICT_NUM_RE = /^[+-]?\d+(?:\.\d+)?$/;
+
+function evalIsQuotedString(s: string): boolean {
+  if (s.length < 2) return false;
+  const q = s[0];
+  if ((q !== "'" && q !== '"') || s[s.length - 1] !== q) return false;
+  let esc = false;
+  for (let i = 1; i < s.length - 1; i++) {
+    const ch = s[i];
+    if (esc) esc = false;
+    else if (ch === '\\') esc = true;
+    else if (ch === q) return false;
+  }
+  return !esc;
+}
+
+function evalUnquoteString(s: string): string {
+  const inner = s.slice(1, -1);
+  let out = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next === 'n') {
+        out += '\n';
+        i++;
+      } else if (next === 'r') {
+        out += '\r';
+        i++;
+      } else if (next === 't') {
+        out += '\t';
+        i++;
+      } else if (next === '\\') {
+        out += '\\';
+        i++;
+      } else if (next === "'") {
+        out += "'";
+        i++;
+      } else if (next === '"') {
+        out += '"';
+        i++;
+      } else if (next === '#' && inner[i + 2] === '{') {
+        out += '#{';
+        i += 2;
+      } else {
+        out += `\\${next}`;
+        i++;
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function evalStripOuterParens(raw: string): string {
+  let s = raw.trim();
+  while (s.length >= 2 && s[0] === '(' && s[s.length - 1] === ')') {
+    let depth = 0;
+    let quote: "'" | '"' | null = null;
+    let esc = false;
+    let wrapsAll = true;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0 && i < s.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (wrapsAll && depth === 0) s = s.slice(1, -1).trim();
+    else break;
+  }
+  return s;
+}
+
+function evalSplitTopLevelTernary(s: string): { cond: string; whenTrue: string; whenFalse: string } | null {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let esc = false;
+  let qIdx = -1;
+  let ternDepth = 0;
+  let colonIdx = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      if (ch === '?') {
+        if (qIdx === -1) qIdx = i;
+        else ternDepth++;
+      } else if (ch === ':' && qIdx !== -1) {
+        if (ternDepth === 0) {
+          colonIdx = i;
+          break;
+        }
+        ternDepth--;
+      }
+    }
+  }
+  if (qIdx === -1 || colonIdx === -1) return null;
+  return {
+    cond: s.slice(0, qIdx).trim(),
+    whenTrue: s.slice(qIdx + 1, colonIdx).trim(),
+    whenFalse: s.slice(colonIdx + 1).trim(),
+  };
+}
+
+function evalSplitTopLevelLogical(s: string, op: '||' | '&&'): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      cur += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (depth === 0 && s.slice(i, i + 2) === op) {
+      parts.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() || parts.length > 0) parts.push(cur.trim());
+  return parts;
+}
+
+function evalSplitTopLevelComparison(
+  s: string
+): { lhs: string; op: '==' | '!=' | '>=' | '<=' | '>' | '<'; rhs: string } | null {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      const two = s.slice(i, i + 2);
+      if (two === '==' || two === '!=' || two === '>=' || two === '<=') {
+        return { lhs: s.slice(0, i).trim(), op: two, rhs: s.slice(i + 2).trim() };
+      }
+      if ((ch === '>' || ch === '<') && s[i + 1] !== '=') {
+        return { lhs: s.slice(0, i).trim(), op: ch, rhs: s.slice(i + 1).trim() };
+      }
+    }
+  }
+  return null;
+}
+
+function evalParseCall(s: string): { fn: string; args: string[] } | null {
+  const m = /^([A-Za-z_][A-Za-z0-9_.]*)\s*\(/.exec(s);
+  if (!m || !s.endsWith(')')) return null;
+  const openIdx = s.indexOf('(');
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let esc = false;
+  for (let i = openIdx; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0 && i !== s.length - 1) return null;
+    }
+  }
+  if (depth !== 0) return null;
+  const inner = s.slice(openIdx + 1, -1).trim();
+  if (!inner) return { fn: m[1], args: [] };
+
+  const args: string[] = [];
+  let cur = '';
+  depth = 0;
+  quote = null;
+  esc = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      cur += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      args.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() || args.length > 0) args.push(cur.trim());
+  return { fn: m[1], args };
+}
+
+function valuesEqualTolerantJs(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  const aNil = a === null || a === undefined;
+  const bNil = b === null || b === undefined;
+  if (aNil && bNil) return true;
+  if (aNil || bNil) return false;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return a === b;
+  }
+  if (typeof a === 'number' || typeof b === 'number') {
+    const na = toStrictFiniteNumber(a);
+    const nb = toStrictFiniteNumber(b);
+    if (na !== null && nb !== null) {
+      return na === nb;
+    }
+  }
+  return String(a) === String(b);
+}
+
+function toStrictFiniteNumber(val: unknown): number | null {
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const s = String(val).trim().replace(/,/g, '');
+  if (!s || !EVAL_STRICT_NUM_RE.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isAviatorTruthyJs(val: unknown): boolean {
+  if (val === null || val === undefined || val === false) return false;
+  if (val === true) return true;
+  if (typeof val === 'number') return val !== 0 && !Number.isNaN(val);
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    return low !== '' && low !== 'false' && low !== '0';
+  }
+  return true;
+}
+
+function lookupDictMapForEval(
+  rawDictCode: string,
+  dictLookupMap: Map<string, Map<string, string>>
+): Map<string, string> | undefined {
+  const code = rawDictCode.trim();
+  if (!code) return undefined;
+  const exact = dictLookupMap.get(code);
+  if (exact) return exact;
+  const upper = code.toUpperCase();
+  return (
+    dictLookupMap.get(`${DICT_CI_PREFIX}${upper}`) ??
+    dictLookupMap.get(upper) ??
+    dictLookupMap.get(`${DICT_CI_NAME_PREFIX}${upper}`)
+  );
+}
+
+/**
+ * Instant client-side evaluator for common `$tgt.<COL>` derivation expressions:
+ * supports `$tgt.A`, `dict(..., $tgt.A[, def])`, `decode($tgt.A, ...)`, `inList(...)`,
+ * `isBlank`, `isNotBlank`, `string.contains/startsWith/endsWith`, `toDecimal` / numeric
+ * comparisons, `str`/`trim`/`upper`/`lower`/`concat`/`coalesce`/`ifNull`/`ifBlank`/`ifElse`,
+ * and nested ternary chains. Returns `{ ok: false, value: undefined }` cleanly for
+ * server-only or unsupported expressions so callers fall back to Dry-Run / sandbox.
+ */
+export function evalSimpleTargetDeriveExpr(
+  expr: string | undefined,
+  sourceRow: Record<string, unknown> | undefined,
+  computedTargetRow: Record<string, unknown> | undefined,
+  dictLookupMap: Map<string, Map<string, string>>
+): { ok: boolean; value: unknown } {
+  const root = (expr || '').trim();
+  if (!root) return { ok: false, value: undefined };
+
+  const evalNode = (raw: string, depth: number): { ok: boolean; value: unknown } => {
+    if (depth > 48) return { ok: false, value: undefined };
+    const s = evalStripOuterParens(raw);
+    if (!s) return { ok: false, value: undefined };
+
+    // 1. Ternary: cond ? whenTrue : whenFalse
+    const tern = evalSplitTopLevelTernary(s);
+    if (tern) {
+      const cRes = evalNode(tern.cond, depth + 1);
+      if (!cRes.ok) return { ok: false, value: undefined };
+      return isAviatorTruthyJs(cRes.value)
+        ? evalNode(tern.whenTrue, depth + 1)
+        : evalNode(tern.whenFalse, depth + 1);
+    }
+
+    // 2. Logical OR (||)
+    const orParts = evalSplitTopLevelLogical(s, '||');
+    if (orParts.length > 1) {
+      for (const part of orParts) {
+        const res = evalNode(part, depth + 1);
+        if (!res.ok) return { ok: false, value: undefined };
+        if (isAviatorTruthyJs(res.value)) return { ok: true, value: true };
+      }
+      return { ok: true, value: false };
+    }
+
+    // 3. Logical AND (&&)
+    const andParts = evalSplitTopLevelLogical(s, '&&');
+    if (andParts.length > 1) {
+      for (const part of andParts) {
+        const res = evalNode(part, depth + 1);
+        if (!res.ok) return { ok: false, value: undefined };
+        if (!isAviatorTruthyJs(res.value)) return { ok: true, value: false };
+      }
+      return { ok: true, value: true };
+    }
+
+    // 4. Comparisons: ==, !=, >=, <=, >, <
+    const cmp = evalSplitTopLevelComparison(s);
+    if (cmp) {
+      const lRes = evalNode(cmp.lhs, depth + 1);
+      if (!lRes.ok) return { ok: false, value: undefined };
+      const rRes = evalNode(cmp.rhs, depth + 1);
+      if (!rRes.ok) return { ok: false, value: undefined };
+      const lv = lRes.value;
+      const rv = rRes.value;
+      if (cmp.op === '==') return { ok: true, value: valuesEqualTolerantJs(lv, rv) };
+      if (cmp.op === '!=') return { ok: true, value: !valuesEqualTolerantJs(lv, rv) };
+      if (lv === null || lv === undefined || rv === null || rv === undefined) {
+        return { ok: true, value: false };
+      }
+      const ln = toStrictFiniteNumber(lv);
+      const rn = toStrictFiniteNumber(rv);
+      if (ln !== null && rn !== null) {
+        if (cmp.op === '>') return { ok: true, value: ln > rn };
+        if (cmp.op === '>=') return { ok: true, value: ln >= rn };
+        if (cmp.op === '<') return { ok: true, value: ln < rn };
+        return { ok: true, value: ln <= rn };
+      }
+      const ls = String(lv);
+      const rs = String(rv);
+      if (cmp.op === '>') return { ok: true, value: ls > rs };
+      if (cmp.op === '>=') return { ok: true, value: ls >= rs };
+      if (cmp.op === '<') return { ok: true, value: ls < rs };
+      return { ok: true, value: ls <= rs };
+    }
+
+    // 5. Unary !
+    if (s.startsWith('!') && !s.startsWith('!=')) {
+      const inner = evalNode(s.slice(1), depth + 1);
+      if (!inner.ok) return { ok: false, value: undefined };
+      return { ok: true, value: !isAviatorTruthyJs(inner.value) };
+    }
+
+    // 6. Literals
+    if (s === 'nil' || s === 'null') return { ok: true, value: null };
+    if (s === 'true') return { ok: true, value: true };
+    if (s === 'false') return { ok: true, value: false };
+    if (evalIsQuotedString(s)) return { ok: true, value: evalUnquoteString(s) };
+    if (/^[+-]?\d+(?:\.\d+)?[MN]?$/.test(s)) {
+      const n = Number(s.replace(/[MN]$/, ''));
+      if (Number.isFinite(n)) return { ok: true, value: n };
+    }
+
+    // 7. Target column ref: $tgt.<COL>
+    const tgtMatch = EVAL_DIRECT_TGT_RE.exec(s);
+    if (tgtMatch) {
+      const hit = lookupRowValue(computedTargetRow, tgtMatch[1]);
+      if (!hit.found) return { ok: false, value: undefined };
+      return { ok: true, value: hit.value };
+    }
+
+    // 8. Built-in functions
+    const call = evalParseCall(s);
+    if (call) {
+      const { fn, args } = call;
+
+      if (fn === 'isBlank' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return {
+          ok: true,
+          value: v.value === null || v.value === undefined || String(v.value).trim() === '',
+        };
+      }
+      if (fn === 'isNotBlank' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return {
+          ok: true,
+          value: v.value !== null && v.value !== undefined && String(v.value).trim() !== '',
+        };
+      }
+      if (fn === 'inList') {
+        if (args.length < 2) return { ok: true, value: false };
+        const targetRes = evalNode(args[0], depth + 1);
+        if (!targetRes.ok) return { ok: false, value: undefined };
+        const targetVal = targetRes.value;
+        const targetNil = targetVal === null || targetVal === undefined;
+        for (let i = 1; i < args.length; i++) {
+          const candRes = evalNode(args[i], depth + 1);
+          if (!candRes.ok) return { ok: false, value: undefined };
+          const candNil = candRes.value === null || candRes.value === undefined;
+          if (targetNil) {
+            if (candNil) return { ok: true, value: true };
+          } else if (!candNil && valuesEqualTolerantJs(targetVal, candRes.value)) {
+            return { ok: true, value: true };
+          }
+        }
+        return { ok: true, value: false };
+      }
+      if (fn === 'decode' && args.length >= 3) {
+        const targetRes = evalNode(args[0], depth + 1);
+        if (!targetRes.ok) return { ok: false, value: undefined };
+        const tv = targetRes.value;
+        for (let i = 1; i + 1 < args.length; i += 2) {
+          const kRes = evalNode(args[i], depth + 1);
+          if (!kRes.ok) return { ok: false, value: undefined };
+          if (valuesEqualTolerantJs(tv, kRes.value)) {
+            return evalNode(args[i + 1], depth + 1);
+          }
+        }
+        if (args.length % 2 === 0) {
+          return evalNode(args[args.length - 1], depth + 1);
+        }
+        return { ok: true, value: null };
+      }
+      if (fn === 'dict' && (args.length === 2 || args.length === 3)) {
+        const codeRes = evalNode(args[0], depth + 1);
+        const valRes = evalNode(args[1], depth + 1);
+        if (!codeRes.ok || !valRes.ok) return { ok: false, value: undefined };
+        const dictItems =
+          codeRes.value !== null && codeRes.value !== undefined
+            ? lookupDictMapForEval(String(codeRes.value), dictLookupMap)
+            : undefined;
+        const rv = valRes.value;
+        if (dictItems && rv !== null && rv !== undefined && String(rv).trim() !== '') {
+          const strKey = String(rv);
+          const hit = dictItems.get(strKey) ?? dictItems.get(strKey.trim());
+          if (hit !== undefined) {
+            return { ok: true, value: hit };
+          }
+        }
+        if (args.length === 3) {
+          return evalNode(args[2], depth + 1);
+        }
+        return { ok: true, value: null };
+      }
+      if (fn === 'str' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return { ok: true, value: v.value === null || v.value === undefined ? 'null' : String(v.value) };
+      }
+      if ((fn === 'toDecimal' || fn === 'decimal') && (args.length === 1 || args.length === 2)) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        const n = toStrictFiniteNumber(v.value);
+        if (n !== null) return { ok: true, value: n };
+        if (args.length === 2) return evalNode(args[1], depth + 1);
+        return { ok: true, value: null };
+      }
+      if ((fn === 'toInt' || fn === 'toLong' || fn === 'long') && (args.length === 1 || args.length === 2)) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        const n = toStrictFiniteNumber(v.value);
+        if (n !== null) return { ok: true, value: Math.trunc(n) };
+        if (args.length === 2) return evalNode(args[1], depth + 1);
+        return { ok: true, value: null };
+      }
+      if (fn === 'string.contains' && args.length === 2) {
+        const a = evalNode(args[0], depth + 1);
+        const b = evalNode(args[1], depth + 1);
+        if (!a.ok || !b.ok) return { ok: false, value: undefined };
+        if (a.value === null || a.value === undefined || b.value === null || b.value === undefined) {
+          return { ok: true, value: false };
+        }
+        return { ok: true, value: String(a.value).includes(String(b.value)) };
+      }
+      if (fn === 'string.startsWith' && args.length === 2) {
+        const a = evalNode(args[0], depth + 1);
+        const b = evalNode(args[1], depth + 1);
+        if (!a.ok || !b.ok) return { ok: false, value: undefined };
+        if (a.value === null || a.value === undefined || b.value === null || b.value === undefined) {
+          return { ok: true, value: false };
+        }
+        return { ok: true, value: String(a.value).startsWith(String(b.value)) };
+      }
+      if (fn === 'string.endsWith' && args.length === 2) {
+        const a = evalNode(args[0], depth + 1);
+        const b = evalNode(args[1], depth + 1);
+        if (!a.ok || !b.ok) return { ok: false, value: undefined };
+        if (a.value === null || a.value === undefined || b.value === null || b.value === undefined) {
+          return { ok: true, value: false };
+        }
+        return { ok: true, value: String(a.value).endsWith(String(b.value)) };
+      }
+      if (fn === 'trim' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return { ok: true, value: v.value === null || v.value === undefined ? null : String(v.value).trim() };
+      }
+      if (fn === 'upper' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return { ok: true, value: v.value === null || v.value === undefined ? null : String(v.value).toUpperCase() };
+      }
+      if (fn === 'lower' && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return { ok: true, value: v.value === null || v.value === undefined ? null : String(v.value).toLowerCase() };
+      }
+      if ((fn === 'length' || fn === 'string.length') && args.length === 1) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return { ok: true, value: v.value === null || v.value === undefined ? 0 : String(v.value).length };
+      }
+      if (fn === 'coalesce') {
+        for (const a of args) {
+          const r = evalNode(a, depth + 1);
+          if (!r.ok) return { ok: false, value: undefined };
+          if (r.value !== null && r.value !== undefined && r.value !== '') {
+            return { ok: true, value: r.value };
+          }
+        }
+        return { ok: true, value: null };
+      }
+      if (fn === 'ifNull' && args.length === 2) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        return v.value !== null && v.value !== undefined ? v : evalNode(args[1], depth + 1);
+      }
+      if (fn === 'ifBlank' && args.length === 2) {
+        const v = evalNode(args[0], depth + 1);
+        if (!v.ok) return { ok: false, value: undefined };
+        const blank = v.value === null || v.value === undefined || String(v.value).trim() === '';
+        return blank ? evalNode(args[1], depth + 1) : v;
+      }
+      if (fn === 'ifElse' && args.length === 3) {
+        const c = evalNode(args[0], depth + 1);
+        if (!c.ok) return { ok: false, value: undefined };
+        return isAviatorTruthyJs(c.value) ? evalNode(args[1], depth + 1) : evalNode(args[2], depth + 1);
+      }
+      if (fn === 'concat') {
+        let joined = '';
+        for (const a of args) {
+          const r = evalNode(a, depth + 1);
+          if (!r.ok) return { ok: false, value: undefined };
+          if (r.value !== null && r.value !== undefined) joined += String(r.value);
+        }
+        return { ok: true, value: joined };
+      }
+      if ((fn === 'left' || fn === 'right') && args.length === 2) {
+        const a = evalNode(args[0], depth + 1);
+        const n = evalNode(args[1], depth + 1);
+        if (!a.ok || !n.ok) return { ok: false, value: undefined };
+        if (a.value === null || a.value === undefined) return { ok: true, value: null };
+        const count = Math.max(0, Math.trunc(toStrictFiniteNumber(n.value) ?? 0));
+        const text = String(a.value);
+        return { ok: true, value: fn === 'left' ? text.slice(0, count) : count === 0 ? '' : text.slice(-count) };
+      }
+      if (fn === 'replace' && args.length === 3) {
+        const a = evalNode(args[0], depth + 1);
+        const o = evalNode(args[1], depth + 1);
+        const r = evalNode(args[2], depth + 1);
+        if (!a.ok || !o.ok || !r.ok) return { ok: false, value: undefined };
+        if (a.value === null || a.value === undefined) return { ok: true, value: null };
+        const oldStr = o.value === null || o.value === undefined ? '' : String(o.value);
+        const newStr = r.value === null || r.value === undefined ? '' : String(r.value);
+        return { ok: true, value: oldStr ? String(a.value).split(oldStr).join(newStr) : String(a.value) };
+      }
+
+      return { ok: false, value: undefined };
+    }
+
+    // 9. Source column reference
+    if (EVAL_IDENT_PATH_RE.test(s) && !s.startsWith('$')) {
+      const hit = lookupRowValue(sourceRow, s);
+      if (!hit.found) return { ok: false, value: undefined };
+      return { ok: true, value: hit.value };
+    }
+
+    return { ok: false, value: undefined };
+  };
+
+  return evalNode(root, 0);
+}
+
 export function evaluateInlineSampleRow(
   fm: FieldMappingSpec,
   sourceRow: Record<string, unknown> | undefined,
@@ -600,7 +1261,8 @@ export function evaluateInlineSampleRow(
   serverColError: string | undefined,
   targetMeta: ColumnMeta | undefined,
   dictLookupMap: Map<string, Map<string, string>>,
-  stripNul = true
+  stripNul = true,
+  computedTargetRow?: Record<string, unknown>
 ): InlineSampleCell {
   const isPendingTarget = !fm.targetCol?.trim();
 
@@ -637,6 +1299,23 @@ export function evaluateInlineSampleRow(
   }
 
   if (mode === 'EXPR') {
+    const exprStr = (fm.expr || '').trim();
+    const effectiveTargetRow = computedTargetRow ?? serverTargetRow;
+    if (exprStr && /\$tgt\./i.test(exprStr) && effectiveTargetRow) {
+      const derived = evalSimpleTargetDeriveExpr(exprStr, sourceRow, effectiveTargetRow, dictLookupMap);
+      if (derived.ok) {
+        const piped = applyTransformPipeline(derived.value, fm, targetMeta, stripNul);
+        return {
+          hasSource: false,
+          rawOutputValue: piped.value,
+          output: formatSampleValue(piped.value, 26),
+          transformed: true,
+          byteTruncated: piped.byteTruncated,
+          pendingTarget: isPendingTarget || undefined,
+          origin: 'instant',
+        };
+      }
+    }
     if (isPendingTarget) {
       return {
         hasSource: false,
@@ -776,4 +1455,133 @@ export function evaluateInlineSampleRow(
     pendingTarget: isPendingTarget || undefined,
     origin: 'instant',
   };
+}
+
+/** Alias preserving both `evaluateInlineSampleRow` and `evalFieldInlineSample` names */
+export const evalFieldInlineSample = evaluateInlineSampleRow;
+
+export interface ComputeTargetTableInlineSamplesOptions {
+  sourceRow?: Record<string, unknown>;
+  serverTargetRow?: Record<string, unknown>;
+  serverColErrorMap?: Map<string, string>;
+  targetColMetaMap?: Map<string, ColumnMeta>;
+  targetCols?: ColumnMeta[];
+  dictLookupMap: Map<string, Map<string, string>>;
+  stripNul?: boolean;
+}
+
+export interface TargetTableInlineSamplesResult {
+  cellByOrigIdx: Map<number, InlineSampleCell>;
+  targetValueMap: Record<string, unknown>;
+}
+
+/**
+ * Evaluates all field mappings of a target table for one sample row in topological order
+ * (respecting `$tgt.<COL>` chains such as `A -> B -> C` regardless of visual row order).
+ * Returns both per-row `InlineSampleCell` results and the computed `targetValueMap`.
+ */
+export function computeTargetTableInlineSamples(
+  fieldMappings: FieldMappingSpec[],
+  opts: ComputeTargetTableInlineSamplesOptions
+): TargetTableInlineSamplesResult {
+  const cellByOrigIdx = new Map<number, InlineSampleCell>();
+  const targetValueMap: Record<string, unknown> = {};
+  if (!Array.isArray(fieldMappings) || fieldMappings.length === 0) {
+    return { cellByOrigIdx, targetValueMap };
+  }
+
+  let metaMap = opts.targetColMetaMap;
+  if (!metaMap && opts.targetCols && opts.targetCols.length > 0) {
+    metaMap = new Map<string, ColumnMeta>();
+    for (const c of opts.targetCols) {
+      metaMap.set(c.name.toLowerCase(), c);
+    }
+  }
+
+  const n = fieldMappings.length;
+  const idxByTargetLower = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const tc = (fieldMappings[i]?.targetCol || '').trim().toLowerCase();
+    if (tc && !idxByTargetLower.has(tc)) {
+      idxByTargetLower.set(tc, i);
+    }
+  }
+
+  // Build Kahn topological evaluation order (smallest origIdx tie-breaker)
+  const inDegree = new Array<number>(n).fill(0);
+  const dependents: number[][] = Array.from({ length: n }, () => []);
+  let hasAnyDeps = false;
+
+  for (let i = 0; i < n; i++) {
+    const fm = fieldMappings[i];
+    if (!fm || (fm.mode || '').toUpperCase() !== 'EXPR' || !fm.expr?.trim()) continue;
+    const refs = extractTargetColRefs(fm.expr);
+    if (refs.length === 0) continue;
+    const seenDeps = new Set<number>();
+    for (const refCol of refs) {
+      const depIdx = idxByTargetLower.get(refCol.toLowerCase());
+      if (depIdx === undefined || depIdx === i || seenDeps.has(depIdx)) continue;
+      seenDeps.add(depIdx);
+      dependents[depIdx].push(i);
+      inDegree[i]++;
+      hasAnyDeps = true;
+    }
+  }
+
+  const evalOrder: number[] = [];
+  if (!hasAnyDeps) {
+    for (let i = 0; i < n; i++) evalOrder.push(i);
+  } else {
+    const ready: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (inDegree[i] === 0) ready.push(i);
+    }
+    while (ready.length > 0) {
+      const u = ready.shift()!;
+      evalOrder.push(u);
+      for (const v of dependents[u]) {
+        inDegree[v]--;
+        if (inDegree[v] === 0) {
+          let pos = ready.length;
+          while (pos > 0 && ready[pos - 1] > v) pos--;
+          ready.splice(pos, 0, v);
+        }
+      }
+    }
+    // Append any remaining cyclic rows in original order so they still produce clean fallback cells
+    if (evalOrder.length < n) {
+      const visited = new Set<number>(evalOrder);
+      for (let i = 0; i < n; i++) {
+        if (!visited.has(i)) evalOrder.push(i);
+      }
+    }
+  }
+
+  const stripNul = opts.stripNul ?? true;
+  for (const origIdx of evalOrder) {
+    const fm = fieldMappings[origIdx];
+    const tcRaw = (fm.targetCol || '').trim();
+    const tcLower = tcRaw.toLowerCase();
+    const targetMeta = tcLower ? metaMap?.get(tcLower) : undefined;
+    const serverColError = tcRaw
+      ? opts.serverColErrorMap?.get(tcRaw) ?? opts.serverColErrorMap?.get(tcLower)
+      : undefined;
+
+    const cell = evaluateInlineSampleRow(
+      fm,
+      opts.sourceRow,
+      opts.serverTargetRow,
+      serverColError,
+      targetMeta,
+      opts.dictLookupMap,
+      stripNul,
+      targetValueMap
+    );
+    cellByOrigIdx.set(origIdx, cell);
+    if (tcRaw && (cell.origin === 'instant' || cell.origin === 'server')) {
+      targetValueMap[tcRaw] = cell.rawOutputValue;
+    }
+  }
+
+  return { cellByOrigIdx, targetValueMap };
 }

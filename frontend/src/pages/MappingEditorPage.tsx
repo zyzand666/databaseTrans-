@@ -98,7 +98,10 @@ import {
   PENDING_TARGET_COL_DEFAULT_REMARK,
 } from '../components/editor/FieldReviewPopover';
 import { nowReviewTimestamp } from '../utils/reviewTime';
-import type { ExpressionCompletionContextData } from '../components/editor/expressionCompletions';
+import type {
+  ExpressionCompletionContextData,
+  ExprSourceColumn,
+} from '../components/editor/expressionCompletions';
 import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
 import InlineDictControl from '../components/editor/InlineDictControl';
 import InlineSampleCell from '../components/editor/InlineSampleCell';
@@ -136,6 +139,7 @@ const EXPR_BUILTIN_IDENTIFIERS = new Set([
   'math',
   'seq',
   '$ctx',
+  '$tgt',
 ]);
 
 interface CachedBatchExprValidation {
@@ -201,12 +205,18 @@ function findUnknownExprVariables(
       declaredCtxPrefixes.push(`${base}.`);
     }
   }
+  for (const tc of data.targetColumns || []) {
+    if (tc.name) {
+      known.add(`$tgt.${tc.name}`.toLowerCase());
+    }
+  }
 
   const unknown: string[] = [];
   for (const v of variables) {
     const low = v.toLowerCase();
     if (known.has(low)) continue;
     if (declaredCtxPrefixes.some((p) => low.startsWith(p))) continue;
+    if (low === '$tgt' || low.startsWith('$tgt.')) continue;
     if (low.startsWith('string.') || low.startsWith('math.') || low.startsWith('seq.')) continue;
     unknown.push(v);
   }
@@ -232,7 +242,10 @@ function buildTargetsMetaSig(targets?: TargetTableSpec[]): string {
   if (!targets) return '';
   return JSON.stringify(targets.map((t) => [t.schema || '', t.table || '']));
 }
-import { buildDictLookupMap } from '../components/editor/inlineSampleEval';
+import {
+  buildDictLookupMap,
+  computeTargetTableInlineSamples,
+} from '../components/editor/inlineSampleEval';
 import { applyAllSafeQuickFixes, getQuickFixForIssue } from '../components/editor/quickFixEngine';
 import {
   validateMappingDsl,
@@ -1053,7 +1066,7 @@ export default function MappingEditorPage() {
   const [dirtySampleMode, setDirtySampleMode] = useState(false);
   const [dirtySampleIdx, setDirtySampleIdx] = useState(0);
 
-  // Quick Dict Create Modal (shared by InlineDictControl & SourceProfileBadge)
+  // Quick Dict Create Modal (shared by InlineDictControl, SourceProfileBadge & SmartSourcePicker)
   const [quickDictModal, setQuickDictModal] = useState<{
     open: boolean;
     rowUid?: string;
@@ -1061,6 +1074,7 @@ export default function MappingEditorPage() {
     defaultName: string;
     defaultRemark: string;
     seedItems: QuickDictSeedItem[];
+    onCreatedCallback?: (created: DictGroupVo) => void;
   }>({ open: false, defaultName: '', defaultRemark: '', seedItems: [] });
 
   // Confirmation modal when switching base source table or target table while mappings exist
@@ -2211,8 +2225,34 @@ export default function MappingEditorPage() {
 
     (debouncedDsl.targets || []).forEach((tgt, tIdx) => {
       const tScope = tgt.table?.trim() ? `目标表 ${tgt.table.trim()}` : `目标表 #${tIdx + 1}`;
+      const tgtMetaList = tgt.table ? targetColsMap[tgt.table] || [] : [];
+      const tgtMetaByLow = new Map<string, ColumnMeta>();
+      tgtMetaList.forEach((c) => tgtMetaByLow.set(c.name.toLowerCase(), c));
+      const seenTgt = new Set<string>();
+      const tgtMappedCols: ExprSourceColumn[] = [];
+      (tgt.fieldMappings || []).forEach((m) => {
+        const cn = (m.targetCol || '').trim();
+        if (!cn) return;
+        const low = cn.toLowerCase();
+        if (seenTgt.has(low)) return;
+        seenTgt.add(low);
+        const meta = tgtMetaByLow.get(low);
+        tgtMappedCols.push({
+          name: cn,
+          comment: meta?.comment,
+          nativeType: meta?.nativeType,
+          canonicalType: meta?.canonicalType,
+          length: meta?.length,
+          charUsed: meta?.charUsed,
+          precision: meta?.precision,
+          scale: meta?.scale,
+          nullable: meta?.nullable,
+          primaryKey: meta?.primaryKey,
+        });
+      });
       const tgtCtx: ExpressionCompletionContextData = {
         ...baseCtx,
+        targetColumns: tgtMappedCols,
         explodeItemAlias: tgt.rowExplode?.enabled ? tgt.rowExplode.itemAlias || 'item' : undefined,
       };
       (tgt.fieldMappings || []).forEach((fm, rIdx) => {
@@ -3918,14 +3958,47 @@ export default function MappingEditorPage() {
     [sourceExprContextData, dsl?.contextVars]
   );
 
+  const currentTargetMappedExprColumns = useMemo<ExprSourceColumn[]>(() => {
+    if (!currentTarget) return [];
+    const seen = new Set<string>();
+    const out: ExprSourceColumn[] = [];
+    for (const fm of currentTarget.fieldMappings || []) {
+      const colName = (fm.targetCol || '').trim();
+      if (!colName) continue;
+      const low = colName.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const meta = currentTargetColMetaMap.get(low);
+      out.push({
+        name: colName,
+        comment: meta?.comment,
+        nativeType: meta?.nativeType,
+        canonicalType: meta?.canonicalType,
+        length: meta?.length,
+        charUsed: meta?.charUsed,
+        precision: meta?.precision,
+        scale: meta?.scale,
+        nullable: meta?.nullable,
+        primaryKey: meta?.primaryKey,
+      });
+    }
+    return out;
+  }, [currentTarget, currentTargetColMetaMap]);
+
   const targetExprContextData: ExpressionCompletionContextData = useMemo(
     () => ({
       ...sourceExprContextData,
+      targetColumns: currentTargetMappedExprColumns,
       explodeItemAlias: currentTarget?.rowExplode?.enabled
         ? currentTarget.rowExplode.itemAlias || 'item'
         : undefined,
     }),
-    [sourceExprContextData, currentTarget?.rowExplode?.enabled, currentTarget?.rowExplode?.itemAlias]
+    [
+      sourceExprContextData,
+      currentTargetMappedExprColumns,
+      currentTarget?.rowExplode?.enabled,
+      currentTarget?.rowExplode?.itemAlias,
+    ]
   );
 
   const currentPayload = useMemo(() => {
@@ -5827,6 +5900,62 @@ export default function MappingEditorPage() {
     [dirtySampleMode, recentDirty?.samples, inlineSampleResult?.sourceRows]
   );
 
+  // Computed target column sample rows for `$tgt.<COL>` live preview in SmartSourcePicker & ExpressionEditor sandbox
+  const exprSampleTargetRowsMemo = useMemo(() => {
+    if (!currentTarget) return undefined;
+    const srcRows = exprSampleRowsMemo;
+    if (!srcRows || srcRows.length === 0) {
+      return activeSampleTargetRow ? [activeSampleTargetRow] : undefined;
+    }
+    const fms = currentTarget.fieldMappings || [];
+    const stripNulFlag = dsl?.runtimePolicy?.stripNul !== false;
+    const activeIdx = dirtySampleMode ? dirtySampleIdx : inlineSampleIdx;
+    const bySource = activeSampleMatchedTarget?.previewRowsBySourceRow;
+    const previewRows = activeSampleMatchedTarget?.previewRows;
+    const limit = Math.min(srcRows.length, 20);
+    const result: Record<string, unknown>[] = [];
+    for (let i = 0; i < limit; i++) {
+      const serverRow =
+        (bySource && bySource[String(i)]?.[0]) ||
+        previewRows?.[i] ||
+        (i === activeIdx ? activeSampleTargetRow : undefined);
+      const computed = computeTargetTableInlineSamples(fms, {
+        sourceRow: srcRows[i],
+        serverTargetRow: serverRow,
+        targetColMetaMap: currentTargetColMetaMap,
+        dictLookupMap,
+        stripNul: stripNulFlag,
+      });
+      const merged: Record<string, unknown> = {};
+      const computedLower = new Set(
+        Object.keys(computed.targetValueMap).map((k) => k.toLowerCase())
+      );
+      if (serverRow) {
+        for (const [k, v] of Object.entries(serverRow)) {
+          if (!computedLower.has(k.toLowerCase())) {
+            merged[k] = v;
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(computed.targetValueMap)) {
+        merged[k] = v;
+      }
+      result.push(merged);
+    }
+    return result;
+  }, [
+    currentTarget,
+    exprSampleRowsMemo,
+    activeSampleTargetRow,
+    activeSampleMatchedTarget,
+    dirtySampleMode,
+    dirtySampleIdx,
+    inlineSampleIdx,
+    currentTargetColMetaMap,
+    dictLookupMap,
+    dsl?.runtimePolicy?.stripNul,
+  ]);
+
   // Stable UID-keyed handlers for memoized virtualized FieldMappingGrid rows
   const handleGridToggleRowSelect = useCallback((uid: string, checked: boolean) => {
     setSelectedFieldUids((prev) =>
@@ -6177,6 +6306,27 @@ export default function MappingEditorPage() {
         defaultName,
         defaultRemark,
         seedItems,
+        onCreatedCallback: undefined,
+      });
+    },
+    [activeTargetIdx]
+  );
+
+  const handlePickerOpenQuickDict = useCallback(
+    (
+      defaultName: string,
+      defaultRemark: string,
+      seedItems: QuickDictSeedItem[],
+      onCreated?: (created: DictGroupVo) => void
+    ) => {
+      setQuickDictModal({
+        open: true,
+        rowUid: undefined,
+        targetIdx: activeTargetIdx,
+        defaultName,
+        defaultRemark,
+        seedItems,
+        onCreatedCallback: onCreated,
       });
     },
     [activeTargetIdx]
@@ -11872,6 +12022,7 @@ export default function MappingEditorPage() {
                           dictLookupMap={dictLookupMap}
                           targetExprContextData={targetExprContextData}
                           exprSampleRows={exprSampleRowsMemo}
+                          sampleTargetRows={exprSampleTargetRowsMemo}
                           projectId={project?.id}
                           isJoinMode={dsl.source.mode === 'JOIN'}
                           stripNul={dsl.runtimePolicy?.stripNul !== false}
@@ -11986,16 +12137,20 @@ export default function MappingEditorPage() {
             onCancel={() => setQuickDictModal((prev) => ({ ...prev, open: false }))}
             onCreated={(created) => {
               handleDictUpdated(created);
-              const rUid = quickDictModal.rowUid;
-              const tIdx = quickDictModal.targetIdx ?? activeTargetIdx;
-              if (rUid && created.dictCode) {
-                updateFieldByUid(tIdx, rUid, (row) => ({
-                  ...row,
-                  mode: 'DICT',
-                  dictCode: created.dictCode,
-                }));
+              if (quickDictModal.onCreatedCallback) {
+                quickDictModal.onCreatedCallback(created);
+              } else {
+                const rUid = quickDictModal.rowUid;
+                const tIdx = quickDictModal.targetIdx ?? activeTargetIdx;
+                if (rUid && created.dictCode) {
+                  updateFieldByUid(tIdx, rUid, (row) => ({
+                    ...row,
+                    mode: 'DICT',
+                    dictCode: created.dictCode,
+                  }));
+                }
               }
-              setQuickDictModal((prev) => ({ ...prev, open: false }));
+              setQuickDictModal((prev) => ({ ...prev, open: false, onCreatedCallback: undefined }));
             }}
           />
         </Suspense>
@@ -12573,12 +12728,16 @@ export default function MappingEditorPage() {
               tableSeqEntries={tableSeqEntries}
               exprContextData={targetExprContextData}
               exprSampleRows={exprSampleRowsMemo}
+              dicts={dicts}
+              dictLookupMap={dictLookupMap}
+              sampleTargetRows={exprSampleTargetRowsMemo}
               projectId={project?.id}
               loadTargetTableColumns={loadTargetTableColumns}
               loadSourceTableColumns={loadSourceTableColumns}
               onOpenTableSeqModal={() => setTableSeqOpen(true)}
               onEnableParentIdMapping={handleEnableParentIdMapping}
               onSwitchToDict={handleSwitchToDictFromPicker}
+              onOpenQuickDict={handlePickerOpenQuickDict}
               onApply={handleApplyFieldIntent}
               onClose={() => setSmartPickerUid(null)}
             />

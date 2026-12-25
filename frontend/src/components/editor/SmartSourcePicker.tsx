@@ -22,12 +22,14 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   BookOpen,
   CheckCircle2,
   Code2,
   Columns3,
   Database,
+  GitBranch,
   Hash,
   KeyRound,
   Link2,
@@ -39,6 +41,7 @@ import {
 } from 'lucide-react';
 import type {
   ColumnMeta,
+  DictGroupVo,
   EnableIdMappingReq,
   FieldMappingSpec,
   IdMapProviderVo,
@@ -63,16 +66,27 @@ import {
   type ExpressionCompletionContextData,
   type ExprSourceColumn,
 } from './expressionCompletions';
+import { evalSimpleTargetDeriveExpr, lookupRowValue } from './inlineSampleEval';
+import type { QuickDictSeedItem } from './QuickDictCreateModal';
 import {
   buildDslCtxIndex,
+  buildTargetDeriveExpr,
   decodeFieldIntent,
+  discoverDerivableTargetFields,
   discoverReusableLookups,
   discoverShareableSplitFields,
+  extractTargetColRefs,
   type ApplyFieldIntentOptions,
+  type DerivableTargetField,
+  type DeriveConditionOp,
+  type DeriveOutputKind,
+  type DeriveOutputSpec,
+  type DeriveRuleBranch,
   type IdGenType,
   type LookupCondition,
   type ShareableSplitField,
   type SourceIntent,
+  type TargetDeriveIntent,
 } from './sourceIntentCodec';
 import {
   PickerHelpIcon,
@@ -84,7 +98,14 @@ import {
 const ExpressionEditor = lazy(() => import('./ExpressionEditor'));
 const SqlCodeEditor = lazy(() => import('./SqlCodeEditor'));
 
-type PickerTab = 'DIRECT' | 'PARENT_PK' | 'TARGET_LOOKUP' | 'SOURCE_LOOKUP' | 'ID_GEN' | 'CONST_EXPR';
+type PickerTab =
+  | 'DIRECT'
+  | 'TARGET_DERIVE'
+  | 'PARENT_PK'
+  | 'TARGET_LOOKUP'
+  | 'SOURCE_LOOKUP'
+  | 'ID_GEN'
+  | 'CONST_EXPR';
 
 export interface SmartSourcePickerProps {
   open: boolean;
@@ -107,12 +128,21 @@ export interface SmartSourcePickerProps {
   tableSeqEntries: TableSequenceEntry[];
   exprContextData: ExpressionCompletionContextData;
   exprSampleRows?: Record<string, unknown>[];
+  dicts?: DictGroupVo[];
+  dictLookupMap?: Map<string, Map<string, string>>;
+  sampleTargetRows?: Record<string, unknown>[];
   projectId?: string;
   loadTargetTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
   loadSourceTableColumns?: (tableName: string, schema?: string) => Promise<ExprSourceColumn[]>;
   onOpenTableSeqModal: () => void;
   onEnableParentIdMapping: (parentJobId: string, req: EnableIdMappingReq) => Promise<IdMapProviderVo | null>;
   onSwitchToDict: (sourceCol?: string) => void;
+  onOpenQuickDict?: (
+    defaultName: string,
+    defaultRemark: string,
+    seedItems: QuickDictSeedItem[],
+    onCreated?: (created: DictGroupVo) => void
+  ) => void;
   onApply: (intent: SourceIntent, opts: ApplyFieldIntentOptions) => void;
   onClose: () => void;
 }
@@ -122,9 +152,115 @@ const TAB_ITEMS: Array<{ id: PickerTab; label: string; desc: string; icon: React
   { id: 'PARENT_PK', label: '关联主表ID', desc: '取主表新主键', icon: <KeyRound size={14} strokeWidth={1.9} /> },
   { id: 'TARGET_LOOKUP', label: '查新库表', desc: '从新库查值', icon: <Search size={14} strokeWidth={1.9} /> },
   { id: 'SOURCE_LOOKUP', label: '查老库表', desc: '从老库查值', icon: <Database size={14} strokeWidth={1.9} /> },
+  { id: 'TARGET_DERIVE', label: '联动本表字段', desc: '按本表已算列推导', icon: <GitBranch size={14} strokeWidth={1.9} /> },
   { id: 'ID_GEN', label: '自动生成ID', desc: '序列表 / 自增', icon: <Hash size={14} strokeWidth={1.9} /> },
   { id: 'CONST_EXPR', label: '固定值 / 公式', desc: '常量与自定义', icon: <Code2 size={14} strokeWidth={1.9} /> },
 ];
+
+interface TargetDeriveSelectOption extends DualSelectOption {
+  disabled?: boolean;
+  sourceSummary?: string;
+  wouldCycle?: boolean;
+  cycleReason?: string;
+}
+
+const EMPTY_DICT_LOOKUP_MAP = new Map<string, Map<string, string>>();
+
+const DERIVE_OP_OPTIONS: Array<{
+  value: DeriveConditionOp;
+  label: string;
+  needsValue: boolean;
+  multiValue?: boolean;
+  numericHint?: boolean;
+}> = [
+  { value: 'EQ', label: '等于 (=)', needsValue: true },
+  { value: 'IN', label: '属于任一 (IN)', needsValue: true, multiValue: true },
+  { value: 'NEQ', label: '不等于 (!=)', needsValue: true },
+  { value: 'GT', label: '大于 (>)', needsValue: true, numericHint: true },
+  { value: 'GTE', label: '大于等于 (>=)', needsValue: true, numericHint: true },
+  { value: 'LT', label: '小于 (<)', needsValue: true, numericHint: true },
+  { value: 'LTE', label: '小于等于 (<=)', needsValue: true, numericHint: true },
+  { value: 'CONTAINS', label: '包含', needsValue: true },
+  { value: 'STARTS_WITH', label: '开头是', needsValue: true },
+  { value: 'ENDS_WITH', label: '结尾是', needsValue: true },
+  { value: 'IS_BLANK', label: '为空', needsValue: false },
+  { value: 'IS_NOT_BLANK', label: '非空', needsValue: false },
+];
+
+const DERIVE_OP_META_MAP = new Map(DERIVE_OP_OPTIONS.map((o) => [o.value, o]));
+
+const DERIVE_OUTPUT_KIND_OPTIONS: Array<{ value: DeriveOutputKind; label: string }> = [
+  { value: 'CONST', label: '固定值' },
+  { value: 'NULL', label: '置空' },
+  { value: 'SELF_TGT', label: '沿用A原值' },
+  { value: 'SOURCE_COL', label: '老表字段' },
+  { value: 'TARGET_COL', label: '本表字段' },
+  { value: 'EXPR', label: '公式' },
+];
+
+let deriveRuleSeq = 1;
+function createEmptyDeriveRule(matchVal = ''): DeriveRuleBranch {
+  return {
+    id: `dr_${Date.now()}_${deriveRuleSeq++}`,
+    op: 'EQ',
+    matchValues: matchVal ? [matchVal] : [''],
+    output: { kind: 'CONST', value: '' },
+  };
+}
+
+function isNumericLiteralText(raw: string): boolean {
+  return /^[+-]?\d+(?:\.\d+)?$/.test(raw.trim());
+}
+
+function formatDerivePreviewValue(val: unknown): { text: string; fullText: string; isNull: boolean } {
+  if (val === null || val === undefined) {
+    return { text: 'NULL', fullText: 'NULL', isNull: true };
+  }
+  const raw = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  if (raw === '') {
+    return { text: '""', fullText: '(空字符串)', isNull: false };
+  }
+  const single = raw.replace(/\r?\n/g, '↵');
+  return {
+    text: single.length > 22 ? `${single.slice(0, 22)}…` : single,
+    fullText: raw,
+    isNull: false,
+  };
+}
+
+function renderDerivableTargetOption(opt: { data: TargetDeriveSelectOption }) {
+  const d = opt.data;
+  if (!d || !('value' in d)) return null;
+  const body = (
+    <div className="dual-option" style={d.wouldCycle ? { opacity: 0.56 } : undefined}>
+      <div className="dual-option-top">
+        <span className="dual-option-primary" title={d.label}>
+          {d.label}
+        </span>
+        <span className="dual-option-meta">
+          {d.primaryKey && <span className="dual-option-badge-pk">PK</span>}
+          {d.metaType && <span>{d.metaType}</span>}
+          {d.wouldCycle ? (
+            <span className="ssp-derive-cycle-badge">循环依赖</span>
+          ) : d.sourceSummary ? (
+            <span className="ssp-derive-src-badge" title={d.sourceSummary}>
+              {d.sourceSummary}
+            </span>
+          ) : null}
+        </span>
+      </div>
+      {d.comment && <div className="dual-option-secondary">{d.comment}</div>}
+    </div>
+  );
+  if (d.wouldCycle) {
+    return (
+      <Tooltip title={d.cycleReason || '会造成循环依赖'} placement="right">
+        <div>{body}</div>
+      </Tooltip>
+    );
+  }
+  return body;
+}
 
 const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string; badge?: string }> = [
   { id: 'TABLE_SEQ', title: '业务序列表', desc: '带前缀补零，迁完自动更新' },
@@ -308,12 +444,16 @@ export default function SmartSourcePicker({
   tableSeqEntries,
   exprContextData,
   exprSampleRows,
+  dicts,
+  dictLookupMap,
+  sampleTargetRows,
   projectId,
   loadTargetTableColumns,
   loadSourceTableColumns,
   onOpenTableSeqModal,
   onEnableParentIdMapping,
   onSwitchToDict,
+  onOpenQuickDict,
   onApply,
   onClose,
 }: SmartSourcePickerProps) {
@@ -396,9 +536,41 @@ export default function SmartSourcePicker({
     [open, dsl, targetIdx, fieldIdx, dslCtxIndex]
   );
 
+  // Discover derivable same-table target columns (with cycle detection)
+  const derivableTargetFields = useMemo<DerivableTargetField[]>(
+    () =>
+      open
+        ? discoverDerivableTargetFields(
+            dsl,
+            targetIdx,
+            fieldIdx,
+            targetColsMap,
+            idMapProviders,
+            dslCtxIndex
+          )
+        : [],
+    [open, dsl, targetIdx, fieldIdx, targetColsMap, idMapProviders, dslCtxIndex]
+  );
+
+  const derivableTargetFieldMap = useMemo(() => {
+    const map = new Map<string, DerivableTargetField>();
+    derivableTargetFields.forEach((f) => map.set(f.targetCol.toLowerCase(), f));
+    return map;
+  }, [derivableTargetFields]);
+
   // Picker local form state
   const [tab, setTab] = useState<PickerTab>('DIRECT');
   const [colSearch, setColSearch] = useState('');
+
+  // TARGET_DERIVE state
+  const [deriveTargetCol, setDeriveTargetCol] = useState<string>('');
+  const [deriveMode, setDeriveMode] = useState<'RULES' | 'DICT' | 'DIRECT' | 'EXPR'>('RULES');
+  const [deriveRules, setDeriveRules] = useState<DeriveRuleBranch[]>(() => [createEmptyDeriveRule()]);
+  const [deriveElseOutput, setDeriveElseOutput] = useState<DeriveOutputSpec>({ kind: 'NULL' });
+  const [deriveDictCode, setDeriveDictCode] = useState<string>('');
+  const [deriveDictDefaultVal, setDeriveDictDefaultVal] = useState<string>('');
+  const [deriveDictDefaultIsNumeric, setDeriveDictDefaultIsNumeric] = useState<boolean | undefined>(undefined);
+  const [deriveRawExpr, setDeriveRawExpr] = useState<string>('');
 
   // PARENT_PK state
   const [parentJobId, setParentJobId] = useState<string>('');
@@ -487,6 +659,8 @@ export default function SmartSourcePicker({
       }
     } else if (it.kind === 'DIRECT') {
       nextTab = 'DIRECT';
+    } else if (it.kind === 'TARGET_DERIVE') {
+      nextTab = 'TARGET_DERIVE';
     } else if (it.kind === 'PARENT_PK' || it.kind === 'SHARED_SPLIT_PK') {
       nextTab = 'PARENT_PK';
     } else if (it.kind === 'TARGET_LOOKUP' || it.kind === 'TARGET_LOOKUP_SQL') {
@@ -499,6 +673,35 @@ export default function SmartSourcePicker({
       nextTab = 'CONST_EXPR';
     }
     setTab(nextTab);
+
+    // Init TARGET_DERIVE
+    if (it.kind === 'TARGET_DERIVE') {
+      setDeriveTargetCol(it.targetCol || '');
+      setDeriveMode(it.deriveMode || 'RULES');
+      setDeriveRules(
+        it.rules && it.rules.length > 0
+          ? it.rules.map((r) => ({
+              ...r,
+              matchValues: [...(r.matchValues || [])],
+              output: { ...r.output },
+            }))
+          : [createEmptyDeriveRule()]
+      );
+      setDeriveElseOutput(it.elseOutput ? { ...it.elseOutput } : { kind: 'NULL' });
+      setDeriveDictCode(it.dictCode || '');
+      setDeriveDictDefaultVal(it.dictDefaultVal ?? '');
+      setDeriveDictDefaultIsNumeric(it.dictDefaultIsNumeric);
+      setDeriveRawExpr(it.expr || (it.targetCol ? `$tgt.${it.targetCol}` : ''));
+    } else {
+      setDeriveTargetCol('');
+      setDeriveMode('RULES');
+      setDeriveRules([createEmptyDeriveRule()]);
+      setDeriveElseOutput({ kind: 'NULL' });
+      setDeriveDictCode('');
+      setDeriveDictDefaultVal('');
+      setDeriveDictDefaultIsNumeric(undefined);
+      setDeriveRawExpr('');
+    }
 
     // Init PARENT_PK — NEVER overwrite unmatched manual domain or SHARED_SPLIT_PK with otherProviders[0]
     if (it.kind === 'PARENT_PK') {
@@ -997,6 +1200,202 @@ export default function SmartSourcePicker({
     return createTableLabelRender(map);
   }, [srcColumns]);
 
+  const derivableTargetDualOptions = useMemo<TargetDeriveSelectOption[]>(
+    () =>
+      derivableTargetFields.map((f) => {
+        const metaType = formatColumnType(f);
+        return {
+          value: f.targetCol,
+          label: f.targetCol,
+          metaType: metaType || undefined,
+          comment: f.comment || undefined,
+          primaryKey: f.primaryKey,
+          disabled: f.wouldCycle,
+          sourceSummary: f.sourceSummary,
+          wouldCycle: f.wouldCycle,
+          cycleReason: f.cycleReason,
+          searchText: `${f.targetCol} ${f.comment || ''} ${metaType} ${f.sourceSummary || ''}${f.primaryKey ? ' pk 主键' : ''}`.toLowerCase(),
+        };
+      }),
+    [derivableTargetFields]
+  );
+
+  const derivableTargetLabelRender = useMemo(() => {
+    const map: Record<string, string> = {};
+    derivableTargetFields.forEach((f) => {
+      if (f.targetCol && f.comment) map[f.targetCol.toLowerCase()] = f.comment;
+    });
+    return createTableLabelRender(map);
+  }, [derivableTargetFields]);
+
+  const dictDualOptions = useMemo<DualSelectOption[]>(
+    () =>
+      (dicts || [])
+        .filter((d) => Boolean(d.dictCode?.trim()))
+        .map((d) => {
+          const code = d.dictCode!.trim();
+          return {
+            value: code,
+            label: d.dictName || code,
+            plainFont: true,
+            metaType: `${code} · ${(d.items || []).length}项`,
+            comment: d.remark || undefined,
+            searchText: `${d.dictName || ''} ${code} ${d.remark || ''}`.toLowerCase(),
+          };
+        }),
+    [dicts]
+  );
+
+  const dictLabelRender = useMemo(() => {
+    const byCode = new Map<string, DictGroupVo>();
+    (dicts || []).forEach((d) => {
+      if (d.dictCode) byCode.set(d.dictCode.toLowerCase(), d);
+    });
+    return (props: { label: React.ReactNode; value: string | number }) => {
+      const code = props.value !== undefined && props.value !== null ? String(props.value) : '';
+      const hit = code ? byCode.get(code.toLowerCase()) : undefined;
+      if (!hit) return <span className="mono">{props.label ?? code}</span>;
+      return (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {hit.dictName || hit.dictCode}
+          </span>
+          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
+            ({hit.dictCode})
+          </span>
+        </span>
+      );
+    };
+  }, [dicts]);
+
+  const sampleValuesForA = useMemo(() => {
+    const col = deriveTargetCol.trim();
+    if (!col || !sampleTargetRows || sampleTargetRows.length === 0) {
+      return { distinct: [] as string[], hasNull: false };
+    }
+    const distinct: string[] = [];
+    const seen = new Set<string>();
+    let hasNull = false;
+    for (const row of sampleTargetRows) {
+      const hit = lookupRowValue(row, col);
+      if (!hit.found) continue;
+      if (hit.value === null || hit.value === undefined || String(hit.value) === '') {
+        hasNull = true;
+        continue;
+      }
+      const s = String(hit.value);
+      if (!seen.has(s)) {
+        seen.add(s);
+        distinct.push(s);
+        if (distinct.length >= 12) break;
+      }
+    }
+    return { distinct, hasNull };
+  }, [deriveTargetCol, sampleTargetRows]);
+
+  const draftDeriveIntent = useMemo<TargetDeriveIntent | null>(() => {
+    if (tab !== 'TARGET_DERIVE') return null;
+    const col = deriveTargetCol.trim();
+    if (!col) {
+      if (deriveMode === 'EXPR' && deriveRawExpr.trim()) {
+        const extracted = extractTargetColRefs(deriveRawExpr)[0];
+        if (extracted) {
+          return {
+            kind: 'TARGET_DERIVE',
+            targetCol: extracted,
+            deriveMode: 'EXPR',
+            expr: deriveRawExpr.trim(),
+          };
+        }
+      }
+      return null;
+    }
+    if (deriveMode === 'DIRECT') {
+      return { kind: 'TARGET_DERIVE', targetCol: col, deriveMode: 'DIRECT' };
+    }
+    if (deriveMode === 'DICT') {
+      if (!deriveDictCode.trim()) return null;
+      return {
+        kind: 'TARGET_DERIVE',
+        targetCol: col,
+        deriveMode: 'DICT',
+        dictCode: deriveDictCode.trim(),
+        dictDefaultVal: deriveDictDefaultVal.trim() || undefined,
+        ...(deriveDictDefaultIsNumeric && deriveDictDefaultVal.trim()
+          ? { dictDefaultIsNumeric: true }
+          : {}),
+      };
+    }
+    if (deriveMode === 'EXPR') {
+      return {
+        kind: 'TARGET_DERIVE',
+        targetCol: col,
+        deriveMode: 'EXPR',
+        expr: deriveRawExpr.trim() || `$tgt.${col}`,
+      };
+    }
+    const activeRules = deriveRules.filter((r) => {
+      if (r.op === 'IS_BLANK' || r.op === 'IS_NOT_BLANK') return true;
+      return r.matchValues.some((v) => v.trim() !== '');
+    });
+    return {
+      kind: 'TARGET_DERIVE',
+      targetCol: col,
+      deriveMode: 'RULES',
+      rules: activeRules,
+      elseOutput: deriveElseOutput,
+    };
+  }, [
+    tab,
+    deriveTargetCol,
+    deriveMode,
+    deriveDictCode,
+    deriveDictDefaultVal,
+    deriveDictDefaultIsNumeric,
+    deriveRawExpr,
+    deriveRules,
+    deriveElseOutput,
+  ]);
+
+  const draftDeriveExpr = useMemo(
+    () => (draftDeriveIntent ? buildTargetDeriveExpr(draftDeriveIntent) : ''),
+    [draftDeriveIntent]
+  );
+
+  const derivePreviewRows = useMemo(() => {
+    const col = deriveTargetCol.trim() || draftDeriveIntent?.targetCol || '';
+    if (
+      tab !== 'TARGET_DERIVE' ||
+      !col ||
+      !draftDeriveExpr ||
+      !sampleTargetRows ||
+      sampleTargetRows.length === 0
+    ) {
+      return [];
+    }
+    const mapRef = dictLookupMap || EMPTY_DICT_LOOKUP_MAP;
+    return sampleTargetRows.slice(0, 3).map((tgtRow, idx) => {
+      const srcRow = exprSampleRows?.[idx];
+      const aHit = lookupRowValue(tgtRow, col);
+      const aVal = aHit.found ? aHit.value : null;
+      const evalRes = evalSimpleTargetDeriveExpr(draftDeriveExpr, srcRow, tgtRow, mapRef);
+      return {
+        idx,
+        aFmt: formatDerivePreviewValue(aVal),
+        ok: evalRes.ok,
+        outFmt: evalRes.ok ? formatDerivePreviewValue(evalRes.value) : null,
+      };
+    });
+  }, [
+    tab,
+    deriveTargetCol,
+    draftDeriveIntent?.targetCol,
+    draftDeriveExpr,
+    sampleTargetRows,
+    exprSampleRows,
+    dictLookupMap,
+  ]);
+
   const lkpColLabelRender = useMemo(() => {
     const map: Record<string, string> = {};
     activeLkpCols.forEach((c) => {
@@ -1203,7 +1602,9 @@ export default function SmartSourcePicker({
 
   const handleSwitchToFormulaEscape = () => {
     setConstOrExpr('EXPR');
-    if (initialIntent.kind === 'RAW_EXPR') {
+    if (tab === 'TARGET_DERIVE' && draftDeriveExpr) {
+      setRawExpr(draftDeriveExpr);
+    } else if (initialIntent.kind === 'RAW_EXPR') {
       setRawExpr(initialIntent.expr || '');
     } else if (initialIntent.kind === 'SHARED_SPLIT_PK' && initialIntent.ctxVarName) {
       setRawExpr(`$ctx.${initialIntent.ctxVarName}`);
@@ -1219,6 +1620,177 @@ export default function SmartSourcePicker({
     if (tab === 'DIRECT') {
       onApply(
         currentDirectSrcCol ? { kind: 'DIRECT', sourceCol: currentDirectSrcCol } : { kind: 'UNMAPPED' },
+        { currentJobCode, targetSchema, sourceSchema }
+      );
+      onClose();
+      return;
+    }
+
+    if (tab === 'TARGET_DERIVE') {
+      const resolvedCol =
+        deriveTargetCol.trim() ||
+        (deriveMode === 'EXPR' ? extractTargetColRefs(deriveRawExpr)[0] || '' : '');
+      if (!resolvedCol) {
+        message.warning('请先选择要依赖的本表目标字段');
+        return;
+      }
+      const depField = derivableTargetFieldMap.get(resolvedCol.toLowerCase());
+      if (depField?.wouldCycle) {
+        message.warning(depField.cycleReason || `依赖本表字段 ${resolvedCol} 会造成循环依赖`);
+        return;
+      }
+
+      if (deriveMode === 'DIRECT') {
+        onApply(
+          {
+            kind: 'TARGET_DERIVE',
+            targetCol: resolvedCol,
+            deriveMode: 'DIRECT',
+          },
+          { currentJobCode, targetSchema, sourceSchema }
+        );
+        onClose();
+        return;
+      }
+
+      if (deriveMode === 'DICT') {
+        if (!deriveDictCode.trim()) {
+          message.warning('请选择要使用的字典码表');
+          return;
+        }
+        onApply(
+          {
+            kind: 'TARGET_DERIVE',
+            targetCol: resolvedCol,
+            deriveMode: 'DICT',
+            dictCode: deriveDictCode.trim(),
+            dictDefaultVal: deriveDictDefaultVal.trim() || undefined,
+            ...(deriveDictDefaultIsNumeric && deriveDictDefaultVal.trim()
+              ? { dictDefaultIsNumeric: true }
+              : {}),
+          },
+          { currentJobCode, targetSchema, sourceSchema }
+        );
+        onClose();
+        return;
+      }
+
+      if (deriveMode === 'EXPR') {
+        const exprText = deriveRawExpr.trim();
+        if (!exprText) {
+          message.warning('请输入联动推导公式');
+          return;
+        }
+        const refs = extractTargetColRefs(exprText);
+        const curTgtColLow = (field.targetCol || '').trim().toLowerCase();
+        for (const r of refs) {
+          if (curTgtColLow && r.toLowerCase() === curTgtColLow) {
+            message.warning(`公式不能引用当前列自身（$tgt.${r}）`);
+            return;
+          }
+          const rf = derivableTargetFieldMap.get(r.toLowerCase());
+          if (rf?.wouldCycle) {
+            message.warning(rf.cycleReason || `公式引用 $tgt.${r} 会造成循环依赖`);
+            return;
+          }
+        }
+        onApply(
+          {
+            kind: 'TARGET_DERIVE',
+            targetCol: resolvedCol,
+            deriveMode: 'EXPR',
+            expr: exprText,
+          },
+          { currentJobCode, targetSchema, sourceSchema }
+        );
+        onClose();
+        return;
+      }
+
+      // RULES mode validation
+      const cleanedRules: DeriveRuleBranch[] = [];
+      for (let i = 0; i < deriveRules.length; i++) {
+        const r = deriveRules[i];
+        const opMeta = DERIVE_OP_META_MAP.get(r.op);
+        const needsVal = opMeta ? opMeta.needsValue : true;
+        const vals = (r.matchValues || []).map((v) => v.trim()).filter((v) => v !== '');
+        // Skip completely untouched empty row only if there are other branches
+        if (
+          needsVal &&
+          vals.length === 0 &&
+          r.output.kind === 'CONST' &&
+          !(r.output.value || '').trim() &&
+          deriveRules.length > 1
+        ) {
+          continue;
+        }
+        if (needsVal && vals.length === 0) {
+          message.warning(`请填写第 ${i + 1} 条分支规则的匹配值`);
+          return;
+        }
+        if (
+          (r.output.kind === 'SOURCE_COL' || r.output.kind === 'TARGET_COL' || r.output.kind === 'EXPR') &&
+          !(r.output.value || '').trim()
+        ) {
+          message.warning(`请补全第 ${i + 1} 条分支规则的输出内容`);
+          return;
+        }
+        if (r.output.kind === 'TARGET_COL' && r.output.value) {
+          const outDep = derivableTargetFieldMap.get(r.output.value.trim().toLowerCase());
+          if (outDep?.wouldCycle) {
+            message.warning(outDep.cycleReason || `第 ${i + 1} 条分支输出列 ${r.output.value} 会造成循环依赖`);
+            return;
+          }
+        }
+        cleanedRules.push({
+          ...r,
+          matchValues: needsVal ? vals : [],
+          matchIsNumeric: opMeta?.numericHint
+            ? vals.every((v) => isNumericLiteralText(v))
+            : r.matchIsNumeric,
+          output: {
+            ...r.output,
+            value:
+              r.output.kind === 'NULL' || r.output.kind === 'SELF_TGT'
+                ? undefined
+                : r.output.value,
+          },
+        });
+      }
+      if (cleanedRules.length === 0) {
+        message.warning('请至少添加 1 条分支规则，或切换为「直接复用」/「字典翻译」');
+        return;
+      }
+      if (
+        (deriveElseOutput.kind === 'SOURCE_COL' ||
+          deriveElseOutput.kind === 'TARGET_COL' ||
+          deriveElseOutput.kind === 'EXPR') &&
+        !(deriveElseOutput.value || '').trim()
+      ) {
+        message.warning('请补全「其他情况（兜底）」的输出字段或公式');
+        return;
+      }
+      if (deriveElseOutput.kind === 'TARGET_COL' && deriveElseOutput.value) {
+        const outDep = derivableTargetFieldMap.get(deriveElseOutput.value.trim().toLowerCase());
+        if (outDep?.wouldCycle) {
+          message.warning(outDep.cycleReason || `兜底输出列 ${deriveElseOutput.value} 会造成循环依赖`);
+          return;
+        }
+      }
+      onApply(
+        {
+          kind: 'TARGET_DERIVE',
+          targetCol: resolvedCol,
+          deriveMode: 'RULES',
+          rules: cleanedRules,
+          elseOutput: {
+            ...deriveElseOutput,
+            value:
+              deriveElseOutput.kind === 'NULL' || deriveElseOutput.kind === 'SELF_TGT'
+                ? undefined
+                : deriveElseOutput.value,
+          },
+        },
         { currentJobCode, targetSchema, sourceSchema }
       );
       onClose();
@@ -1335,6 +1907,15 @@ export default function SmartSourcePicker({
       if (validConds.length === 0) {
         message.warning('请至少填写 1 条匹配条件');
         return;
+      }
+      for (const c of validConds) {
+        if (c.valType === 'TARGET_COL') {
+          const dep = derivableTargetFieldMap.get(c.val.trim().toLowerCase());
+          if (dep?.wouldCycle) {
+            message.warning(dep.cycleReason || `匹配条件引用本表字段 ${c.val} 会造成循环依赖`);
+            return;
+          }
+        }
       }
       if (!draft.returnCol.trim()) {
         message.warning('请选择要取哪一列的值');
@@ -1516,6 +2097,25 @@ export default function SmartSourcePicker({
               srcType: formatColumnType(srcMeta) || srcMeta.canonicalType || srcFam,
             });
           }
+        } else if (cond.valType === 'TARGET_COL' && cond.val.trim()) {
+          const tgtDepMeta = derivableTargetFieldMap.get(cond.val.trim().toLowerCase());
+          const lkpFam = classifyCanonicalTypeFamily(lkpMeta);
+          const tgtFam = classifyCanonicalTypeFamily(tgtDepMeta);
+          if (
+            tgtDepMeta &&
+            lkpFam &&
+            tgtFam &&
+            lkpFam !== 'OTHER' &&
+            tgtFam !== 'OTHER' &&
+            lkpFam !== tgtFam
+          ) {
+            typeMismatches.push({
+              lkpCol: lkpMeta.name,
+              lkpType: formatColumnType(lkpMeta) || lkpMeta.canonicalType || lkpFam,
+              srcCol: `$tgt.${tgtDepMeta.targetCol}`,
+              srcType: formatColumnType(tgtDepMeta) || tgtDepMeta.canonicalType || tgtFam,
+            });
+          }
         }
       });
 
@@ -1637,7 +2237,9 @@ export default function SmartSourcePicker({
                   const seedArgs = validConds.map((c) =>
                     c.valType === 'SOURCE_COL'
                       ? c.val.trim()
-                      : `'${c.val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+                      : c.valType === 'TARGET_COL'
+                        ? `$tgt.${c.val.trim()}`
+                        : `'${c.val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
                   );
                   return {
                     ...prev,
@@ -1774,6 +2376,7 @@ export default function SmartSourcePicker({
                       value={cond.valType}
                       options={[
                         { value: 'SOURCE_COL', label: '老表字段' },
+                        { value: 'TARGET_COL', label: '本表字段' },
                         { value: 'CONST', label: '固定值' },
                       ]}
                       onChange={(v) =>
@@ -1783,8 +2386,13 @@ export default function SmartSourcePicker({
                             i === idx
                               ? {
                                   ...item,
-                                  valType: v as 'SOURCE_COL' | 'CONST',
-                                  val: v === 'SOURCE_COL' ? srcColumns[0]?.name || '' : '',
+                                  valType: v as 'SOURCE_COL' | 'TARGET_COL' | 'CONST',
+                                  val:
+                                    v === 'SOURCE_COL'
+                                      ? srcColumns[0]?.name || ''
+                                      : v === 'TARGET_COL'
+                                        ? derivableTargetFields.find((f) => !f.wouldCycle)?.targetCol || ''
+                                        : '',
                                 }
                               : item
                           ),
@@ -1804,6 +2412,28 @@ export default function SmartSourcePicker({
                         popupMatchSelectWidth={false}
                         styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
                         options={srcColDualOptions}
+                        onChange={(v) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            conditions: prev.conditions.map((item, i) =>
+                              i === idx ? { ...item, val: v || '' } : item
+                            ),
+                          }))
+                        }
+                      />
+                    ) : cond.valType === 'TARGET_COL' ? (
+                      <Select
+                        size="small"
+                        showSearch
+                        style={{ flex: 1, minWidth: 130 }}
+                        placeholder="选本表已算目标列（$tgt.）"
+                        value={cond.val || undefined}
+                        filterOption={filterDualOption}
+                        optionRender={renderDerivableTargetOption}
+                        labelRender={derivableTargetLabelRender}
+                        popupMatchSelectWidth={false}
+                        styles={{ popup: { root: { minWidth: 360, maxWidth: 480 } } }}
+                        options={derivableTargetDualOptions}
                         onChange={(v) =>
                           setDraft((prev) => ({
                             ...prev,
@@ -1858,6 +2488,14 @@ export default function SmartSourcePicker({
                   </div>
                 ))}
               </div>
+              {draft.conditions.some((c) => c.valType === 'TARGET_COL') && (
+                <div className="ssp-derive-lkp-hint">
+                  <GitBranch size={13} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    条件引用本表目标列时按目标行计算结果查询（自动走 5 万条 LRU 缓存与小表全量预热，不走老库 SQL 下推）
+                  </span>
+                </div>
+              )}
             </div>
 
             <Row gutter={12}>
@@ -2275,12 +2913,656 @@ export default function SmartSourcePicker({
     );
   };
 
+  const renderDeriveOutputControl = (
+    spec: DeriveOutputSpec,
+    onChangeSpec: (next: DeriveOutputSpec) => void
+  ) => {
+    return (
+      <>
+        <Select
+          size="small"
+          style={{ width: 102, flexShrink: 0 }}
+          value={spec.kind}
+          options={DERIVE_OUTPUT_KIND_OPTIONS}
+          onChange={(k) => {
+            const nextKind = k as DeriveOutputKind;
+            onChangeSpec({
+              kind: nextKind,
+              value:
+                nextKind === 'SOURCE_COL'
+                  ? srcColumns[0]?.name || ''
+                  : nextKind === 'TARGET_COL'
+                    ? derivableTargetFields.find((f) => !f.wouldCycle)?.targetCol || ''
+                    : nextKind === 'CONST' || nextKind === 'EXPR'
+                      ? ''
+                      : undefined,
+            });
+          }}
+        />
+        {spec.kind === 'NULL' ? (
+          <span className="readonly-field-box ssp-derive-readonly-chip mono">NULL（置空）</span>
+        ) : spec.kind === 'SELF_TGT' ? (
+          <span
+            className="readonly-field-box ssp-derive-readonly-chip mono"
+            title={deriveTargetCol ? `沿用 $tgt.${deriveTargetCol} 原值` : '沿用所选本表列原值'}
+          >
+            同 $tgt.{deriveTargetCol || 'A'}
+          </span>
+        ) : spec.kind === 'SOURCE_COL' ? (
+          <Select
+            size="small"
+            showSearch
+            style={{ flex: 1, minWidth: 112 }}
+            placeholder="选老表字段"
+            value={spec.value || undefined}
+            filterOption={filterDualOption}
+            optionRender={renderDualOption}
+            labelRender={srcColLabelRender}
+            popupMatchSelectWidth={false}
+            styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+            options={srcColDualOptions}
+            onChange={(v) => onChangeSpec({ ...spec, value: v || '' })}
+          />
+        ) : spec.kind === 'TARGET_COL' ? (
+          <Select
+            size="small"
+            showSearch
+            style={{ flex: 1, minWidth: 112 }}
+            placeholder="选本表字段"
+            value={spec.value || undefined}
+            filterOption={filterDualOption}
+            optionRender={renderDerivableTargetOption}
+            labelRender={derivableTargetLabelRender}
+            popupMatchSelectWidth={false}
+            styles={{ popup: { root: { minWidth: 360, maxWidth: 480 } } }}
+            options={derivableTargetDualOptions}
+            onChange={(v) => onChangeSpec({ ...spec, value: v || '' })}
+          />
+        ) : spec.kind === 'EXPR' ? (
+          <Input
+            size="small"
+            className="mono"
+            style={{ flex: 1, minWidth: 112 }}
+            placeholder="公式，如 concat($tgt.A, '_1')"
+            value={spec.value ?? ''}
+            onChange={(e) => onChangeSpec({ ...spec, value: e.target.value })}
+          />
+        ) : (
+          <Input
+            size="small"
+            className="mono"
+            style={{ flex: 1, minWidth: 112 }}
+            placeholder="输出固定值"
+            value={spec.value ?? ''}
+            onChange={(e) =>
+              onChangeSpec({ ...spec, value: e.target.value, isNumeric: undefined })
+            }
+          />
+        )}
+      </>
+    );
+  };
+
+  const handleSeedDeriveRulesFromSamples = () => {
+    const samples = sampleValuesForA.distinct;
+    if (samples.length === 0) return;
+    setDeriveRules((prev) => {
+      const existingEqVals = new Set(
+        prev
+          .filter((r) => r.op === 'EQ' && r.matchValues.length === 1 && r.matchValues[0].trim() !== '')
+          .map((r) => r.matchValues[0].trim())
+      );
+      const isOnlySingleBlank =
+        prev.length === 1 &&
+        prev[0].op === 'EQ' &&
+        prev[0].matchValues.every((v) => !v.trim()) &&
+        prev[0].output.kind === 'CONST' &&
+        !(prev[0].output.value || '').trim();
+      const base = isOnlySingleBlank ? [] : [...prev];
+      const added: DeriveRuleBranch[] = [];
+      for (const s of samples) {
+        if (!existingEqVals.has(s)) {
+          added.push(createEmptyDeriveRule(s));
+        }
+      }
+      if (added.length === 0) {
+        message.info('当前样本取值均已在分支列表中');
+        return prev;
+      }
+      message.success(`已从样本提取 ${added.length} 个取值分支`);
+      return [...base, ...added];
+    });
+  };
+
+  const handleQuickAddSampleValueRule = (val: string | null) => {
+    if (deriveMode !== 'RULES') return;
+    setDeriveRules((prev) => {
+      const isOnlySingleBlank =
+        prev.length === 1 &&
+        prev[0].op === 'EQ' &&
+        prev[0].matchValues.every((v) => !v.trim()) &&
+        prev[0].output.kind === 'CONST' &&
+        !(prev[0].output.value || '').trim();
+      const base = isOnlySingleBlank ? [] : [...prev];
+      if (val === null) {
+        if (base.some((r) => r.op === 'IS_BLANK')) return prev;
+        return [
+          ...base,
+          {
+            id: `dr_${Date.now()}_${deriveRuleSeq++}`,
+            op: 'IS_BLANK',
+            matchValues: [],
+            output: { kind: 'CONST', value: '' },
+          },
+        ];
+      }
+      if (base.some((r) => r.op === 'EQ' && r.matchValues[0]?.trim() === val)) return prev;
+      return [...base, createEmptyDeriveRule(val)];
+    });
+  };
+
+  const renderTargetDeriveForm = () => {
+    const targetColDisplay = field.targetCol?.trim() || '本列';
+    const sampleInTagOptions = sampleValuesForA.distinct.map((v) => ({ value: v, label: v }));
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {/* Step 1: Select source target column A */}
+        <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+            <div className="form-section-title" style={{ marginBottom: 0 }}>
+              步骤 1 · 选择依赖的本表目标字段
+            </div>
+            <PickerHelpIcon helpKey="TARGET_DERIVE_PERF" size={12} label="性能与执行顺序" placement="bottomRight" />
+          </div>
+          {derivableTargetFields.length === 0 ? (
+            <div
+              style={{
+                fontSize: 'var(--fs-xs)',
+                color: 'var(--text-muted)',
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: 'var(--bg-surface)',
+                border: '1px dashed var(--border-default)',
+              }}
+            >
+              当前目标表暂无其他已映射的目标列，请先映射至少 1 个目标列后再配置同表字段联动。
+            </div>
+          ) : (
+            <Select
+              showSearch
+              allowClear
+              style={{ width: '100%' }}
+              placeholder="搜索本表已映射目标列（列名 / 注释 / 来源方式）"
+              value={deriveTargetCol || undefined}
+              filterOption={filterDualOption}
+              optionRender={renderDerivableTargetOption}
+              labelRender={derivableTargetLabelRender}
+              popupMatchSelectWidth={false}
+              styles={{ popup: { root: { minWidth: 380, maxWidth: 520 } } }}
+              options={derivableTargetDualOptions}
+              onChange={(v) => {
+                const nextCol = v || '';
+                setDeriveTargetCol((prevCol) => {
+                  if (
+                    nextCol &&
+                    (!deriveRawExpr.trim() ||
+                      (prevCol && deriveRawExpr.trim() === `$tgt.${prevCol}`))
+                  ) {
+                    setDeriveRawExpr(`$tgt.${nextCol}`);
+                  }
+                  return nextCol;
+                });
+              }}
+            />
+          )}
+
+          {deriveTargetCol && (sampleValuesForA.distinct.length > 0 || sampleValuesForA.hasNull) && (
+            <div className="ssp-derive-sample-chips">
+              <span className="ssp-derive-sample-label">
+                样本取值{deriveMode === 'RULES' ? '（点击添加分支）' : ''}：
+              </span>
+              {sampleValuesForA.distinct.slice(0, 5).map((val) => (
+                <Tooltip
+                  key={val}
+                  title={
+                    deriveMode === 'RULES'
+                      ? `点击添加「等于 ${val}」分支`
+                      : `${deriveTargetCol} 样本值：${val}`
+                  }
+                >
+                  <button
+                    type="button"
+                    className="ssp-derive-sample-chip mono"
+                    onClick={() => handleQuickAddSampleValueRule(val)}
+                  >
+                    {val}
+                  </button>
+                </Tooltip>
+              ))}
+              {sampleValuesForA.hasNull && sampleValuesForA.distinct.length < 5 && (
+                <Tooltip
+                  title={
+                    deriveMode === 'RULES'
+                      ? '点击添加「为空」分支'
+                      : `${deriveTargetCol} 样本中包含 NULL`
+                  }
+                >
+                  <button
+                    type="button"
+                    className="ssp-derive-sample-chip is-null mono"
+                    onClick={() => handleQuickAddSampleValueRule(null)}
+                  >
+                    NULL
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Step 2: Choose derivation mode */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <span
+            style={{
+              fontSize: 'var(--fs-xs)',
+              color: 'var(--text-secondary)',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <span>步骤 2 · 选择推导方式</span>
+            <PickerHelpIcon helpKey="TARGET_DERIVE_RULES" size={12} placement="bottomLeft" />
+          </span>
+          <Segmented
+            size="small"
+            value={deriveMode}
+            onChange={(v) => {
+              const nextMode = v as 'RULES' | 'DICT' | 'DIRECT' | 'EXPR';
+              if (nextMode === 'EXPR' && !deriveRawExpr.trim()) {
+                setDeriveRawExpr(
+                  draftDeriveExpr || (deriveTargetCol.trim() ? `$tgt.${deriveTargetCol.trim()}` : '')
+                );
+              }
+              setDeriveMode(nextMode);
+            }}
+            options={[
+              { label: '分支规则', value: 'RULES' },
+              { label: '字典翻译', value: 'DICT' },
+              { label: '直接复用', value: 'DIRECT' },
+              { label: '自由公式', value: 'EXPR' },
+            ]}
+          />
+        </div>
+
+        {deriveMode === 'RULES' && (
+          <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+            <div className="ssp-derive-rule-toolbar">
+              <div className="form-section-title" style={{ marginBottom: 0 }}>
+                当 <span className="mono">{deriveTargetCol || '所选列'}</span> 满足以下条件时输出
+              </div>
+              <Space size={6}>
+                {deriveTargetCol && sampleValuesForA.distinct.length > 0 && (
+                  <Button
+                    size="small"
+                    icon={<Sparkles size={12} strokeWidth={1.9} />}
+                    onClick={handleSeedDeriveRulesFromSamples}
+                  >
+                    从样本提取取值
+                  </Button>
+                )}
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  icon={<Plus size={12} strokeWidth={2} />}
+                  onClick={() => setDeriveRules((prev) => [...prev, createEmptyDeriveRule()])}
+                >
+                  添加分支
+                </Button>
+              </Space>
+            </div>
+
+            {deriveRules.length === 0 ? (
+              <div
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-subtle)',
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--bg-surface)',
+                  border: '1px dashed var(--border-default)',
+                }}
+              >
+                暂无条件分支，将直接按下方「其他情况（兜底）」输出；点击右上角「添加分支」即可新增判断。
+              </div>
+            ) : (
+              <div className="ssp-derive-rule-list">
+                {deriveRules.map((rule, idx) => {
+                  const opMeta = DERIVE_OP_META_MAP.get(rule.op);
+                  const needsVal = opMeta ? opMeta.needsValue : true;
+                  const isMulti = Boolean(opMeta?.multiValue);
+                  const isNumericOp = Boolean(opMeta?.numericHint);
+
+                  const updateRule = (patch: Partial<DeriveRuleBranch>) => {
+                    setDeriveRules((prev) =>
+                      prev.map((item, i) => (i === idx ? { ...item, ...patch } : item))
+                    );
+                  };
+
+                  const moveRule = (delta: -1 | 1) => {
+                    setDeriveRules((prev) => {
+                      const targetPos = idx + delta;
+                      if (targetPos < 0 || targetPos >= prev.length) return prev;
+                      const next = [...prev];
+                      const tmp = next[idx];
+                      next[idx] = next[targetPos];
+                      next[targetPos] = tmp;
+                      return next;
+                    });
+                  };
+
+                  return (
+                    <div key={rule.id} className="ssp-derive-rule-row">
+                      <span className="ssp-derive-rule-index mono">#{idx + 1}</span>
+                      <Select
+                        size="small"
+                        style={{ width: 118, flexShrink: 0 }}
+                        value={rule.op}
+                        options={DERIVE_OP_OPTIONS}
+                        onChange={(nextOp) => {
+                          const meta = DERIVE_OP_META_MAP.get(nextOp as DeriveConditionOp);
+                          updateRule({
+                            op: nextOp as DeriveConditionOp,
+                            matchValues: meta?.needsValue
+                              ? rule.matchValues.length > 0
+                                ? rule.matchValues
+                                : ['']
+                              : [],
+                            matchIsNumeric: meta?.numericHint ? true : undefined,
+                          });
+                        }}
+                      />
+                      {needsVal &&
+                        (isMulti ? (
+                          <Select
+                            size="small"
+                            mode="tags"
+                            tokenSeparators={[',', '，']}
+                            style={{ flex: 1.15, minWidth: 136 }}
+                            placeholder="输入多个值回车分隔"
+                            value={rule.matchValues.filter((v) => v !== '')}
+                            options={sampleInTagOptions.length > 0 ? sampleInTagOptions : undefined}
+                            onChange={(vals) =>
+                              updateRule({
+                                matchValues: (vals as string[])
+                                  .map((v) => v.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                          />
+                        ) : (
+                          <Input
+                            size="small"
+                            className="mono"
+                            style={{ flex: 1.05, minWidth: 106 }}
+                            placeholder={isNumericOp ? '数值，如 100' : '输入匹配值'}
+                            value={rule.matchValues[0] ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              updateRule({
+                                matchValues: [raw],
+                                matchIsNumeric: isNumericOp
+                                  ? isNumericLiteralText(raw)
+                                  : undefined,
+                              });
+                            }}
+                          />
+                        ))}
+                      <ArrowRight size={13} strokeWidth={2} className="ssp-derive-arrow" />
+                      {renderDeriveOutputControl(rule.output, (nextOut) =>
+                        updateRule({ output: nextOut })
+                      )}
+                      <div className="ssp-derive-row-actions">
+                        <Tooltip title="上移优先级">
+                          <Button
+                            size="small"
+                            type="text"
+                            style={{ width: 22, padding: 0 }}
+                            disabled={idx === 0}
+                            icon={<ArrowUp size={12} />}
+                            onClick={() => moveRule(-1)}
+                          />
+                        </Tooltip>
+                        <Tooltip title="下移优先级">
+                          <Button
+                            size="small"
+                            type="text"
+                            style={{ width: 22, padding: 0 }}
+                            disabled={idx === deriveRules.length - 1}
+                            icon={<ArrowDown size={12} />}
+                            onClick={() => moveRule(1)}
+                          />
+                        </Tooltip>
+                        <Tooltip title="删除此分支">
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            style={{ width: 22, padding: 0 }}
+                            icon={<Trash2 size={12} />}
+                            onClick={() =>
+                              setDeriveRules((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          />
+                        </Tooltip>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Else fallback row */}
+            <div className="ssp-derive-else-row">
+              <span className="ssp-derive-else-label">其他情况（兜底默认）</span>
+              <ArrowRight size={13} strokeWidth={2} className="ssp-derive-arrow" />
+              {renderDeriveOutputControl(deriveElseOutput, setDeriveElseOutput)}
+            </div>
+          </div>
+        )}
+
+        {deriveMode === 'DICT' && (
+          <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+            <Row gutter={16}>
+              <Col span={14}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginBottom: 4,
+                  }}
+                >
+                  <span className="ssp-field-label" style={{ marginBottom: 0 }}>
+                    选择字典码表 *
+                  </span>
+                  {onOpenQuickDict && (
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-2xs)' }}
+                      icon={<Plus size={11} />}
+                      onClick={() => {
+                        const baseLabel =
+                          targetColMeta?.comment || field.targetCol || deriveTargetCol || '联动';
+                        const seedItems: QuickDictSeedItem[] = sampleValuesForA.distinct.map((v) => ({
+                          sourceVal: v,
+                          targetVal: '',
+                        }));
+                        onOpenQuickDict(
+                          `${baseLabel.slice(0, 16)}码表`,
+                          `基于本表目标列 ${deriveTargetCol || ''} 联动翻译创建的字典`,
+                          seedItems,
+                          (created) => {
+                            if (created.dictCode) {
+                              setDeriveDictCode(created.dictCode);
+                            }
+                          }
+                        );
+                      }}
+                    >
+                      新建字典
+                    </Button>
+                  )}
+                </div>
+                <Select
+                  showSearch
+                  allowClear
+                  style={{ width: '100%' }}
+                  placeholder={
+                    (dicts || []).length > 0
+                      ? '搜索字典名称或编码'
+                      : '本项目暂无字典，点右上角可快速新建'
+                  }
+                  value={deriveDictCode || undefined}
+                  filterOption={filterDualOption}
+                  optionRender={renderDualOption}
+                  labelRender={dictLabelRender}
+                  popupMatchSelectWidth={false}
+                  styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                  options={dictDualOptions}
+                  onChange={(v) => setDeriveDictCode(v || '')}
+                />
+              </Col>
+              <Col span={10}>
+                <div className="ssp-field-label">未命中默认值（选填）</div>
+                <Input
+                  className="mono"
+                  placeholder="留空为 NULL"
+                  value={deriveDictDefaultVal}
+                  onChange={(e) => {
+                    setDeriveDictDefaultVal(e.target.value);
+                    setDeriveDictDefaultIsNumeric(undefined);
+                  }}
+                />
+              </Col>
+            </Row>
+            <div style={{ marginTop: 8, fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              将以 <span className="mono">{deriveTargetCol || '所选列'}</span> 转换后的最终值作为源码查字典，底层编译为零 Aviator 极速直达路径（<span className="mono">O(1)</span>）。
+            </div>
+          </div>
+        )}
+
+        {deriveMode === 'DIRECT' && (
+          <div
+            className="form-section-group"
+            style={{
+              padding: '11px 12px',
+              marginBottom: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+              <span>将直接复用</span>
+              <StatusPill tone="violet" mono>
+                $tgt.{deriveTargetCol || '未选列'}
+              </StatusPill>
+              <span>的最终转换结果写入</span>
+              <StatusPill tone="green" mono>
+                {targetColDisplay}
+              </StatusPill>
+            </div>
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+              点确定后，仍可在主表映射行的「清洗 / 默认值」列继续叠加 <span className="mono">TRIM</span>、日期格式化、脱敏、截断或空值兜底；引擎执行期自动编译为 <span className="mono">O(1)</span> 零开销直读。
+            </div>
+          </div>
+        )}
+
+        {deriveMode === 'EXPR' && (
+          <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
+            <div className="ssp-field-label">
+              <span>自定义联动公式（输入 $tgt. 自动补全本表列，支持沙盒试算）</span>
+            </div>
+            <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
+              <ExpressionEditor
+                value={deriveRawExpr}
+                contextData={exprContextData}
+                targetColMeta={exprTargetColMeta}
+                explodeItemAlias={exprContextData.explodeItemAlias ?? null}
+                rowTransforms={field.transforms}
+                sampleRows={exprSampleRows}
+                sampleTargetRows={sampleTargetRows}
+                projectId={projectId}
+                allowClear
+                showInlineMessage
+                placeholder={`如 $tgt.${deriveTargetCol || 'A'} == '01' ? '个人' : '对公'`}
+                onChange={setDeriveRawExpr}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {/* Step 3: Real-time derivation preview strip */}
+        {draftDeriveExpr && (
+          <div className="ssp-derive-preview-strip">
+            <div className="ssp-derive-preview-head">
+              <span className="ssp-derive-preview-title">
+                <Zap size={12} strokeWidth={2.1} color="var(--brand-primary)" />
+                <span>实时推导预览</span>
+              </span>
+              <Tooltip title={draftDeriveExpr}>
+                <span className="ssp-derive-preview-expr mono">{draftDeriveExpr}</span>
+              </Tooltip>
+            </div>
+            {derivePreviewRows.length > 0 ? (
+              <div className="ssp-derive-preview-list">
+                {derivePreviewRows.map((row) => (
+                  <div key={row.idx} className="ssp-derive-preview-item mono">
+                    <span style={{ color: 'var(--text-subtle)' }}>#{row.idx + 1}</span>
+                    <Tooltip title={`${deriveTargetCol || draftDeriveIntent?.targetCol}: ${row.aFmt.fullText}`}>
+                      <span className={`ssp-derive-preview-val${row.aFmt.isNull ? ' is-null' : ''}`}>
+                        {deriveTargetCol || draftDeriveIntent?.targetCol}: {row.aFmt.text}
+                      </span>
+                    </Tooltip>
+                    <ArrowRight size={11} strokeWidth={2} className="ssp-derive-arrow" />
+                    {row.ok && row.outFmt ? (
+                      <Tooltip title={`${targetColDisplay}: ${row.outFmt.fullText}`}>
+                        <span
+                          className={`ssp-derive-preview-val is-out${row.outFmt.isNull ? ' is-null' : ''}`}
+                        >
+                          {targetColDisplay}: {row.outFmt.text}
+                        </span>
+                      </Tooltip>
+                    ) : (
+                      <Tooltip title="该表达式含复杂函数，请点击展开沙盒或顶部试跑查看真实结果">
+                        <span className="ssp-derive-preview-val is-warn">需试跑/沙盒求值</span>
+                      </Tooltip>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                加载样本数据后将在此即时展示「{deriveTargetCol || 'A'} → {targetColDisplay}」的前 3 行实测推导结果。
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <Modal
       open={open}
       onCancel={onClose}
       centered
-      width="min(800px, 94vw)"
+      width="min(860px, 95vw)"
       destroyOnClose={false}
       title={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingRight: 26, flexWrap: 'wrap' }}>
@@ -2554,6 +3836,8 @@ export default function SmartSourcePicker({
               </div>
             </div>
           )}
+
+          {tab === 'TARGET_DERIVE' && renderTargetDeriveForm()}
 
           {tab === 'PARENT_PK' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -3199,6 +4483,7 @@ export default function SmartSourcePicker({
                         explodeItemAlias={exprContextData.explodeItemAlias ?? null}
                         rowTransforms={field.transforms}
                         sampleRows={exprSampleRows}
+                        sampleTargetRows={sampleTargetRows}
                         projectId={projectId}
                         allowClear
                         autoFocus

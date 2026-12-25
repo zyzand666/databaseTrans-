@@ -295,6 +295,16 @@ public class McpSemanticAnalyzer {
                     tableSeqReady, dsl, warnings);
         }
 
+        // 3.5 同表目标字段派生 ($tgt.<COL>) 作用域、缺失列、自引用与循环依赖校验
+        TransformEngine.TargetDependencyResult dslTargetDepResult = TransformEngine.validateDslTargetDependencies(dsl);
+        if (dslTargetDepResult != null && !dslTargetDepResult.isValid()) {
+            for (TransformEngine.TargetDependencyIssue depIssue : dslTargetDepResult.getIssues()) {
+                if (depIssue != null && !isBlank(depIssue.getMessage())) {
+                    addWarn(warnings, depIssue.getMessage());
+                }
+            }
+        }
+
         // 4. 批量拉取目标表元数据并逐表体检
         Map<String, TableMeta> targetMetaByKey = loadTargetTableMetas(project, dsl);
         if (dsl.getTargets() != null) {

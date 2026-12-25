@@ -52,6 +52,7 @@ export interface ExpressionCompletionContextData {
   mode: 'condition' | 'expr';
   sourceMode: string;
   sourceColumns: ExprSourceColumn[];
+  targetColumns?: ExprSourceColumn[];
   contextVars?: ExprContextVar[];
   explodeItemAlias?: string;
   dicts?: ExprDictOption[];
@@ -86,8 +87,9 @@ interface FunctionDoc {
 }
 
 // Shared immutable CompletionSection objects (CodeMirror groups by reference/name and sorts by rank ascending)
-const EXPR_SECTIONS: Record<FunctionGroup | 'ctx' | 'column' | 'keyword', CompletionSection> = {
+const EXPR_SECTIONS: Record<FunctionGroup | 'ctx' | 'tgt' | 'column' | 'keyword', CompletionSection> = {
   ctx: { name: '公共临时变量 ($ctx)', rank: 1 },
+  tgt: { name: '本表目标字段 ($tgt)', rank: 1.5 },
   platform: { name: '平台核心函数', rank: 2 },
   branch: { name: '分支与判空', rank: 3 },
   string: { name: '字符串处理', rank: 4 },
@@ -99,9 +101,10 @@ const EXPR_SECTIONS: Record<FunctionGroup | 'ctx' | 'column' | 'keyword', Comple
   keyword: { name: '关键字', rank: 10 },
 };
 
-const COND_SECTIONS: Record<FunctionGroup | 'ctx' | 'column' | 'keyword', CompletionSection> = {
+const COND_SECTIONS: Record<FunctionGroup | 'ctx' | 'tgt' | 'column' | 'keyword', CompletionSection> = {
   column: { name: '源表字段', rank: 1 },
   ctx: { name: '公共临时变量 ($ctx)', rank: 2 },
+  tgt: { name: '本表目标字段 ($tgt)', rank: 2.5 },
   branch: { name: '分支与判空', rank: 3 },
   platform: { name: '平台核心函数', rank: 4 },
   string: { name: '字符串处理', rank: 5 },
@@ -337,6 +340,18 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     detail: '多分支枚举翻译 (Oracle DECODE)',
     desc: 'Oracle 风格多分支翻译：依次匹配 键1/键2...（兼容数字与字符串比对），命中返回对应值，未命中返回末尾默认值（可选）。',
     example: "decode(STATUS, '1', '正常', '2', '冻结', '其他')",
+    group: 'branch',
+    featured: true,
+    conditionFriendly: true,
+  },
+  {
+    name: 'inList',
+    shortName: 'inList',
+    signature: "inList(字段, '值1', '值2', ...)",
+    template: "inList([[源字段]], '值1', '值2')",
+    detail: '多值命中判断 (等价 SQL IN)',
+    desc: '空安全判断字段值是否命中候选列表中的任意一项（兼容数字与字符串比对，等价于 SQL IN (...)）；常用于分支条件与本表目标字段联动。',
+    example: "inList($tgt.CUST_TYPE, '01', '02', '03')",
     group: 'branch',
     featured: true,
     conditionFriendly: true,
@@ -1184,6 +1199,7 @@ const BUILTIN_IDENTIFIERS = new Set([
   'math',
   'seq',
   '$ctx',
+  '$tgt',
 ]);
 
 function applyTemplate(template: string, retrigger?: boolean) {
@@ -3083,6 +3099,40 @@ export function createAviatorCompletionSource(
         return options.length > 0 ? { from, to, options, filter: false } : null;
       }
 
+      if (owner === '$tgt') {
+        if (data.mode === 'condition') return null;
+        const tgtCols = data.targetColumns || [];
+        const scoredTgt: Array<{ comp: Completion; score: number }> = [];
+        for (let i = 0; i < tgtCols.length; i++) {
+          const col = tgtCols[i];
+          const colName = col.name?.trim();
+          if (!colName) continue;
+          const sc = matchScore(memberQ, colName, col.comment);
+          if (sc === null) continue;
+          scoredTgt.push({
+            score: sc + (col.primaryKey ? 15 : 0) + 20,
+            comp: buildTargetColumnCompletion(
+              col,
+              '本表目标字段 ($tgt)',
+              undefined,
+              0,
+              colName,
+              `读取本表已映射目标列 $tgt.${colName} 的最终转换值`,
+              'target'
+            ),
+          });
+        }
+        if (scoredTgt.length === 0) return null;
+        scoredTgt.sort((a, b) => b.score - a.score || a.comp.label.localeCompare(b.comp.label));
+        const cap = Math.min(scoredTgt.length, ACTIVE_QUERY_LIMIT);
+        return {
+          from,
+          to,
+          options: scoredTgt.slice(0, cap).map((s, idx) => ({ ...s.comp, boost: cap - idx })),
+          filter: false,
+        };
+      }
+
       if (owner === 'string' || owner === 'math' || owner === 'seq') {
         const nsList = NAMESPACE_FUNCS[owner];
         for (let i = 0; i < nsList.length; i++) {
@@ -3160,6 +3210,40 @@ export function createAviatorCompletionSource(
             boost: 190 - i,
             info: buildInfoNode(full, '临时变量', `计算公式：${cv.expr || '未配置'}`),
           });
+        }
+      }
+
+      // Same-table target columns ($tgt) in expr mode
+      if (!isCond && data.targetColumns && data.targetColumns.length > 0) {
+        options.push({
+          label: '$tgt',
+          type: 'namespace',
+          detail: '本表目标字段（输入 . 选择）',
+          section: sections.tgt,
+          boost: 200,
+          apply: applyTemplate('$tgt.|', true),
+          info: buildInfoNode(
+            '$tgt.<目标列>',
+            '本表目标字段',
+            '引用当前目标表内另一列已计算好的最终值（按依赖拓扑顺序自动求值，禁止循环依赖）。'
+          ),
+        });
+        const tgtCap = Math.min(data.targetColumns.length, 12);
+        for (let i = 0; i < tgtCap; i++) {
+          const col = data.targetColumns[i];
+          if (!col.name?.trim()) continue;
+          const full = `$tgt.${col.name.trim()}`;
+          options.push(
+            buildTargetColumnCompletion(
+              col,
+              '本表目标字段',
+              sections.tgt,
+              190 - i,
+              full,
+              `读取本表目标列 ${col.name.trim()} 的最终转换值`,
+              'target'
+            )
+          );
         }
       }
 
@@ -3297,6 +3381,49 @@ export function createAviatorCompletionSource(
       }
     }
 
+    // 3c-2. Same-table target columns ($tgt and $tgt.<COL>) in expr mode
+    if (!isCond && data.targetColumns && data.targetColumns.length > 0) {
+      const tgtRootSc = scorePreLowered(qLower, '$tgt', '', '本表目标字段 联动');
+      if (tgtRootSc !== null) {
+        scored.push({
+          score: tgtRootSc + 40,
+          comp: {
+            label: '$tgt',
+            type: 'namespace',
+            detail: '本表目标字段（输入 . 选择）',
+            section: sections.tgt,
+            apply: applyTemplate('$tgt.|', true),
+            info: buildInfoNode(
+              '$tgt.<目标列>',
+              '本表目标字段',
+              '引用当前目标表内另一列已计算好的最终值（自动按拓扑顺序求值）。'
+            ),
+          },
+        });
+      }
+      for (let i = 0; i < data.targetColumns.length; i++) {
+        const col = data.targetColumns[i];
+        const colName = col.name?.trim();
+        if (!colName) continue;
+        const full = `$tgt.${colName}`;
+        const sc = matchScore(query, full, col.comment);
+        if (sc !== null) {
+          scored.push({
+            score: sc + (col.primaryKey ? 5 : 0) + (qLower.startsWith('$tgt') ? 68 : 44),
+            comp: buildTargetColumnCompletion(
+              col,
+              '本表目标字段',
+              sections.tgt,
+              0,
+              full,
+              `读取本表目标列 ${colName} 的最终转换值`,
+              'target'
+            ),
+          });
+        }
+      }
+    }
+
     // 3d. ALL 85 Functions (pre-lowercased zero-allocation scan)
     for (let i = 0; i < INDEXED_FUNCTIONS.length; i++) {
       const fn = INDEXED_FUNCTIONS[i];
@@ -3382,11 +3509,27 @@ export function findUnknownVariables(
       declaredCtxPrefixes.push(`${base}.`);
     }
   }
+  const knownTgtCols = new Set<string>();
+  for (const col of data.targetColumns || []) {
+    const colName = col.name?.trim();
+    if (colName) {
+      knownTgtCols.add(`$tgt.${colName}`.toLowerCase());
+    }
+  }
 
   const unknown: string[] = [];
   for (const v of variables) {
     const low = v.toLowerCase();
     const isCtxVar = low.startsWith('$ctx.');
+    const isTgtVar = low.startsWith('$tgt.');
+    if (isTgtVar) {
+      if (data.mode === 'condition') {
+        unknown.push(v);
+      } else if (data.targetColumns !== undefined && !knownTgtCols.has(low)) {
+        unknown.push(v);
+      }
+      continue;
+    }
     if (!hasSourceCols && !isCtxVar) continue;
     if (known.has(low)) continue;
     if (declaredCtxPrefixes.some((p) => low.startsWith(p))) continue;
@@ -3397,15 +3540,19 @@ export function findUnknownVariables(
 }
 
 /**
- * Format accurate warning text separating undeclared `$ctx.*` context variables from unknown source columns.
+ * Format accurate warning text separating undeclared `$ctx.*` context variables,
+ * unavailable `$tgt.*` target columns, and unknown source columns.
  */
 export function formatUnknownVariablesWarning(unknown: string[]): string {
   if (!unknown || unknown.length === 0) return '';
   const unknownCtx: string[] = [];
+  const unknownTgt: string[] = [];
   const unknownFields: string[] = [];
   for (const item of unknown) {
     if (/^\$ctx(?:\.|$)/i.test(item)) {
       unknownCtx.push(item);
+    } else if (/^\$tgt(?:\.|$)/i.test(item)) {
+      unknownTgt.push(item);
     } else {
       unknownFields.push(item);
     }
@@ -3414,6 +3561,9 @@ export function formatUnknownVariablesWarning(unknown: string[]): string {
   const parts: string[] = [];
   if (unknownCtx.length > 0) {
     parts.push(`未声明的公共临时变量：${fmt(unknownCtx)}`);
+  }
+  if (unknownTgt.length > 0) {
+    parts.push(`本表未映射或不可用的目标列：${fmt(unknownTgt)}`);
   }
   if (unknownFields.length > 0) {
     parts.push(`未在当前源表找到字段或别名：${fmt(unknownFields)}`);

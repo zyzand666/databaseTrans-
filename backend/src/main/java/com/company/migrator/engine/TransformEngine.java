@@ -53,6 +53,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -74,6 +75,7 @@ public class TransformEngine {
     private static final Pattern SINGLE_ASSIGN_EQ_PATTERN = Pattern.compile("(?<![=!<>])=(?![=~])");
     private static final Pattern MULTI_WHITESPACE_PATTERN = Pattern.compile("\\s+");
     private static final Pattern FAST_CTX_VAR = Pattern.compile("^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
+    private static final Pattern FAST_TGT_VAR = Pattern.compile("^\\$tgt\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
     private static final Pattern FAST_CTX_PROP_DIRECT = Pattern.compile(
             "^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)(?:\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*))?$");
     private static final Pattern FAST_COL_REF = Pattern.compile(
@@ -509,6 +511,22 @@ public class TransformEngine {
         });
 
         // --- Branching & Null-Safety ---
+        aviator.addFunction(new AbstractVariadicFunction() {
+            @Override public String getName() { return "inList"; }
+            @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
+                if (args == null || args.length < 2) {
+                    return AviatorBoolean.FALSE;
+                }
+                Object val = args[0].getValue(env);
+                for (int i = 1; i < args.length; i++) {
+                    Object cand = args[i].getValue(env);
+                    if (valuesEqualTolerant(val, cand)) {
+                        return AviatorBoolean.TRUE;
+                    }
+                }
+                return AviatorBoolean.FALSE;
+            }
+        });
         aviator.addFunction(new AbstractVariadicFunction() {
             @Override public String getName() { return "decode"; }
             @Override public AviatorObject variadicCall(Map<String, Object> env, AviatorObject... args) {
@@ -957,7 +975,7 @@ public class TransformEngine {
         if (a == b) return true;
         if (a == null || b == null) return false;
         if (a.equals(b)) return true;
-        if (a instanceof Number && b instanceof Number) {
+        if (a instanceof Number || b instanceof Number) {
             BigDecimal ba = toBigDecimalSafe(a);
             BigDecimal bb = toBigDecimalSafe(b);
             if (ba != null && bb != null) {
@@ -978,21 +996,93 @@ public class TransformEngine {
         if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
             return BigDecimal.valueOf(((Number) v).longValue());
         }
+        if (v instanceof BigInteger) {
+            return new BigDecimal((BigInteger) v);
+        }
         if (v instanceof Number) {
             double d = ((Number) v).doubleValue();
             if (Double.isNaN(d) || Double.isInfinite(d)) return null;
             return BigDecimal.valueOf(d);
         }
-        String s = String.valueOf(v).trim();
-        if (s.isEmpty()) return null;
-        if (s.indexOf(',') >= 0) {
-            s = s.replace(",", "");
+        if (v instanceof String) {
+            return toBigDecimalFast((String) v);
+        }
+        return toBigDecimalFast(String.valueOf(v));
+    }
+
+    private static BigDecimal toBigDecimalFast(String raw) {
+        if (raw == null) return null;
+        int len = raw.length();
+        int start = 0;
+        while (start < len && raw.charAt(start) <= ' ') start++;
+        int end = len;
+        while (end > start && raw.charAt(end - 1) <= ' ') end--;
+        if (start >= end) return null;
+        boolean hasDigit = false;
+        boolean hasComma = false;
+        boolean hasDot = false;
+        boolean hasExp = false;
+        int i = start;
+        char first = raw.charAt(i);
+        if (first == '+' || first == '-') {
+            i++;
+            if (i >= end) return null;
+        }
+        while (i < end) {
+            char c = raw.charAt(i);
+            if (c >= '0' && c <= '9') {
+                hasDigit = true;
+                i++;
+            } else if (c == ',') {
+                if (hasDot || hasExp) return null;
+                hasComma = true;
+                i++;
+            } else if (c == '.') {
+                if (hasDot || hasExp) return null;
+                hasDot = true;
+                i++;
+            } else if (c == 'e' || c == 'E') {
+                if (!hasDigit || hasExp) return null;
+                hasExp = true;
+                i++;
+                if (i < end && (raw.charAt(i) == '+' || raw.charAt(i) == '-')) {
+                    i++;
+                }
+                if (i >= end) return null;
+                boolean expDigit = false;
+                while (i < end) {
+                    char ec = raw.charAt(i);
+                    if (ec >= '0' && ec <= '9') {
+                        expDigit = true;
+                        i++;
+                    } else {
+                        return null;
+                    }
+                }
+                if (!expDigit) return null;
+            } else {
+                return null;
+            }
+        }
+        if (!hasDigit) return null;
+        String slice = (start == 0 && end == len) ? raw : raw.substring(start, end);
+        if (hasComma) {
+            slice = slice.replace(",", "");
         }
         try {
-            return new BigDecimal(s);
-        } catch (Exception ignored) {
+            return new BigDecimal(slice);
+        } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    private static String canonicalNumKey(BigDecimal bd) {
+        if (bd.compareTo(BigDecimal.ZERO) == 0) {
+            return "0";
+        }
+        BigDecimal stripped = bd.stripTrailingZeros();
+        int sc = stripped.scale();
+        return (sc >= -50 && sc <= 50) ? stripped.toPlainString() : stripped.toString();
     }
 
     private static AviatorObject execPad(Object v, Object lenObj, Object padObj, boolean leftPad) {
@@ -1311,6 +1401,503 @@ public class TransformEngine {
         default void onSkipped(String targetKey) {}
     }
 
+    /**
+     * Single validation issue discovered while checking same-table target column derivation ($tgt.&lt;COL&gt;).
+     */
+    public static final class TargetDependencyIssue {
+        public static final String CODE_MISSING_COL = "TARGET_DERIVE_MISSING_COL";
+        public static final String CODE_SELF_REF = "TARGET_DERIVE_SELF_REF";
+        public static final String CODE_CYCLE = "TARGET_DERIVE_CYCLE";
+        public static final String CODE_INVALID_SCOPE = "TARGET_REF_INVALID_SCOPE";
+
+        private final String code;
+        private final String targetTable;
+        private final String targetCol;
+        private final String referencedCol;
+        private final List<String> cyclePath;
+        private final String message;
+
+        public TargetDependencyIssue(String code,
+                                     String targetTable,
+                                     String targetCol,
+                                     String referencedCol,
+                                     List<String> cyclePath,
+                                     String message) {
+            this.code = code;
+            this.targetTable = targetTable;
+            this.targetCol = targetCol;
+            this.referencedCol = referencedCol;
+            this.cyclePath = (cyclePath != null && !cyclePath.isEmpty())
+                    ? Collections.unmodifiableList(new ArrayList<String>(cyclePath))
+                    : Collections.<String>emptyList();
+            this.message = message;
+        }
+
+        public String getCode() { return code; }
+        public String getTargetTable() { return targetTable; }
+        public String getTargetCol() { return targetCol; }
+        public String getReferencedCol() { return referencedCol; }
+        public List<String> getCyclePath() { return cyclePath; }
+        public String getMessage() { return message; }
+    }
+
+    /**
+     * Validation &amp; topological ordering result for same-table target column derivation ($tgt.&lt;COL&gt;).
+     * When {@code hasDependencies} is false, {@code evalOrder} is {@code null} (zero overhead on existing jobs).
+     */
+    public static final class TargetDependencyResult {
+        private final boolean valid;
+        private final boolean hasDependencies;
+        private final int[] evalOrder;
+        private final List<TargetDependencyIssue> issues;
+        private final List<String> errors;
+
+        public TargetDependencyResult(boolean valid,
+                                      boolean hasDependencies,
+                                      int[] evalOrder,
+                                      List<TargetDependencyIssue> issues) {
+            this.valid = valid;
+            this.hasDependencies = hasDependencies;
+            this.evalOrder = evalOrder;
+            if (issues != null && !issues.isEmpty()) {
+                this.issues = Collections.unmodifiableList(new ArrayList<TargetDependencyIssue>(issues));
+                List<String> msgs = new ArrayList<String>(issues.size());
+                for (int i = 0; i < issues.size(); i++) {
+                    msgs.add(issues.get(i).getMessage());
+                }
+                this.errors = Collections.unmodifiableList(msgs);
+            } else {
+                this.issues = Collections.emptyList();
+                this.errors = Collections.emptyList();
+            }
+        }
+
+        public boolean isValid() { return valid; }
+        public boolean hasDependencies() { return hasDependencies; }
+        public int[] getEvalOrder() { return evalOrder; }
+        public List<TargetDependencyIssue> getIssues() { return issues; }
+        public List<String> getErrors() { return errors; }
+        public String getFirstError() { return errors.isEmpty() ? null : errors.get(0); }
+    }
+
+    /**
+     * Extracts all unique target column names referenced via {@code $tgt.<COL>} in an Aviator expression,
+     * ignoring comments and plain string literals while still inspecting {@code #{...}} string interpolations.
+     */
+    public static List<String> extractTargetColRefs(String expr) {
+        if (expr == null || expr.isEmpty() || expr.indexOf("$tgt") < 0) {
+            return Collections.emptyList();
+        }
+        List<String> cols = new ArrayList<String>(4);
+        Set<String> seenLower = new HashSet<String>(8);
+        boolean[] sawAny = new boolean[1];
+        scanTargetRefs(expr, 0, expr.length(), seenLower, cols, sawAny);
+        return cols.isEmpty() ? Collections.<String>emptyList() : cols;
+    }
+
+    /**
+     * Returns true if the expression contains any {@code $tgt.<COL>} or standalone {@code $tgt} reference
+     * outside comments and plain string literals.
+     */
+    public static boolean containsTargetRef(String expr) {
+        if (expr == null || expr.isEmpty() || expr.indexOf("$tgt") < 0) {
+            return false;
+        }
+        boolean[] sawAny = new boolean[1];
+        scanTargetRefs(expr, 0, expr.length(), null, null, sawAny);
+        return sawAny[0];
+    }
+
+    private static boolean isTargetIdentStart(char c) {
+        return (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || c == '_'
+                || (c >= '\u4e00' && c <= '\u9fa5');
+    }
+
+    private static boolean isTargetIdentPart(char c) {
+        return isTargetIdentStart(c) || (c >= '0' && c <= '9');
+    }
+
+    private static boolean isAviatorIdentChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    private static void scanTargetRefs(String expr, int start, int end,
+                                       Set<String> seenLower, List<String> outCols, boolean[] sawAny) {
+        int i = start;
+        while (i < end) {
+            char c = expr.charAt(i);
+            if (c == '#' && i + 1 < end && expr.charAt(i + 1) == '#') {
+                i += 2;
+                while (i < end && expr.charAt(i) != '\n' && expr.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                char quote = c;
+                i++;
+                while (i < end) {
+                    char sc = expr.charAt(i);
+                    if (sc == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (sc == '#' && i + 1 < end && expr.charAt(i + 1) == '{') {
+                        int interpStart = i + 2;
+                        int interpEnd = findInterpolationEnd(expr, interpStart, end);
+                        scanTargetRefs(expr, interpStart, interpEnd, seenLower, outCols, sawAny);
+                        if (outCols == null && sawAny[0]) {
+                            return;
+                        }
+                        i = interpEnd < end ? interpEnd + 1 : end;
+                        continue;
+                    }
+                    if (sc == quote) {
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c == '$' && i + 3 < end
+                    && expr.charAt(i + 1) == 't'
+                    && expr.charAt(i + 2) == 'g'
+                    && expr.charAt(i + 3) == 't') {
+                boolean boundaryBefore = (i == start)
+                        || (!isAviatorIdentChar(expr.charAt(i - 1)) && expr.charAt(i - 1) != '.');
+                if (boundaryBefore) {
+                    int after = i + 4;
+                    if (after < end && expr.charAt(after) == '.') {
+                        int colStart = after + 1;
+                        if (colStart < end && isTargetIdentStart(expr.charAt(colStart))) {
+                            int colEnd = colStart + 1;
+                            while (colEnd < end && isTargetIdentPart(expr.charAt(colEnd))) {
+                                colEnd++;
+                            }
+                            sawAny[0] = true;
+                            if (outCols != null) {
+                                String col = expr.substring(colStart, colEnd);
+                                String lower = col.toLowerCase(Locale.ROOT);
+                                if (seenLower.add(lower)) {
+                                    outCols.add(col);
+                                }
+                            } else {
+                                return;
+                            }
+                            i = colEnd;
+                            continue;
+                        }
+                    } else if (after == end || !isAviatorIdentChar(expr.charAt(after))) {
+                        sawAny[0] = true;
+                        if (outCols == null) {
+                            return;
+                        }
+                        i = after;
+                        continue;
+                    }
+                }
+            }
+            i++;
+        }
+    }
+
+    private static int findInterpolationEnd(String expr, int start, int limit) {
+        int depth = 1;
+        int i = start;
+        while (i < limit) {
+            char c = expr.charAt(i);
+            if (c == '\'' || c == '"') {
+                char q = c;
+                i++;
+                while (i < limit) {
+                    char sc = expr.charAt(i);
+                    if (sc == '\\') {
+                        i += 2;
+                        continue;
+                    }
+                    if (sc == q) {
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+            i++;
+        }
+        return limit;
+    }
+
+    /**
+     * Validates same-table target column derivation ({@code $tgt.<COL>}) for a single {@link MappingJobDsl.TargetTableSpec}
+     * and computes a declaration-order-preserving topological {@code evalOrder} via Kahn's algorithm.
+     * Shared single source of truth for {@link #preparePlan}, {@code MappingJobService}, and {@code McpSemanticAnalyzer}.
+     */
+    public static TargetDependencyResult validateTargetDependencies(MappingJobDsl.TargetTableSpec ts) {
+        if (ts == null) {
+            return new TargetDependencyResult(true, false, null, Collections.<TargetDependencyIssue>emptyList());
+        }
+        String tableLabel = (ts.getTable() != null && !ts.getTable().trim().isEmpty())
+                ? ts.getTable().trim()
+                : (ts.getTargetId() != null ? ts.getTargetId().trim() : "target");
+        List<TargetDependencyIssue> issues = new ArrayList<TargetDependencyIssue>();
+
+        String rc = ts.getRouteCondition();
+        if (rc != null && !rc.trim().isEmpty() && containsTargetRef(rc)) {
+            issues.add(new TargetDependencyIssue(
+                    TargetDependencyIssue.CODE_INVALID_SCOPE,
+                    tableLabel,
+                    null,
+                    null,
+                    null,
+                    "目标表 [" + tableLabel + "] 的路由条件 routeCondition 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段"));
+        }
+
+        List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(ts);
+        int mSize = mappings.size();
+        if (mSize == 0) {
+            return new TargetDependencyResult(issues.isEmpty(), false, null, issues);
+        }
+
+        String[] colNames = new String[mSize];
+        Map<String, Integer> colIndexByLower = new HashMap<String, Integer>(Math.max(8, mSize * 2));
+        for (int i = 0; i < mSize; i++) {
+            String name = mappings.get(i).getTargetCol().trim();
+            colNames[i] = name;
+            String low = name.toLowerCase(Locale.ROOT);
+            if (!colIndexByLower.containsKey(low)) {
+                colIndexByLower.put(low, Integer.valueOf(i));
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        List<Integer>[] dependents = new List[mSize]; // depIdx -> list of consumer indices
+        @SuppressWarnings("unchecked")
+        List<Integer>[] dependencies = new List[mSize]; // consumer -> list of depIdx (for cycle path reporting)
+        int[] inDegree = new int[mSize];
+        boolean hasDeps = false;
+
+        for (int i = 0; i < mSize; i++) {
+            MappingJobDsl.FieldMappingSpec fm = mappings.get(i);
+            if (!"EXPR".equalsIgnoreCase(fm.getMode())) {
+                continue;
+            }
+            String expr = fm.getExpr();
+            if (expr == null || expr.trim().isEmpty() || expr.indexOf("$tgt") < 0) {
+                continue;
+            }
+            List<String> refs = extractTargetColRefs(expr);
+            if (refs.isEmpty()) {
+                continue;
+            }
+            Set<Integer> addedDepsForField = new HashSet<Integer>(refs.size() * 2);
+            for (int r = 0; r < refs.size(); r++) {
+                String refCol = refs.get(r);
+                Integer depIdxObj = colIndexByLower.get(refCol.toLowerCase(Locale.ROOT));
+                if (depIdxObj == null) {
+                    issues.add(new TargetDependencyIssue(
+                            TargetDependencyIssue.CODE_MISSING_COL,
+                            tableLabel,
+                            colNames[i],
+                            refCol,
+                            null,
+                            "目标表 [" + tableLabel + "] 字段 [" + colNames[i] + "] 引用了不存在或未映射的目标字段 [$tgt." + refCol + "]"));
+                    continue;
+                }
+                int depIdx = depIdxObj.intValue();
+                if (depIdx == i || colNames[i].equalsIgnoreCase(refCol)) {
+                    issues.add(new TargetDependencyIssue(
+                            TargetDependencyIssue.CODE_SELF_REF,
+                            tableLabel,
+                            colNames[i],
+                            refCol,
+                            Arrays.asList(colNames[i], colNames[i]),
+                            "目标表 [" + tableLabel + "] 字段 [" + colNames[i] + "] 存在自引用 [$tgt." + refCol + "]，禁止引用自身"));
+                    continue;
+                }
+                if (addedDepsForField.add(depIdxObj)) {
+                    hasDeps = true;
+                    if (dependents[depIdx] == null) {
+                        dependents[depIdx] = new ArrayList<Integer>(2);
+                    }
+                    dependents[depIdx].add(Integer.valueOf(i));
+                    if (dependencies[i] == null) {
+                        dependencies[i] = new ArrayList<Integer>(2);
+                    }
+                    dependencies[i].add(depIdxObj);
+                    inDegree[i]++;
+                }
+            }
+        }
+
+        if (!hasDeps) {
+            return new TargetDependencyResult(issues.isEmpty(), false, null, issues);
+        }
+
+        // Kahn's topological sort using min-heap to preserve declaration order for independent columns
+        PriorityQueue<Integer> ready = new PriorityQueue<Integer>(mSize);
+        for (int i = 0; i < mSize; i++) {
+            if (inDegree[i] == 0) {
+                ready.add(Integer.valueOf(i));
+            }
+        }
+        int[] evalOrder = new int[mSize];
+        int pos = 0;
+        while (!ready.isEmpty()) {
+            int u = ready.poll().intValue();
+            evalOrder[pos++] = u;
+            List<Integer> outs = dependents[u];
+            if (outs != null) {
+                for (int k = 0; k < outs.size(); k++) {
+                    int v = outs.get(k).intValue();
+                    inDegree[v]--;
+                    if (inDegree[v] == 0) {
+                        ready.add(Integer.valueOf(v));
+                    }
+                }
+            }
+        }
+
+        if (pos < mSize) {
+            // Detect and report exact cycle path(s) in dependency direction (A -> B -> A)
+            int[] state = new int[mSize]; // 0 = unvisited, 1 = on-stack, 2 = done
+            int[] stackPos = new int[mSize];
+            Arrays.fill(stackPos, -1);
+            List<Integer> stack = new ArrayList<Integer>(mSize);
+            for (int start = 0; start < mSize; start++) {
+                if (inDegree[start] > 0 && state[start] == 0) {
+                    findTargetDependencyCyclesDfs(start, dependencies, inDegree, state, stackPos, stack,
+                            colNames, tableLabel, issues);
+                }
+            }
+            return new TargetDependencyResult(false, true, null, issues);
+        }
+
+        boolean valid = issues.isEmpty();
+        return new TargetDependencyResult(valid, true, valid ? evalOrder : null, issues);
+    }
+
+    private static void findTargetDependencyCyclesDfs(int u,
+                                                      List<Integer>[] dependencies,
+                                                      int[] inDegree,
+                                                      int[] state,
+                                                      int[] stackPos,
+                                                      List<Integer> stack,
+                                                      String[] colNames,
+                                                      String tableLabel,
+                                                      List<TargetDependencyIssue> issues) {
+        state[u] = 1;
+        stackPos[u] = stack.size();
+        stack.add(Integer.valueOf(u));
+        List<Integer> deps = dependencies[u];
+        if (deps != null) {
+            for (int k = 0; k < deps.size(); k++) {
+                int v = deps.get(k).intValue();
+                if (inDegree[v] <= 0) {
+                    continue;
+                }
+                if (state[v] == 1) {
+                    int from = stackPos[v];
+                    List<String> cyclePath = new ArrayList<String>(stack.size() - from + 1);
+                    StringBuilder pathStr = new StringBuilder();
+                    for (int s = from; s < stack.size(); s++) {
+                        String cName = colNames[stack.get(s).intValue()];
+                        cyclePath.add(cName);
+                        if (pathStr.length() > 0) pathStr.append(" → ");
+                        pathStr.append(cName);
+                    }
+                    String closedName = colNames[v];
+                    cyclePath.add(closedName);
+                    pathStr.append(" → ").append(closedName);
+                    issues.add(new TargetDependencyIssue(
+                            TargetDependencyIssue.CODE_CYCLE,
+                            tableLabel,
+                            cyclePath.get(0),
+                            null,
+                            cyclePath,
+                            "目标表 [" + tableLabel + "] 目标字段存在循环引用：" + pathStr.toString()));
+                } else if (state[v] == 0) {
+                    findTargetDependencyCyclesDfs(v, dependencies, inDegree, state, stackPos, stack,
+                            colNames, tableLabel, issues);
+                }
+            }
+        }
+        stack.remove(stack.size() - 1);
+        stackPos[u] = -1;
+        state[u] = 2;
+    }
+
+    /**
+     * Validates {@code $tgt.<COL>} usage across the entire {@link MappingJobDsl}, including forbidden scopes
+     * ({@code contextVars}, {@code idMappingOutput}, {@code routeCondition}) and per-target field DAGs.
+     */
+    public static TargetDependencyResult validateDslTargetDependencies(MappingJobDsl dsl) {
+        if (dsl == null) {
+            return new TargetDependencyResult(true, false, null, Collections.<TargetDependencyIssue>emptyList());
+        }
+        List<TargetDependencyIssue> allIssues = new ArrayList<TargetDependencyIssue>();
+        boolean anyHasDeps = false;
+
+        if (dsl.getContextVars() != null) {
+            for (MappingJobDsl.ContextVarSpec cv : dsl.getContextVars()) {
+                if (cv != null && cv.getExpr() != null && containsTargetRef(cv.getExpr())) {
+                    String cvName = cv.getName() != null ? cv.getName().trim() : "";
+                    allIssues.add(new TargetDependencyIssue(
+                            TargetDependencyIssue.CODE_INVALID_SCOPE,
+                            "contextVars",
+                            cvName,
+                            null,
+                            null,
+                            "上下文变量 [$ctx." + cvName + "] 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段"));
+                }
+            }
+        }
+        MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
+        if (idOut != null && idOut.isEnabled()) {
+            if (containsTargetRef(idOut.getOldKeyExpr())) {
+                allIssues.add(new TargetDependencyIssue(
+                        TargetDependencyIssue.CODE_INVALID_SCOPE,
+                        "idMappingOutput",
+                        "oldKeyExpr",
+                        null,
+                        null,
+                        "跨表 ID 映射 oldKeyExpr 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段"));
+            }
+            if (containsTargetRef(idOut.getNewKeyExpr())) {
+                allIssues.add(new TargetDependencyIssue(
+                        TargetDependencyIssue.CODE_INVALID_SCOPE,
+                        "idMappingOutput",
+                        "newKeyExpr",
+                        null,
+                        null,
+                        "跨表 ID 映射 newKeyExpr 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段"));
+            }
+        }
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                TargetDependencyResult tr = validateTargetDependencies(ts);
+                if (tr.hasDependencies()) {
+                    anyHasDeps = true;
+                }
+                if (!tr.getIssues().isEmpty()) {
+                    allIssues.addAll(tr.getIssues());
+                }
+            }
+        }
+        return new TargetDependencyResult(allIssues.isEmpty(), anyHasDeps, null, allIssues);
+    }
+
     private enum FieldMode {
         DIRECT, CONST, DICT, EXPR
     }
@@ -1333,7 +1920,597 @@ public class TransformEngine {
         PUSHED_JOIN_ROW,
         PUSHED_JOIN_SCALAR,
         PUSHED_JOIN_PROP,
+        TGT_COL_REF,
+        TGT_DICT,
+        TGT_DECODE,
+        TGT_RULE_CHAIN,
         AVIATOR
+    }
+
+    private enum ValueProducerKind {
+        CONST,
+        TGT_COL,
+        SRC_COL,
+        CTX_VAR,
+        AVIATOR_EXPR
+    }
+
+    private static final class CompiledValueProducer {
+        final ValueProducerKind kind;
+        final Object constVal;
+        final int slot;
+        final Expression aviatorExpr;
+        final boolean usesTargetRowInAviator;
+
+        private CompiledValueProducer(ValueProducerKind kind,
+                                      Object constVal,
+                                      int slot,
+                                      Expression aviatorExpr,
+                                      boolean usesTargetRowInAviator) {
+            this.kind = kind;
+            this.constVal = constVal;
+            this.slot = slot;
+            this.aviatorExpr = aviatorExpr;
+            this.usesTargetRowInAviator = usesTargetRowInAviator;
+        }
+
+        static CompiledValueProducer constant(Object val) {
+            return new CompiledValueProducer(ValueProducerKind.CONST, val, -1, null, false);
+        }
+
+        static CompiledValueProducer tgtCol(int tgtSlot) {
+            return new CompiledValueProducer(ValueProducerKind.TGT_COL, null, tgtSlot, null, false);
+        }
+
+        static CompiledValueProducer srcCol(int srcIdx) {
+            return new CompiledValueProducer(ValueProducerKind.SRC_COL, null, srcIdx, null, false);
+        }
+
+        static CompiledValueProducer ctxVar(int ctxSlot) {
+            return new CompiledValueProducer(ValueProducerKind.CTX_VAR, null, ctxSlot, null, false);
+        }
+
+        static CompiledValueProducer aviator(Expression expr, boolean usesTargetRow) {
+            return new CompiledValueProducer(ValueProducerKind.AVIATOR_EXPR, null, -1, expr, usesTargetRow);
+        }
+
+        Object eval(RowData row, Object[] targetValues, ReusableRowEnv env) {
+            switch (kind) {
+                case CONST:
+                    return constVal;
+                case TGT_COL:
+                    return (targetValues != null && slot >= 0 && slot < targetValues.length) ? targetValues[slot] : null;
+                case SRC_COL:
+                    return (row != null && slot >= 0) ? row.get(slot) : null;
+                case CTX_VAR:
+                    return env != null ? env.getCtxSlot(slot) : null;
+                case AVIATOR_EXPR:
+                default:
+                    return aviatorExpr != null ? aviatorExpr.execute(env) : null;
+            }
+        }
+    }
+
+    /**
+     * Pre-compiled value set matching {@link #valuesEqualTolerant(Object, Object)} semantics with
+     * flat arrays for &lt;= 4 items and O(1) pre-hashed sets for &gt; 4 items.
+     */
+    private static final class CompiledTolerantSet {
+        final boolean useHash;
+        final boolean hasNull;
+        final boolean hasNumericKey;
+
+        // Flat array path (<= 4 candidates)
+        final String[] strKeys;
+        final BigDecimal[] numKeys;
+        final boolean[] keyIsNum;
+
+        // Hash set path (> 4 candidates)
+        final Set<String> exactStrSet;
+        final Set<String> numericOnlySet;
+        final Set<String> anyNumericSet;
+
+        CompiledTolerantSet(List<Object> candidates) {
+            int n = candidates.size();
+            boolean sawNull = false;
+            boolean sawNum = false;
+            for (int i = 0; i < n; i++) {
+                Object c = candidates.get(i);
+                if (c == null) {
+                    sawNull = true;
+                } else if (c instanceof Number) {
+                    sawNum = true;
+                }
+            }
+            this.hasNull = sawNull;
+            this.hasNumericKey = sawNum;
+            if (n <= 4) {
+                this.useHash = false;
+                this.strKeys = new String[n];
+                this.numKeys = new BigDecimal[n];
+                this.keyIsNum = new boolean[n];
+                for (int i = 0; i < n; i++) {
+                    Object c = candidates.get(i);
+                    if (c == null) continue;
+                    this.strKeys[i] = String.valueOf(c);
+                    this.keyIsNum[i] = (c instanceof Number);
+                    this.numKeys[i] = toBigDecimalSafe(c);
+                }
+                this.exactStrSet = null;
+                this.numericOnlySet = null;
+                this.anyNumericSet = null;
+            } else {
+                this.useHash = true;
+                this.strKeys = null;
+                this.numKeys = null;
+                this.keyIsNum = null;
+                Set<String> exact = new HashSet<String>(n * 2);
+                Set<String> numOnly = sawNum ? new HashSet<String>(n * 2) : Collections.<String>emptySet();
+                Set<String> anyNum = new HashSet<String>(n * 2);
+                for (int i = 0; i < n; i++) {
+                    Object c = candidates.get(i);
+                    if (c == null) continue;
+                    exact.add(String.valueOf(c));
+                    BigDecimal bd = toBigDecimalSafe(c);
+                    if (bd != null) {
+                        String ck = canonicalNumKey(bd);
+                        anyNum.add(ck);
+                        if (c instanceof Number) {
+                            numOnly.add(ck);
+                        }
+                    }
+                }
+                this.exactStrSet = exact;
+                this.numericOnlySet = numOnly;
+                this.anyNumericSet = anyNum;
+            }
+        }
+
+        boolean contains(Object val) {
+            if (val == null) {
+                return hasNull;
+            }
+            if (!useHash) {
+                if (val instanceof Number) {
+                    BigDecimal valBd = toBigDecimalSafe(val);
+                    if (valBd != null) {
+                        for (int i = 0; i < numKeys.length; i++) {
+                            if (numKeys[i] != null && valBd.compareTo(numKeys[i]) == 0) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    String s = String.valueOf(val);
+                    for (int i = 0; i < strKeys.length; i++) {
+                        if (strKeys[i] != null && s.equals(strKeys[i])) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                for (int i = 0; i < strKeys.length; i++) {
+                    if (strKeys[i] != null && s.equals(strKeys[i])) {
+                        return true;
+                    }
+                }
+                if (hasNumericKey) {
+                    BigDecimal valBd = toBigDecimalFast(s);
+                    if (valBd != null) {
+                        for (int i = 0; i < numKeys.length; i++) {
+                            if (keyIsNum[i] && numKeys[i] != null && valBd.compareTo(numKeys[i]) == 0) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            if (val instanceof Number) {
+                BigDecimal valBd = toBigDecimalSafe(val);
+                if (valBd != null) {
+                    return anyNumericSet.contains(canonicalNumKey(valBd));
+                }
+                return exactStrSet.contains(String.valueOf(val));
+            }
+            String s = (val instanceof String) ? (String) val : String.valueOf(val);
+            if (exactStrSet.contains(s)) {
+                return true;
+            }
+            if (hasNumericKey) {
+                BigDecimal valBd = toBigDecimalFast(s);
+                if (valBd != null && numericOnlySet.contains(canonicalNumKey(valBd))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Zero-Aviator compiled form of {@code decode($tgt.<COL>, k1, v1, ..., [elseVal])}.
+     * Uses flat cache-friendly arrays for &lt;= 4 branches and O(1) pre-hashed maps for &gt; 4 branches,
+     * preserving 100% parity with {@link #valuesEqualTolerant(Object, Object)} and declaration priority.
+     */
+    private static final class CompiledTargetDecode {
+        final int tgtColSlot;
+        final boolean useHash;
+        final int nullBranchIdx;
+        final boolean hasNumericBranchKeys;
+        final CompiledValueProducer[] outputs;
+        final CompiledValueProducer elseProducer;
+
+        // Flat array path (<= 4 branches)
+        final Object[] matchKeys;
+        final String[] matchKeysStr;
+        final BigDecimal[] matchKeysNum;
+        final boolean[] matchKeyIsNum;
+
+        // Pre-hashed O(1) lookup path (> 4 branches)
+        final Map<String, Integer> exactStrMap;
+        final Map<String, Integer> numericOnlyKeyMap;
+        final Map<String, Integer> anyNumericKeyMap;
+
+        CompiledTargetDecode(int tgtColSlot,
+                             Object[] keys,
+                             CompiledValueProducer[] outputs,
+                             CompiledValueProducer elseProducer) {
+            this.tgtColSlot = tgtColSlot;
+            this.outputs = outputs;
+            this.elseProducer = elseProducer;
+            int n = keys.length;
+            int firstNull = -1;
+            boolean sawNum = false;
+            for (int i = 0; i < n; i++) {
+                if (keys[i] == null) {
+                    if (firstNull < 0) firstNull = i;
+                } else if (keys[i] instanceof Number) {
+                    sawNum = true;
+                }
+            }
+            this.nullBranchIdx = firstNull;
+            this.hasNumericBranchKeys = sawNum;
+            if (n <= 4) {
+                this.useHash = false;
+                this.matchKeys = keys;
+                this.matchKeysStr = new String[n];
+                this.matchKeysNum = new BigDecimal[n];
+                this.matchKeyIsNum = new boolean[n];
+                for (int i = 0; i < n; i++) {
+                    Object k = keys[i];
+                    if (k == null) continue;
+                    this.matchKeysStr[i] = String.valueOf(k);
+                    this.matchKeyIsNum[i] = (k instanceof Number);
+                    this.matchKeysNum[i] = toBigDecimalSafe(k);
+                }
+                this.exactStrMap = null;
+                this.numericOnlyKeyMap = null;
+                this.anyNumericKeyMap = null;
+            } else {
+                this.useHash = true;
+                this.matchKeys = null;
+                this.matchKeysStr = null;
+                this.matchKeysNum = null;
+                this.matchKeyIsNum = null;
+                Map<String, Integer> exact = new HashMap<String, Integer>(n * 2);
+                Map<String, Integer> numOnly = sawNum ? new HashMap<String, Integer>(n * 2) : Collections.<String, Integer>emptyMap();
+                Map<String, Integer> anyNum = new HashMap<String, Integer>(n * 2);
+                for (int i = 0; i < n; i++) {
+                    Object k = keys[i];
+                    if (k == null) continue;
+                    Integer idxBox = Integer.valueOf(i);
+                    String ks = String.valueOf(k);
+                    if (!exact.containsKey(ks)) {
+                        exact.put(ks, idxBox);
+                    }
+                    BigDecimal bd = toBigDecimalSafe(k);
+                    if (bd != null) {
+                        String ck = canonicalNumKey(bd);
+                        if (!anyNum.containsKey(ck)) {
+                            anyNum.put(ck, idxBox);
+                        }
+                        if (k instanceof Number && !numOnly.containsKey(ck)) {
+                            numOnly.put(ck, idxBox);
+                        }
+                    }
+                }
+                this.exactStrMap = exact;
+                this.numericOnlyKeyMap = numOnly;
+                this.anyNumericKeyMap = anyNum;
+            }
+        }
+
+        Object eval(RowData row, Object[] targetValues, ReusableRowEnv env) {
+            Object val = (targetValues != null && tgtColSlot >= 0 && tgtColSlot < targetValues.length)
+                    ? targetValues[tgtColSlot] : null;
+            if (val == null) {
+                if (nullBranchIdx >= 0) {
+                    return outputs[nullBranchIdx].eval(row, targetValues, env);
+                }
+                return elseProducer != null ? elseProducer.eval(row, targetValues, env) : null;
+            }
+            if (!useHash) {
+                if (val instanceof Number) {
+                    BigDecimal valBd = toBigDecimalSafe(val);
+                    if (valBd != null) {
+                        for (int i = 0; i < matchKeysNum.length; i++) {
+                            if (matchKeysNum[i] != null && valBd.compareTo(matchKeysNum[i]) == 0) {
+                                return outputs[i].eval(row, targetValues, env);
+                            }
+                        }
+                    } else {
+                        String valStr = String.valueOf(val);
+                        for (int i = 0; i < matchKeysStr.length; i++) {
+                            if (matchKeysStr[i] != null && valStr.equals(matchKeysStr[i])) {
+                                return outputs[i].eval(row, targetValues, env);
+                            }
+                        }
+                    }
+                } else {
+                    String valStr = (val instanceof String) ? (String) val : String.valueOf(val);
+                    BigDecimal valBd = null;
+                    boolean parsedBd = false;
+                    for (int i = 0; i < matchKeys.length; i++) {
+                        if (matchKeys[i] == null) continue;
+                        if (matchKeysStr[i] != null && valStr.equals(matchKeysStr[i])) {
+                            return outputs[i].eval(row, targetValues, env);
+                        }
+                        if (matchKeyIsNum[i] && matchKeysNum[i] != null) {
+                            if (!parsedBd) {
+                                valBd = toBigDecimalFast(valStr);
+                                parsedBd = true;
+                            }
+                            if (valBd != null && valBd.compareTo(matchKeysNum[i]) == 0) {
+                                return outputs[i].eval(row, targetValues, env);
+                            }
+                        }
+                    }
+                }
+                return elseProducer != null ? elseProducer.eval(row, targetValues, env) : null;
+            }
+
+            // O(1) pre-hashed path (> 4 branches)
+            if (val instanceof Number) {
+                BigDecimal valBd = toBigDecimalSafe(val);
+                Integer hit = (valBd != null)
+                        ? anyNumericKeyMap.get(canonicalNumKey(valBd))
+                        : exactStrMap.get(String.valueOf(val));
+                if (hit != null) {
+                    return outputs[hit.intValue()].eval(row, targetValues, env);
+                }
+                return elseProducer != null ? elseProducer.eval(row, targetValues, env) : null;
+            }
+            String valStr = (val instanceof String) ? (String) val : String.valueOf(val);
+            Integer strIdx = exactStrMap.get(valStr);
+            Integer bestIdx = strIdx;
+            if (hasNumericBranchKeys) {
+                BigDecimal valBd = toBigDecimalFast(valStr);
+                if (valBd != null) {
+                    Integer numIdx = numericOnlyKeyMap.get(canonicalNumKey(valBd));
+                    if (numIdx != null && (bestIdx == null || numIdx.intValue() < bestIdx.intValue())) {
+                        bestIdx = numIdx;
+                    }
+                }
+            }
+            if (bestIdx != null) {
+                return outputs[bestIdx.intValue()].eval(row, targetValues, env);
+            }
+            return elseProducer != null ? elseProducer.eval(row, targetValues, env) : null;
+        }
+    }
+
+    private enum RuleCondKind {
+        IS_BLANK,
+        IS_NOT_BLANK,
+        IN_LIST,
+        EQ_NIL,
+        NEQ_NIL,
+        STR_EQ,
+        STR_NEQ,
+        RAW_EQ,
+        RAW_NEQ,
+        DEC_EQ,
+        DEC_NEQ,
+        DEC_GT,
+        DEC_GTE,
+        DEC_LT,
+        DEC_LTE,
+        STR_CONTAINS,
+        STR_STARTS_WITH,
+        STR_ENDS_WITH
+    }
+
+    private static final byte RULE_NULL_FALSE = 0;
+    private static final byte RULE_NULL_TRUE = 1;
+    private static final byte RULE_NULL_AS_STR = 2;
+    private static final byte RULE_NULL_FALSE_DECIMAL = 3;
+
+    private static final class CompiledRuleBranch {
+        final int tgtColSlot;
+        final RuleCondKind condKind;
+        final String strConst;
+        final Object rawConst;
+        final BigDecimal numConst;
+        final CompiledTolerantSet tolerantSet;
+        final byte nullBehavior;
+        final CompiledValueProducer output;
+
+        CompiledRuleBranch(int tgtColSlot,
+                           RuleCondKind condKind,
+                           String strConst,
+                           Object rawConst,
+                           BigDecimal numConst,
+                           CompiledTolerantSet tolerantSet,
+                           byte nullBehavior,
+                           CompiledValueProducer output) {
+            this.tgtColSlot = tgtColSlot;
+            this.condKind = condKind;
+            this.strConst = strConst;
+            this.rawConst = rawConst;
+            this.numConst = numConst;
+            this.tolerantSet = tolerantSet;
+            this.nullBehavior = nullBehavior;
+            this.output = output;
+        }
+
+        boolean matches(Object[] targetValues) {
+            Object val = (targetValues != null && tgtColSlot >= 0 && tgtColSlot < targetValues.length)
+                    ? targetValues[tgtColSlot] : null;
+            switch (condKind) {
+                case IS_BLANK:
+                    return isBlankValue(val);
+                case IS_NOT_BLANK:
+                    return !isBlankValue(val);
+                case IN_LIST:
+                    return tolerantSet.contains(val);
+                case EQ_NIL:
+                    return val == null;
+                case NEQ_NIL:
+                    return val != null;
+                case STR_EQ: {
+                    if (val == null) {
+                        return nullBehavior == RULE_NULL_AS_STR && "null".equals(strConst);
+                    }
+                    String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                    return s.equals(strConst);
+                }
+                case STR_NEQ: {
+                    if (val == null) {
+                        if (nullBehavior == RULE_NULL_TRUE) return true;
+                        if (nullBehavior == RULE_NULL_FALSE) return false;
+                        return !"null".equals(strConst);
+                    }
+                    String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                    return !s.equals(strConst);
+                }
+                case RAW_EQ:
+                    return aviatorStrictEquals(val, rawConst, numConst);
+                case RAW_NEQ:
+                    if (val == null) {
+                        return nullBehavior != RULE_NULL_FALSE && rawConst != null;
+                    }
+                    return !aviatorStrictEquals(val, rawConst, numConst);
+                case DEC_EQ: {
+                    if (val == null) return false;
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    return bd != null && bd.compareTo(numConst) == 0;
+                }
+                case DEC_NEQ: {
+                    if (val == null) {
+                        return nullBehavior == RULE_NULL_TRUE;
+                    }
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    if (bd == null) {
+                        return nullBehavior != RULE_NULL_FALSE_DECIMAL;
+                    }
+                    return bd.compareTo(numConst) != 0;
+                }
+                case DEC_GT: {
+                    if (val == null) return false;
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    return bd != null && bd.compareTo(numConst) > 0;
+                }
+                case DEC_GTE: {
+                    if (val == null) return false;
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    return bd != null && bd.compareTo(numConst) >= 0;
+                }
+                case DEC_LT: {
+                    if (val == null) return false;
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    return bd != null && bd.compareTo(numConst) < 0;
+                }
+                case DEC_LTE: {
+                    if (val == null) return false;
+                    BigDecimal bd = toBigDecimalSafe(val);
+                    return bd != null && bd.compareTo(numConst) <= 0;
+                }
+                case STR_CONTAINS: {
+                    if (val == null) {
+                        return nullBehavior == RULE_NULL_AS_STR && "null".contains(strConst);
+                    }
+                    String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                    return s.contains(strConst);
+                }
+                case STR_STARTS_WITH: {
+                    if (val == null) {
+                        return nullBehavior == RULE_NULL_AS_STR && "null".startsWith(strConst);
+                    }
+                    String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                    return s.startsWith(strConst);
+                }
+                case STR_ENDS_WITH: {
+                    if (val == null) {
+                        return nullBehavior == RULE_NULL_AS_STR && "null".endsWith(strConst);
+                    }
+                    String s = (val instanceof String) ? (String) val : String.valueOf(val);
+                    return s.endsWith(strConst);
+                }
+                default:
+                    return false;
+            }
+        }
+    }
+
+    private static boolean aviatorStrictEquals(Object val, Object lit, BigDecimal litNum) {
+        if (val == lit) return true;
+        if (val == null || lit == null) return false;
+        if (lit instanceof String) {
+            return (val instanceof String) && lit.equals(val);
+        }
+        if (lit instanceof Number) {
+            if (!(val instanceof Number)) return false;
+            BigDecimal vbd = toBigDecimalSafe(val);
+            return vbd != null && litNum != null && vbd.compareTo(litNum) == 0;
+        }
+        if (lit instanceof Boolean) {
+            return (val instanceof Boolean) && lit.equals(val);
+        }
+        return lit.equals(val);
+    }
+
+    /**
+     * Zero-Aviator compiled form of nested ternary chains testing {@code $tgt.<COL>} conditions.
+     */
+    private static final class CompiledTargetRuleChain {
+        final CompiledRuleBranch[] branches;
+        final CompiledValueProducer elseProducer;
+        final boolean usesAviator;
+        final boolean usesTargetRowInAviator;
+
+        CompiledTargetRuleChain(CompiledRuleBranch[] branches, CompiledValueProducer elseProducer) {
+            this.branches = branches;
+            this.elseProducer = elseProducer;
+            boolean anyAviator = false;
+            boolean anyTgtInAviator = false;
+            for (int i = 0; i < branches.length; i++) {
+                CompiledValueProducer p = branches[i].output;
+                if (p != null && p.kind == ValueProducerKind.AVIATOR_EXPR) {
+                    anyAviator = true;
+                    if (p.usesTargetRowInAviator) {
+                        anyTgtInAviator = true;
+                    }
+                }
+            }
+            if (elseProducer != null && elseProducer.kind == ValueProducerKind.AVIATOR_EXPR) {
+                anyAviator = true;
+                if (elseProducer.usesTargetRowInAviator) {
+                    anyTgtInAviator = true;
+                }
+            }
+            this.usesAviator = anyAviator;
+            this.usesTargetRowInAviator = anyTgtInAviator;
+        }
+
+        Object eval(RowData row, Object[] targetValues, ReusableRowEnv env) {
+            for (int i = 0; i < branches.length; i++) {
+                if (branches[i].matches(targetValues)) {
+                    return branches[i].output.eval(row, targetValues, env);
+                }
+            }
+            return elseProducer != null ? elseProducer.eval(row, targetValues, env) : null;
+        }
     }
 
     private enum FallbackMode {
@@ -1411,19 +2588,24 @@ public class TransformEngine {
         final String propCol;
         final int sourceColIdx;
         final int ctxVarSlot;
+        final int tgtColSlot;
         final boolean hasPadWidth;
         final int padWidth;
         final boolean trimArg;
         final FallbackMode fallbackMode;
         final Object defaultVal;
+        final CompiledValueProducer defaultProducer;
         final ResolvedPushedLookup pushedLookup;
         final int[] guardColIndices;
+        final CompiledTargetDecode tgtDecode;
+        final CompiledTargetRuleChain tgtRuleChain;
         final Expression aviatorExpr;
+        final boolean usesTargetRowInAviator;
         final String rawExpr;
 
         CompiledExpr(FastExprKind kind, String arg1, int sourceColIdx, int ctxVarSlot, Expression aviatorExpr) {
-            this(kind, arg1, null, sourceColIdx, ctxVarSlot, false, 0, false,
-                    FallbackMode.NONE, null, null, null, aviatorExpr, null);
+            this(kind, arg1, null, sourceColIdx, ctxVarSlot, -1, false, 0, false,
+                    FallbackMode.NONE, null, null, null, null, null, null, aviatorExpr, false, null);
         }
 
         CompiledExpr(FastExprKind kind,
@@ -1440,20 +2622,58 @@ public class TransformEngine {
                      int[] guardColIndices,
                      Expression aviatorExpr,
                      String rawExpr) {
+            this(kind, arg1, propCol, sourceColIdx, ctxVarSlot, -1, hasPadWidth, padWidth, trimArg,
+                    fallbackMode, defaultVal, null, pushedLookup, guardColIndices, null, null, aviatorExpr, false, rawExpr);
+        }
+
+        CompiledExpr(FastExprKind kind,
+                     String arg1,
+                     String propCol,
+                     int sourceColIdx,
+                     int ctxVarSlot,
+                     int tgtColSlot,
+                     boolean hasPadWidth,
+                     int padWidth,
+                     boolean trimArg,
+                     FallbackMode fallbackMode,
+                     Object defaultVal,
+                     CompiledValueProducer defaultProducer,
+                     ResolvedPushedLookup pushedLookup,
+                     int[] guardColIndices,
+                     CompiledTargetDecode tgtDecode,
+                     CompiledTargetRuleChain tgtRuleChain,
+                     Expression aviatorExpr,
+                     boolean usesTargetRowInAviator,
+                     String rawExpr) {
             this.kind = kind;
             this.arg1 = arg1;
             this.propCol = propCol;
             this.sourceColIdx = sourceColIdx;
             this.ctxVarSlot = ctxVarSlot;
+            this.tgtColSlot = tgtColSlot;
             this.hasPadWidth = hasPadWidth;
             this.padWidth = padWidth;
             this.trimArg = trimArg;
             this.fallbackMode = fallbackMode != null ? fallbackMode : FallbackMode.NONE;
             this.defaultVal = defaultVal;
+            this.defaultProducer = defaultProducer;
             this.pushedLookup = pushedLookup;
             this.guardColIndices = guardColIndices;
+            this.tgtDecode = tgtDecode;
+            this.tgtRuleChain = tgtRuleChain;
             this.aviatorExpr = aviatorExpr;
+            this.usesTargetRowInAviator = usesTargetRowInAviator;
             this.rawExpr = rawExpr;
+        }
+
+        boolean needsAviatorEnv() {
+            return kind == FastExprKind.AVIATOR
+                    || (kind == FastExprKind.TGT_RULE_CHAIN && tgtRuleChain != null && tgtRuleChain.usesAviator);
+        }
+
+        boolean usesTargetRowInAviator() {
+            return usesTargetRowInAviator
+                    || (kind == FastExprKind.TGT_RULE_CHAIN && tgtRuleChain != null && tgtRuleChain.usesTargetRowInAviator);
         }
     }
 
@@ -1530,10 +2750,14 @@ public class TransformEngine {
         final boolean explodeEnabled;
         final String explodeItemAlias;
         final CompiledFieldPlan[] fields;
+        final int[] evalOrder;
+        final Map<String, Integer> targetColIndex;
+        final boolean usesTargetRowInAviator;
         final boolean enableClientNotNullPrecheck;
 
         CompiledTargetPlan(String targetKey, String tableName, CompiledExpr routeCondition,
                            MappingJobDsl.RowExplodeSpec rowExplode, CompiledFieldPlan[] fields,
+                           int[] evalOrder, Map<String, Integer> targetColIndex, boolean usesTargetRowInAviator,
                            boolean enableClientNotNullPrecheck) {
             this.targetKey = targetKey;
             this.tableName = tableName;
@@ -1543,6 +2767,9 @@ public class TransformEngine {
             String alias = this.explodeEnabled ? rowExplode.getItemAlias() : null;
             this.explodeItemAlias = (alias != null && !alias.isEmpty()) ? alias : "item";
             this.fields = fields;
+            this.evalOrder = evalOrder;
+            this.targetColIndex = targetColIndex;
+            this.usesTargetRowInAviator = usesTargetRowInAviator;
             this.enableClientNotNullPrecheck = enableClientNotNullPrecheck;
         }
     }
@@ -1589,6 +2816,9 @@ public class TransformEngine {
         private final Map<String, Map<String, Object>> aliasViews;
         private final Map<String, Object> ctxVars;
         private final Object[] ctxSlots;
+        private final TargetRowView targetRowView = new TargetRowView();
+        private Map<String, Integer> currentTargetColIndex;
+        private Object[] currentTargetValues;
         private Map<String, Object> extras;
         private RowData currentRow;
         private TransformContext currentCtx;
@@ -1618,6 +2848,8 @@ public class TransformEngine {
         void reset(RowData row, TransformContext ctx) {
             this.currentRow = row;
             this.currentCtx = ctx;
+            this.currentTargetColIndex = null;
+            this.currentTargetValues = null;
             if (this.ctxSlots != null) {
                 Arrays.fill(this.ctxSlots, null);
             }
@@ -1633,6 +2865,16 @@ public class TransformEngine {
                 this.explodeIdx = null;
                 this.explodeCol = null;
             }
+        }
+
+        void bindTargetRow(Map<String, Integer> targetColIndex, Object[] targetValues) {
+            this.currentTargetColIndex = targetColIndex;
+            this.currentTargetValues = targetValues;
+        }
+
+        void clearTargetRow() {
+            this.currentTargetColIndex = null;
+            this.currentTargetValues = null;
         }
 
         void setExplodeItem(String alias, Object item) {
@@ -1676,6 +2918,7 @@ public class TransformEngine {
             }
             String k = (String) key;
             if ("$ctx".equals(k)) return ctxVars;
+            if ("$tgt".equals(k)) return currentTargetValues != null ? targetRowView : null;
             if ("$explodeIdx".equals(k)) return explodeIdx;
             if ("$explodeCol".equals(k)) return explodeCol;
             if (explodeAlias != null && explodeAlias.equals(k)) return explodeItem;
@@ -1710,6 +2953,7 @@ public class TransformEngine {
                     || "__sourceLookup".equals(k)) {
                 return true;
             }
+            if ("$tgt".equals(k)) return currentTargetValues != null;
             if ("$explodeIdx".equals(k)) return explodeIdx != null;
             if ("$explodeCol".equals(k)) return explodeCol != null;
             if (explodeAlias != null && explodeAlias.equals(k)) return true;
@@ -1741,6 +2985,7 @@ public class TransformEngine {
             }
             snapshot.putAll(aliasViews);
             snapshot.put("$ctx", ctxVars);
+            if (currentTargetValues != null) snapshot.put("$tgt", targetRowView);
             if (explodeAlias != null) snapshot.put(explodeAlias, explodeItem);
             if (explodeIdx != null) snapshot.put("$explodeIdx", explodeIdx);
             if (explodeCol != null) snapshot.put("$explodeCol", explodeCol);
@@ -1773,6 +3018,49 @@ public class TransformEngine {
                 if (currentRow != null) {
                     for (Map.Entry<String, Integer> e : colIndex.entrySet()) {
                         m.put(e.getKey(), currentRow.get(e.getValue().intValue()));
+                    }
+                }
+                return m.entrySet();
+            }
+        }
+
+        private final class TargetRowView extends AbstractMap<String, Object> {
+            @Override
+            public Object get(Object key) {
+                if (currentTargetValues == null || currentTargetColIndex == null || !(key instanceof String)) {
+                    return null;
+                }
+                String k = (String) key;
+                Integer idx = currentTargetColIndex.get(k);
+                if (idx == null) {
+                    idx = currentTargetColIndex.get(k.toLowerCase(Locale.ROOT));
+                }
+                if (idx == null) {
+                    return null;
+                }
+                int i = idx.intValue();
+                return (i >= 0 && i < currentTargetValues.length) ? currentTargetValues[i] : null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                if (currentTargetColIndex == null || !(key instanceof String)) {
+                    return false;
+                }
+                String k = (String) key;
+                return currentTargetColIndex.containsKey(k)
+                        || currentTargetColIndex.containsKey(k.toLowerCase(Locale.ROOT));
+            }
+
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                Map<String, Object> m = new LinkedHashMap<String, Object>();
+                if (currentTargetValues != null && currentTargetColIndex != null) {
+                    for (Map.Entry<String, Integer> e : currentTargetColIndex.entrySet()) {
+                        int idx = e.getValue().intValue();
+                        if (idx >= 0 && idx < currentTargetValues.length) {
+                            m.put(e.getKey(), currentTargetValues[idx]);
+                        }
                     }
                 }
                 return m.entrySet();
@@ -1876,9 +3164,13 @@ public class TransformEngine {
             compiledCtxVars = new CompiledContextVar[rawCtxVars.size()];
             for (int i = 0; i < rawCtxVars.size(); i++) {
                 MappingJobDsl.ContextVarSpec cv = rawCtxVars.get(i);
+                if (cv.getExpr() != null && containsTargetRef(cv.getExpr())) {
+                    throw new IllegalArgumentException(
+                            "上下文变量 [$ctx." + cv.getName() + "] 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段");
+                }
                 CompiledExpr ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots,
-                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
-                if (ce.kind == FastExprKind.AVIATOR) {
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                if (ce.needsAviatorEnv()) {
                     needsAviatorEnv = true;
                 }
                 if (ce.kind == FastExprKind.PUSHED_JOIN_ROW && ce.pushedLookup != null) {
@@ -1897,11 +3189,15 @@ public class TransformEngine {
         CompiledExpr idOldExpr = null;
         CompiledExpr idNewExpr = null;
         if (idMapEnabled) {
+            if (containsTargetRef(idOut.getOldKeyExpr()) || containsTargetRef(idOut.getNewKeyExpr())) {
+                throw new IllegalArgumentException(
+                        "跨表 ID 映射配置中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段");
+            }
             idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots,
-                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
+                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
             idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots,
-                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
-            if (idOldExpr.kind == FastExprKind.AVIATOR || idNewExpr.kind == FastExprKind.AVIATOR) {
+                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+            if (idOldExpr.needsAviatorEnv() || idNewExpr.needsAviatorEnv()) {
                 needsAviatorEnv = true;
             }
         }
@@ -1910,13 +3206,18 @@ public class TransformEngine {
         CompiledTargetPlan[] compiledTargets = new CompiledTargetPlan[rawTargets.size()];
         for (int t = 0; t < rawTargets.size(); t++) {
             MappingJobDsl.TargetTableSpec tSpec = rawTargets.get(t);
+            TargetDependencyResult depResult = validateTargetDependencies(tSpec);
+            if (!depResult.isValid()) {
+                throw new IllegalArgumentException(depResult.getFirstError());
+            }
+
             String targetKey = tSpec.getTargetId() != null ? tSpec.getTargetId() : tSpec.getTable();
             String rc = tSpec.getRouteCondition();
             CompiledExpr routeExpr = null;
             if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
                 routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots,
-                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
-                if (routeExpr.kind == FastExprKind.AVIATOR) {
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                if (routeExpr.needsAviatorEnv()) {
                     needsAviatorEnv = true;
                 }
             }
@@ -1932,6 +3233,19 @@ public class TransformEngine {
                 }
             }
             List<MappingJobDsl.FieldMappingSpec> mappings = MappingJobDsl.effectiveFieldMappings(tSpec);
+            Map<String, Integer> tgtColSlotsLower = depResult.hasDependencies()
+                    ? new HashMap<String, Integer>(Math.max(8, mappings.size() * 2))
+                    : null;
+            if (tgtColSlotsLower != null) {
+                for (int i = 0; i < mappings.size(); i++) {
+                    String colLower = mappings.get(i).getTargetCol().trim().toLowerCase(Locale.ROOT);
+                    if (!tgtColSlotsLower.containsKey(colLower)) {
+                        tgtColSlotsLower.put(colLower, Integer.valueOf(i));
+                    }
+                }
+            }
+
+            boolean targetUsesTargetRowInAviator = false;
             CompiledFieldPlan[] fieldPlans = new CompiledFieldPlan[mappings.size()];
             for (int i = 0; i < mappings.size(); i++) {
                 MappingJobDsl.FieldMappingSpec fm = mappings.get(i);
@@ -1945,8 +3259,12 @@ public class TransformEngine {
                 CompiledExpr compiledExpr = null;
                 if (mode == FieldMode.EXPR) {
                     compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots,
-                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey);
-                    if (compiledExpr.kind == FastExprKind.AVIATOR) {
+                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey, tgtColSlotsLower);
+                    if (compiledExpr.needsAviatorEnv()) {
+                        needsAviatorEnv = true;
+                    }
+                    if (compiledExpr.usesTargetRowInAviator()) {
+                        targetUsesTargetRowInAviator = true;
                         needsAviatorEnv = true;
                     }
                 }
@@ -1986,8 +3304,25 @@ public class TransformEngine {
                         cm,
                         opt);
             }
+
+            Map<String, Integer> targetColIndex = null;
+            if (targetUsesTargetRowInAviator) {
+                targetColIndex = new HashMap<String, Integer>(Math.max(8, mappings.size() * 4));
+                for (int i = 0; i < mappings.size(); i++) {
+                    String colName = mappings.get(i).getTargetCol().trim();
+                    Integer slotBox = Integer.valueOf(i);
+                    if (!targetColIndex.containsKey(colName)) targetColIndex.put(colName, slotBox);
+                    String up = colName.toUpperCase(Locale.ROOT);
+                    if (!targetColIndex.containsKey(up)) targetColIndex.put(up, slotBox);
+                    String low = colName.toLowerCase(Locale.ROOT);
+                    if (!targetColIndex.containsKey(low)) targetColIndex.put(low, slotBox);
+                }
+            }
+
             compiledTargets[t] = new CompiledTargetPlan(targetKey, tSpec.getTable(), routeExpr,
-                    tSpec.getRowExplode(), fieldPlans, enableClientNotNullPrecheck);
+                    tSpec.getRowExplode(), fieldPlans,
+                    depResult.getEvalOrder(), targetColIndex, targetUsesTargetRowInAviator,
+                    enableClientNotNullPrecheck);
         }
 
         // Skip materializing CaseInsensitiveRowMap for pure read-only PUSHED_JOIN_ROW contextVars
@@ -2035,6 +3370,30 @@ public class TransformEngine {
         if ((ce.kind == FastExprKind.CTX_VAR || ce.kind == FastExprKind.CTX_PROP)
                 && ce.ctxVarSlot >= 0 && ce.ctxVarSlot < slotReferenced.length) {
             slotReferenced[ce.ctxVarSlot] = true;
+        }
+        markProducerCtxSlotRef(ce.defaultProducer, slotReferenced);
+        if (ce.tgtDecode != null) {
+            if (ce.tgtDecode.outputs != null) {
+                for (int i = 0; i < ce.tgtDecode.outputs.length; i++) {
+                    markProducerCtxSlotRef(ce.tgtDecode.outputs[i], slotReferenced);
+                }
+            }
+            markProducerCtxSlotRef(ce.tgtDecode.elseProducer, slotReferenced);
+        }
+        if (ce.tgtRuleChain != null) {
+            if (ce.tgtRuleChain.branches != null) {
+                for (int i = 0; i < ce.tgtRuleChain.branches.length; i++) {
+                    markProducerCtxSlotRef(ce.tgtRuleChain.branches[i].output, slotReferenced);
+                }
+            }
+            markProducerCtxSlotRef(ce.tgtRuleChain.elseProducer, slotReferenced);
+        }
+    }
+
+    private static void markProducerCtxSlotRef(CompiledValueProducer p, boolean[] slotReferenced) {
+        if (p != null && p.kind == ValueProducerKind.CTX_VAR
+                && p.slot >= 0 && p.slot < slotReferenced.length) {
+            slotReferenced[p.slot] = true;
         }
     }
 
@@ -2092,7 +3451,8 @@ public class TransformEngine {
                                          Map<String, Integer> ctxVarSlots,
                                          Map<Integer, ResolvedPushedLookup> pushedRowByCtxSlot,
                                          Map<PushedLookupKey, ResolvedPushedLookup> pushedIndex,
-                                         Map<String, ResolvedPushedLookup> pushedByExprKey) {
+                                         Map<String, ResolvedPushedLookup> pushedByExprKey,
+                                         Map<String, Integer> tgtColSlotsLower) {
         if (expr == null || expr.trim().isEmpty()) {
             return new CompiledExpr(FastExprKind.NONE, null, -1, -1, null);
         }
@@ -2124,6 +3484,25 @@ public class TransformEngine {
         CompiledExpr tableSeq = tryCompileTableSeq(trimmed);
         if (tableSeq != null) {
             return tableSeq;
+        }
+        // Zero-Aviator fast paths for same-table target field derivation ($tgt.<COL>)
+        if (tgtColSlotsLower != null && !tgtColSlotsLower.isEmpty() && trimmed.contains("$tgt.")) {
+            CompiledExpr tgtRef = tryCompileTgtColRef(trimmed, tgtColSlotsLower);
+            if (tgtRef != null) {
+                return tgtRef;
+            }
+            CompiledExpr tgtDict = tryCompileTgtDict(trimmed, schema, ctxVarSlots, tgtColSlotsLower);
+            if (tgtDict != null) {
+                return tgtDict;
+            }
+            CompiledExpr tgtDecode = tryCompileTgtDecode(trimmed, schema, ctxVarSlots, tgtColSlotsLower);
+            if (tgtDecode != null) {
+                return tgtDecode;
+            }
+            CompiledExpr tgtRuleChain = tryCompileTgtRuleChain(trimmed, schema, ctxVarSlots, tgtColSlotsLower);
+            if (tgtRuleChain != null) {
+                return tgtRuleChain;
+            }
         }
         // Direct $ctx.var
         Matcher ctxM = FAST_CTX_VAR.matcher(trimmed);
@@ -2167,7 +3546,716 @@ public class TransformEngine {
             }
         }
         Expression compiled = getOrCompileExpr(trimmed);
-        return new CompiledExpr(FastExprKind.AVIATOR, trimmed, -1, -1, compiled);
+        boolean usesTgt = containsTargetRef(trimmed);
+        return new CompiledExpr(FastExprKind.AVIATOR, trimmed, null, -1, -1, -1,
+                false, 0, false, FallbackMode.NONE, null, null, null, null, null, null,
+                compiled, usesTgt, null);
+    }
+
+    private static Integer resolveTgtColSlot(String raw, Map<String, Integer> tgtColSlotsLower) {
+        if (raw == null || tgtColSlotsLower == null) return null;
+        String s = stripBalancedOuterParens(raw);
+        Matcher m = FAST_TGT_VAR.matcher(s);
+        if (!m.matches()) return null;
+        return tgtColSlotsLower.get(m.group(1).toLowerCase(Locale.ROOT));
+    }
+
+    private CompiledValueProducer compileValueProducer(String raw,
+                                                       RowSchema schema,
+                                                       Map<String, Integer> ctxVarSlots,
+                                                       Map<String, Integer> tgtColSlotsLower,
+                                                       boolean allowAviatorFallback) {
+        if (raw == null) return null;
+        String s = stripBalancedOuterParens(raw);
+        if (s.isEmpty()) return null;
+
+        ParsedLiteral lit = parseStaticLiteral(s);
+        if (lit != null) {
+            return CompiledValueProducer.constant(lit.value);
+        }
+        if (tgtColSlotsLower != null && s.startsWith("$tgt.")) {
+            Matcher tm = FAST_TGT_VAR.matcher(s);
+            if (tm.matches()) {
+                Integer slot = tgtColSlotsLower.get(tm.group(1).toLowerCase(Locale.ROOT));
+                if (slot != null) {
+                    return CompiledValueProducer.tgtCol(slot.intValue());
+                }
+            }
+        }
+        if (ctxVarSlots != null && s.startsWith("$ctx.")) {
+            Matcher cm = FAST_CTX_VAR.matcher(s);
+            if (cm.matches()) {
+                Integer slot = ctxVarSlots.get(cm.group(1));
+                if (slot != null) {
+                    return CompiledValueProducer.ctxVar(slot.intValue());
+                }
+            }
+        }
+        if (schema != null && FAST_COL_REF.matcher(s).matches()
+                && !"true".equals(s) && !"false".equals(s) && !"nil".equals(s)) {
+            Integer colIdx = schema.indexOf(s);
+            if (colIdx != null) {
+                return CompiledValueProducer.srcCol(colIdx.intValue());
+            }
+        }
+        if (!allowAviatorFallback) {
+            return null;
+        }
+        Expression compiled = getOrCompileExpr(s);
+        return CompiledValueProducer.aviator(compiled, containsTargetRef(s));
+    }
+
+    private static CompiledExpr tryCompileTgtColRef(String trimmed, Map<String, Integer> tgtColSlotsLower) {
+        String inner = stripBalancedOuterParens(trimmed);
+        FallbackMode fbMode = FallbackMode.NONE;
+        Object defaultVal = null;
+
+        FallbackMode outerFb = matchFallbackFnName(inner);
+        if (outerFb != FallbackMode.NONE) {
+            ParsedCall outer = parseTopLevelCall(inner);
+            if (outer != null && outer.args.size() == 2 && matchFallbackFnName(outer.fnName) == outerFb) {
+                ParsedLiteral lit = parseStaticLiteral(outer.args.get(1));
+                if (lit == null) {
+                    return null;
+                }
+                fbMode = outerFb;
+                defaultVal = lit.value;
+                inner = stripBalancedOuterParens(outer.args.get(0));
+            }
+        }
+
+        Integer slot = resolveTgtColSlot(inner, tgtColSlotsLower);
+        if (slot == null) {
+            return null;
+        }
+        return new CompiledExpr(FastExprKind.TGT_COL_REF, inner, null, -1, -1, slot.intValue(),
+                false, 0, false, fbMode, defaultVal, null, null, null, null, null, null, false, null);
+    }
+
+    private CompiledExpr tryCompileTgtDict(String trimmed,
+                                           RowSchema schema,
+                                           Map<String, Integer> ctxVarSlots,
+                                           Map<String, Integer> tgtColSlotsLower) {
+        String inner = stripBalancedOuterParens(trimmed);
+        if (!inner.startsWith("dict")) return null;
+        ParsedCall call = parseTopLevelCall(inner);
+        if (call == null || !"dict".equals(call.fnName) || (call.args.size() != 2 && call.args.size() != 3)) {
+            return null;
+        }
+        String dictCode = parseStaticQuotedString(call.args.get(0));
+        if (dictCode == null) {
+            return null;
+        }
+        Integer slot = resolveTgtColSlot(call.args.get(1), tgtColSlotsLower);
+        if (slot == null) {
+            return null;
+        }
+        CompiledValueProducer defProducer = null;
+        if (call.args.size() == 3) {
+            defProducer = compileValueProducer(call.args.get(2), schema, ctxVarSlots, tgtColSlotsLower, false);
+            if (defProducer == null) {
+                return null;
+            }
+        }
+        return new CompiledExpr(FastExprKind.TGT_DICT, dictCode, null, -1, -1, slot.intValue(),
+                false, 0, false, FallbackMode.NONE, null, defProducer, null, null, null, null, null, false, null);
+    }
+
+    private CompiledExpr tryCompileTgtDecode(String trimmed,
+                                             RowSchema schema,
+                                             Map<String, Integer> ctxVarSlots,
+                                             Map<String, Integer> tgtColSlotsLower) {
+        String inner = stripBalancedOuterParens(trimmed);
+        if (!inner.startsWith("decode")) return null;
+        ParsedCall call = parseTopLevelCall(inner);
+        if (call == null || !"decode".equals(call.fnName) || call.args.size() < 3) {
+            return null;
+        }
+        Integer slot = resolveTgtColSlot(call.args.get(0), tgtColSlotsLower);
+        if (slot == null) {
+            return null;
+        }
+        int argCount = call.args.size();
+        int pairCount = (argCount - 1) / 2;
+        boolean hasElse = (argCount % 2 == 0);
+        Object[] keys = new Object[pairCount];
+        CompiledValueProducer[] outputs = new CompiledValueProducer[pairCount];
+        for (int i = 0; i < pairCount; i++) {
+            ParsedLiteral keyLit = parseStaticLiteral(stripBalancedOuterParens(call.args.get(1 + i * 2)));
+            if (keyLit == null) {
+                return null;
+            }
+            CompiledValueProducer outProd = compileValueProducer(
+                    call.args.get(2 + i * 2), schema, ctxVarSlots, tgtColSlotsLower, false);
+            if (outProd == null) {
+                return null;
+            }
+            keys[i] = keyLit.value;
+            outputs[i] = outProd;
+        }
+        CompiledValueProducer elseProducer = null;
+        if (hasElse) {
+            elseProducer = compileValueProducer(
+                    call.args.get(argCount - 1), schema, ctxVarSlots, tgtColSlotsLower, false);
+            if (elseProducer == null) {
+                return null;
+            }
+        }
+        CompiledTargetDecode decoded = new CompiledTargetDecode(slot.intValue(), keys, outputs, elseProducer);
+        return new CompiledExpr(FastExprKind.TGT_DECODE, null, null, -1, -1, slot.intValue(),
+                false, 0, false, FallbackMode.NONE, null, null, null, null, decoded, null, null, false, null);
+    }
+
+    private static final class ParsedRuleCond {
+        final int tgtColSlot;
+        final RuleCondKind kind;
+        final String strConst;
+        final Object rawConst;
+        final BigDecimal numConst;
+        final CompiledTolerantSet tolerantSet;
+        final byte nullBehavior;
+
+        ParsedRuleCond(int tgtColSlot, RuleCondKind kind, String strConst, Object rawConst,
+                       BigDecimal numConst, CompiledTolerantSet tolerantSet, byte nullBehavior) {
+            this.tgtColSlot = tgtColSlot;
+            this.kind = kind;
+            this.strConst = strConst;
+            this.rawConst = rawConst;
+            this.numConst = numConst;
+            this.tolerantSet = tolerantSet;
+            this.nullBehavior = nullBehavior;
+        }
+    }
+
+    private CompiledExpr tryCompileTgtRuleChain(String trimmed,
+                                                RowSchema schema,
+                                                Map<String, Integer> ctxVarSlots,
+                                                Map<String, Integer> tgtColSlotsLower) {
+        if (trimmed.indexOf('?') < 0 || trimmed.indexOf(':') < 0) {
+            return null;
+        }
+        List<ParsedRuleCond> conds = new ArrayList<ParsedRuleCond>(4);
+        List<String> outputExprs = new ArrayList<String>(4);
+        String cur = stripBalancedOuterParens(trimmed);
+        while (true) {
+            ParsedTernary tern = splitTopLevelTernary(cur);
+            if (tern == null) {
+                break;
+            }
+            ParsedRuleCond cond = tryCompileTgtRuleCondition(tern.cond, tgtColSlotsLower);
+            if (cond == null) {
+                return null;
+            }
+            conds.add(cond);
+            outputExprs.add(tern.whenTrue);
+            cur = stripBalancedOuterParens(tern.whenFalse);
+        }
+        if (conds.isEmpty()) {
+            return null;
+        }
+        // Compile outputs only after ALL branch conditions succeeded
+        CompiledRuleBranch[] branches = new CompiledRuleBranch[conds.size()];
+        for (int i = 0; i < conds.size(); i++) {
+            CompiledValueProducer outProd = compileValueProducer(
+                    outputExprs.get(i), schema, ctxVarSlots, tgtColSlotsLower, true);
+            if (outProd == null) {
+                return null;
+            }
+            ParsedRuleCond c = conds.get(i);
+            branches[i] = new CompiledRuleBranch(
+                    c.tgtColSlot, c.kind, c.strConst, c.rawConst, c.numConst, c.tolerantSet, c.nullBehavior, outProd);
+        }
+        CompiledValueProducer elseProducer = compileValueProducer(cur, schema, ctxVarSlots, tgtColSlotsLower, true);
+        if (elseProducer == null) {
+            return null;
+        }
+        CompiledTargetRuleChain chain = new CompiledTargetRuleChain(branches, elseProducer);
+        return new CompiledExpr(FastExprKind.TGT_RULE_CHAIN, null, null, -1, -1, -1,
+                false, 0, false, FallbackMode.NONE, null, null, null, null, null, chain,
+                null, chain.usesTargetRowInAviator, null);
+    }
+
+    private static final int GUARD_NONE = 0;
+    private static final int GUARD_NOT_NIL = 1;
+    private static final int GUARD_EQ_NIL = 2;
+
+    private static final class ParsedNilGuard {
+        final String colName;
+        final boolean isDecimal;
+
+        ParsedNilGuard(String colName, boolean isDecimal) {
+            this.colName = colName;
+            this.isDecimal = isDecimal;
+        }
+    }
+
+    private static ParsedRuleCond tryCompileTgtRuleCondition(String rawCond, Map<String, Integer> tgtColSlotsLower) {
+        if (rawCond == null) return null;
+        String s = stripBalancedOuterParens(rawCond);
+        if (s.isEmpty() || !s.contains("$tgt.")) {
+            return null;
+        }
+        // Pattern 1: ($tgt.A != nil && <subCond>) or (toDecimal($tgt.A) != nil && <subCond>)
+        String[] andParts = splitTopLevelBinaryOp(s, "&&");
+        if (andParts != null) {
+            ParsedNilGuard guard = parseTgtNilCheck(andParts[0], true);
+            if (guard == null) {
+                return null;
+            }
+            return parseSingleTgtRulePredicate(andParts[1], tgtColSlotsLower,
+                    guard.colName.toLowerCase(Locale.ROOT), GUARD_NOT_NIL, guard.isDecimal);
+        }
+        // Pattern 2: ($tgt.A == nil || <subCond>) or (toDecimal($tgt.A) == nil || <subCond>)
+        String[] orParts = splitTopLevelBinaryOp(s, "||");
+        if (orParts != null) {
+            ParsedNilGuard guard = parseTgtNilCheck(orParts[0], false);
+            if (guard == null) {
+                return null;
+            }
+            return parseSingleTgtRulePredicate(orParts[1], tgtColSlotsLower,
+                    guard.colName.toLowerCase(Locale.ROOT), GUARD_EQ_NIL, guard.isDecimal);
+        }
+        // Pattern 3: unguarded single predicate
+        return parseSingleTgtRulePredicate(s, tgtColSlotsLower, null, GUARD_NONE, false);
+    }
+
+    private static ParsedRuleCond parseSingleTgtRulePredicate(String rawPred,
+                                                              Map<String, Integer> tgtColSlotsLower,
+                                                              String guardColLower,
+                                                              int guardMode,
+                                                              boolean guardIsDecimal) {
+        String s = stripBalancedOuterParens(rawPred);
+        if (s.isEmpty()) return null;
+
+        // 1. Function call predicates: isBlank, isNotBlank, inList, string.contains/startsWith/endsWith
+        ParsedCall fnCall = parseRuleFunctionCall(s);
+        if (fnCall != null) {
+            if (guardIsDecimal) {
+                return null;
+            }
+            String fn = fnCall.fnName;
+            if (guardMode == GUARD_NONE && ("isBlank".equals(fn) || "isNotBlank".equals(fn)) && fnCall.args.size() == 1) {
+                Integer slot = resolveTgtColSlot(fnCall.args.get(0), tgtColSlotsLower);
+                if (slot == null) return null;
+                return new ParsedRuleCond(slot.intValue(),
+                        "isBlank".equals(fn) ? RuleCondKind.IS_BLANK : RuleCondKind.IS_NOT_BLANK,
+                        null, null, null, null, RULE_NULL_FALSE);
+            }
+            if ((guardMode == GUARD_NONE || guardMode == GUARD_NOT_NIL)
+                    && "inList".equals(fn) && fnCall.args.size() >= 2) {
+                String arg0 = stripBalancedOuterParens(fnCall.args.get(0));
+                Matcher tm = FAST_TGT_VAR.matcher(arg0);
+                if (!tm.matches()) return null;
+                String colLower = tm.group(1).toLowerCase(Locale.ROOT);
+                if (guardColLower != null && !guardColLower.equals(colLower)) return null;
+                Integer slot = tgtColSlotsLower.get(colLower);
+                if (slot == null) return null;
+                List<Object> cands = new ArrayList<Object>(fnCall.args.size() - 1);
+                for (int i = 1; i < fnCall.args.size(); i++) {
+                    ParsedLiteral lit = parseStaticLiteral(stripBalancedOuterParens(fnCall.args.get(i)));
+                    if (lit == null) return null;
+                    cands.add(lit.value);
+                }
+                CompiledTolerantSet set = new CompiledTolerantSet(cands);
+                if (guardMode == GUARD_NOT_NIL && set.hasNull) {
+                    return null;
+                }
+                return new ParsedRuleCond(slot.intValue(), RuleCondKind.IN_LIST,
+                        null, null, null, set, RULE_NULL_FALSE);
+            }
+            if ((guardMode == GUARD_NONE || guardMode == GUARD_NOT_NIL)
+                    && ("string.contains".equals(fn) || "string.startsWith".equals(fn) || "string.endsWith".equals(fn))
+                    && fnCall.args.size() == 2) {
+                String arg0 = stripBalancedOuterParens(fnCall.args.get(0));
+                String subStr = parseStaticQuotedString(stripBalancedOuterParens(fnCall.args.get(1)));
+                if (subStr == null) return null;
+                boolean hasStrWrap = false;
+                String colExpr = arg0;
+                ParsedCall strWrap = parseTopLevelCall(arg0);
+                if (strWrap != null && "str".equals(strWrap.fnName) && strWrap.args.size() == 1) {
+                    hasStrWrap = true;
+                    colExpr = stripBalancedOuterParens(strWrap.args.get(0));
+                }
+                Matcher tm = FAST_TGT_VAR.matcher(colExpr);
+                if (!tm.matches()) return null;
+                String colLower = tm.group(1).toLowerCase(Locale.ROOT);
+                if (guardColLower != null && !guardColLower.equals(colLower)) return null;
+                Integer slot = tgtColSlotsLower.get(colLower);
+                if (slot == null) return null;
+                RuleCondKind kind = "string.contains".equals(fn)
+                        ? RuleCondKind.STR_CONTAINS
+                        : ("string.startsWith".equals(fn) ? RuleCondKind.STR_STARTS_WITH : RuleCondKind.STR_ENDS_WITH);
+                byte nullBeh = (guardMode == GUARD_NOT_NIL || !hasStrWrap) ? RULE_NULL_FALSE : RULE_NULL_AS_STR;
+                return new ParsedRuleCond(slot.intValue(), kind, subStr, null, null, null, nullBeh);
+            }
+            return null;
+        }
+
+        // 2. Binary comparison predicates: ==, !=, >, >=, <, <=
+        ParsedComparison cmp = splitTopLevelComparison(s);
+        if (cmp == null) {
+            return null;
+        }
+        String lhs = stripBalancedOuterParens(cmp.left);
+        String rhs = stripBalancedOuterParens(cmp.right);
+        String op = cmp.op;
+
+        // Normalize so target operand is on the left (allow reversed literal <op> $tgt.A)
+        boolean lhsHasTgt = lhs.contains("$tgt.");
+        boolean rhsHasTgt = rhs.contains("$tgt.");
+        if (lhsHasTgt == rhsHasTgt) {
+            return null;
+        }
+        if (rhsHasTgt) {
+            String tmp = lhs;
+            lhs = rhs;
+            rhs = tmp;
+            op = flipComparisonOp(op);
+        }
+
+        // Identify wrapper on lhs: bare $tgt.A, str($tgt.A), or toDecimal($tgt.A)
+        int lhsWrapper = 0; // 0 = raw, 1 = str(), 2 = toDecimal()
+        String colExpr = lhs;
+        ParsedCall lhsCall = parseTopLevelCall(lhs);
+        if (lhsCall != null && lhsCall.args.size() == 1) {
+            if ("str".equals(lhsCall.fnName)) {
+                lhsWrapper = 1;
+                colExpr = stripBalancedOuterParens(lhsCall.args.get(0));
+            } else if ("toDecimal".equals(lhsCall.fnName)) {
+                lhsWrapper = 2;
+                colExpr = stripBalancedOuterParens(lhsCall.args.get(0));
+            } else {
+                return null;
+            }
+        }
+        Matcher tm = FAST_TGT_VAR.matcher(colExpr);
+        if (!tm.matches()) {
+            return null;
+        }
+        String colLower = tm.group(1).toLowerCase(Locale.ROOT);
+        if (guardColLower != null && !guardColLower.equals(colLower)) {
+            return null;
+        }
+        Integer slot = tgtColSlotsLower.get(colLower);
+        if (slot == null) {
+            return null;
+        }
+
+        ParsedLiteral rhsLit = parseStaticLiteral(rhs);
+        if (rhsLit == null) {
+            return null;
+        }
+
+        // Handle == nil / != nil on raw $tgt.A
+        if (rhsLit.value == null) {
+            if (guardMode != GUARD_NONE || lhsWrapper != 0) {
+                return null;
+            }
+            if ("==".equals(op)) {
+                return new ParsedRuleCond(slot.intValue(), RuleCondKind.EQ_NIL, null, null, null, null, RULE_NULL_TRUE);
+            }
+            if ("!=".equals(op)) {
+                return new ParsedRuleCond(slot.intValue(), RuleCondKind.NEQ_NIL, null, null, null, null, RULE_NULL_FALSE);
+            }
+            return null;
+        }
+
+        // Under GUARD_EQ_NIL ($tgt.A == nil || ...), only != comparisons are valid
+        if (guardMode == GUARD_EQ_NIL && !"!".equals(op.substring(0, 1))) {
+            return null;
+        }
+
+        if ("==".equals(op) || "!=".equals(op)) {
+            boolean isEq = "==".equals(op);
+            if (lhsWrapper == 1) { // str($tgt.A) == / != 'lit'
+                if (guardIsDecimal || !(rhsLit.value instanceof String)) {
+                    return null;
+                }
+                byte nullBeh;
+                if (guardMode == GUARD_NOT_NIL) nullBeh = RULE_NULL_FALSE;
+                else if (guardMode == GUARD_EQ_NIL) nullBeh = RULE_NULL_TRUE;
+                else nullBeh = RULE_NULL_AS_STR;
+                return new ParsedRuleCond(slot.intValue(), isEq ? RuleCondKind.STR_EQ : RuleCondKind.STR_NEQ,
+                        (String) rhsLit.value, null, null, null, nullBeh);
+            }
+            if (lhsWrapper == 2) { // toDecimal($tgt.A) == / != num
+                if (!(rhsLit.value instanceof Number)) {
+                    return null;
+                }
+                BigDecimal numBd = toBigDecimalSafe(rhsLit.value);
+                if (numBd == null) return null;
+                byte nullBeh;
+                if (guardMode == GUARD_NOT_NIL) {
+                    nullBeh = guardIsDecimal ? RULE_NULL_FALSE_DECIMAL : RULE_NULL_FALSE;
+                } else {
+                    nullBeh = RULE_NULL_TRUE;
+                }
+                return new ParsedRuleCond(slot.intValue(), isEq ? RuleCondKind.DEC_EQ : RuleCondKind.DEC_NEQ,
+                        null, null, numBd, null, nullBeh);
+            }
+            // raw $tgt.A == / != lit
+            if (guardIsDecimal) {
+                return null;
+            }
+            BigDecimal numBd = (rhsLit.value instanceof Number) ? toBigDecimalSafe(rhsLit.value) : null;
+            byte nullBeh = (guardMode == GUARD_NOT_NIL) ? RULE_NULL_FALSE : RULE_NULL_TRUE;
+            return new ParsedRuleCond(slot.intValue(), isEq ? RuleCondKind.RAW_EQ : RuleCondKind.RAW_NEQ,
+                    null, rhsLit.value, numBd, null, nullBeh);
+        }
+
+        // Numeric ordering: >, >=, <, <= on toDecimal($tgt.A) or bare $tgt.A
+        if (lhsWrapper == 1 || !(rhsLit.value instanceof Number)) {
+            return null;
+        }
+        BigDecimal threshold = toBigDecimalSafe(rhsLit.value);
+        if (threshold == null) {
+            return null;
+        }
+        RuleCondKind ordKind;
+        if (">".equals(op)) ordKind = RuleCondKind.DEC_GT;
+        else if (">=".equals(op)) ordKind = RuleCondKind.DEC_GTE;
+        else if ("<".equals(op)) ordKind = RuleCondKind.DEC_LT;
+        else if ("<=".equals(op)) ordKind = RuleCondKind.DEC_LTE;
+        else return null;
+        return new ParsedRuleCond(slot.intValue(), ordKind, null, null, threshold, null, RULE_NULL_FALSE);
+    }
+
+    private static ParsedNilGuard parseTgtNilCheck(String rawClause, boolean expectNotNil) {
+        if (rawClause == null) return null;
+        ParsedComparison cmp = splitTopLevelComparison(stripBalancedOuterParens(rawClause));
+        if (cmp == null) return null;
+        if (expectNotNil && !"!=".equals(cmp.op)) return null;
+        if (!expectNotNil && !"==".equals(cmp.op)) return null;
+        String left = stripBalancedOuterParens(cmp.left);
+        String right = stripBalancedOuterParens(cmp.right);
+        String candidate = null;
+        if ("nil".equals(right)) {
+            candidate = left;
+        } else if ("nil".equals(left)) {
+            candidate = right;
+        } else {
+            return null;
+        }
+        Matcher m = FAST_TGT_VAR.matcher(candidate);
+        if (m.matches()) {
+            return new ParsedNilGuard(m.group(1), false);
+        }
+        ParsedCall call = parseTopLevelCall(candidate);
+        if (call != null && "toDecimal".equals(call.fnName) && call.args.size() == 1) {
+            String inner = stripBalancedOuterParens(call.args.get(0));
+            Matcher tm = FAST_TGT_VAR.matcher(inner);
+            if (tm.matches()) {
+                return new ParsedNilGuard(tm.group(1), true);
+            }
+        }
+        return null;
+    }
+
+    private static String flipComparisonOp(String op) {
+        if (">".equals(op)) return "<";
+        if (">=".equals(op)) return "<=";
+        if ("<".equals(op)) return ">";
+        if ("<=".equals(op)) return ">=";
+        return op;
+    }
+
+    private static final class ParsedComparison {
+        final String left;
+        final String op;
+        final String right;
+
+        ParsedComparison(String left, String op, String right) {
+            this.left = left;
+            this.op = op;
+            this.right = right;
+        }
+    }
+
+    private static String[] splitTopLevelBinaryOp(String s, String op) {
+        int len = s.length();
+        int opLen = op.length();
+        char op0 = op.charAt(0);
+        char op1 = op.charAt(1);
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        int foundPos = -1;
+        for (int i = 0; i < len; i++) {
+            char ch = s.charAt(i);
+            if (quote != 0) {
+                if (escaped) escaped = false;
+                else if (ch == '\\') escaped = true;
+                else if (ch == quote) quote = 0;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                depth--;
+                if (depth < 0) return null;
+            } else if (depth == 0 && i + opLen <= len && ch == op0 && s.charAt(i + 1) == op1) {
+                if (foundPos >= 0) {
+                    return null; // More than one top-level occurrence
+                }
+                foundPos = i;
+                i++;
+            }
+        }
+        if (foundPos <= 0 || foundPos + opLen >= len || depth != 0 || quote != 0) {
+            return null;
+        }
+        return new String[]{s.substring(0, foundPos).trim(), s.substring(foundPos + opLen).trim()};
+    }
+
+    private static ParsedComparison splitTopLevelComparison(String s) {
+        int len = s.length();
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        int opStart = -1;
+        int opEnd = -1;
+        String foundOp = null;
+        for (int i = 0; i < len; i++) {
+            char ch = s.charAt(i);
+            if (quote != 0) {
+                if (escaped) escaped = false;
+                else if (ch == '\\') escaped = true;
+                else if (ch == quote) quote = 0;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                depth--;
+                if (depth < 0) return null;
+            } else if (depth == 0) {
+                if ((ch == '&' && i + 1 < len && s.charAt(i + 1) == '&')
+                        || (ch == '|' && i + 1 < len && s.charAt(i + 1) == '|')) {
+                    return null;
+                }
+                String op = null;
+                int advance = 0;
+                if (ch == '=') {
+                    if (i + 1 < len && s.charAt(i + 1) == '=') {
+                        op = "==";
+                        advance = 2;
+                    } else {
+                        return null; // Reject single '=' or '=~'
+                    }
+                } else if (ch == '!') {
+                    if (i + 1 < len && s.charAt(i + 1) == '=') {
+                        op = "!=";
+                        advance = 2;
+                    } else {
+                        return null;
+                    }
+                } else if (ch == '>') {
+                    if (i + 1 < len && s.charAt(i + 1) == '=') {
+                        op = ">=";
+                        advance = 2;
+                    } else {
+                        op = ">";
+                        advance = 1;
+                    }
+                } else if (ch == '<') {
+                    if (i + 1 < len && s.charAt(i + 1) == '=') {
+                        op = "<=";
+                        advance = 2;
+                    } else {
+                        op = "<";
+                        advance = 1;
+                    }
+                }
+                if (op != null) {
+                    if (foundOp != null) {
+                        return null; // Multiple comparison ops
+                    }
+                    foundOp = op;
+                    opStart = i;
+                    opEnd = i + advance;
+                    if (advance == 2) i++;
+                }
+            }
+        }
+        if (foundOp == null || opStart <= 0 || opEnd >= len || depth != 0 || quote != 0) {
+            return null;
+        }
+        return new ParsedComparison(s.substring(0, opStart).trim(), foundOp, s.substring(opEnd).trim());
+    }
+
+    private static ParsedCall parseRuleFunctionCall(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        int len = s.length();
+        if (len < 3 || s.charAt(len - 1) != ')') {
+            return null;
+        }
+        int i = 0;
+        char first = s.charAt(0);
+        if (!(Character.isLetter(first) || first == '_')) {
+            return null;
+        }
+        i++;
+        while (i < len) {
+            char ch = s.charAt(i);
+            if (Character.isLetterOrDigit(ch) || ch == '_' || ch == '.') {
+                i++;
+            } else {
+                break;
+            }
+        }
+        String fnName = s.substring(0, i);
+        if (fnName.endsWith(".")) {
+            return null;
+        }
+        while (i < len && Character.isWhitespace(s.charAt(i))) {
+            i++;
+        }
+        if (i >= len || s.charAt(i) != '(') {
+            return null;
+        }
+        int openIdx = i;
+        int depth = 0;
+        char quote = 0;
+        boolean escaped = false;
+        for (int p = openIdx; p < len; p++) {
+            char ch = s.charAt(p);
+            if (quote != 0) {
+                if (escaped) escaped = false;
+                else if (ch == '\\') escaped = true;
+                else if (ch == quote) quote = 0;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+                continue;
+            }
+            if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth == 0 && p != len - 1) {
+                    return null;
+                }
+            }
+        }
+        if (depth != 0 || quote != 0) {
+            return null;
+        }
+        String inner = s.substring(openIdx + 1, len - 1).trim();
+        if (inner.isEmpty()) {
+            return new ParsedCall(fnName, Collections.<String>emptyList());
+        }
+        List<String> args = splitTopLevelArgs(inner);
+        return args != null ? new ParsedCall(fnName, args) : null;
     }
 
     private static final class ParsedCall {
@@ -3118,15 +5206,15 @@ public class TransformEngine {
                 if (cv.skipEval) {
                     continue;
                 }
-                Object val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx);
+                Object val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx, null);
                 env.putCtxVar(i, cv.name, val);
             }
         }
 
         // 2. Record cross-job old_id -> new_id mapping if configured (supports Long and String/UUID new keys)
         if (activePlan.idMapEnabled && runtimeCtx.getIdMapStore() != null) {
-            Object oldKey = evalCompiledExpr(activePlan.idMapOldKeyExpr, sourceRow, env, runtimeCtx);
-            Object newKey = evalCompiledExpr(activePlan.idMapNewKeyExpr, sourceRow, env, runtimeCtx);
+            Object oldKey = evalCompiledExpr(activePlan.idMapOldKeyExpr, sourceRow, env, runtimeCtx, null);
+            Object newKey = evalCompiledExpr(activePlan.idMapNewKeyExpr, sourceRow, env, runtimeCtx, null);
             if (oldKey != null && newKey != null) {
                 runtimeCtx.getIdMapStore().putValue(activePlan.idMapDomain, String.valueOf(oldKey), newKey);
             }
@@ -3138,7 +5226,7 @@ public class TransformEngine {
         for (int t = 0; t < activePlan.targets.length; t++) {
             CompiledTargetPlan tPlan = activePlan.targets[t];
             if (tPlan.routeCondition != null) {
-                Object cond = evalCompiledExpr(tPlan.routeCondition, sourceRow, env, runtimeCtx);
+                Object cond = evalCompiledExpr(tPlan.routeCondition, sourceRow, env, runtimeCtx, null);
                 if (!isTruthyValue(cond)) {
                     sink.onSkipped(tPlan.targetKey);
                     continue;
@@ -3175,32 +5263,44 @@ public class TransformEngine {
         CompiledFieldPlan[] fields = tPlan.fields;
         int mSize = fields.length;
         Object[] values = new Object[mSize];
+        int[] order = tPlan.evalOrder;
+        boolean boundTargetRow = tPlan.usesTargetRowInAviator && env != null;
+        if (boundTargetRow) {
+            env.bindTargetRow(tPlan.targetColIndex, values);
+        }
         RuntimeException firstColError = null;
         String firstErrType = null;
-        for (int i = 0; i < mSize; i++) {
-            CompiledFieldPlan fp = fields[i];
-            Object rawVal = null;
-            try {
-                rawVal = resolveCompiledField(fp, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper);
-                if (fp.targetColMeta != null && targetTypeMapper != null) {
-                    rawVal = targetTypeMapper.convertForTarget(rawVal, fp.targetColMeta, fp.convertOptions);
-                }
-                if (rawVal == null && tPlan.enableClientNotNullPrecheck && fp.targetColMeta != null
-                        && !fp.targetColMeta.isNullable()
-                        && !fp.targetColMeta.isAutoIncrement()
-                        && (fp.targetColMeta.getDefaultValue() == null || fp.targetColMeta.getDefaultValue().trim().isEmpty())) {
+        try {
+            for (int step = 0; step < mSize; step++) {
+                int i = (order != null) ? order[step] : step;
+                CompiledFieldPlan fp = fields[i];
+                Object rawVal = null;
+                try {
+                    rawVal = resolveCompiledField(fp, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper, values);
+                    if (fp.targetColMeta != null && targetTypeMapper != null) {
+                        rawVal = targetTypeMapper.convertForTarget(rawVal, fp.targetColMeta, fp.convertOptions);
+                    }
+                    if (rawVal == null && tPlan.enableClientNotNullPrecheck && fp.targetColMeta != null
+                            && !fp.targetColMeta.isNullable()
+                            && !fp.targetColMeta.isAutoIncrement()
+                            && (fp.targetColMeta.getDefaultValue() == null || fp.targetColMeta.getDefaultValue().trim().isEmpty())) {
+                        if (firstColError == null) {
+                            firstColError = new IllegalArgumentException(
+                                    "Target column [" + fp.targetColMeta.getName() + "] is NOT NULL (client pre-check)");
+                            firstErrType = "NOT_NULL";
+                        }
+                    }
+                    values[i] = rawVal;
+                } catch (RuntimeException colEx) {
+                    values[i] = rawVal;
                     if (firstColError == null) {
-                        firstColError = new IllegalArgumentException(
-                                "Target column [" + fp.targetColMeta.getName() + "] is NOT NULL (client pre-check)");
-                        firstErrType = "NOT_NULL";
+                        firstColError = colEx;
                     }
                 }
-                values[i] = rawVal;
-            } catch (RuntimeException colEx) {
-                values[i] = rawVal;
-                if (firstColError == null) {
-                    firstColError = colEx;
-                }
+            }
+        } finally {
+            if (boundTargetRow) {
+                env.clearTargetRow();
             }
         }
         if (firstColError != null) {
@@ -3214,7 +5314,7 @@ public class TransformEngine {
         return new TargetRow(sourceRow.getSourcePk(), sourceRow, sourceSchema, values);
     }
 
-    private Object evalCompiledExpr(CompiledExpr ce, RowData row, ReusableRowEnv env, TransformContext ctx) {
+    private Object evalCompiledExpr(CompiledExpr ce, RowData row, ReusableRowEnv env, TransformContext ctx, Object[] targetValues) {
         if (ce == null) {
             return null;
         }
@@ -3317,6 +5417,26 @@ public class TransformEngine {
                 Object propVal = ce.sourceColIdx >= 0 ? row.get(ce.sourceColIdx) : null;
                 return applyPropertyFallback(propVal, ce.fallbackMode, ce.defaultVal);
             }
+            case TGT_COL_REF: {
+                Object val = (targetValues != null && ce.tgtColSlot >= 0 && ce.tgtColSlot < targetValues.length)
+                        ? targetValues[ce.tgtColSlot] : null;
+                return applyFallback(val, ce.fallbackMode, ce.defaultVal);
+            }
+            case TGT_DICT: {
+                Object srcVal = (targetValues != null && ce.tgtColSlot >= 0 && ce.tgtColSlot < targetValues.length)
+                        ? targetValues[ce.tgtColSlot] : null;
+                if (ctx != null && srcVal != null) {
+                    String mapped = ctx.lookupDict(ce.arg1, String.valueOf(srcVal), null);
+                    if (mapped != null) {
+                        return mapped;
+                    }
+                }
+                return ce.defaultProducer != null ? ce.defaultProducer.eval(row, targetValues, env) : null;
+            }
+            case TGT_DECODE:
+                return ce.tgtDecode != null ? ce.tgtDecode.eval(row, targetValues, env) : null;
+            case TGT_RULE_CHAIN:
+                return ce.tgtRuleChain != null ? ce.tgtRuleChain.eval(row, targetValues, env) : null;
             case AVIATOR:
             default:
                 return ce.aviatorExpr != null ? ce.aviatorExpr.execute(env) : null;
@@ -3429,14 +5549,14 @@ public class TransformEngine {
 
     private Object resolveCompiledField(CompiledFieldPlan fp, RowData row, RowSchema schema,
                                         ReusableRowEnv env, TransformContext ctx, boolean stripNul,
-                                        TypeMapper targetTypeMapper) {
+                                        TypeMapper targetTypeMapper, Object[] targetValues) {
         Object val;
         switch (fp.mode) {
             case CONST:
                 val = fp.constVal;
                 break;
             case EXPR:
-                val = evalCompiledExpr(fp.expr, row, env, ctx);
+                val = evalCompiledExpr(fp.expr, row, env, ctx, targetValues);
                 break;
             case DICT: {
                 Object src = fp.sourceColIdx >= 0 ? row.get(fp.sourceColIdx) : getSourceVal(fp.sourceCol, row, schema);
@@ -4391,6 +6511,20 @@ public class TransformEngine {
                                                     TargetLookupProvider sourceLookup,
                                                     IdMapStore idMapStore,
                                                     TableSequenceProvider tableSequenceProvider) {
+        return evalExpressionSandbox(expr, mode, sampleRows, dicts, contextVars,
+                targetLookup, sourceLookup, idMapStore, tableSequenceProvider, null);
+    }
+
+    public List<ExprEvalItem> evalExpressionSandbox(String expr,
+                                                    String mode,
+                                                    List<Map<String, Object>> sampleRows,
+                                                    Map<String, Map<String, String>> dicts,
+                                                    List<MappingJobDsl.ContextVarSpec> contextVars,
+                                                    TargetLookupProvider targetLookup,
+                                                    TargetLookupProvider sourceLookup,
+                                                    IdMapStore idMapStore,
+                                                    TableSequenceProvider tableSequenceProvider,
+                                                    List<Map<String, Object>> targetRows) {
         List<ExprEvalItem> out = new ArrayList<ExprEvalItem>();
         String trimmed = expr != null ? expr.trim() : "";
         if (trimmed.isEmpty()) {
@@ -4443,11 +6577,13 @@ public class TransformEngine {
         }
         SequenceBlockAllocator mockSeq = new SequenceBlockAllocator();
         SequenceBlockAllocator.ThreadLocalSequence seqView = mockSeq.newShardSequenceView();
-        List<Map<String, Object>> rows = (sampleRows != null && !sampleRows.isEmpty())
-                ? sampleRows : Collections.singletonList(Collections.<String, Object>emptyMap());
-        int limit = Math.min(rows.size(), 10);
+        int rowCount = (sampleRows != null && !sampleRows.isEmpty())
+                ? sampleRows.size()
+                : ((targetRows != null && !targetRows.isEmpty()) ? targetRows.size() : 1);
+        int limit = Math.min(rowCount, 10);
         for (int i = 0; i < limit; i++) {
-            Map<String, Object> rawRow = rows.get(i);
+            Map<String, Object> rawRow = (sampleRows != null && i < sampleRows.size())
+                    ? sampleRows.get(i) : Collections.<String, Object>emptyMap();
             Map<String, Object> env = new HashMap<String, Object>();
             if (rawRow != null) {
                 for (Map.Entry<String, Object> e : rawRow.entrySet()) {
@@ -4500,6 +6636,19 @@ public class TransformEngine {
                     ctxMap.put(cName, null);
                     rowCtxErrors.put(cName, ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
                 }
+            }
+            Map<String, Object> rawTargetRow = (targetRows != null && i < targetRows.size())
+                    ? targetRows.get(i) : null;
+            if (rawTargetRow != null && !rawTargetRow.isEmpty()) {
+                LinkedHashMap<String, Object> orderedTarget = new LinkedHashMap<String, Object>(Math.max(4, rawTargetRow.size() * 2));
+                for (Map.Entry<String, Object> te : rawTargetRow.entrySet()) {
+                    if (te.getKey() != null && !te.getKey().startsWith("__")) {
+                        orderedTarget.put(te.getKey(), te.getValue());
+                    }
+                }
+                env.put("$tgt", new TargetLookupCache.CaseInsensitiveRowMap(orderedTarget));
+            } else {
+                env.put("$tgt", Collections.<String, Object>emptyMap());
             }
 
             ExprEvalItem item = new ExprEvalItem();

@@ -9,6 +9,7 @@ export type PickerHelpTab =
   | 'PARENT_PK'
   | 'TARGET_LOOKUP'
   | 'SOURCE_LOOKUP'
+  | 'TARGET_DERIVE'
   | 'ID_GEN'
   | 'CONST_EXPR';
 
@@ -17,8 +18,11 @@ export type PickerHelpKey =
   | 'TAB_PARENT_PK'
   | 'TAB_TARGET_LOOKUP'
   | 'TAB_SOURCE_LOOKUP'
+  | 'TAB_TARGET_DERIVE'
   | 'TAB_ID_GEN'
   | 'TAB_CONST_EXPR'
+  | 'TARGET_DERIVE_RULES'
+  | 'TARGET_DERIVE_PERF'
   | 'DIRECT_UPGRADE'
   | 'SPLIT_SHARED_PK'
   | 'PARENT_SELECT_JOB'
@@ -106,6 +110,43 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
       '静态维表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
     ],
   },
+  TAB_TARGET_DERIVE: {
+    title: '联动本表字段',
+    badge: '同表推导',
+    tone: 'violet',
+    what: '读取本目标表里另一列已转换好的最终值（$tgt.A），通过分支规则、字典翻译、直接复用或公式推导出当前列的值。',
+    when: '本表列 A 经过字典翻译、查新库或清洗才得到新值，而列 B 需要按列 A 的不同新值呈现不同结果时使用。',
+    example: '先算出本表 CUST_TYPE（01/02）→ 本列按 CUST_TYPE="01" 输出"个人"、"02" 输出"企业"，其余输出"其他"',
+    tips: [
+      '引擎自动按字段依赖拓扑排序计算，不受表格上下行顺序影响，支持 A → B → C 链式推导。',
+      '分支规则 / 字典翻译 / 直接复用均走编译期零 Aviator 快路径，百万行迁移几乎无额外开销。',
+      '禁止循环依赖（如 A 依赖 B 且 B 依赖 A），下拉框会自动置灰会形成闭环的列。',
+    ],
+  },
+  TARGET_DERIVE_RULES: {
+    title: '分支规则配置',
+    badge: '可视化条件',
+    tone: 'violet',
+    what: '自上而下依次判断本表列 A 的取值，命中首条规则即输出对应结果，全部未命中则走「其他情况（兜底默认）」。',
+    when: '需要按 A 的枚举值、多值命中 (IN)、数值比较 (> / >= / < / <=)、包含/前后缀或判空输出不同结果时使用。',
+    example: '全部为单值「等于」时自动编译为高性能 decode($tgt.A, ...)；混合区间/包含/IN 时编译为短路三元链。',
+    tips: [
+      '已加载抽样数据时，点击「从样本提取取值」可一键把 A 的真实样例值填成分支行。',
+      '可上下调整分支优先级，更具体的条件建议放在上方。',
+    ],
+  },
+  TARGET_DERIVE_PERF: {
+    title: '同表联动计算与性能说明',
+    badge: '百万行快路径',
+    tone: 'green',
+    what: '同表联动按依赖拓扑顺序逐列求值，读取的始终是上游目标列经过清洗与类型转换后的最终值。',
+    when: '在百万级大表场景下做链式推导或反查条件引用本表列（$tgt.A）时了解性能与限制。',
+    tips: [
+      '直接复用、字典翻译、decode 及分支规则链均为纯 Java 编译快路径（无 Aviator 反射与 per-row Map 分配）。',
+      '「查新库/查老库」条件选用「本表字段」时，不走老库 SQL 下推，但仍自动启用 5 万条 LRU 缓存与维表全量预热。',
+      '$tgt. 仅允许用于目标表字段映射公式，禁止在公共临时变量（$ctx）或条件写入（routeCondition）中引用。',
+    ],
+  },
   TAB_ID_GEN: {
     title: '自动生成 ID',
     badge: '主键 / 单号',
@@ -191,7 +232,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
   LOOKUP_CONDITIONS: {
     title: '匹配条件',
     what: '按什么条件去查记录，多条条件需要同时满足（AND）。',
-    when: '右侧选「老表字段」表示按每行数据动态查；选「固定值」表示固定过滤条件（如状态 = 1）。',
+    when: '右侧选「老表字段」按每行源数据动态查；选「本表字段」按本表已算出的目标列（$tgt.A）动态查；选「固定值」表示固定过滤条件（如状态 = 1）。',
   },
   LOOKUP_ORDER: {
     title: '多条时按哪列排序',
@@ -335,6 +376,7 @@ const TAB_HELP_MAP: Record<PickerHelpTab, PickerHelpKey> = {
   PARENT_PK: 'TAB_PARENT_PK',
   TARGET_LOOKUP: 'TAB_TARGET_LOOKUP',
   SOURCE_LOOKUP: 'TAB_SOURCE_LOOKUP',
+  TARGET_DERIVE: 'TAB_TARGET_DERIVE',
   ID_GEN: 'TAB_ID_GEN',
   CONST_EXPR: 'TAB_CONST_EXPR',
 };
@@ -467,6 +509,15 @@ const SELECTION_GUIDE_ROWS: SelectionGuideRow[] = [
     highlight: '无需强拼主表 JOIN',
   },
   {
+    key: 'target_derive',
+    need: '按本目标表里另一列已算出的新值（$tgt.A）做分支规则、二次字典或联动推导',
+    example: '如：新表 CUST_TYPE 算出 01/02 后，本列按 01→个人、02→企业 自动推导',
+    tab: 'TARGET_DERIVE',
+    tabLabel: '联动本表字段',
+    tone: 'violet',
+    highlight: '拓扑排序 · 百万行零开销快路径',
+  },
+  {
     key: 'id_gen',
     need: '给新表生成新主键或带前缀补零的业务单号',
     example: '如：ORD-000001、自增数字、雪花 ID、有序 UUIDv7',
@@ -523,7 +574,7 @@ export function PickerSelectionGuideTrigger({ activeTab, onPickTab }: PickerSele
             <Sparkles size={14} strokeWidth={2} color="var(--brand-primary)" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
               <b>快速选型：</b>
-              照搬选「<b>老表字段</b>」；外键换主表新 ID 选「<b>关联主表ID</b>」；查新/老库其他表选「<b>查新库/查老库表</b>」；重新发号选「<b>自动生成ID</b>」；固定默认值或复杂计算选「<b>固定值 / 公式</b>」。
+              照搬选「<b>老表字段</b>」；外键换主表新 ID 选「<b>关联主表ID</b>」；查新/老库其他表选「<b>查新库/查老库表</b>」；按本表已算列推导选「<b>联动本表字段</b>」；重新发号选「<b>自动生成ID</b>」；固定默认值或复杂计算选「<b>固定值 / 公式</b>」。
             </div>
           </div>
 
