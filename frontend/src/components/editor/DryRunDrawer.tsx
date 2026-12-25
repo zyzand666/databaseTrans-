@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Button, Card, Drawer, Input, Segmented, Select, Space, Spin, Switch, Table, Tabs, Tooltip, message } from 'antd';
-import { ArrowUpRight, Copy, Download, RefreshCw, Search, ShieldCheck } from 'lucide-react';
-import type { DryRunResult } from '../../types/migrator';
+import { ArrowUpRight, Copy, Database, Download, RefreshCw, Search, ShieldCheck, Zap } from 'lucide-react';
+import type { DryRunResult, LookupDiagnosticsItem } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { lookupRowValue } from './inlineSampleEval';
@@ -179,6 +179,28 @@ export default function DryRunDrawer({
       ? result.errors
       : result.errors.slice(0, 6)
     : [];
+
+  const activeLookupDiagnostics: LookupDiagnosticsItem[] = (result?.lookupDiagnostics || []).filter(
+    (item) => item && item.totalRequests > 0
+  );
+
+  const lookupWarningMessages = activeLookupDiagnostics.flatMap((diag) => {
+    const sideLabel = diag.side === 'SOURCE' ? '查老库' : '查新库';
+    const items = (diag.warnings || []).filter(Boolean).map((w) => `[${sideLabel}] ${w}`);
+    if (items.length === 0 && (diag.slowQueryCount > 0 || diag.errorCount > 0)) {
+      const parts: string[] = [];
+      if (diag.slowQueryCount > 0) {
+        parts.push(
+          `检测到 ${diag.slowQueryCount} 次慢查询（峰值 ${Math.round(diag.maxQueryMs)}ms），建议检查匹配列索引`
+        );
+      }
+      if (diag.errorCount > 0) {
+        parts.push(`查表失败 ${diag.errorCount} 次`);
+      }
+      items.push(`[${sideLabel}] ${parts.join('；')}`);
+    }
+    return items;
+  });
 
   return (
     <Drawer
@@ -428,6 +450,241 @@ export default function DryRunDrawer({
                   : `抽样 ${result.sourceRows.length} 条老库记录全部转换通过，无异常！`
               }
             />
+          )}
+
+          {activeLookupDiagnostics.length > 0 && (
+            <div
+              className="form-section-group"
+              style={{
+                padding: '10px 12px',
+                marginBottom: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <div className="form-section-title" style={{ marginBottom: 0 }}>
+                  查表性能诊断
+                </div>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                  自动合并批次 <span className="mono">IN</span> 预取与小表全量预热
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {activeLookupDiagnostics.map((diag) => {
+                  const isSource = diag.side === 'SOURCE';
+                  const dbQueries = (diag.batchSqlCount || 0) + (diag.pointSqlCount || 0);
+                  const totalHits = Math.min(
+                    diag.totalRequests,
+                    (diag.cacheHits || 0) + (diag.preloadHits || 0)
+                  );
+                  const hitRatePct =
+                    diag.totalRequests > 0
+                      ? Math.round((totalHits / diag.totalRequests) * 1000) / 10
+                      : 0;
+                  const hitRateLabel = Number.isInteger(hitRatePct)
+                    ? `${hitRatePct}%`
+                    : `${hitRatePct.toFixed(1)}%`;
+                  const hasPreload =
+                    (diag.preloadHits || 0) > 0 || (diag.preloadedTables?.length || 0) > 0;
+                  const hasBatchIn =
+                    (diag.batchSqlCount || 0) > 0 || (diag.batchPrefetchedKeys || 0) > 0;
+                  const isPurePreload = dbQueries === 0 && (diag.preloadHits || 0) > 0;
+                  const formatMs = (ms: number) =>
+                    ms > 0 && ms < 10 ? `${Number(ms.toFixed(1))}ms` : `${Math.round(ms || 0)}ms`;
+                  const avgMsText = formatMs(diag.avgQueryMs || 0);
+                  const maxMsText = formatMs(diag.maxQueryMs || 0);
+                  const totalMsText = formatMs(diag.totalQueryMs || 0);
+
+                  return (
+                    <div
+                      key={diag.side}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--bg-surface)',
+                        border: '1px solid var(--border-muted)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                        }}
+                      >
+                        <Space size={6} wrap>
+                          <StatusPill tone={isSource ? 'amber' : 'green'}>
+                            {isSource ? (
+                              <Database size={11} strokeWidth={2} />
+                            ) : (
+                              <Search size={11} strokeWidth={2} />
+                            )}
+                            <span>{isSource ? '查老库' : '查新库'}</span>
+                          </StatusPill>
+                          {hasPreload && (
+                            <StatusPill tone="violet">
+                              <Zap size={11} strokeWidth={2} />
+                              <span>全量预热</span>
+                            </StatusPill>
+                          )}
+                          {hasBatchIn && <StatusPill tone="blue">批量预取 IN</StatusPill>}
+                          {!hasPreload && !hasBatchIn && (
+                            <StatusPill tone="neutral">单点查询</StatusPill>
+                          )}
+                          {diag.slowQueryCount > 0 && (
+                            <StatusPill tone="amber" mono>
+                              慢查询 {diag.slowQueryCount}
+                            </StatusPill>
+                          )}
+                          {diag.errorCount > 0 && (
+                            <StatusPill tone="red" mono>
+                              异常 {diag.errorCount}
+                            </StatusPill>
+                          )}
+                        </Space>
+
+                        <Space size={12} wrap style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+                          <Tooltip
+                            title={`批量 IN SQL: ${diag.batchSqlCount} 次（预取 ${diag.batchPrefetchedKeys} 个键）· 单点 SQL: ${diag.pointSqlCount} 次 · 缓存命中: ${diag.cacheHits} · 预热命中: ${diag.preloadHits}`}
+                          >
+                            {isPurePreload ? (
+                              <span>
+                                预热{' '}
+                                <span
+                                  className="mono"
+                                  style={{ fontWeight: 600, color: 'var(--text-primary)' }}
+                                >
+                                  0
+                                </span>{' '}
+                                次点查 /{' '}
+                                <span className="mono" style={{ color: 'var(--text-primary)' }}>
+                                  {diag.totalRequests}
+                                </span>{' '}
+                                次请求
+                              </span>
+                            ) : (
+                              <span>
+                                实际查库{' '}
+                                <span
+                                  className="mono"
+                                  style={{ fontWeight: 600, color: 'var(--text-primary)' }}
+                                >
+                                  {dbQueries}
+                                </span>{' '}
+                                次 /{' '}
+                                <span className="mono" style={{ color: 'var(--text-primary)' }}>
+                                  {diag.totalRequests}
+                                </span>{' '}
+                                次请求
+                              </span>
+                            )}
+                          </Tooltip>
+                          <span>
+                            命中率{' '}
+                            <StatusPill
+                              tone={hitRatePct >= 80 ? 'green' : hitRatePct >= 50 ? 'blue' : 'neutral'}
+                              mono
+                            >
+                              {hitRateLabel}
+                            </StatusPill>
+                          </span>
+                          <Tooltip
+                            title={
+                              isPurePreload
+                                ? `小表预热累计耗时 ${totalMsText}（单次均 ${avgMsText} / 峰 ${maxMsText}），行级查表 0 次 DB 往返`
+                                : `查库累计耗时 ${totalMsText}`
+                            }
+                          >
+                            {isPurePreload ? (
+                              <span>
+                                预热耗时{' '}
+                                <span
+                                  className="mono"
+                                  style={{ fontWeight: 600, color: 'var(--text-primary)' }}
+                                >
+                                  {totalMsText}
+                                </span>
+                              </span>
+                            ) : (
+                              <span>
+                                耗时{' '}
+                                <span
+                                  className="mono"
+                                  style={{ fontWeight: 600, color: 'var(--text-primary)' }}
+                                >
+                                  均 {avgMsText}
+                                </span>{' '}
+                                /{' '}
+                                <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                                  峰 {maxMsText}
+                                </span>
+                              </span>
+                            )}
+                          </Tooltip>
+                        </Space>
+                      </div>
+
+                      {diag.preloadedTables && diag.preloadedTables.length > 0 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            fontSize: 'var(--fs-xs)',
+                            color: 'var(--text-muted)',
+                            paddingTop: 2,
+                            borderTop: '1px dashed var(--border-muted)',
+                          }}
+                        >
+                          <span>已预热小表：</span>
+                          {diag.preloadedTables.map((tbl) => (
+                            <span key={tbl} className="code-inline">
+                              {tbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {lookupWarningMessages.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ borderRadius: 6, padding: '6px 10px' }}
+                  message={
+                    lookupWarningMessages.length === 1 ? (
+                      <span style={{ fontSize: 'var(--fs-xs)' }}>{lookupWarningMessages[0]}</span>
+                    ) : (
+                      <ul style={{ margin: 0, paddingLeft: 16, fontSize: 'var(--fs-xs)' }}>
+                        {lookupWarningMessages.map((msg, idx) => (
+                          <li key={idx}>{msg}</li>
+                        ))}
+                      </ul>
+                    )
+                  }
+                />
+              )}
+            </div>
           )}
 
           <Card

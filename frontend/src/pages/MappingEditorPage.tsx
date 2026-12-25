@@ -109,6 +109,7 @@ import {
   applyFieldIntent,
   classifyContextVars,
   cleanupManagedContextVarsAfterTargetRemoval,
+  detachFieldFromRichIntent,
   syncRouteGuardForTarget,
   type ApplyFieldIntentOptions,
   type SourceIntent,
@@ -5777,12 +5778,17 @@ export default function MappingEditorPage() {
 
   const handleGridChangeMode = useCallback(
     (uid: string, mode: FieldMappingSpec['mode']) => {
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({
-        ...row,
-        mode,
-        transforms: mode === 'CONST' ? [] : row.transforms,
-      }));
-      if (mode !== 'EXPR') {
+      let detached = false;
+      updateDsl((d) => {
+        const tgt = d.targets?.[activeTargetIdx];
+        if (!tgt) return d;
+        const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === uid);
+        if (fIdx < 0) return d;
+        const res = detachFieldFromRichIntent(d, activeTargetIdx, fIdx, mode);
+        detached = res.detachedFromRichIntent;
+        return d;
+      });
+      if (mode !== 'EXPR' || detached) {
         const key = `fm:${activeTargetIdx}:${uid}`;
         setExprValidations((prev) => {
           if (!(key in prev)) return prev;
@@ -5792,7 +5798,7 @@ export default function MappingEditorPage() {
         });
       }
     },
-    [activeTargetIdx, updateFieldByUid]
+    [activeTargetIdx, updateDsl]
   );
 
   const handleGridChangeSourceCol = useCallback(
@@ -5880,16 +5886,29 @@ export default function MappingEditorPage() {
     (sourceCol?: string) => {
       if (!smartPickerUid) return;
       const uid = smartPickerUid;
-      updateFieldByUid(activeTargetIdx, uid, (row) => ({
-        ...row,
-        mode: 'DICT',
-        sourceCol: sourceCol || row.sourceCol,
-      }));
+      updateDsl((d) => {
+        const tgt = d.targets?.[activeTargetIdx];
+        if (!tgt) return d;
+        const fIdx = tgt.fieldMappings.findIndex((f) => getRowUid(f) === uid);
+        if (fIdx < 0) return d;
+        detachFieldFromRichIntent(d, activeTargetIdx, fIdx, 'DICT');
+        if (sourceCol) {
+          tgt.fieldMappings[fIdx].sourceCol = sourceCol;
+        }
+        return d;
+      });
+      const key = `fm:${activeTargetIdx}:${uid}`;
+      setExprValidations((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
       window.setTimeout(() => {
         fieldGridRef.current?.focusCell(uid, 'clean');
       }, 60);
     },
-    [smartPickerUid, activeTargetIdx, updateFieldByUid]
+    [smartPickerUid, activeTargetIdx, updateDsl]
   );
 
   const handleGridChangeExpr = useCallback(

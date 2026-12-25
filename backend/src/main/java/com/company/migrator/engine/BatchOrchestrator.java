@@ -540,8 +540,6 @@ public class BatchOrchestrator {
         DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
         DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
         Map<String, Map<String, String>> dicts = dictService.loadProjectDicts(project.getId());
-        TargetLookupCache targetLookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
-        TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
         TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), objectMapper);
         final TableSequenceManager tableSequenceManager = new TableSequenceManager(
                 dsManager, targetDs, tgtDialect, project.getTargetSchema(), tableSeqCfg, false);
@@ -608,6 +606,14 @@ public class BatchOrchestrator {
 
             int maxConcurrentJobs = Math.max(1, properties.getMaxConcurrentJobs());
             boolean sshTunnelActive = dsManager.isSshTunnelEnabled(sourceDs) || dsManager.isSshTunnelEnabled(targetDs);
+            boolean sameDs = isSameDatasource(sourceDs, targetDs);
+            boolean anyJobUsesLookups = false;
+            for (MappingJobDsl candidateDsl : dslByCode.values()) {
+                if (LookupBatchPrefetcher.hasAnyLookups(candidateDsl)) {
+                    anyJobUsesLookups = true;
+                    break;
+                }
+            }
             int globalShards = resolveJvmMaxConcurrentShards();
             if (sshTunnelActive) {
                 int sshCap = Math.max(1, properties.getSshMaxConcurrentShards());
@@ -615,6 +621,20 @@ public class BatchOrchestrator {
                     log.info("SSH tunnel detected on batch {}: capping batch concurrent shards {} -> {}",
                             batch.getBatchNo(), globalShards, sshCap);
                     globalShards = sshCap;
+                }
+            }
+            int poolSize = dsManager.getConfiguredDynamicMaxPoolSize();
+            if (anyJobUsesLookups) {
+                int lookupBatchCap = computeLookupSafeParallelShards(poolSize, sameDs);
+                if (lookupBatchCap < globalShards) {
+                    log.info("DB lookups detected in batch {} (sameDs={}, poolSize={}): capping batch concurrent shards {} -> {}",
+                            batch.getBatchNo(), sameDs, poolSize, globalShards, lookupBatchCap);
+                    globalShards = lookupBatchCap;
+                }
+            } else if (sameDs) {
+                int sameDsCap = Math.max(1, (poolSize - 4) / 2);
+                if (sameDsCap < globalShards) {
+                    globalShards = sameDsCap;
                 }
             }
             final Semaphore batchShardPermits = new Semaphore(globalShards, true);
@@ -660,7 +680,7 @@ public class BatchOrchestrator {
                     inFlight++;
                     ecs.submit(() -> {
                         boolean ok = executeSingleJobRun(batch, project, sourceDs, targetDs, srcDialect, tgtDialect,
-                                jr, dsl, dicts, activeIdMapStore, targetLookupCache, sourceLookupCache, tableSequenceManager, handle, batchShardPermits, isResume);
+                                jr, dsl, dicts, activeIdMapStore, tableSequenceManager, handle, batchShardPermits, isResume);
                         return new JobOutcome(code, ok);
                     });
                 }
@@ -777,8 +797,6 @@ public class BatchOrchestrator {
             MigExecBatch batch, MigProject project, MigDatasource sourceDs, MigDatasource targetDs,
             DbDialect srcDialect, DbDialect tgtDialect, MigExecJobRun jr, MappingJobDsl dsl,
             Map<String, Map<String, String>> dicts, IdMapStore idMapStore,
-            TargetLookupCache targetLookupCache,
-            TargetLookupCache sourceLookupCache,
             TableSequenceManager tableSequenceManager,
             RunningBatchHandle handle, Semaphore batchShardPermits, boolean isResume) {
 
@@ -802,6 +820,37 @@ public class BatchOrchestrator {
         final TableSequenceManager.JobScopedSequenceView jobTableSeqView = tableSequenceManager != null
                 ? tableSequenceManager.newJobScopedView(jobTableSeqCodes)
                 : null;
+
+        final boolean sameDs = isSameDatasource(sourceDs, targetDs);
+        final int poolSize = dsManager.getConfiguredDynamicMaxPoolSize();
+        final boolean hasTargetLookups = LookupBatchPrefetcher.hasTargetLookups(dsl);
+        final boolean hasSourceLookups = LookupBatchPrefetcher.hasSourceLookups(dsl);
+        final boolean hasAnyLookups = hasTargetLookups || hasSourceLookups;
+        final int maxConcurrentLookupQueries = computeMaxConcurrentLookupQueries(
+                poolSize, sameDs, hasTargetLookups && hasSourceLookups);
+
+        final TargetLookupCache targetLookupCache = new TargetLookupCache(
+                dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow")
+                .configureRuntime(
+                        handle.cancelled,
+                        handle::registerActiveStatement,
+                        handle::unregisterActiveStatement,
+                        maxConcurrentLookupQueries,
+                        properties.getLookupCacheMaxEntries(),
+                        properties.getLookupQueryTimeoutSec(),
+                        properties.getLookupSlowQueryThresholdMs())
+                .setColumnMetaResolver(buildCachedColumnMetaResolver(project.getTargetDsId(), project.getTargetSchema()));
+        final TargetLookupCache sourceLookupCache = new TargetLookupCache(
+                dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
+                .configureRuntime(
+                        handle.cancelled,
+                        handle::registerActiveStatement,
+                        handle::unregisterActiveStatement,
+                        maxConcurrentLookupQueries,
+                        properties.getLookupCacheMaxEntries(),
+                        properties.getLookupQueryTimeoutSec(),
+                        properties.getLookupSlowQueryThresholdMs())
+                .setColumnMetaResolver(buildCachedColumnMetaResolver(project.getSourceDsId(), project.getSourceSchema()));
 
         List<PostSqlExecutor.PostSqlExecItem> accumulatedCleanReport = new ArrayList<PostSqlExecutor.PostSqlExecItem>();
 
@@ -1061,6 +1110,16 @@ public class BatchOrchestrator {
             if (sshTunnelActive) {
                 maxAllowedShards = Math.min(maxAllowedShards, Math.max(1, properties.getSshMaxConcurrentShards()));
             }
+            if (hasAnyLookups) {
+                int lookupSafeCap = computeLookupSafeParallelShards(poolSize, sameDs);
+                if (lookupSafeCap < maxAllowedShards) {
+                    log.info("Job {} uses DB lookups (sameDs={}, poolSize={}): capping parallelShards {} -> {}, maxConcurrentLookupQueries={}",
+                            jr.getJobCode(), sameDs, poolSize, maxAllowedShards, lookupSafeCap, maxConcurrentLookupQueries);
+                    maxAllowedShards = lookupSafeCap;
+                }
+            } else if (sameDs) {
+                maxAllowedShards = Math.min(maxAllowedShards, Math.max(1, (poolSize - 4) / 2));
+            }
             int parallelShards = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getParallelShards() > 0)
                     ? Math.min(dsl.getRuntimePolicy().getParallelShards(), maxAllowedShards)
                     : Math.min(defaultParallel, maxAllowedShards);
@@ -1106,6 +1165,37 @@ public class BatchOrchestrator {
 
             final AtomicInteger jobDirtyCounter = new AtomicInteger((int) jobDirty.get());
             final AtomicLong jobReadCounter = new AtomicLong(jobRead.get());
+
+            // 2b. Compile LookupBatchPrefetcher & preload small static lookup tables once before shard dispatch
+            final LookupBatchPrefetcher lookupPrefetcher = hasAnyLookups
+                    ? LookupBatchPrefetcher.compile(dsl, compiledSource.getColumnAliases())
+                    : null;
+            final int lookupBatchSize = properties.getLookupBatchSize();
+            if (lookupPrefetcher != null && !pendingShards.isEmpty()
+                    && !handle.cancelled.get() && !handle.paused.get()) {
+                int preloadThreshold = properties.getLookupSmallTablePreloadThreshold();
+                if (preloadThreshold > 0) {
+                    Set<String> activeWriteTargetTablesLower = new HashSet<String>();
+                    if (dsl.getTargets() != null) {
+                        for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                            if (ts == null || ts.getTable() == null || ts.getTable().trim().isEmpty()) {
+                                continue;
+                            }
+                            String tNameLow = ts.getTable().trim().toLowerCase(Locale.ROOT);
+                            activeWriteTargetTablesLower.add(tNameLow);
+                            String tSchema = (ts.getSchema() != null && !ts.getSchema().trim().isEmpty())
+                                    ? ts.getSchema().trim() : project.getTargetSchema();
+                            if (tSchema != null && !tSchema.trim().isEmpty()) {
+                                activeWriteTargetTablesLower.add(
+                                        tSchema.trim().toLowerCase(Locale.ROOT) + "." + tNameLow);
+                            }
+                        }
+                    }
+                    lookupPrefetcher.preloadSmallTables(
+                            targetLookupCache, sourceLookupCache,
+                            activeWriteTargetTablesLower, preloadThreshold, handle.cancelled);
+                }
+            }
 
             // Acquire per-job, per-batch and JVM-global shard permits BEFORE submitting to etlShardExecutor
             // to eliminate head-of-line thread starvation and prevent HikariCP pool exhaustion across concurrent batches.
@@ -1188,6 +1278,8 @@ public class BatchOrchestrator {
                                 pipeOpts.setEnableStagingUpsert(properties.isEnableStagingUpsert());
                                 pipeOpts.setEnableClientNotNullPrecheck(properties.isEnableClientNotNullPrecheck());
                                 pipeOpts.setMetrics(shardMetrics);
+                                pipeOpts.setLookupPrefetcher(lookupPrefetcher);
+                                pipeOpts.setLookupBatchSize(lookupBatchSize);
                                 ShardPipelineWorker.ShardMetrics m = worker.runShard(
                                         sConn, tConn, srcDialect, trackingTgtDialect, compiledSource, spec, dsl,
                                         project.getTargetSchema(), targetColMetas, transformEngine, tCtx, dirtySink,
@@ -1452,6 +1544,110 @@ public class BatchOrchestrator {
             jr.setEndTime(LocalDateTime.now());
             jobRunMapper.updateById(jr);
             return false;
+        } finally {
+            logLookupDiagnosticsSummary(jr.getJobCode(), targetLookupCache);
+            logLookupDiagnosticsSummary(jr.getJobCode(), sourceLookupCache);
+        }
+    }
+
+    private static boolean isSameDatasource(MigDatasource sourceDs, MigDatasource targetDs) {
+        return sourceDs != null && targetDs != null
+                && sourceDs.getId() != null && sourceDs.getId().equals(targetDs.getId());
+    }
+
+    private static int computeLookupSafeParallelShards(int poolSize, boolean sameDs) {
+        int effectivePool = Math.max(6, poolSize);
+        return Math.max(1, (effectivePool - 4) / (sameDs ? 4 : 3));
+    }
+
+    private static int computeMaxConcurrentLookupQueries(int poolSize, boolean sameDs, boolean bothSidesActive) {
+        int effectivePool = Math.max(6, poolSize);
+        if (sameDs) {
+            return bothSidesActive ? Math.max(2, effectivePool / 6) : Math.max(2, effectivePool / 4);
+        }
+        return Math.max(2, effectivePool / 3);
+    }
+
+    private java.util.function.BiFunction<String, String, ColumnMeta> buildCachedColumnMetaResolver(
+            final Long dsId, final String defaultSchema) {
+        final ConcurrentHashMap<String, Map<String, ColumnMeta>> tableColCache =
+                new ConcurrentHashMap<String, Map<String, ColumnMeta>>();
+        return (tableName, colName) -> {
+            if (dsId == null || metadataService == null || tableName == null || colName == null) {
+                return null;
+            }
+            String cleanTbl = stripIdentQuotes(tableName.trim());
+            String cleanCol = stripIdentQuotes(colName.trim());
+            if (cleanTbl.isEmpty() || cleanCol.isEmpty()) {
+                return null;
+            }
+            String schema = defaultSchema;
+            String bareTable = cleanTbl;
+            int dot = cleanTbl.indexOf('.');
+            if (dot > 0 && dot < cleanTbl.length() - 1) {
+                schema = stripIdentQuotes(cleanTbl.substring(0, dot).trim());
+                bareTable = stripIdentQuotes(cleanTbl.substring(dot + 1).trim());
+            }
+            String cacheKey = (schema != null ? schema.trim().toUpperCase(Locale.ROOT) : "")
+                    + "|" + bareTable.toUpperCase(Locale.ROOT);
+            Map<String, ColumnMeta> colsByLower = tableColCache.get(cacheKey);
+            if (colsByLower == null) {
+                colsByLower = loadTableColumnMetaMap(dsId, schema, bareTable);
+                tableColCache.putIfAbsent(cacheKey, colsByLower);
+            }
+            return colsByLower.get(cleanCol.toLowerCase(Locale.ROOT));
+        };
+    }
+
+    private Map<String, ColumnMeta> loadTableColumnMetaMap(Long dsId, String schema, String table) {
+        try {
+            TableMeta tm = metadataService.inspectTable(dsId, schema, table);
+            if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
+                Map<String, ColumnMeta> map = new HashMap<String, ColumnMeta>(tm.getColumns().size() * 2);
+                for (ColumnMeta c : tm.getColumns()) {
+                    if (c != null && c.getName() != null) {
+                        map.put(c.getName().trim().toLowerCase(Locale.ROOT), c);
+                    }
+                }
+                return Collections.unmodifiableMap(map);
+            }
+        } catch (Exception e) {
+            log.debug("Lookup column metadata resolution skipped for dsId={} {}.{}: {}",
+                    dsId, schema, table, e.getMessage());
+        }
+        return Collections.emptyMap();
+    }
+
+    private static String stripIdentQuotes(String raw) {
+        if (raw == null || raw.length() < 2) {
+            return raw == null ? "" : raw;
+        }
+        char first = raw.charAt(0);
+        char last = raw.charAt(raw.length() - 1);
+        if ((first == '"' && last == '"')
+                || (first == '`' && last == '`')
+                || (first == '[' && last == ']')) {
+            return raw.substring(1, raw.length() - 1);
+        }
+        return raw;
+    }
+
+    private void logLookupDiagnosticsSummary(String jobCode, TargetLookupCache cache) {
+        if (cache == null) {
+            return;
+        }
+        try {
+            TargetLookupCache.LookupDiagnosticsSnapshot snap = cache.snapshotDiagnostics();
+            if (snap == null || snap.getTotalRequests() <= 0L) {
+                return;
+            }
+            log.info("Job {} {}", jobCode, snap.formatSummary());
+            if (snap.getWarnings() != null && !snap.getWarnings().isEmpty()) {
+                for (String w : snap.getWarnings()) {
+                    log.warn("Job {} lookup warning: {}", jobCode, w);
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 

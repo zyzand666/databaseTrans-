@@ -39,4 +39,11 @@ public class MigratorProperties {
     private long sshConnectionTimeoutMs = 45000L;
     private int sshMinimumIdle = 4;
     private int oracleReadTimeoutMs = 300000;
+
+    // Lookup Acceleration & Safety (dbLookup / targetRow / targetSql / sourceRow / sourceSql)
+    private int lookupCacheMaxEntries = 200000;
+    private int lookupBatchSize = 300;
+    private int lookupSmallTablePreloadThreshold = 50000;
+    private int lookupQueryTimeoutSec = 15;
+    private long lookupSlowQueryThresholdMs = 500L;
 }

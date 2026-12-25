@@ -4,45 +4,107 @@ import com.company.migrator.common.BizException;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.spi.DbDialect;
+import com.company.migrator.spi.impl.generic.GenericTypeMapper;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
 import java.io.IOException;
 import java.io.Reader;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
+import java.sql.SQLTransientException;
+import java.sql.Statement;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 线程安全的数据库实时反查 LRU 缓存，支撑 Aviator 表达式函数：
+ * High-concurrency, RTT-minimal database lookup cache and batch/preload acceleration engine, backing Aviator functions:
  * - dbLookup(table, lookupCol, keyVal, returnCol[, defaultVal])
- * - targetSql(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行第 1 列标量值
- * - targetRow(readOnlySql, param1, ...)  — 参数化只读查询目标库并返回第 1 行 Map（支持多列一次取回 + $ctx 复用）
- * - sourceSql(readOnlySql, param1, ...)  — 参数化只读查询源库（老库）并返回第 1 行第 1 列标量值
- * - sourceRow(readOnlySql, param1, ...)  — 参数化只读查询源库（老库）并返回第 1 行 Map（支持多列一次取回 + $ctx 复用）
+ * - targetSql(readOnlySql, param1, ...)  — parameterized read-only target query returning scalar (row 1 col 1)
+ * - targetRow(readOnlySql, param1, ...)  — parameterized read-only target query returning row 1 Map
+ * - sourceSql(readOnlySql, param1, ...)  — parameterized read-only source query returning scalar (row 1 col 1)
+ * - sourceRow(readOnlySql, param1, ...)  — parameterized read-only source query returning row 1 Map
+ *
+ * Key optimizations:
+ * 1. Zero per-query setReadOnly()/getSchema()/applySessionSchema() RTTs (pool schema probed lazily once).
+ * 2. Safe dialect Top-1 pushdown via SqlQuoter.wrapLimit(..., 1) with transparent fallback on exotic SQL.
+ * 3. Lock-free ConcurrentHashMap bounded cache + Single-Flight deduplication + concurrency Semaphore + cancel hooks.
+ * 4. Optional ColumnMeta-aware parameter type coercion preventing index-disabling implicit conversions.
+ * 5. Chunked IN (...) batch prefetch & small-table full memory preload with full diagnostics telemetry.
  */
 @Slf4j
 public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
     private static final Object NULL_SENTINEL = new Object();
     private static final String PARAM_NULL_MARKER = "\u0000NULL";
-    private static final int MAX_CACHE_ENTRIES = 50_000;
-    private static final int QUERY_TIMEOUT_SEC = 10;
+    private static final String SCHEMA_NONE_SENTINEL = "\u0000NONE";
+    private static final String SCHEMA_DRIFTED_SENTINEL = "\u0000DRIFTED";
+    private static final int DEFAULT_MAX_CACHE_ENTRIES = 200_000;
+    private static final int DEFAULT_QUERY_TIMEOUT_SEC = 15;
+    private static final long DEFAULT_SLOW_QUERY_THRESHOLD_MS = 500L;
+    private static final int DEFAULT_BATCH_SIZE = 300;
+    private static final int MAX_BATCH_SIZE = 500;
+    private static final int MAX_SQL_ANALYSIS_CACHE = 4096;
+    private static final String KEY_COL_ALIAS = "MIG_LKP_KEY_X";
+    private static final String KEY_COL_PREFIX = "MIG_LKP_KEY_";
+    private static final String RN_COL_ALIAS = "MIG_LKP_RN_X";
+    private static final String ORD_COL_ALIAS = "MIG_LKP_ORD_X";
+    private static final String COMPOSITE_KEY_SEP = "\u0002";
+
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z0-9_$.]+$");
-    private static final Pattern READONLY_SELECT_START = Pattern.compile("(?is)^(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\r\\n]*(?:\\r\\n|\\r|\\n))*(SELECT|WITH)\\b");
+    private static final Pattern RESTORABLE_SCHEMA_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]{0,63}$");
+    private static final Pattern URL_SCHEMA_PARAM = Pattern.compile("(?i)(?:[?&;])(?:currentSchema|schema)=([^&;]+)");
+    private static final Pattern READONLY_SELECT_START = Pattern.compile(
+            "(?is)^(?:\\s|/\\*[\\s\\S]*?\\*/|--[^\\r\\n]*(?:\\r\\n|\\r|\\n))*(SELECT|WITH)\\b");
+    private static final Pattern SIMPLE_FROM_TABLE = Pattern.compile(
+            "(?is)\\bFROM\\s+([`\"A-Za-z0-9_$.]+)");
+    private static final Pattern SQL_JOIN_KEYWORD = Pattern.compile("(?i)\\bJOIN\\b");
+    private static final Pattern SIMPLE_EQ_PARAM = Pattern.compile(
+            "(?is)(?:([`\"A-Za-z0-9_]+)\\.)?([`\"A-Za-z0-9_]+)\\s*=\\s*\\?");
     private static final String SQL_ERROR_CACHE_PREFIX = "ERR_SQL|";
 
     private static final class CachedQueryError {
@@ -64,7 +126,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
         CaseInsensitiveRowMap(LinkedHashMap<String, Object> orderedEntries) {
             this.canonical = Collections.unmodifiableMap(orderedEntries);
-            Map<String, String> index = new HashMap<String, String>(orderedEntries.size() * 2);
+            Map<String, String> index = new HashMap<String, String>(Math.max(4, orderedEntries.size() * 2));
             for (String key : orderedEntries.keySet()) {
                 if (key != null) {
                     String lower = key.toLowerCase(Locale.ROOT);
@@ -124,19 +186,569 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
+    /**
+     * Constant equality predicate attached to a batchable or preloadable lookup query.
+     */
+    public static final class ConstCondition {
+        private final String column;
+        private final String rawColumnSql;
+        private final Object value;
+
+        public ConstCondition(String column, Object value) {
+            this(column, column, value);
+        }
+
+        public ConstCondition(String column, String rawColumnSql, Object value) {
+            this.column = column;
+            this.rawColumnSql = (rawColumnSql != null && !rawColumnSql.trim().isEmpty()) ? rawColumnSql.trim() : column;
+            this.value = value;
+        }
+
+        public String getColumn() { return column; }
+        public String getRawColumnSql() { return rawColumnSql; }
+        public Object getValue() { return value; }
+    }
+
+    /**
+     * Specification for chunked IN (...) batch prefetching of simple targetRow/targetSql/sourceRow/sourceSql queries.
+     */
+    public static final class BatchQuerySpec {
+        private final String originalSql;
+        private final String schema;
+        private final String table;
+        private final String rawFromTableSql;
+        private final String matchCol;
+        private final String rawMatchColSql;
+        private final List<String> selectCols;
+        private final List<String> rawSelectColsSql;
+        private final List<ConstCondition> constConditions;
+        private final Object[] templateParams;
+        private final int matchParamIndex;
+        private final String orderByCol;
+        private final String rawOrderByColSql;
+        private final String orderDir;
+
+        public BatchQuerySpec(String originalSql,
+                              String schema,
+                              String table,
+                              String rawFromTableSql,
+                              String matchCol,
+                              String rawMatchColSql,
+                              List<String> selectCols,
+                              List<String> rawSelectColsSql,
+                              List<ConstCondition> constConditions,
+                              Object[] templateParams,
+                              int matchParamIndex,
+                              String orderByCol,
+                              String rawOrderByColSql,
+                              String orderDir) {
+            this.originalSql = originalSql != null ? originalSql.trim() : "";
+            this.schema = schema;
+            this.table = table;
+            this.rawFromTableSql = (rawFromTableSql != null && !rawFromTableSql.trim().isEmpty())
+                    ? rawFromTableSql.trim()
+                    : (schema != null && !schema.trim().isEmpty() ? schema.trim() + "." + table : table);
+            this.matchCol = matchCol;
+            this.rawMatchColSql = (rawMatchColSql != null && !rawMatchColSql.trim().isEmpty())
+                    ? rawMatchColSql.trim() : matchCol;
+            this.selectCols = selectCols != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(selectCols))
+                    : Collections.singletonList("*");
+            this.rawSelectColsSql = rawSelectColsSql != null && !rawSelectColsSql.isEmpty()
+                    ? Collections.unmodifiableList(new ArrayList<String>(rawSelectColsSql))
+                    : this.selectCols;
+            this.constConditions = constConditions != null
+                    ? Collections.unmodifiableList(new ArrayList<ConstCondition>(constConditions))
+                    : Collections.<ConstCondition>emptyList();
+            this.templateParams = templateParams != null ? templateParams.clone() : new Object[0];
+            this.matchParamIndex = matchParamIndex;
+            this.orderByCol = orderByCol;
+            this.rawOrderByColSql = (rawOrderByColSql != null && !rawOrderByColSql.trim().isEmpty())
+                    ? rawOrderByColSql.trim() : orderByCol;
+            this.orderDir = (orderDir != null && "DESC".equalsIgnoreCase(orderDir.trim())) ? "DESC" : "ASC";
+        }
+
+        public String getOriginalSql() { return originalSql; }
+        public String getSchema() { return schema; }
+        public String getTable() { return table; }
+        public String getRawFromTableSql() { return rawFromTableSql; }
+        public String getMatchCol() { return matchCol; }
+        public String getRawMatchColSql() { return rawMatchColSql; }
+        public List<String> getSelectCols() { return selectCols; }
+        public List<String> getRawSelectColsSql() { return rawSelectColsSql; }
+        public List<ConstCondition> getConstConditions() { return constConditions; }
+        public Object[] getTemplateParams() { return templateParams; }
+        public int getMatchParamIndex() { return matchParamIndex; }
+        public String getOrderByCol() { return orderByCol; }
+        public String getRawOrderByColSql() { return rawOrderByColSql; }
+        public String getOrderDir() { return orderDir; }
+
+        public String getTableForMeta() {
+            return (schema != null && !schema.trim().isEmpty()) ? (schema.trim() + "." + table) : table;
+        }
+    }
+
+    /**
+     * Binding describing a SQL query (targetRow/targetSql/sourceRow/sourceSql) satisfied by a preloaded table.
+     */
+    public static final class SqlPreloadBindingSpec {
+        private final String originalSql;
+        private final int[] matchParamIndices;
+        private final Object[] templateParams;
+        private final List<String> selectCols;
+
+        public SqlPreloadBindingSpec(String originalSql,
+                                     int[] matchParamIndices,
+                                     Object[] templateParams,
+                                     List<String> selectCols) {
+            this.originalSql = originalSql != null ? originalSql.trim() : "";
+            this.matchParamIndices = matchParamIndices != null ? matchParamIndices.clone() : new int[0];
+            this.templateParams = templateParams != null ? templateParams.clone() : new Object[0];
+            this.selectCols = selectCols != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(selectCols))
+                    : Collections.singletonList("*");
+        }
+
+        public String getOriginalSql() { return originalSql; }
+        public int[] getMatchParamIndices() { return matchParamIndices; }
+        public Object[] getTemplateParams() { return templateParams; }
+        public List<String> getSelectCols() { return selectCols; }
+    }
+
+    /**
+     * Binding describing a dbLookup(tableArg, matchCol, ..., returnCol) call satisfied by a preloaded table.
+     */
+    public static final class DbLookupPreloadBindingSpec {
+        private final String tableArg;
+        private final String matchCol;
+        private final String returnCol;
+
+        public DbLookupPreloadBindingSpec(String tableArg, String matchCol, String returnCol) {
+            this.tableArg = tableArg != null ? tableArg.trim() : "";
+            this.matchCol = matchCol != null ? matchCol.trim() : "";
+            this.returnCol = returnCol != null ? returnCol.trim() : "";
+        }
+
+        public String getTableArg() { return tableArg; }
+        public String getMatchCol() { return matchCol; }
+        public String getReturnCol() { return returnCol; }
+    }
+
+    /**
+     * Specification for full small-table preloading into memory.
+     */
+    public static final class PreloadSpec {
+        private final String schema;
+        private final String table;
+        private final String rawFromTableSql;
+        private final boolean quoteIdentifiers;
+        private final List<String> matchCols;
+        private final List<String> rawMatchColsSql;
+        private final List<String> selectCols;
+        private final List<String> rawSelectColsSql;
+        private final List<ConstCondition> constConditions;
+        private final String orderByCol;
+        private final String rawOrderByColSql;
+        private final String orderDir;
+        private final List<SqlPreloadBindingSpec> sqlBindings;
+        private final List<DbLookupPreloadBindingSpec> dbLookupBindings;
+
+        public PreloadSpec(String schema,
+                           String table,
+                           String rawFromTableSql,
+                           boolean quoteIdentifiers,
+                           List<String> matchCols,
+                           List<String> rawMatchColsSql,
+                           List<String> selectCols,
+                           List<String> rawSelectColsSql,
+                           List<ConstCondition> constConditions,
+                           String orderByCol,
+                           String rawOrderByColSql,
+                           String orderDir,
+                           List<SqlPreloadBindingSpec> sqlBindings,
+                           List<DbLookupPreloadBindingSpec> dbLookupBindings) {
+            this.schema = schema;
+            this.table = table;
+            this.rawFromTableSql = rawFromTableSql;
+            this.quoteIdentifiers = quoteIdentifiers;
+            this.matchCols = matchCols != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(matchCols))
+                    : Collections.<String>emptyList();
+            this.rawMatchColsSql = (rawMatchColsSql != null && !rawMatchColsSql.isEmpty())
+                    ? Collections.unmodifiableList(new ArrayList<String>(rawMatchColsSql))
+                    : this.matchCols;
+            this.selectCols = selectCols != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(selectCols))
+                    : Collections.singletonList("*");
+            this.rawSelectColsSql = (rawSelectColsSql != null && !rawSelectColsSql.isEmpty())
+                    ? Collections.unmodifiableList(new ArrayList<String>(rawSelectColsSql))
+                    : this.selectCols;
+            this.constConditions = constConditions != null
+                    ? Collections.unmodifiableList(new ArrayList<ConstCondition>(constConditions))
+                    : Collections.<ConstCondition>emptyList();
+            this.orderByCol = orderByCol;
+            this.rawOrderByColSql = (rawOrderByColSql != null && !rawOrderByColSql.trim().isEmpty())
+                    ? rawOrderByColSql.trim() : orderByCol;
+            this.orderDir = (orderDir != null && "DESC".equalsIgnoreCase(orderDir.trim())) ? "DESC" : "ASC";
+            this.sqlBindings = sqlBindings != null
+                    ? Collections.unmodifiableList(new ArrayList<SqlPreloadBindingSpec>(sqlBindings))
+                    : Collections.<SqlPreloadBindingSpec>emptyList();
+            this.dbLookupBindings = dbLookupBindings != null
+                    ? Collections.unmodifiableList(new ArrayList<DbLookupPreloadBindingSpec>(dbLookupBindings))
+                    : Collections.<DbLookupPreloadBindingSpec>emptyList();
+        }
+
+        public String getSchema() { return schema; }
+        public String getTable() { return table; }
+        public String getRawFromTableSql() { return rawFromTableSql; }
+        public boolean isQuoteIdentifiers() { return quoteIdentifiers; }
+        public List<String> getMatchCols() { return matchCols; }
+        public List<String> getRawMatchColsSql() { return rawMatchColsSql; }
+        public List<String> getSelectCols() { return selectCols; }
+        public List<String> getRawSelectColsSql() { return rawSelectColsSql; }
+        public List<ConstCondition> getConstConditions() { return constConditions; }
+        public String getOrderByCol() { return orderByCol; }
+        public String getRawOrderByColSql() { return rawOrderByColSql; }
+        public String getOrderDir() { return orderDir; }
+        public List<SqlPreloadBindingSpec> getSqlBindings() { return sqlBindings; }
+        public List<DbLookupPreloadBindingSpec> getDbLookupBindings() { return dbLookupBindings; }
+
+        public String getDisplayName() {
+            return (schema != null && !schema.trim().isEmpty()) ? (schema.trim() + "." + table) : table;
+        }
+    }
+
+    /**
+     * Serializable diagnostics snapshot aligned with frontend LookupDiagnosticsItem contract.
+     */
+    @Data
+    public static class LookupDiagnosticsSnapshot {
+        private String side;
+        private long totalRequests;
+        private long cacheHits;
+        private long preloadHits;
+        private long batchSqlCount;
+        private long batchPrefetchedKeys;
+        private long pointSqlCount;
+        private List<String> preloadedTables = new ArrayList<String>();
+        private double avgQueryMs;
+        private long maxQueryMs;
+        private long totalQueryMs;
+        private long slowQueryCount;
+        private long errorCount;
+        private List<String> warnings = new ArrayList<String>();
+
+        /**
+         * Concise one-line Chinese summary suitable for BatchOrchestrator INFO logs.
+         */
+        public String formatSummary() {
+            String sideLabel = "SOURCE".equalsIgnoreCase(side) ? "查老库" : "查新库";
+            long totalHits = cacheHits + preloadHits;
+            double hitRate = totalRequests > 0 ? (totalHits * 100.0) / totalRequests : 0.0;
+            StringBuilder sb = new StringBuilder(160);
+            sb.append('[').append(sideLabel).append("统计] ")
+                    .append("请求=").append(totalRequests)
+                    .append(", 预热命中=").append(preloadHits)
+                    .append(", 缓存命中=").append(cacheHits)
+                    .append(String.format(Locale.ROOT, " (总命中率=%.1f%%)", hitRate))
+                    .append(", 批量IN=").append(batchSqlCount).append("次(").append(batchPrefetchedKeys).append("键)")
+                    .append(", 单点SQL=").append(pointSqlCount).append("次")
+                    .append(", 平均耗时=").append(avgQueryMs).append("ms")
+                    .append(", 最长=").append(maxQueryMs).append("ms")
+                    .append(", 慢查询=").append(slowQueryCount).append("次")
+                    .append(", 异常=").append(errorCount).append("次");
+            if (preloadedTables != null && !preloadedTables.isEmpty()) {
+                sb.append(", 已预热表=").append(preloadedTables);
+            }
+            if (warnings != null && !warnings.isEmpty()) {
+                sb.append(", 诊断提示=").append(warnings);
+            }
+            return sb.toString();
+        }
+    }
+
+    private static final class PreloadedRowTable {
+        final Map<String, CaseInsensitiveRowMap> byExactKey;
+        final Map<String, CaseInsensitiveRowMap> byRtrimKey;
+        final Map<String, CaseInsensitiveRowMap> byNumericKey;
+        final Map<String, CaseInsensitiveRowMap> byTemporalKey;
+        final Map<String, CaseInsensitiveRowMap> byLowerKey;
+        final boolean[] keyPartNumeric;
+        final boolean[] keyPartTemporal;
+        final boolean caseInsensitiveFallback;
+        final boolean allColumns;
+        final Set<String> availableColsLower;
+
+        PreloadedRowTable(Map<String, CaseInsensitiveRowMap> byExactKey,
+                          Map<String, CaseInsensitiveRowMap> byRtrimKey,
+                          Map<String, CaseInsensitiveRowMap> byNumericKey,
+                          Map<String, CaseInsensitiveRowMap> byTemporalKey,
+                          Map<String, CaseInsensitiveRowMap> byLowerKey,
+                          boolean[] keyPartNumeric,
+                          boolean[] keyPartTemporal,
+                          boolean caseInsensitiveFallback,
+                          boolean allColumns,
+                          Set<String> availableColsLower) {
+            this.byExactKey = byExactKey;
+            this.byRtrimKey = byRtrimKey;
+            this.byNumericKey = byNumericKey;
+            this.byTemporalKey = byTemporalKey;
+            this.byLowerKey = byLowerKey;
+            this.keyPartNumeric = keyPartNumeric != null ? keyPartNumeric : new boolean[0];
+            this.keyPartTemporal = keyPartTemporal != null ? keyPartTemporal : new boolean[0];
+            this.caseInsensitiveFallback = caseInsensitiveFallback;
+            this.allColumns = allColumns;
+            this.availableColsLower = availableColsLower;
+        }
+
+        boolean hasColumn(String colName) {
+            if (allColumns) {
+                return true;
+            }
+            return colName != null && availableColsLower.contains(colName.trim().toLowerCase(Locale.ROOT));
+        }
+
+        CaseInsensitiveRowMap lookupSingle(Object rawKey) {
+            if (rawKey == null || byExactKey.isEmpty()) {
+                return null;
+            }
+            // On MySQL CI, byLowerKey holds the true CI-merged ORDER BY / first-wins row across case variants
+            if (caseInsensitiveFallback && rawKey instanceof String && !byLowerKey.isEmpty()) {
+                String low = rtrim((String) rawKey).toLowerCase(Locale.ROOT);
+                CaseInsensitiveRowMap ciRow = byLowerKey.get(low);
+                if (ciRow != null) {
+                    return ciRow;
+                }
+            }
+            String exact = canonicalSingleKey(rawKey);
+            CaseInsensitiveRowMap row = byExactKey.get(exact);
+            if (row != null) {
+                return row;
+            }
+            if (rawKey instanceof String) {
+                String rt = rtrim((String) rawKey);
+                if (!rt.equals(exact)) {
+                    row = byExactKey.get(rt);
+                    if (row != null) return row;
+                }
+                row = byRtrimKey.get(rt);
+                if (row != null) return row;
+                String num = tryCanonicalNumericString((String) rawKey);
+                if (num != null) {
+                    row = byNumericKey.get(num);
+                    if (row != null) return row;
+                }
+                String tm = tryCanonicalTemporalString((String) rawKey);
+                if (tm != null) {
+                    row = byTemporalKey.get(tm);
+                    if (row != null) return row;
+                }
+                if (caseInsensitiveFallback && !byLowerKey.isEmpty()) {
+                    row = byLowerKey.get(rt.toLowerCase(Locale.ROOT));
+                    if (row != null) return row;
+                }
+            } else if (rawKey instanceof Number) {
+                row = byNumericKey.get(exact);
+                if (row != null) return row;
+                row = byRtrimKey.get(exact);
+                if (row != null) return row;
+            } else if (isTemporalValue(rawKey)) {
+                row = byTemporalKey.get(exact);
+                if (row != null) return row;
+            }
+            return null;
+        }
+
+        CaseInsensitiveRowMap lookupComposite(Object[] rawKeys) {
+            if (rawKeys == null || rawKeys.length == 0 || byExactKey.isEmpty()) {
+                return null;
+            }
+            if (rawKeys.length == 1) {
+                return lookupSingle(rawKeys[0]);
+            }
+            if (caseInsensitiveFallback && !byLowerKey.isEmpty()) {
+                String alignedLower = buildAlignedCompositeKey(rawKeys, keyPartNumeric, keyPartTemporal, true);
+                if (alignedLower != null) {
+                    CaseInsensitiveRowMap ciRow = byLowerKey.get(alignedLower);
+                    if (ciRow != null) {
+                        return ciRow;
+                    }
+                }
+            }
+            String exact = buildCompositeKey(rawKeys, false, false);
+            if (exact == null) {
+                return null;
+            }
+            CaseInsensitiveRowMap row = byExactKey.get(exact);
+            if (row != null) {
+                return row;
+            }
+            String aligned = buildAlignedCompositeKey(rawKeys, keyPartNumeric, keyPartTemporal, false);
+            if (aligned != null) {
+                row = byExactKey.get(aligned);
+                if (row != null) return row;
+                row = byRtrimKey.get(aligned);
+                if (row != null) return row;
+            }
+            String trimmed = buildCompositeKey(rawKeys, true, false);
+            if (trimmed != null && !trimmed.equals(aligned)) {
+                row = byRtrimKey.get(trimmed);
+                if (row != null) return row;
+            }
+            if (caseInsensitiveFallback && !byLowerKey.isEmpty()) {
+                String lower = buildCompositeKey(rawKeys, true, true);
+                if (lower != null) {
+                    row = byLowerKey.get(lower);
+                    if (row != null) return row;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class PreloadedSqlBinding {
+        final PreloadedRowTable table;
+        final int[] matchParamIndices;
+        final Object[] templateParams;
+        final boolean[] isMatchSlot;
+        final List<String> selectCols;
+        final boolean fullProjection;
+
+        PreloadedSqlBinding(PreloadedRowTable table, SqlPreloadBindingSpec spec) {
+            this.table = table;
+            this.matchParamIndices = spec.getMatchParamIndices();
+            this.templateParams = spec.getTemplateParams();
+            this.isMatchSlot = new boolean[templateParams.length];
+            for (int idx : matchParamIndices) {
+                if (idx >= 0 && idx < isMatchSlot.length) {
+                    isMatchSlot[idx] = true;
+                }
+            }
+            this.selectCols = spec.getSelectCols();
+            this.fullProjection = this.selectCols.isEmpty() || "*".equals(this.selectCols.get(0));
+        }
+
+        boolean matchesConstParams(Object[] params) {
+            int pLen = params != null ? params.length : 0;
+            if (pLen != templateParams.length) {
+                return false;
+            }
+            for (int i = 0; i < templateParams.length; i++) {
+                if (isMatchSlot[i]) {
+                    continue;
+                }
+                if (!constValuesEqual(templateParams[i], params[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        CaseInsensitiveRowMap projectRow(CaseInsensitiveRowMap row) {
+            if (row == null) {
+                return null;
+            }
+            if (fullProjection || row.size() == selectCols.size()) {
+                boolean exactOrder = true;
+                if (!fullProjection) {
+                    int idx = 0;
+                    for (String k : row.keySet()) {
+                        if (!k.equalsIgnoreCase(selectCols.get(idx++))) {
+                            exactOrder = false;
+                            break;
+                        }
+                    }
+                }
+                if (exactOrder) {
+                    return row;
+                }
+            }
+            LinkedHashMap<String, Object> projected = new LinkedHashMap<String, Object>(selectCols.size() * 2);
+            for (String col : selectCols) {
+                // Preserve original DB casing when present in row
+                String matchedKey = col;
+                for (String rk : row.keySet()) {
+                    if (rk.equalsIgnoreCase(col)) {
+                        matchedKey = rk;
+                        break;
+                    }
+                }
+                projected.put(matchedKey, row.get(col));
+            }
+            return new CaseInsensitiveRowMap(projected);
+        }
+    }
+
+    private static final class PendingKey {
+        final Object rawKey;
+        final String cacheKey;
+        boolean matched;
+
+        PendingKey(Object rawKey, String cacheKey) {
+            this.rawKey = rawKey;
+            this.cacheKey = cacheKey;
+        }
+    }
+
+    private static final class SqlParamHint {
+        final String tableName;
+        final String[] paramCols;
+
+        SqlParamHint(String tableName, String[] paramCols) {
+            this.tableName = tableName;
+            this.paramCols = paramCols;
+        }
+    }
+
     private final DynamicDataSourceManager dsManager;
     private final MigDatasource targetDs;
     private final DbDialect targetDialect;
     private final String defaultSchema;
     private final String queryLabel;
+    private final String side;
     private final boolean failFastOnQueryError;
-    private final Map<String, Object> cache = Collections.synchronizedMap(
-            new LinkedHashMap<String, Object>(1024, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Object> eldest) {
-                    return size() > MAX_CACHE_ENTRIES;
-                }
-            });
+    private final boolean mysqlCaseInsensitive;
+    private final String immutableUrlSchema;
+
+    private final ConcurrentHashMap<String, Object> cache = new ConcurrentHashMap<String, Object>(4096);
+    private final ConcurrentHashMap<String, CompletableFuture<Object>> inFlight = new ConcurrentHashMap<String, CompletableFuture<Object>>(256);
+    private final AtomicBoolean evicting = new AtomicBoolean(false);
+
+    private final Set<String> nonWrappableSqls = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<String> nonBatchableSqls = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final ConcurrentHashMap<String, Boolean> sqlNeedsSchemaCache = new ConcurrentHashMap<String, Boolean>();
+    private final ConcurrentHashMap<String, Boolean> sqlHasLimitCache = new ConcurrentHashMap<String, Boolean>();
+    private final ConcurrentHashMap<String, SqlParamHint> sqlParamHintCache = new ConcurrentHashMap<String, SqlParamHint>();
+
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<PreloadedSqlBinding>> preloadedBySql =
+            new ConcurrentHashMap<String, CopyOnWriteArrayList<PreloadedSqlBinding>>();
+    private final ConcurrentHashMap<String, PreloadedRowTable> preloadedByDbLookup =
+            new ConcurrentHashMap<String, PreloadedRowTable>();
+    private final Set<String> preloadedTableLabels = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    private volatile String cachedConnDefaultSchema;
+    private volatile AtomicBoolean cancelled;
+    private volatile Consumer<Statement> registerStmt;
+    private volatile Consumer<Statement> unregisterStmt;
+    private volatile Semaphore queryPermits;
+    private volatile int maxCacheEntries = DEFAULT_MAX_CACHE_ENTRIES;
+    private volatile int queryTimeoutSec = DEFAULT_QUERY_TIMEOUT_SEC;
+    private volatile long slowQueryThresholdMs = DEFAULT_SLOW_QUERY_THRESHOLD_MS;
+    private volatile BiFunction<String, String, ColumnMeta> columnMetaResolver;
+
+    // Diagnostics counters
+    private final AtomicLong totalRequests = new AtomicLong(0L);
+    private final AtomicLong cacheHits = new AtomicLong(0L);
+    private final AtomicLong preloadHits = new AtomicLong(0L);
+    private final AtomicLong batchSqlCount = new AtomicLong(0L);
+    private final AtomicLong batchPrefetchedKeys = new AtomicLong(0L);
+    private final AtomicLong pointSqlCount = new AtomicLong(0L);
+    private final AtomicLong totalQueryMs = new AtomicLong(0L);
+    private final AtomicLong totalDbExecutions = new AtomicLong(0L);
+    private final AtomicLong maxQueryMs = new AtomicLong(0L);
+    private final AtomicLong slowQueryCount = new AtomicLong(0L);
+    private final AtomicLong errorCount = new AtomicLong(0L);
+    private volatile String lastErrorSummary;
 
     public TargetLookupCache(DynamicDataSourceManager dsManager,
                              MigDatasource targetDs,
@@ -165,11 +777,118 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         this.defaultSchema = defaultSchema;
         this.queryLabel = (queryLabel != null && !queryLabel.trim().isEmpty())
                 ? queryLabel.trim() : "targetSql/targetRow";
+        this.side = this.queryLabel.toLowerCase(Locale.ROOT).contains("source") ? "SOURCE" : "TARGET";
         this.failFastOnQueryError = failFastOnQueryError;
+        String dbType = targetDs != null && targetDs.getDbType() != null
+                ? targetDs.getDbType().trim().toUpperCase(Locale.ROOT)
+                : (targetDialect != null && targetDialect.dbType() != null
+                        ? targetDialect.dbType().trim().toUpperCase(Locale.ROOT) : "");
+        this.mysqlCaseInsensitive = "MYSQL".equals(dbType) || "MARIADB".equals(dbType);
+        this.immutableUrlSchema = parseImmutableUrlSchema(targetDs);
+    }
+
+    /**
+     * Configures runtime cancellation, active statement hooks, concurrency semaphore, cache limit, timeout, and slow-query threshold.
+     * All parameters are optional/nullable; non-positive numeric limits keep safe defaults (or unlimited permits when <= 0).
+     */
+    public TargetLookupCache configureRuntime(AtomicBoolean cancelled,
+                                              Consumer<Statement> registerStmt,
+                                              Consumer<Statement> unregisterStmt,
+                                              int maxConcurrentQueries,
+                                              int maxCacheEntries,
+                                              int queryTimeoutSec,
+                                              long slowQueryThresholdMs) {
+        this.cancelled = cancelled;
+        this.registerStmt = registerStmt;
+        this.unregisterStmt = unregisterStmt;
+        this.queryPermits = maxConcurrentQueries > 0 ? new Semaphore(maxConcurrentQueries) : null;
+        if (maxCacheEntries > 0) {
+            this.maxCacheEntries = maxCacheEntries;
+        }
+        if (queryTimeoutSec > 0) {
+            this.queryTimeoutSec = queryTimeoutSec;
+        }
+        if (slowQueryThresholdMs > 0L) {
+            this.slowQueryThresholdMs = slowQueryThresholdMs;
+        }
+        return this;
+    }
+
+    /**
+     * Registers a ColumnMeta resolver (tableName, colName) -> ColumnMeta for index-safe parameter type coercion.
+     */
+    public TargetLookupCache setColumnMetaResolver(BiFunction<String, String, ColumnMeta> resolver) {
+        this.columnMetaResolver = resolver;
+        return this;
     }
 
     public boolean isFailFastOnQueryError() {
         return failFastOnQueryError;
+    }
+
+    public String getDefaultSchema() {
+        return defaultSchema;
+    }
+
+    public String getSide() {
+        return side;
+    }
+
+    /**
+     * Returns an immutable diagnostics snapshot for UI display and BatchOrchestrator summary logs.
+     */
+    public LookupDiagnosticsSnapshot snapshotDiagnostics() {
+        LookupDiagnosticsSnapshot snap = new LookupDiagnosticsSnapshot();
+        snap.setSide(side);
+        long reqs = totalRequests.get();
+        long cHits = cacheHits.get();
+        long pHits = preloadHits.get();
+        long bSql = batchSqlCount.get();
+        long bKeys = batchPrefetchedKeys.get();
+        long ptSql = pointSqlCount.get();
+        long totMs = totalQueryMs.get();
+        long execs = totalDbExecutions.get();
+        long maxMs = maxQueryMs.get();
+        long slowCnt = slowQueryCount.get();
+        long errCnt = errorCount.get();
+
+        double avgMs = execs > 0L ? Math.round((totMs * 10.0d) / execs) / 10.0d : 0.0d;
+        List<String> preloadedList = new ArrayList<String>(preloadedTableLabels);
+        Collections.sort(preloadedList);
+
+        snap.setTotalRequests(reqs);
+        snap.setCacheHits(cHits);
+        snap.setPreloadHits(pHits);
+        snap.setBatchSqlCount(bSql);
+        snap.setBatchPrefetchedKeys(bKeys);
+        snap.setPointSqlCount(ptSql);
+        snap.setPreloadedTables(preloadedList);
+        snap.setAvgQueryMs(avgMs);
+        snap.setMaxQueryMs(maxMs);
+        snap.setTotalQueryMs(totMs);
+        snap.setSlowQueryCount(slowCnt);
+        snap.setErrorCount(errCnt);
+
+        List<String> warnings = new ArrayList<String>();
+        String sideLabel = "SOURCE".equals(side) ? "查老库表" : "查新库表";
+        if (avgMs >= slowQueryThresholdMs || slowCnt > 0L) {
+            String extraHint = "TARGET".equals(side)
+                    ? "建议检查匹配列索引或是否存在写入锁等待"
+                    : "建议检查匹配列索引，或改用顶部「多表合并 (JOIN)」执行数据库原生关联";
+            warnings.add(sideLabel + "平均耗时 " + formatMs(avgMs) + "ms（慢查询 " + slowCnt
+                    + " 次，最长 " + maxMs + "ms），" + extraHint);
+        }
+        if (errCnt > 0L) {
+            String errDetail = lastErrorSummary != null && !lastErrorSummary.isEmpty()
+                    ? "（" + lastErrorSummary + "）" : "";
+            warnings.add(sideLabel + "发生 " + errCnt + " 次查询异常" + errDetail);
+        }
+        if (ptSql >= 50L && bSql == 0L && preloadedList.isEmpty()) {
+            warnings.add(sideLabel + "共触发 " + ptSql
+                    + " 次单点查询（未能自动批量预取），复杂自定义 SQL 建议为条件列建立索引并精简返回字段");
+        }
+        snap.setWarnings(warnings);
+        return snap;
     }
 
     @Override
@@ -183,45 +902,118 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         if (!SAFE_IDENT.matcher(t).matches() || !SAFE_IDENT.matcher(lc).matches() || !SAFE_IDENT.matcher(rc).matches()) {
             throw new IllegalArgumentException("dbLookup 参数含非法标识符: " + t + "." + lc);
         }
-        String cacheKey = "TBL|" + t + "|" + lc + "|" + rc + "|" + keyVal;
+
+        totalRequests.incrementAndGet();
+
+        // 1. Check small-table full preload first (0 DB queries!)
+        PreloadedRowTable preloaded = findPreloadedDbLookup(t, lc);
+        if (preloaded != null && preloaded.hasColumn(rc)) {
+            preloadHits.incrementAndGet();
+            CaseInsensitiveRowMap row = preloaded.lookupSingle(keyVal);
+            return row != null ? row.get(rc) : null;
+        }
+
+        // 2. Check L1 cache
+        String cacheKey = buildDbLookupCacheKey(t, lc, rc, keyVal);
         Object cached = cache.get(cacheKey);
         if (cached != null) {
+            cacheHits.incrementAndGet();
             return cached == NULL_SENTINEL ? null : cached;
         }
 
-        String qualifiedTable;
-        int dot = t.indexOf('.');
-        if (dot > 0 && dot < t.length() - 1) {
-            qualifiedTable = targetDialect.sqlQuoter().qualifyTable(t.substring(0, dot), t.substring(dot + 1));
-        } else {
-            qualifiedTable = targetDialect.sqlQuoter().qualifyTable(defaultSchema, t);
-        }
-        String sql = "SELECT " + targetDialect.sqlQuoter().quoteIdentifier(rc)
-                + " FROM " + qualifiedTable
-                + " WHERE " + targetDialect.sqlQuoter().quoteIdentifier(lc) + " = ?";
-
-        Object found = null;
-        try (Connection conn = dsManager.getConnection(targetDs);
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setObject(1, keyVal);
-            ps.setMaxRows(1);
-            try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    found = readCellSafely(rs, 1, Types.OTHER, queryLabel);
-                }
-            }
-        } catch (Exception e) {
-            String detail = formatSqlErrorMessage(e);
-            log.warn("dbLookup 查询失败 [sql={}, key={}]: {}", sql, keyVal, detail);
-            if (failFastOnQueryError) {
-                throw new IllegalStateException("dbLookup 查询失败: " + detail, e);
-            }
+        if (isCancelled()) {
             return null;
         }
 
-        cache.put(cacheKey, found != null ? found : NULL_SENTINEL);
-        return found;
+        // 3. Single-Flight deduplication for cold keys
+        CompletableFuture<Object> myFuture = new CompletableFuture<Object>();
+        CompletableFuture<Object> existing = inFlight.putIfAbsent(cacheKey, myFuture);
+        if (existing != null) {
+            cacheHits.incrementAndGet();
+            return awaitInFlight(existing, failFastOnQueryError);
+        }
+
+        try {
+            Object recheck = cache.get(cacheKey);
+            if (recheck != null) {
+                cacheHits.incrementAndGet();
+                myFuture.complete(recheck);
+                return recheck == NULL_SENTINEL ? null : recheck;
+            }
+
+            String qualifiedTable = qualifyDbLookupTable(t);
+            String baseSql = "SELECT " + targetDialect.sqlQuoter().quoteIdentifier(rc)
+                    + " FROM " + qualifiedTable
+                    + " WHERE " + targetDialect.sqlQuoter().quoteIdentifier(lc) + " = ?";
+            String execSql = (targetDialect != null && targetDialect.sqlQuoter() != null)
+                    ? targetDialect.sqlQuoter().wrapLimit(baseSql, 1)
+                    : baseSql;
+
+            ColumnMeta keyColMeta = resolveColumnMeta(t, lc);
+            Object found = null;
+            Semaphore sem = this.queryPermits;
+            boolean acquired = false;
+            try {
+                if (!acquirePermit(sem)) {
+                    myFuture.complete(NULL_SENTINEL);
+                    return null;
+                }
+                acquired = (sem != null);
+                long startNs = System.nanoTime();
+                pointSqlCount.incrementAndGet();
+                try (Connection conn = dsManager.getConnection(targetDs);
+                     PreparedStatement ps = conn.prepareStatement(execSql)) {
+                    registerActiveStatement(ps);
+                    try {
+                        bindParam(ps, 1, keyVal, keyColMeta);
+                        try { ps.setMaxRows(1); } catch (Throwable ignored) {}
+                        try { ps.setFetchSize(1); } catch (Throwable ignored) {}
+                        try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                ResultSetMetaData rsmd = rs.getMetaData();
+                                int colType = (rsmd != null && rsmd.getColumnCount() >= 1) ? rsmd.getColumnType(1) : Types.OTHER;
+                                found = readCellSafely(rs, 1, colType, queryLabel);
+                            }
+                        }
+                    } finally {
+                        unregisterActiveStatement(ps);
+                    }
+                } finally {
+                    recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+                }
+            } catch (Exception e) {
+                if (isCancelled()) {
+                    myFuture.complete(NULL_SENTINEL);
+                    return null;
+                }
+                String detail = formatSqlErrorMessage(e);
+                errorCount.incrementAndGet();
+                lastErrorSummary = detail;
+                log.warn("dbLookup 查询失败 [sql={}, key={}]: {}", execSql, keyVal, detail);
+                if (failFastOnQueryError) {
+                    IllegalStateException ise = new IllegalStateException("dbLookup 查询失败: " + detail, e);
+                    myFuture.completeExceptionally(ise);
+                    throw ise;
+                }
+                myFuture.complete(NULL_SENTINEL);
+                return null;
+            } finally {
+                if (acquired) {
+                    sem.release();
+                }
+            }
+
+            Object toStore = found != null ? found : NULL_SENTINEL;
+            putBounded(cacheKey, toStore);
+            myFuture.complete(toStore);
+            return found;
+        } finally {
+            inFlight.remove(cacheKey, myFuture);
+            if (!myFuture.isDone()) {
+                myFuture.complete(NULL_SENTINEL);
+            }
+        }
     }
 
     @Override
@@ -253,115 +1045,2488 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         validateReadOnlyQuery(trimmedSql, queryLabel);
         boolean effectiveFailFast = this.failFastOnQueryError || failFast;
 
+        totalRequests.incrementAndGet();
+
+        // 1. Check preloaded small-table index first (0 DB queries!)
+        CopyOnWriteArrayList<PreloadedSqlBinding> preloadedList = preloadedBySql.get(trimmedSql);
+        if (preloadedList != null) {
+            for (int i = 0; i < preloadedList.size(); i++) {
+                PreloadedSqlBinding binding = preloadedList.get(i);
+                if (binding.matchesConstParams(params)) {
+                    preloadHits.incrementAndGet();
+                    int[] idxs = binding.matchParamIndices;
+                    Object[] keys = new Object[idxs.length];
+                    for (int k = 0; k < idxs.length; k++) {
+                        Object kv = (params != null && idxs[k] < params.length) ? params[idxs[k]] : null;
+                        if (kv == null) {
+                            return null;
+                        }
+                        keys[k] = kv;
+                    }
+                    CaseInsensitiveRowMap found = binding.table.lookupComposite(keys);
+                    return binding.projectRow(found);
+                }
+            }
+        }
+
+        // 2. Check cached deterministic SQL error
         String sqlErrCacheKey = SQL_ERROR_CACHE_PREFIX + trimmedSql;
         Object cachedSqlErr = cache.get(sqlErrCacheKey);
         if (cachedSqlErr instanceof CachedQueryError) {
+            cacheHits.incrementAndGet();
             if (effectiveFailFast) {
                 throw new IllegalStateException(queryLabel + " 查询失败: " + ((CachedQueryError) cachedSqlErr).message);
             }
             return null;
         }
 
+        // 3. Check L1 cache
         String cacheKey = buildSqlCacheKey(trimmedSql, params);
         Object cached = cache.get(cacheKey);
         if (cached != null) {
+            cacheHits.incrementAndGet();
             return cached == NULL_SENTINEL ? null : (Map<String, Object>) cached;
         }
 
-        Map<String, Object> foundRow = null;
-        try (Connection conn = dsManager.getConnection(targetDs)) {
-            boolean origReadOnly = false;
-            boolean readOnlyChanged = false;
-            String origSchema = null;
-            boolean schemaChanged = false;
-            String dbType = targetDs != null ? targetDs.getDbType() : null;
+        if (isCancelled()) {
+            return null;
+        }
+
+        // 4. Single-Flight deduplication for concurrent cold misses
+        CompletableFuture<Object> myFuture = new CompletableFuture<Object>();
+        CompletableFuture<Object> existing = inFlight.putIfAbsent(cacheKey, myFuture);
+        if (existing != null) {
+            cacheHits.incrementAndGet();
+            Object res = awaitInFlight(existing, effectiveFailFast);
+            return res == null || res == NULL_SENTINEL ? null : (Map<String, Object>) res;
+        }
+
+        try {
+            Object recheck = cache.get(cacheKey);
+            if (recheck != null) {
+                cacheHits.incrementAndGet();
+                myFuture.complete(recheck);
+                return recheck == NULL_SENTINEL ? null : (Map<String, Object>) recheck;
+            }
+
+            Semaphore sem = this.queryPermits;
+            boolean acquired = false;
+            Map<String, Object> foundRow = null;
             try {
+                if (!acquirePermit(sem)) {
+                    myFuture.complete(NULL_SENTINEL);
+                    return null;
+                }
+                acquired = (sem != null);
+                long startNs = System.nanoTime();
+                pointSqlCount.incrementAndGet();
                 try {
-                    origReadOnly = conn.isReadOnly();
-                    if (!origReadOnly) {
-                        conn.setReadOnly(true);
-                        readOnlyChanged = true;
-                    }
-                } catch (Throwable ignored) {
+                    foundRow = executePointQueryRow(trimmedSql, params);
+                } finally {
+                    recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
                 }
-                if (defaultSchema != null && !defaultSchema.trim().isEmpty()) {
-                    origSchema = safeGetSchema(conn);
-                    if (origSchema == null || !origSchema.equalsIgnoreCase(defaultSchema.trim())) {
-                        SourceSqlBuilder.applySessionSchema(conn, dbType, defaultSchema);
-                        schemaChanged = true;
-                    }
+            } catch (IllegalArgumentException iae) {
+                myFuture.completeExceptionally(iae);
+                throw iae;
+            } catch (BizException be) {
+                myFuture.completeExceptionally(be);
+                throw be;
+            } catch (Exception e) {
+                if (isCancelled()) {
+                    myFuture.complete(NULL_SENTINEL);
+                    return null;
                 }
-                try (PreparedStatement ps = conn.prepareStatement(trimmedSql)) {
-                    try { ps.setQueryTimeout(QUERY_TIMEOUT_SEC); } catch (Throwable ignored) {}
-                    try { ps.setMaxRows(1); } catch (Throwable ignored) {}
-                    try { ps.setFetchSize(1); } catch (Throwable ignored) {}
-                    if (params != null) {
-                        for (int i = 0; i < params.length; i++) {
-                            Object p = params[i];
-                            if (p == null) {
-                                try {
-                                    ps.setObject(i + 1, null);
-                                } catch (SQLException nullEx) {
-                                    ps.setNull(i + 1, Types.NULL);
+                String detail = formatSqlErrorMessage(e);
+                errorCount.incrementAndGet();
+                lastErrorSummary = detail;
+                log.warn("{} 查询失败 [sql={}]: {}", queryLabel, trimmedSql, detail);
+                if (isDeterministicQueryError(e)) {
+                    putBounded(sqlErrCacheKey, new CachedQueryError(detail));
+                }
+                if (effectiveFailFast) {
+                    IllegalStateException ise = new IllegalStateException(queryLabel + " 查询失败: " + detail, e);
+                    myFuture.completeExceptionally(ise);
+                    throw ise;
+                }
+                myFuture.complete(NULL_SENTINEL);
+                return null;
+            } finally {
+                if (acquired) {
+                    sem.release();
+                }
+            }
+
+            Object toStore = foundRow != null ? foundRow : NULL_SENTINEL;
+            putBounded(cacheKey, toStore);
+            myFuture.complete(toStore);
+            return foundRow;
+        } finally {
+            inFlight.remove(cacheKey, myFuture);
+            if (!myFuture.isDone()) {
+                myFuture.complete(NULL_SENTINEL);
+            }
+        }
+    }
+
+    private Map<String, Object> executePointQueryRow(String trimmedSql, Object[] params) throws Exception {
+        boolean needSchemaSwitch = needsSessionSchemaCached(trimmedSql);
+        boolean canWrap = targetDialect != null && targetDialect.sqlQuoter() != null
+                && !nonWrappableSqls.contains(trimmedSql)
+                && !hasTopLevelLimitOrCteCached(trimmedSql);
+        String wrappedSql = canWrap ? targetDialect.sqlQuoter().wrapLimit(trimmedSql, 1) : trimmedSql;
+        ColumnMeta[] paramColMetas = resolvePointQueryParamMetas(trimmedSql, params);
+
+        try (Connection conn = dsManager.getConnection(targetDs)) {
+            String dbType = targetDs != null ? targetDs.getDbType() : null;
+            String origSchemaToRestore = null;
+            try {
+                if (needSchemaSwitch) {
+                    origSchemaToRestore = switchSessionSchemaIfNeeded(conn, dbType);
+                }
+                try {
+                    return runPreparedSingleRow(conn, wrappedSql, params, paramColMetas);
+                } catch (SQLException firstEx) {
+                    // Drift self-healing: if fast path skipped switching and pooled conn drifted onto another schema,
+                    // switch now, invalidate cached schema, and retry once on the same connection.
+                    if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(firstEx)) {
+                        String driftedOrig = healDriftedConnectionSchema(conn, dbType);
+                        if (driftedOrig != null) {
+                            origSchemaToRestore = SCHEMA_NONE_SENTINEL.equals(driftedOrig) ? null : driftedOrig;
+                            try {
+                                return runPreparedSingleRow(conn, wrappedSql, params, paramColMetas);
+                            } catch (SQLException retryEx) {
+                                if (canWrap && !isCancelled() && !isMissingTableOrColumnError(retryEx)
+                                        && isPermanentSyntaxOrFeatureError(retryEx)) {
+                                    nonWrappableSqls.add(trimmedSql);
+                                    return runPreparedSingleRow(conn, trimmedSql, params, paramColMetas);
                                 }
-                            } else {
-                                ps.setObject(i + 1, p);
+                                throw retryEx;
                             }
                         }
                     }
+                    if (canWrap && !isCancelled() && !isMissingTableOrColumnError(firstEx)
+                            && isPermanentSyntaxOrFeatureError(firstEx)) {
+                        nonWrappableSqls.add(trimmedSql);
+                        log.debug("{} Top-1 wrapLimit fallback to original SQL [reason={}]: {}",
+                                queryLabel, formatSqlErrorMessage(firstEx), trimmedSql);
+                        return runPreparedSingleRow(conn, trimmedSql, params, paramColMetas);
+                    }
+                    throw firstEx;
+                }
+            } finally {
+                if (origSchemaToRestore != null) {
+                    try {
+                        SourceSqlBuilder.applySessionSchema(conn, dbType, origSchemaToRestore);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private Map<String, Object> runPreparedSingleRow(Connection conn,
+                                                     String sqlToRun,
+                                                     Object[] params,
+                                                     ColumnMeta[] paramColMetas) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sqlToRun)) {
+            registerActiveStatement(ps);
+            try {
+                try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                try { ps.setMaxRows(1); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(1); } catch (Throwable ignored) {}
+                if (params != null) {
+                    for (int i = 0; i < params.length; i++) {
+                        ColumnMeta cm = (paramColMetas != null && i < paramColMetas.length) ? paramColMetas[i] : null;
+                        bindParam(ps, i + 1, params[i], cm);
+                    }
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return readRowAsCaseInsensitiveMap(rs, 1, rs.getMetaData().getColumnCount(), queryLabel);
+                    }
+                }
+            } finally {
+                unregisterActiveStatement(ps);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Chunked IN (...) batch prefetch for dbLookup(table, lookupCol, keyVal, returnCol).
+     * Filters out null & already-cached keys, fetches in safe chunks (<= 500), populates cache including negative hits.
+     *
+     * @return number of uncached keys prefetched from DB
+     */
+    public int prefetchDbLookupBatch(String table,
+                                     String lookupCol,
+                                     String returnCol,
+                                     Collection<Object> rawKeys,
+                                     int batchSize) {
+        if (table == null || lookupCol == null || returnCol == null || rawKeys == null || rawKeys.isEmpty()) {
+            return 0;
+        }
+        if (isCancelled()) {
+            return 0;
+        }
+        String t = table.trim();
+        String lc = lookupCol.trim();
+        String rc = returnCol.trim();
+        if (!SAFE_IDENT.matcher(t).matches() || !SAFE_IDENT.matcher(lc).matches() || !SAFE_IDENT.matcher(rc).matches()) {
+            return 0;
+        }
+        PreloadedRowTable preloaded = findPreloadedDbLookup(t, lc);
+        if (preloaded != null && preloaded.hasColumn(rc)) {
+            return 0;
+        }
+        String batchGuardKey = "DBLOOKUP|" + t + "|" + lc + "|" + rc;
+        if (nonBatchableSqls.contains(batchGuardKey)) {
+            return 0;
+        }
+
+        // Deduplicate & filter already-cached keys while preserving rawKey -> exact cacheKey mapping
+        Map<String, PendingKey> uniquePending = new LinkedHashMap<String, PendingKey>();
+        for (Object keyVal : rawKeys) {
+            if (keyVal == null) {
+                continue;
+            }
+            String cacheKey = buildDbLookupCacheKey(t, lc, rc, keyVal);
+            if (uniquePending.containsKey(cacheKey) || cache.containsKey(cacheKey)) {
+                continue;
+            }
+            uniquePending.put(cacheKey, new PendingKey(keyVal, cacheKey));
+        }
+        if (uniquePending.isEmpty()) {
+            return 0;
+        }
+
+        int effectiveBatchSize = clampBatchSize(batchSize);
+        List<PendingKey> allPending = new ArrayList<PendingKey>(uniquePending.values());
+        String qualifiedTable = qualifyDbLookupTable(t);
+        String qLc = targetDialect.sqlQuoter().quoteIdentifier(lc);
+        String qRc = targetDialect.sqlQuoter().quoteIdentifier(rc);
+        ColumnMeta keyColMeta = resolveColumnMeta(t, lc);
+
+        int totalPrefetched = 0;
+        for (int offset = 0; offset < allPending.size(); offset += effectiveBatchSize) {
+            if (isCancelled() || nonBatchableSqls.contains(batchGuardKey)) {
+                break;
+            }
+            int end = Math.min(allPending.size(), offset + effectiveBatchSize);
+            List<PendingKey> sub = allPending.subList(offset, end);
+            totalPrefetched += executeDbLookupBatchChunk(batchGuardKey, qualifiedTable, qLc, qRc, keyColMeta, sub);
+        }
+        return totalPrefetched;
+    }
+
+    private int executeDbLookupBatchChunk(String batchGuardKey,
+                                          String qualifiedTable,
+                                          String quotedLookupCol,
+                                          String quotedReturnCol,
+                                          ColumnMeta keyColMeta,
+                                          List<PendingKey> chunk) {
+        if (chunk.isEmpty() || isCancelled()) {
+            return 0;
+        }
+        StringBuilder sql = new StringBuilder(96 + chunk.size() * 2);
+        sql.append("SELECT ").append(quotedLookupCol).append(", ").append(quotedReturnCol)
+                .append(" FROM ").append(qualifiedTable)
+                .append(" WHERE ").append(quotedLookupCol).append(" IN (");
+        for (int i = 0; i < chunk.size(); i++) {
+            if (i > 0) sql.append(',');
+            sql.append('?');
+        }
+        sql.append(')');
+
+        KeyMatchIndex matchIndex = new KeyMatchIndex(chunk, mysqlCaseInsensitive);
+        Semaphore sem = this.queryPermits;
+        boolean acquired = false;
+        try {
+            if (!acquirePermit(sem)) {
+                return 0;
+            }
+            acquired = (sem != null);
+            long startNs = System.nanoTime();
+            try (Connection conn = dsManager.getConnection(targetDs);
+                 PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                registerActiveStatement(ps);
+                try {
+                    try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                    try { ps.setFetchSize(Math.min(1000, Math.max(50, chunk.size()))); } catch (Throwable ignored) {}
+                    for (int i = 0; i < chunk.size(); i++) {
+                        bindParam(ps, i + 1, chunk.get(i).rawKey, keyColMeta);
+                    }
                     try (ResultSet rs = ps.executeQuery()) {
-                        if (rs.next()) {
-                            ResultSetMetaData rsmd = rs.getMetaData();
-                            int colCount = rsmd.getColumnCount();
-                            LinkedHashMap<String, Object> orderedEntries = new LinkedHashMap<String, Object>(colCount * 2);
-                            for (int i = 1; i <= colCount; i++) {
-                                String label = rsmd.getColumnLabel(i);
-                                if (label == null || label.trim().isEmpty()) {
-                                    label = rsmd.getColumnName(i);
-                                }
-                                if (label == null || label.trim().isEmpty()) {
-                                    label = "COL_" + i;
-                                }
-                                String cleanLabel = label.trim();
-                                Object val = readCellSafely(rs, i, rsmd.getColumnType(i), queryLabel);
-                                orderedEntries.put(cleanLabel, val);
+                        ResultSetMetaData rsmd = rs.getMetaData();
+                        int keyType = (rsmd != null && rsmd.getColumnCount() >= 1) ? rsmd.getColumnType(1) : Types.OTHER;
+                        int valType = (rsmd != null && rsmd.getColumnCount() >= 2) ? rsmd.getColumnType(2) : Types.OTHER;
+                        while (rs.next()) {
+                            if (isCancelled()) {
+                                return 0;
                             }
-                            foundRow = new CaseInsensitiveRowMap(orderedEntries);
+                            Object dbKey = readCellSafely(rs, 1, keyType, queryLabel);
+                            if (dbKey == null) {
+                                continue;
+                            }
+                            List<PendingKey> matchedList = matchIndex.match(dbKey);
+                            if (matchedList != null && !matchedList.isEmpty()) {
+                                Object val = readCellSafely(rs, 2, valType, queryLabel);
+                                Object toStore = val != null ? val : NULL_SENTINEL;
+                                for (int m = 0; m < matchedList.size(); m++) {
+                                    PendingKey pk = matchedList.get(m);
+                                    if (!pk.matched) {
+                                        pk.matched = true;
+                                        putBounded(pk.cacheKey, toStore);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    unregisterActiveStatement(ps);
+                }
+            } finally {
+                recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+            }
+            batchSqlCount.incrementAndGet();
+            batchPrefetchedKeys.addAndGet(chunk.size());
+            // Negative cache all unmatched keys in this chunk
+            for (int i = 0; i < chunk.size(); i++) {
+                PendingKey pk = chunk.get(i);
+                if (!pk.matched) {
+                    putBounded(pk.cacheKey, NULL_SENTINEL);
+                }
+            }
+            return chunk.size();
+        } catch (Exception e) {
+            if (!isCancelled()) {
+                if (isPermanentSyntaxOrFeatureError(e) || isMissingTableOrColumnError(e)) {
+                    nonBatchableSqls.add(batchGuardKey);
+                }
+                log.debug("dbLookup batch IN prefetch fallback to point query [table={}]: {}",
+                        qualifiedTable, formatSqlErrorMessage(e));
+            }
+            return 0;
+        } finally {
+            if (acquired) {
+                sem.release();
+            }
+        }
+    }
+
+    /**
+     * Chunked IN (...) batch prefetch for simple single-key targetRow/targetSql/sourceRow/sourceSql queries.
+     * Supports optional constant equality predicates and optional ORDER BY (using ROW_NUMBER() window Top-1 pushdown).
+     * Automatically falls back cleanly (marking SQL non-batchable) if an exotic dialect rejects the batch SQL.
+     *
+     * @return number of uncached keys prefetched from DB
+     */
+    public int prefetchSimpleQueryBatch(BatchQuerySpec spec, Collection<Object> rawKeys, int batchSize) {
+        if (spec == null || rawKeys == null || rawKeys.isEmpty() || isCancelled()) {
+            return 0;
+        }
+        String trimmedSql = spec.getOriginalSql();
+        if (trimmedSql.isEmpty() || nonBatchableSqls.contains(trimmedSql)) {
+            return 0;
+        }
+        if (cache.get(SQL_ERROR_CACHE_PREFIX + trimmedSql) instanceof CachedQueryError) {
+            return 0;
+        }
+        // Skip if already satisfied by small-table preload
+        CopyOnWriteArrayList<PreloadedSqlBinding> preloadedList = preloadedBySql.get(trimmedSql);
+        if (preloadedList != null) {
+            for (int i = 0; i < preloadedList.size(); i++) {
+                if (preloadedList.get(i).matchesConstParams(spec.getTemplateParams())) {
+                    return 0;
+                }
+            }
+        }
+
+        // Deduplicate & filter already-cached keys while computing byte-identical SQL cache keys
+        Object[] template = spec.getTemplateParams();
+        int matchIdx = spec.getMatchParamIndex();
+        if (matchIdx < 0 || matchIdx >= template.length) {
+            return 0;
+        }
+
+        Map<String, PendingKey> uniquePending = new LinkedHashMap<String, PendingKey>();
+        Object[] scratchParams = template.clone();
+        for (Object keyVal : rawKeys) {
+            if (keyVal == null) {
+                continue;
+            }
+            scratchParams[matchIdx] = keyVal;
+            String cacheKey = buildSqlCacheKey(trimmedSql, scratchParams);
+            if (uniquePending.containsKey(cacheKey) || cache.containsKey(cacheKey)) {
+                continue;
+            }
+            uniquePending.put(cacheKey, new PendingKey(keyVal, cacheKey));
+        }
+        if (uniquePending.isEmpty()) {
+            return 0;
+        }
+
+        int effectiveBatchSize = clampBatchSize(batchSize);
+        List<PendingKey> allPending = new ArrayList<PendingKey>(uniquePending.values());
+        String tableForMeta = spec.getTableForMeta();
+        ColumnMeta matchColMeta = resolveColumnMeta(tableForMeta, spec.getMatchCol());
+        List<ConstCondition> constConds = spec.getConstConditions();
+        ColumnMeta[] constMetas = new ColumnMeta[constConds.size()];
+        for (int i = 0; i < constConds.size(); i++) {
+            constMetas[i] = resolveColumnMeta(tableForMeta, constConds.get(i).getColumn());
+        }
+
+        int totalPrefetched = 0;
+        for (int offset = 0; offset < allPending.size(); offset += effectiveBatchSize) {
+            if (isCancelled() || nonBatchableSqls.contains(trimmedSql)) {
+                break;
+            }
+            int end = Math.min(allPending.size(), offset + effectiveBatchSize);
+            List<PendingKey> sub = allPending.subList(offset, end);
+            totalPrefetched += executeSimpleQueryBatchChunk(spec, matchColMeta, constMetas, sub);
+        }
+        return totalPrefetched;
+    }
+
+    private int executeSimpleQueryBatchChunk(BatchQuerySpec spec,
+                                             ColumnMeta matchColMeta,
+                                             ColumnMeta[] constMetas,
+                                             List<PendingKey> chunk) {
+        if (chunk.isEmpty() || isCancelled()) {
+            return 0;
+        }
+        String trimmedSql = spec.getOriginalSql();
+        boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
+        String batchSql = buildSimpleBatchSql(spec, chunk.size(), hasOrderBy);
+        boolean needSchemaSwitch = needsSessionSchemaCached(trimmedSql);
+        KeyMatchIndex matchIndex = new KeyMatchIndex(chunk, mysqlCaseInsensitive);
+
+        Semaphore sem = this.queryPermits;
+        boolean acquired = false;
+        try {
+            if (!acquirePermit(sem)) {
+                return 0;
+            }
+            acquired = (sem != null);
+            long startNs = System.nanoTime();
+            boolean cancelledMidQuery = false;
+            try (Connection conn = dsManager.getConnection(targetDs)) {
+                String dbType = targetDs != null ? targetDs.getDbType() : null;
+                String origSchemaToRestore = null;
+                try {
+                    if (needSchemaSwitch) {
+                        origSchemaToRestore = switchSessionSchemaIfNeeded(conn, dbType);
+                    }
+                    try {
+                        cancelledMidQuery = runSimpleBatchStatement(
+                                conn, batchSql, spec, matchColMeta, constMetas, chunk, hasOrderBy, matchIndex);
+                    } catch (SQLException firstEx) {
+                        if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(firstEx)) {
+                            String driftedOrig = healDriftedConnectionSchema(conn, dbType);
+                            if (driftedOrig != null) {
+                                origSchemaToRestore = SCHEMA_NONE_SENTINEL.equals(driftedOrig) ? null : driftedOrig;
+                                cancelledMidQuery = runSimpleBatchStatement(
+                                        conn, batchSql, spec, matchColMeta, constMetas, chunk, hasOrderBy, matchIndex);
+                            } else {
+                                throw firstEx;
+                            }
+                        } else {
+                            throw firstEx;
+                        }
+                    }
+                } finally {
+                    if (origSchemaToRestore != null) {
+                        try {
+                            SourceSqlBuilder.applySessionSchema(conn, dbType, origSchemaToRestore);
+                        } catch (Throwable ignored) {
                         }
                     }
                 }
             } finally {
-                if (schemaChanged && origSchema != null && !origSchema.trim().isEmpty()) {
-                    try {
-                        SourceSqlBuilder.applySessionSchema(conn, dbType, origSchema);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                if (readOnlyChanged) {
-                    try {
-                        conn.setReadOnly(origReadOnly);
-                    } catch (Throwable ignored) {
-                    }
+                recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+            }
+
+            if (cancelledMidQuery || isCancelled()) {
+                return 0;
+            }
+            batchSqlCount.incrementAndGet();
+            batchPrefetchedKeys.addAndGet(chunk.size());
+            // Negative-cache all keys in this chunk that had no DB match
+            for (int i = 0; i < chunk.size(); i++) {
+                PendingKey pk = chunk.get(i);
+                if (!pk.matched) {
+                    putBounded(pk.cacheKey, NULL_SENTINEL);
                 }
             }
-        } catch (IllegalArgumentException iae) {
-            throw iae;
-        } catch (BizException be) {
-            throw be;
+            return chunk.size();
         } catch (Exception e) {
-            String detail = formatSqlErrorMessage(e);
-            log.warn("{} 查询失败 [sql={}]: {}", queryLabel, trimmedSql, detail);
-            if (isDeterministicQueryError(e)) {
-                cache.put(sqlErrCacheKey, new CachedQueryError(detail));
+            if (!isCancelled()) {
+                String detail = formatSqlErrorMessage(e);
+                if (isMissingTableError(e)) {
+                    nonBatchableSqls.add(trimmedSql);
+                    errorCount.incrementAndGet();
+                    lastErrorSummary = detail;
+                    putBounded(SQL_ERROR_CACHE_PREFIX + trimmedSql, new CachedQueryError(detail));
+                } else if (isPermanentSyntaxOrFeatureError(e)) {
+                    nonBatchableSqls.add(trimmedSql);
+                }
+                log.debug("{} 批量 IN 预取自动回退至单点查询 [table={}, reason={}]: {}",
+                        queryLabel, spec.getRawFromTableSql(), detail, trimmedSql);
             }
-            if (effectiveFailFast) {
-                throw new IllegalStateException(queryLabel + " 查询失败: " + detail, e);
+            return 0;
+        } finally {
+            if (acquired) {
+                sem.release();
             }
+        }
+    }
+
+    private boolean runSimpleBatchStatement(Connection conn,
+                                            String batchSql,
+                                            BatchQuerySpec spec,
+                                            ColumnMeta matchColMeta,
+                                            ColumnMeta[] constMetas,
+                                            List<PendingKey> chunk,
+                                            boolean hasOrderBy,
+                                            KeyMatchIndex matchIndex) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(batchSql)) {
+            registerActiveStatement(ps);
+            try {
+                try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(Math.min(1000, Math.max(50, chunk.size()))); } catch (Throwable ignored) {}
+                int pIdx = 1;
+                for (int i = 0; i < chunk.size(); i++) {
+                    bindParam(ps, pIdx++, chunk.get(i).rawKey, matchColMeta);
+                }
+                List<ConstCondition> constConds = spec.getConstConditions();
+                for (int i = 0; i < constConds.size(); i++) {
+                    bindParam(ps, pIdx++, constConds.get(i).getValue(), constMetas[i]);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    ResultSetMetaData rsmd = rs.getMetaData();
+                    int colCount = rsmd.getColumnCount();
+                    int projEnd = hasOrderBy ? colCount - 1 : colCount;
+                    while (rs.next()) {
+                        if (isCancelled()) {
+                            return true;
+                        }
+                        Object dbKey = readCellSafely(rs, 1, rsmd.getColumnType(1), queryLabel);
+                        if (dbKey == null) {
+                            continue;
+                        }
+                        List<PendingKey> matchedList = matchIndex.match(dbKey);
+                        if (matchedList != null && !matchedList.isEmpty()) {
+                            boolean anyUnmatched = false;
+                            for (int m = 0; m < matchedList.size(); m++) {
+                                if (!matchedList.get(m).matched) {
+                                    anyUnmatched = true;
+                                    break;
+                                }
+                            }
+                            if (!anyUnmatched) {
+                                continue;
+                            }
+                            CaseInsensitiveRowMap rowMap = readRowAsCaseInsensitiveMap(rs, 2, projEnd, queryLabel);
+                            for (int m = 0; m < matchedList.size(); m++) {
+                                PendingKey pk = matchedList.get(m);
+                                if (!pk.matched) {
+                                    pk.matched = true;
+                                    putBounded(pk.cacheKey, rowMap);
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                unregisterActiveStatement(ps);
+            }
+        }
+        return false;
+    }
+
+    private static String buildSimpleBatchSql(BatchQuerySpec spec, int keyCount, boolean hasOrderBy) {
+        StringBuilder proj = new StringBuilder();
+        List<String> rawSelect = spec.getRawSelectColsSql();
+        if (rawSelect.size() == 1 && "*".equals(rawSelect.get(0))) {
+            proj.append("mig_t.*");
+        } else {
+            for (int i = 0; i < rawSelect.size(); i++) {
+                if (i > 0) proj.append(", ");
+                proj.append("mig_t.").append(rawSelect.get(i));
+            }
+        }
+
+        StringBuilder where = new StringBuilder(64 + keyCount * 2);
+        where.append("mig_t.").append(spec.getRawMatchColSql()).append(" IN (");
+        for (int i = 0; i < keyCount; i++) {
+            if (i > 0) where.append(',');
+            where.append('?');
+        }
+        where.append(')');
+        for (ConstCondition cc : spec.getConstConditions()) {
+            where.append(" AND mig_t.").append(cc.getRawColumnSql()).append(" = ?");
+        }
+
+        if (!hasOrderBy) {
+            return "SELECT mig_t." + spec.getRawMatchColSql() + " AS " + KEY_COL_ALIAS + ", " + proj
+                    + " FROM " + spec.getRawFromTableSql() + " mig_t WHERE " + where;
+        }
+        return "SELECT * FROM (SELECT mig_t." + spec.getRawMatchColSql() + " AS " + KEY_COL_ALIAS + ", " + proj
+                + ", ROW_NUMBER() OVER (PARTITION BY mig_t." + spec.getRawMatchColSql()
+                + " ORDER BY mig_t." + spec.getRawOrderByColSql() + " " + spec.getOrderDir() + ") AS " + RN_COL_ALIAS
+                + " FROM " + spec.getRawFromTableSql() + " mig_t WHERE " + where
+                + ") mig_w WHERE mig_w." + RN_COL_ALIAS + " = 1";
+    }
+
+    /**
+     * Probes row count (up to maxRowsThreshold + 1) and, if small enough, loads the lookup table once into an immutable
+     * memory map so subsequent lookup() / queryRow() / queryScalar() calls hit 0 DB queries for the entire job.
+     *
+     * @return true if preloaded into memory; false if disabled, exceeds threshold, cancelled, or failed cleanly
+     */
+    public boolean tryPreloadSmallTable(PreloadSpec spec, int maxRowsThreshold) {
+        if (spec == null || maxRowsThreshold <= 0 || isCancelled()) {
+            return false;
+        }
+        if (spec.getMatchCols().isEmpty()) {
+            return false;
+        }
+        if (spec.getSqlBindings().isEmpty() && spec.getDbLookupBindings().isEmpty()) {
+            return false;
+        }
+
+        String fromSql = resolvePreloadFromSql(spec);
+        boolean needSchemaSwitch = !spec.isQuoteIdentifiers() && needsSessionSchemaCached("SELECT 1 FROM " + fromSql);
+        List<ConstCondition> constConds = spec.getConstConditions();
+        String tableForMeta = spec.getDisplayName();
+        ColumnMeta[] constMetas = new ColumnMeta[constConds.size()];
+        for (int i = 0; i < constConds.size(); i++) {
+            constMetas[i] = resolveColumnMeta(tableForMeta, constConds.get(i).getColumn());
+        }
+
+        StringBuilder constWhere = new StringBuilder();
+        if (!constConds.isEmpty()) {
+            constWhere.append(" WHERE ");
+            for (int i = 0; i < constConds.size(); i++) {
+                if (i > 0) constWhere.append(" AND ");
+                String colTok = spec.isQuoteIdentifiers()
+                        ? targetDialect.sqlQuoter().quoteIdentifier(constConds.get(i).getColumn())
+                        : constConds.get(i).getRawColumnSql();
+                constWhere.append("mig_t.").append(colTok).append(" = ?");
+            }
+        }
+
+        Semaphore sem = this.queryPermits;
+        boolean acquired = false;
+        try {
+            if (!acquirePermit(sem)) {
+                return false;
+            }
+            acquired = (sem != null);
+            try (Connection conn = dsManager.getConnection(targetDs)) {
+                String dbType = targetDs != null ? targetDs.getDbType() : null;
+                String origSchemaToRestore = null;
+                try {
+                    if (needSchemaSwitch) {
+                        origSchemaToRestore = switchSessionSchemaIfNeeded(conn, dbType);
+                    }
+
+                    // Step 1: Probe row count up to maxRowsThreshold + 1 (with drift self-healing)
+                    long probeCount;
+                    try {
+                        probeCount = probeSmallTableRowCount(conn, fromSql, constWhere.toString(), constConds, constMetas, maxRowsThreshold);
+                    } catch (SQLException probeEx) {
+                        if (needSchemaSwitch && origSchemaToRestore == null && !isCancelled() && isMissingTableError(probeEx)) {
+                            String driftedOrig = healDriftedConnectionSchema(conn, dbType);
+                            if (driftedOrig != null) {
+                                origSchemaToRestore = SCHEMA_NONE_SENTINEL.equals(driftedOrig) ? null : driftedOrig;
+                                probeCount = probeSmallTableRowCount(conn, fromSql, constWhere.toString(), constConds, constMetas, maxRowsThreshold);
+                            } else {
+                                throw probeEx;
+                            }
+                        } else {
+                            throw probeEx;
+                        }
+                    }
+                    if (probeCount < 0L || probeCount > maxRowsThreshold || isCancelled()) {
+                        return false;
+                    }
+
+                    // Step 2: Load full table into memory (or construct empty table if probeCount == 0)
+                    PreloadedRowTable loadedTable;
+                    if (probeCount == 0L) {
+                        loadedTable = buildEmptyPreloadedTable(spec);
+                    } else {
+                        loadedTable = loadPreloadedTableRows(conn, spec, fromSql, constWhere.toString(),
+                                constConds, constMetas, maxRowsThreshold, (int) probeCount);
+                        if (loadedTable == null) {
+                            return false;
+                        }
+                    }
+
+                    // Step 3: Bind preloaded table to all matching SQL & dbLookup callers
+                    registerPreloadedBindings(spec, loadedTable);
+                    preloadedTableLabels.add(spec.getDisplayName());
+                    log.info("{} 小表全量预热完成 [table={}, rows={}, distinctKeys={}]",
+                            queryLabel, spec.getDisplayName(), probeCount, loadedTable.byExactKey.size());
+                    return true;
+                } finally {
+                    if (origSchemaToRestore != null) {
+                        try {
+                            SourceSqlBuilder.applySessionSchema(conn, dbType, origSchemaToRestore);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            if (!isCancelled()) {
+                log.debug("{} 小表预热跳过，将使用批量 IN 预取 [table={}, reason={}]",
+                        queryLabel, spec.getDisplayName(), formatSqlErrorMessage(e));
+            }
+            return false;
+        } finally {
+            if (acquired) {
+                sem.release();
+            }
+        }
+    }
+
+    private long probeSmallTableRowCount(Connection conn,
+                                         String fromSql,
+                                         String constWhere,
+                                         List<ConstCondition> constConds,
+                                         ColumnMeta[] constMetas,
+                                         int maxRowsThreshold) throws SQLException {
+        String baseProbeSql = "SELECT 1 AS c FROM " + fromSql + " mig_t" + constWhere;
+        String limitedProbeSql = (targetDialect != null && targetDialect.sqlQuoter() != null)
+                ? targetDialect.sqlQuoter().wrapLimit(baseProbeSql, maxRowsThreshold + 1)
+                : baseProbeSql;
+        String countSql = "SELECT COUNT(1) FROM (" + limitedProbeSql + ") mig_cnt";
+
+        long startNs = System.nanoTime();
+        try {
+            try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+                registerActiveStatement(ps);
+                try {
+                    try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                    bindConstParams(ps, 1, constConds, constMetas);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            return rs.getLong(1);
+                        }
+                    }
+                } finally {
+                    unregisterActiveStatement(ps);
+                }
+            } catch (SQLException countEx) {
+                if (isCancelled() || isMissingTableOrColumnError(countEx)) {
+                    throw countEx;
+                }
+                // Fallback: stream SELECT 1 with wrapLimit and stop at maxRowsThreshold + 1
+                try (PreparedStatement ps = conn.prepareStatement(limitedProbeSql)) {
+                    registerActiveStatement(ps);
+                    try {
+                        try { ps.setQueryTimeout(queryTimeoutSec); } catch (Throwable ignored) {}
+                        try { ps.setFetchSize(1000); } catch (Throwable ignored) {}
+                        try { ps.setMaxRows(maxRowsThreshold + 1); } catch (Throwable ignored) {}
+                        bindConstParams(ps, 1, constConds, constMetas);
+                        long cnt = 0L;
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                if (isCancelled()) {
+                                    return -1L;
+                                }
+                                cnt++;
+                                if (cnt > maxRowsThreshold) {
+                                    return cnt;
+                                }
+                            }
+                        }
+                        return cnt;
+                    } finally {
+                        unregisterActiveStatement(ps);
+                    }
+                }
+            }
+        } finally {
+            recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+        }
+        return -1L;
+    }
+
+    private PreloadedRowTable loadPreloadedTableRows(Connection conn,
+                                                     PreloadSpec spec,
+                                                     String fromSql,
+                                                     String constWhere,
+                                                     List<ConstCondition> constConds,
+                                                     ColumnMeta[] constMetas,
+                                                     int maxRowsThreshold,
+                                                     int estimatedRows) throws SQLException {
+        int keyCount = spec.getMatchCols().size();
+        boolean hasOrderBy = spec.getOrderByCol() != null && !spec.getOrderByCol().trim().isEmpty();
+        boolean orderDesc = "DESC".equalsIgnoreCase(spec.getOrderDir());
+
+        StringBuilder sql = new StringBuilder(128);
+        sql.append("SELECT ");
+        for (int i = 0; i < keyCount; i++) {
+            if (i > 0) sql.append(", ");
+            String keyTok = spec.isQuoteIdentifiers()
+                    ? targetDialect.sqlQuoter().quoteIdentifier(spec.getMatchCols().get(i))
+                    : spec.getRawMatchColsSql().get(i);
+            sql.append("mig_t.").append(keyTok).append(" AS ").append(KEY_COL_PREFIX).append(i);
+        }
+
+        List<String> selCols = spec.getSelectCols();
+        boolean allCols = selCols.size() == 1 && "*".equals(selCols.get(0));
+        if (allCols) {
+            sql.append(", mig_t.*");
+        } else {
+            List<String> rawSel = spec.getRawSelectColsSql();
+            for (int i = 0; i < selCols.size(); i++) {
+                String colTok = spec.isQuoteIdentifiers()
+                        ? targetDialect.sqlQuoter().quoteIdentifier(selCols.get(i))
+                        : rawSel.get(i);
+                sql.append(", mig_t.").append(colTok);
+            }
+        }
+        if (hasOrderBy) {
+            String ordTok = spec.isQuoteIdentifiers()
+                    ? targetDialect.sqlQuoter().quoteIdentifier(spec.getOrderByCol())
+                    : spec.getRawOrderByColSql();
+            sql.append(", mig_t.").append(ordTok).append(" AS ").append(ORD_COL_ALIAS);
+        }
+        sql.append(" FROM ").append(fromSql).append(" mig_t").append(constWhere);
+
+        int initCap = Math.max(16, Math.min(maxRowsThreshold * 2, estimatedRows * 2));
+        Map<String, CaseInsensitiveRowMap> byExact = new HashMap<String, CaseInsensitiveRowMap>(initCap);
+        Map<String, CaseInsensitiveRowMap> byRtrim = new HashMap<String, CaseInsensitiveRowMap>();
+        Map<String, CaseInsensitiveRowMap> byNumeric = new HashMap<String, CaseInsensitiveRowMap>();
+        Map<String, CaseInsensitiveRowMap> byTemporal = new HashMap<String, CaseInsensitiveRowMap>();
+        Map<String, CaseInsensitiveRowMap> byLower = mysqlCaseInsensitive
+                ? new HashMap<String, CaseInsensitiveRowMap>(initCap) : Collections.<String, CaseInsensitiveRowMap>emptyMap();
+        Map<String, Object> bestOrdExact = hasOrderBy ? new HashMap<String, Object>(initCap) : null;
+        Map<String, Object> bestOrdRtrim = hasOrderBy ? new HashMap<String, Object>() : null;
+        Map<String, Object> bestOrdNumeric = hasOrderBy ? new HashMap<String, Object>() : null;
+        Map<String, Object> bestOrdTemporal = hasOrderBy ? new HashMap<String, Object>() : null;
+        Map<String, Object> bestOrdLower = (hasOrderBy && mysqlCaseInsensitive) ? new HashMap<String, Object>(initCap) : null;
+        boolean[] keyPartNumeric = new boolean[keyCount];
+        boolean[] keyPartTemporal = new boolean[keyCount];
+
+        long startNs = System.nanoTime();
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            registerActiveStatement(ps);
+            try {
+                try { ps.setQueryTimeout(Math.max(queryTimeoutSec, 30)); } catch (Throwable ignored) {}
+                try { ps.setFetchSize(1000); } catch (Throwable ignored) {}
+                bindConstParams(ps, 1, constConds, constMetas);
+
+                int rowCount = 0;
+                Object[] keyScratch = new Object[keyCount];
+                try (ResultSet rs = ps.executeQuery()) {
+                    ResultSetMetaData rsmd = rs.getMetaData();
+                    int totalCols = rsmd.getColumnCount();
+                    int projStart = keyCount + 1;
+                    int projEnd = hasOrderBy ? totalCols - 1 : totalCols;
+                    int ordColIdx = hasOrderBy ? totalCols : -1;
+
+                    while (rs.next()) {
+                        if (isCancelled()) {
+                            return null;
+                        }
+                        if (++rowCount > maxRowsThreshold) {
+                            return null;
+                        }
+                        boolean anyKeyNull = false;
+                        for (int k = 0; k < keyCount; k++) {
+                            Object kv = readCellSafely(rs, k + 1, rsmd.getColumnType(k + 1), queryLabel);
+                            if (kv == null) {
+                                anyKeyNull = true;
+                                break;
+                            }
+                            if (kv instanceof Number) {
+                                keyPartNumeric[k] = true;
+                            } else if (isTemporalValue(kv)) {
+                                keyPartTemporal[k] = true;
+                            }
+                            keyScratch[k] = kv;
+                        }
+                        if (anyKeyNull) {
+                            continue;
+                        }
+
+                        String exactKey = (keyCount == 1)
+                                ? canonicalSingleKey(keyScratch[0])
+                                : buildCompositeKey(keyScratch, false, false);
+                        if (exactKey == null) {
+                            continue;
+                        }
+
+                        Object ordVal = hasOrderBy
+                                ? readCellSafely(rs, ordColIdx, rsmd.getColumnType(ordColIdx), queryLabel) : null;
+                        boolean winsExact = shouldReplacePreloadEntry(byExact, bestOrdExact, exactKey, ordVal, hasOrderBy, orderDesc);
+
+                        // Pre-compute secondary keys and check if any secondary bucket would also be updated
+                        String rtKey = null;
+                        String lowKey = null;
+                        String numKey = null;
+                        String tmKey = null;
+                        if (keyCount == 1) {
+                            Object k0 = keyScratch[0];
+                            if (k0 instanceof String) {
+                                rtKey = rtrim((String) k0);
+                                if (mysqlCaseInsensitive) {
+                                    lowKey = rtKey.toLowerCase(Locale.ROOT);
+                                }
+                            } else if (k0 instanceof Number) {
+                                numKey = exactKey;
+                            } else if (isTemporalValue(k0)) {
+                                tmKey = exactKey;
+                            }
+                        } else {
+                            rtKey = buildCompositeKey(keyScratch, true, false);
+                            if (mysqlCaseInsensitive) {
+                                lowKey = buildCompositeKey(keyScratch, true, true);
+                            }
+                        }
+
+                        boolean winsRtrim = rtKey != null && shouldReplacePreloadEntry(byRtrim, bestOrdRtrim, rtKey, ordVal, hasOrderBy, orderDesc);
+                        boolean winsLower = lowKey != null && shouldReplacePreloadEntry(byLower, bestOrdLower, lowKey, ordVal, hasOrderBy, orderDesc);
+                        boolean winsNum = numKey != null && shouldReplacePreloadEntry(byNumeric, bestOrdNumeric, numKey, ordVal, hasOrderBy, orderDesc);
+                        boolean winsTm = tmKey != null && shouldReplacePreloadEntry(byTemporal, bestOrdTemporal, tmKey, ordVal, hasOrderBy, orderDesc);
+
+                        if (!winsExact && !winsRtrim && !winsLower && !winsNum && !winsTm) {
+                            continue;
+                        }
+
+                        CaseInsensitiveRowMap rowMap = readRowAsCaseInsensitiveMap(rs, projStart, projEnd, queryLabel);
+                        if (winsExact) {
+                            byExact.put(exactKey, rowMap);
+                            if (hasOrderBy) bestOrdExact.put(exactKey, ordVal);
+                        }
+                        if (winsRtrim) {
+                            byRtrim.put(rtKey, rowMap);
+                            if (hasOrderBy) bestOrdRtrim.put(rtKey, ordVal);
+                        }
+                        if (winsLower) {
+                            byLower.put(lowKey, rowMap);
+                            if (hasOrderBy) bestOrdLower.put(lowKey, ordVal);
+                        }
+                        if (winsNum) {
+                            byNumeric.put(numKey, rowMap);
+                            if (hasOrderBy) bestOrdNumeric.put(numKey, ordVal);
+                        }
+                        if (winsTm) {
+                            byTemporal.put(tmKey, rowMap);
+                            if (hasOrderBy) bestOrdTemporal.put(tmKey, ordVal);
+                        }
+                    }
+                }
+            } finally {
+                unregisterActiveStatement(ps);
+            }
+        } finally {
+            recordDbTiming((System.nanoTime() - startNs) / 1_000_000L);
+        }
+
+        Set<String> availCols = new HashSet<String>();
+        if (!allCols) {
+            for (String c : selCols) {
+                availCols.add(c.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return new PreloadedRowTable(
+                Collections.unmodifiableMap(byExact),
+                byRtrim.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byRtrim),
+                byNumeric.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byNumeric),
+                byTemporal.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byTemporal),
+                byLower.isEmpty() ? Collections.<String, CaseInsensitiveRowMap>emptyMap() : Collections.unmodifiableMap(byLower),
+                keyPartNumeric,
+                keyPartTemporal,
+                mysqlCaseInsensitive,
+                allCols,
+                Collections.unmodifiableSet(availCols));
+    }
+
+    private static boolean shouldReplacePreloadEntry(Map<String, CaseInsensitiveRowMap> map,
+                                                     Map<String, Object> bestOrdMap,
+                                                     String key,
+                                                     Object ordVal,
+                                                     boolean hasOrderBy,
+                                                     boolean orderDesc) {
+        if (!map.containsKey(key)) {
+            return true;
+        }
+        if (!hasOrderBy) {
+            return false;
+        }
+        return isBetterOrderValue(ordVal, bestOrdMap.get(key), orderDesc);
+    }
+
+    private PreloadedRowTable buildEmptyPreloadedTable(PreloadSpec spec) {
+        List<String> selCols = spec.getSelectCols();
+        boolean allCols = selCols.size() == 1 && "*".equals(selCols.get(0));
+        Set<String> availCols = new HashSet<String>();
+        if (!allCols) {
+            for (String c : selCols) {
+                availCols.add(c.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return new PreloadedRowTable(
+                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
+                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
+                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
+                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
+                Collections.<String, CaseInsensitiveRowMap>emptyMap(),
+                new boolean[spec.getMatchCols().size()],
+                new boolean[spec.getMatchCols().size()],
+                mysqlCaseInsensitive,
+                allCols,
+                Collections.unmodifiableSet(availCols));
+    }
+
+    private void registerPreloadedBindings(PreloadSpec spec, PreloadedRowTable table) {
+        for (SqlPreloadBindingSpec b : spec.getSqlBindings()) {
+            if (b.getOriginalSql().isEmpty()) {
+                continue;
+            }
+            CopyOnWriteArrayList<PreloadedSqlBinding> list = preloadedBySql.computeIfAbsent(
+                    b.getOriginalSql(), k -> new CopyOnWriteArrayList<PreloadedSqlBinding>());
+            list.add(new PreloadedSqlBinding(table, b));
+        }
+        for (DbLookupPreloadBindingSpec b : spec.getDbLookupBindings()) {
+            if (b.getTableArg().isEmpty() || b.getMatchCol().isEmpty()) {
+                continue;
+            }
+            String key = b.getTableArg().toLowerCase(Locale.ROOT) + "|" + b.getMatchCol().toLowerCase(Locale.ROOT);
+            preloadedByDbLookup.put(key, table);
+            int dot = b.getTableArg().indexOf('.');
+            if (dot > 0 && dot < b.getTableArg().length() - 1) {
+                String sc = b.getTableArg().substring(0, dot);
+                String tb = b.getTableArg().substring(dot + 1);
+                if (defaultSchema != null && sc.equalsIgnoreCase(defaultSchema.trim())) {
+                    preloadedByDbLookup.put(tb.toLowerCase(Locale.ROOT) + "|" + b.getMatchCol().toLowerCase(Locale.ROOT), table);
+                }
+            } else if (defaultSchema != null && !defaultSchema.trim().isEmpty()) {
+                String qualKey = (defaultSchema.trim() + "." + b.getTableArg()).toLowerCase(Locale.ROOT)
+                        + "|" + b.getMatchCol().toLowerCase(Locale.ROOT);
+                preloadedByDbLookup.put(qualKey, table);
+            }
+        }
+    }
+
+    private PreloadedRowTable findPreloadedDbLookup(String tableArg, String lookupCol) {
+        if (preloadedByDbLookup.isEmpty()) {
+            return null;
+        }
+        return preloadedByDbLookup.get(tableArg.toLowerCase(Locale.ROOT) + "|" + lookupCol.toLowerCase(Locale.ROOT));
+    }
+
+    private String resolvePreloadFromSql(PreloadSpec spec) {
+        if (!spec.isQuoteIdentifiers() && spec.getRawFromTableSql() != null && !spec.getRawFromTableSql().trim().isEmpty()) {
+            return spec.getRawFromTableSql().trim();
+        }
+        String sc = (spec.getSchema() != null && !spec.getSchema().trim().isEmpty())
+                ? spec.getSchema().trim() : defaultSchema;
+        return targetDialect.sqlQuoter().qualifyTable(sc, spec.getTable());
+    }
+
+    private String qualifyDbLookupTable(String t) {
+        int dot = t.indexOf('.');
+        if (dot > 0 && dot < t.length() - 1) {
+            return targetDialect.sqlQuoter().qualifyTable(t.substring(0, dot), t.substring(dot + 1));
+        }
+        return targetDialect.sqlQuoter().qualifyTable(defaultSchema, t);
+    }
+
+    private String switchSessionSchemaIfNeeded(Connection conn, String dbType) {
+        if (defaultSchema == null || defaultSchema.trim().isEmpty()) {
+            return null;
+        }
+        String targetSc = defaultSchema.trim();
+        String poolSchema = this.cachedConnDefaultSchema;
+
+        // Fast path 1: immutable JDBC URL explicitly targets defaultSchema and no drift detected
+        if (immutableUrlSchema != null && immutableUrlSchema.equalsIgnoreCase(targetSc)
+                && !SCHEMA_DRIFTED_SENTINEL.equals(poolSchema)) {
             return null;
         }
 
-        cache.put(cacheKey, foundRow != null ? foundRow : NULL_SENTINEL);
-        return foundRow;
+        // Fast path 2: lazily probe pool default schema once (ignoring non-restorable PG "$user")
+        if (poolSchema == null) {
+            String probed = safeGetSchema(conn);
+            poolSchema = isRestorableSchemaName(probed) ? probed : SCHEMA_NONE_SENTINEL;
+            this.cachedConnDefaultSchema = poolSchema;
+        }
+        if (!SCHEMA_NONE_SENTINEL.equals(poolSchema) && !SCHEMA_DRIFTED_SENTINEL.equals(poolSchema)
+                && poolSchema.equalsIgnoreCase(targetSc)) {
+            return null;
+        }
+
+        // Drift-aware or mismatch path: verify actual connection schema if drift occurred, switch & return safe restore name
+        if (SCHEMA_DRIFTED_SENTINEL.equals(poolSchema)) {
+            String currentSc = safeGetSchema(conn);
+            if (isRestorableSchemaName(currentSc) && currentSc.equalsIgnoreCase(targetSc)) {
+                return null;
+            }
+            SourceSqlBuilder.applySessionSchema(conn, dbType, targetSc);
+            return isRestorableSchemaName(currentSc) ? currentSc : null;
+        }
+
+        SourceSqlBuilder.applySessionSchema(conn, dbType, targetSc);
+        return SCHEMA_NONE_SENTINEL.equals(poolSchema) ? null : poolSchema;
+    }
+
+    /**
+     * Self-heals a pooled connection that drifted onto a non-default schema (e.g. from a prior CUSTOM_SQL shard).
+     * Returns the original schema to restore in finally (or SCHEMA_NONE_SENTINEL if switched with no restorable orig),
+     * or null if connection was already on defaultSchema (meaning the table truly does not exist).
+     */
+    private String healDriftedConnectionSchema(Connection conn, String dbType) {
+        if (defaultSchema == null || defaultSchema.trim().isEmpty() || conn == null) {
+            return null;
+        }
+        String targetSc = defaultSchema.trim();
+        String actualSc = safeGetSchema(conn);
+        if (isRestorableSchemaName(actualSc) && actualSc.equalsIgnoreCase(targetSc)) {
+            return null;
+        }
+        this.cachedConnDefaultSchema = SCHEMA_DRIFTED_SENTINEL;
+        SourceSqlBuilder.applySessionSchema(conn, dbType, targetSc);
+        return isRestorableSchemaName(actualSc) ? actualSc : SCHEMA_NONE_SENTINEL;
+    }
+
+    private static boolean isRestorableSchemaName(String schema) {
+        if (schema == null) {
+            return false;
+        }
+        String t = schema.trim();
+        if (t.isEmpty() || t.startsWith("$")) {
+            return false;
+        }
+        return RESTORABLE_SCHEMA_PATTERN.matcher(t).matches();
+    }
+
+    private static String parseImmutableUrlSchema(MigDatasource ds) {
+        if (ds == null || ds.getJdbcUrl() == null || ds.getJdbcUrl().trim().isEmpty()) {
+            return null;
+        }
+        Matcher m = URL_SCHEMA_PARAM.matcher(ds.getJdbcUrl().trim());
+        if (m.find()) {
+            String raw = m.group(1).trim();
+            int comma = raw.indexOf(',');
+            if (comma > 0) {
+                raw = raw.substring(0, comma).trim();
+            }
+            if (isRestorableSchemaName(raw)) {
+                return raw;
+            }
+        }
+        return null;
+    }
+
+    private boolean needsSessionSchemaCached(String sql) {
+        if (defaultSchema == null || defaultSchema.trim().isEmpty()) {
+            return false;
+        }
+        Boolean cached = sqlNeedsSchemaCache.get(sql);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean result = analyzeNeedsSessionSchema(sql);
+        if (sqlNeedsSchemaCache.size() < MAX_SQL_ANALYSIS_CACHE) {
+            sqlNeedsSchemaCache.putIfAbsent(sql, Boolean.valueOf(result));
+        }
+        return result;
+    }
+
+    private boolean hasTopLevelLimitOrCteCached(String sql) {
+        Boolean cached = sqlHasLimitCache.get(sql);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean result = analyzeHasTopLevelLimitOrCte(sql);
+        if (sqlHasLimitCache.size() < MAX_SQL_ANALYSIS_CACHE) {
+            sqlHasLimitCache.putIfAbsent(sql, Boolean.valueOf(result));
+        }
+        return result;
+    }
+
+    private ColumnMeta[] resolvePointQueryParamMetas(String trimmedSql, Object[] params) {
+        if (columnMetaResolver == null || params == null || params.length == 0) {
+            return null;
+        }
+        SqlParamHint hint = sqlParamHintCache.get(trimmedSql);
+        if (hint == null) {
+            hint = extractSimpleSqlParamHints(trimmedSql);
+            if (sqlParamHintCache.size() < MAX_SQL_ANALYSIS_CACHE) {
+                sqlParamHintCache.putIfAbsent(trimmedSql, hint);
+            }
+        }
+        if (hint.tableName == null || hint.paramCols.length != params.length) {
+            return null;
+        }
+        ColumnMeta[] metas = new ColumnMeta[params.length];
+        for (int i = 0; i < params.length; i++) {
+            if (hint.paramCols[i] != null) {
+                metas[i] = resolveColumnMeta(hint.tableName, hint.paramCols[i]);
+            }
+        }
+        return metas;
+    }
+
+    private ColumnMeta resolveColumnMeta(String tableName, String colName) {
+        BiFunction<String, String, ColumnMeta> resolver = this.columnMetaResolver;
+        if (resolver == null || tableName == null || colName == null) {
+            return null;
+        }
+        try {
+            ColumnMeta cm = resolver.apply(tableName, colName);
+            if (cm != null) {
+                return cm;
+            }
+            int dot = tableName.indexOf('.');
+            if (dot > 0 && dot < tableName.length() - 1) {
+                return resolver.apply(tableName.substring(dot + 1), colName);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static SqlParamHint extractSimpleSqlParamHints(String sql) {
+        String stripped = stripSqlLiteralsAndComments(sql);
+        // Skip multi-table JOIN queries so column metadata is never resolved against the wrong table alias
+        if (SQL_JOIN_KEYWORD.matcher(stripped).find() || hasCommaSeparatedFromTables(stripped)) {
+            return new SqlParamHint(null, new String[0]);
+        }
+        Matcher fm = SIMPLE_FROM_TABLE.matcher(stripped);
+        if (!fm.find()) {
+            return new SqlParamHint(null, new String[0]);
+        }
+        String table = unquoteQualifiedSqlTable(fm.group(1));
+        int qCount = 0;
+        for (int i = 0; i < stripped.length(); i++) {
+            if (stripped.charAt(i) == '?') qCount++;
+        }
+        if (qCount == 0) {
+            return new SqlParamHint(table, new String[0]);
+        }
+        List<String> cols = new ArrayList<String>(qCount);
+        Matcher pm = SIMPLE_EQ_PARAM.matcher(stripped);
+        while (pm.find()) {
+            cols.add(unquoteSqlIdent(pm.group(2)));
+        }
+        if (cols.size() != qCount) {
+            return new SqlParamHint(null, new String[0]);
+        }
+        return new SqlParamHint(table, cols.toArray(new String[0]));
+    }
+
+    private static boolean hasCommaSeparatedFromTables(String strippedSql) {
+        List<String> tokens = tokenizeSimpleSql(strippedSql);
+        boolean inFrom = false;
+        int depth = 0;
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if ("(".equals(tok)) {
+                depth++;
+                continue;
+            }
+            if (")".equals(tok)) {
+                depth = Math.max(0, depth - 1);
+                continue;
+            }
+            if (depth != 0) {
+                continue;
+            }
+            if ("FROM".equalsIgnoreCase(tok)) {
+                inFrom = true;
+                continue;
+            }
+            if (inFrom) {
+                if (",".equals(tok)) {
+                    return true;
+                }
+                if (isSqlClauseKeyword(tok)) {
+                    inFrom = false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String unquoteQualifiedSqlTable(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        // Split on '.' outside quotes so "HR"."T_DEPT" -> HR.T_DEPT
+        int dotPos = -1;
+        char quote = 0;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else if (c == '"' || c == '`') {
+                quote = c;
+            } else if (c == '.') {
+                dotPos = i;
+                break;
+            }
+        }
+        if (dotPos > 0 && dotPos < t.length() - 1) {
+            return unquoteSqlIdent(t.substring(0, dotPos)) + "." + unquoteSqlIdent(t.substring(dotPos + 1));
+        }
+        return unquoteSqlIdent(t);
+    }
+
+    private void putBounded(String key, Object value) {
+        cache.put(key, value);
+        int limit = this.maxCacheEntries;
+        if (limit > 0 && cache.size() > limit) {
+            evictIfNeeded(limit);
+        }
+    }
+
+    private void evictIfNeeded(int limit) {
+        if (!evicting.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            int current = cache.size();
+            if (current <= limit) {
+                return;
+            }
+            int toRemove = Math.max(1, (current - limit) + (limit / 5));
+            Iterator<Map.Entry<String, Object>> it = cache.entrySet().iterator();
+            while (it.hasNext() && toRemove > 0) {
+                Map.Entry<String, Object> entry = it.next();
+                if (entry.getKey().startsWith(SQL_ERROR_CACHE_PREFIX)) {
+                    continue;
+                }
+                it.remove();
+                toRemove--;
+            }
+        } finally {
+            evicting.set(false);
+        }
+    }
+
+    private Object awaitInFlight(CompletableFuture<Object> future, boolean failFast) {
+        while (true) {
+            if (isCancelled()) {
+                return null;
+            }
+            try {
+                Object val = future.get(200L, TimeUnit.MILLISECONDS);
+                return val == NULL_SENTINEL ? null : val;
+            } catch (TimeoutException te) {
+                // Re-check cancelled flag and continue waiting
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof IllegalArgumentException) {
+                    throw (IllegalArgumentException) cause;
+                }
+                if (cause instanceof BizException) {
+                    throw (BizException) cause;
+                }
+                if (failFast && cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                return null;
+            }
+        }
+    }
+
+    private boolean acquirePermit(Semaphore sem) {
+        if (isCancelled()) {
+            return false;
+        }
+        if (sem == null) {
+            return true;
+        }
+        while (true) {
+            if (isCancelled()) {
+                return false;
+            }
+            try {
+                if (sem.tryAcquire(200L, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private boolean isCancelled() {
+        AtomicBoolean flag = this.cancelled;
+        return (flag != null && flag.get()) || Thread.currentThread().isInterrupted();
+    }
+
+    private void registerActiveStatement(Statement st) {
+        Consumer<Statement> reg = this.registerStmt;
+        if (reg != null && st != null) {
+            try {
+                reg.accept(st);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void unregisterActiveStatement(Statement st) {
+        Consumer<Statement> unreg = this.unregisterStmt;
+        if (unreg != null && st != null) {
+            try {
+                unreg.accept(st);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void recordDbTiming(long elapsedMs) {
+        long ms = Math.max(0L, elapsedMs);
+        totalDbExecutions.incrementAndGet();
+        totalQueryMs.addAndGet(ms);
+        long prevMax;
+        do {
+            prevMax = maxQueryMs.get();
+            if (ms <= prevMax) {
+                break;
+            }
+        } while (!maxQueryMs.compareAndSet(prevMax, ms));
+        if (ms >= slowQueryThresholdMs) {
+            slowQueryCount.incrementAndGet();
+        }
+    }
+
+    private static int clampBatchSize(int batchSize) {
+        if (batchSize <= 0) {
+            return DEFAULT_BATCH_SIZE;
+        }
+        return Math.min(batchSize, MAX_BATCH_SIZE);
+    }
+
+    private static void bindConstParams(PreparedStatement ps,
+                                        int startIndex,
+                                        List<ConstCondition> constConds,
+                                        ColumnMeta[] constMetas) throws SQLException {
+        for (int i = 0; i < constConds.size(); i++) {
+            ColumnMeta cm = (constMetas != null && i < constMetas.length) ? constMetas[i] : null;
+            bindParam(ps, startIndex + i, constConds.get(i).getValue(), cm);
+        }
+    }
+
+    /**
+     * Coerces parameter value to match target ColumnMeta type when known, preventing index-disabling implicit DB casts.
+     */
+    private static void bindParam(PreparedStatement ps, int index, Object rawVal, ColumnMeta colMeta) throws SQLException {
+        if (rawVal == null) {
+            try {
+                if (colMeta != null && colMeta.getJdbcType() != 0) {
+                    ps.setNull(index, colMeta.getJdbcType());
+                    return;
+                }
+                ps.setObject(index, null);
+            } catch (SQLException nullEx) {
+                ps.setNull(index, Types.NULL);
+            }
+            return;
+        }
+
+        if (colMeta != null) {
+            CanonicalType ct = resolveCanonicalType(colMeta);
+            if (ct != null) {
+                switch (ct) {
+                    case STRING:
+                    case TEXT: {
+                        if (rawVal instanceof String) {
+                            ps.setString(index, (String) rawVal);
+                            return;
+                        }
+                        if (rawVal instanceof BigDecimal) {
+                            BigDecimal bd = ((BigDecimal) rawVal).stripTrailingZeros();
+                            String s = bd.scale() <= 0 ? bd.toBigInteger().toString() : bd.toPlainString();
+                            ps.setString(index, s);
+                            return;
+                        }
+                        if (rawVal instanceof Number || rawVal instanceof Boolean) {
+                            ps.setString(index, String.valueOf(rawVal));
+                            return;
+                        }
+                        break;
+                    }
+                    case TINYINT:
+                    case SMALLINT:
+                    case INT: {
+                        if (rawVal instanceof Integer || rawVal instanceof Short || rawVal instanceof Byte) {
+                            ps.setInt(index, ((Number) rawVal).intValue());
+                            return;
+                        }
+                        if (rawVal instanceof Long) {
+                            long lv = ((Long) rawVal).longValue();
+                            if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
+                                ps.setInt(index, (int) lv);
+                            } else {
+                                ps.setLong(index, lv);
+                            }
+                            return;
+                        }
+                        if (rawVal instanceof BigDecimal) {
+                            try {
+                                ps.setInt(index, ((BigDecimal) rawVal).intValueExact());
+                            } catch (ArithmeticException ex) {
+                                ps.setBigDecimal(index, (BigDecimal) rawVal);
+                            }
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            String s = ((String) rawVal).trim();
+                            if (!s.isEmpty()) {
+                                try {
+                                    ps.setInt(index, Integer.parseInt(s));
+                                    return;
+                                } catch (NumberFormatException ignored) {
+                                    try {
+                                        BigDecimal bd = new BigDecimal(s);
+                                        try {
+                                            ps.setInt(index, bd.intValueExact());
+                                        } catch (ArithmeticException ae) {
+                                            ps.setBigDecimal(index, bd);
+                                        }
+                                        return;
+                                    } catch (NumberFormatException ignored2) {
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case BIGINT: {
+                        if (rawVal instanceof Long || rawVal instanceof Integer || rawVal instanceof Short || rawVal instanceof Byte) {
+                            ps.setLong(index, ((Number) rawVal).longValue());
+                            return;
+                        }
+                        if (rawVal instanceof BigDecimal) {
+                            try {
+                                ps.setLong(index, ((BigDecimal) rawVal).longValueExact());
+                            } catch (ArithmeticException ex) {
+                                ps.setBigDecimal(index, (BigDecimal) rawVal);
+                            }
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            String s = ((String) rawVal).trim();
+                            if (!s.isEmpty()) {
+                                try {
+                                    ps.setLong(index, Long.parseLong(s));
+                                    return;
+                                } catch (NumberFormatException ignored) {
+                                    try {
+                                        BigDecimal bd = new BigDecimal(s);
+                                        try {
+                                            ps.setLong(index, bd.longValueExact());
+                                        } catch (ArithmeticException ae) {
+                                            ps.setBigDecimal(index, bd);
+                                        }
+                                        return;
+                                    } catch (NumberFormatException ignored2) {
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case DECIMAL: {
+                        if (rawVal instanceof BigDecimal) {
+                            ps.setBigDecimal(index, (BigDecimal) rawVal);
+                            return;
+                        }
+                        if (rawVal instanceof Long || rawVal instanceof Integer || rawVal instanceof Short || rawVal instanceof Byte) {
+                            ps.setBigDecimal(index, BigDecimal.valueOf(((Number) rawVal).longValue()));
+                            return;
+                        }
+                        if (rawVal instanceof Number) {
+                            try {
+                                ps.setBigDecimal(index, new BigDecimal(String.valueOf(rawVal)));
+                                return;
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                        if (rawVal instanceof String) {
+                            String s = ((String) rawVal).trim();
+                            if (!s.isEmpty()) {
+                                try {
+                                    ps.setBigDecimal(index, new BigDecimal(s));
+                                    return;
+                                } catch (NumberFormatException ignored) {
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case FLOAT:
+                    case DOUBLE: {
+                        if (rawVal instanceof Number) {
+                            ps.setDouble(index, ((Number) rawVal).doubleValue());
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            String s = ((String) rawVal).trim();
+                            if (!s.isEmpty()) {
+                                try {
+                                    ps.setDouble(index, Double.parseDouble(s));
+                                    return;
+                                } catch (NumberFormatException ignored) {
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case BOOLEAN: {
+                        if (rawVal instanceof Boolean) {
+                            ps.setBoolean(index, ((Boolean) rawVal).booleanValue());
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            String s = ((String) rawVal).trim().toLowerCase(Locale.ROOT);
+                            if ("true".equals(s) || "1".equals(s)) {
+                                ps.setBoolean(index, true);
+                                return;
+                            }
+                            if ("false".equals(s) || "0".equals(s)) {
+                                ps.setBoolean(index, false);
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                    case DATE: {
+                        if (rawVal instanceof Date) {
+                            ps.setDate(index, (Date) rawVal);
+                            return;
+                        }
+                        if (rawVal instanceof LocalDate) {
+                            ps.setDate(index, Date.valueOf((LocalDate) rawVal));
+                            return;
+                        }
+                        if (rawVal instanceof LocalDateTime) {
+                            ps.setTimestamp(index, Timestamp.valueOf((LocalDateTime) rawVal));
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            try {
+                                LocalDateTime ldt = GenericTypeMapper.parseLocalDateTime(rawVal, null);
+                                if (ldt != null) {
+                                    ps.setTimestamp(index, Timestamp.valueOf(ldt));
+                                    return;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        break;
+                    }
+                    case TIMESTAMP:
+                    case TIMESTAMPTZ: {
+                        if (rawVal instanceof Timestamp) {
+                            ps.setTimestamp(index, (Timestamp) rawVal);
+                            return;
+                        }
+                        if (rawVal instanceof LocalDateTime) {
+                            ps.setTimestamp(index, Timestamp.valueOf((LocalDateTime) rawVal));
+                            return;
+                        }
+                        if (rawVal instanceof LocalDate) {
+                            ps.setTimestamp(index, Timestamp.valueOf(((LocalDate) rawVal).atStartOfDay()));
+                            return;
+                        }
+                        if (rawVal instanceof java.util.Date) {
+                            ps.setTimestamp(index, new Timestamp(((java.util.Date) rawVal).getTime()));
+                            return;
+                        }
+                        if (rawVal instanceof String) {
+                            try {
+                                LocalDateTime ldt = GenericTypeMapper.parseLocalDateTime(rawVal, null);
+                                if (ldt != null) {
+                                    ps.setTimestamp(index, Timestamp.valueOf(ldt));
+                                    return;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
+
+        // Default JDBC-safe binding (handles java.time on older Oracle/DM8 drivers)
+        if (rawVal instanceof LocalDateTime) {
+            ps.setTimestamp(index, Timestamp.valueOf((LocalDateTime) rawVal));
+        } else if (rawVal instanceof LocalDate) {
+            ps.setDate(index, Date.valueOf((LocalDate) rawVal));
+        } else if (rawVal instanceof LocalTime) {
+            ps.setTime(index, Time.valueOf((LocalTime) rawVal));
+        } else {
+            ps.setObject(index, rawVal);
+        }
+    }
+
+    private static CanonicalType resolveCanonicalType(ColumnMeta col) {
+        if (col == null) {
+            return null;
+        }
+        if (col.getCanonicalType() != null) {
+            return col.getCanonicalType();
+        }
+        String nt = col.getNativeType() != null ? col.getNativeType().trim().toUpperCase(Locale.ROOT) : "";
+        if (nt.isEmpty()) {
+            return null;
+        }
+        if (nt.contains("CHAR") || nt.contains("CLOB") || nt.contains("TEXT") || "STRING".equals(nt)) {
+            return CanonicalType.STRING;
+        }
+        if (nt.contains("BIGINT") || "INT8".equals(nt)) {
+            return CanonicalType.BIGINT;
+        }
+        if (nt.contains("INT")) {
+            return CanonicalType.INT;
+        }
+        if (nt.contains("DEC") || nt.contains("NUM") || nt.contains("MONEY")) {
+            return CanonicalType.DECIMAL;
+        }
+        if (nt.contains("DOUBLE") || nt.contains("FLOAT") || nt.contains("REAL")) {
+            return CanonicalType.DOUBLE;
+        }
+        if (nt.contains("TIMESTAMP") || "DATETIME".equals(nt)) {
+            return CanonicalType.TIMESTAMP;
+        }
+        if ("DATE".equals(nt)) {
+            return CanonicalType.DATE;
+        }
+        if (nt.contains("BOOL") || "BIT".equals(nt)) {
+            return CanonicalType.BOOLEAN;
+        }
+        return null;
+    }
+
+    private static CaseInsensitiveRowMap readRowAsCaseInsensitiveMap(ResultSet rs,
+                                                                     int startColIdx,
+                                                                     int endColIdx,
+                                                                     String queryLabel) throws SQLException {
+        ResultSetMetaData rsmd = rs.getMetaData();
+        int count = Math.max(0, endColIdx - startColIdx + 1);
+        LinkedHashMap<String, Object> orderedEntries = new LinkedHashMap<String, Object>(Math.max(4, count * 2));
+        for (int i = startColIdx; i <= endColIdx; i++) {
+            String label = rsmd.getColumnLabel(i);
+            if (label == null || label.trim().isEmpty()) {
+                label = rsmd.getColumnName(i);
+            }
+            if (label == null || label.trim().isEmpty()) {
+                label = "COL_" + i;
+            }
+            String cleanLabel = label.trim();
+            if (cleanLabel.equalsIgnoreCase(KEY_COL_ALIAS)
+                    || cleanLabel.equalsIgnoreCase(RN_COL_ALIAS)
+                    || cleanLabel.equalsIgnoreCase(ORD_COL_ALIAS)
+                    || cleanLabel.toUpperCase(Locale.ROOT).startsWith(KEY_COL_PREFIX)) {
+                continue;
+            }
+            Object val = readCellSafely(rs, i, rsmd.getColumnType(i), queryLabel);
+            orderedEntries.put(cleanLabel, val);
+        }
+        return new CaseInsensitiveRowMap(orderedEntries);
+    }
+
+    private static final class KeyMatchIndex {
+        private final Map<String, List<PendingKey>> byExact = new HashMap<String, List<PendingKey>>();
+        private final Map<String, List<PendingKey>> byRtrim = new HashMap<String, List<PendingKey>>();
+        private final Map<String, List<PendingKey>> byNumeric = new HashMap<String, List<PendingKey>>();
+        private final Map<String, List<PendingKey>> byNumericRawOnly = new HashMap<String, List<PendingKey>>();
+        private final Map<String, List<PendingKey>> byTemporal = new HashMap<String, List<PendingKey>>();
+        private final Map<String, List<PendingKey>> byLower;
+        private final boolean caseInsensitiveFallback;
+
+        KeyMatchIndex(List<PendingKey> keys, boolean caseInsensitiveFallback) {
+            this.caseInsensitiveFallback = caseInsensitiveFallback;
+            this.byLower = caseInsensitiveFallback ? new HashMap<String, List<PendingKey>>() : null;
+            for (int i = 0; i < keys.size(); i++) {
+                PendingKey pk = keys.get(i);
+                Object rk = pk.rawKey;
+                String exact = canonicalSingleKey(rk);
+                addToMap(byExact, exact, pk);
+                if (rk instanceof String) {
+                    String s = (String) rk;
+                    String rt = rtrim(s);
+                    addToMap(byRtrim, rt, pk);
+                    String num = tryCanonicalNumericString(s);
+                    if (num != null) {
+                        addToMap(byNumeric, num, pk);
+                    }
+                    String tm = tryCanonicalTemporalString(s);
+                    if (tm != null) {
+                        addToMap(byTemporal, tm, pk);
+                    }
+                    if (caseInsensitiveFallback) {
+                        addToMap(byLower, rt.toLowerCase(Locale.ROOT), pk);
+                    }
+                } else if (rk instanceof Number) {
+                    addToMap(byNumeric, exact, pk);
+                    addToMap(byNumericRawOnly, exact, pk);
+                    addToMap(byRtrim, exact, pk);
+                } else if (isTemporalValue(rk)) {
+                    addToMap(byTemporal, exact, pk);
+                }
+            }
+        }
+
+        List<PendingKey> match(Object dbKey) {
+            if (dbKey == null) {
+                return null;
+            }
+            String exact = canonicalSingleKey(dbKey);
+            List<PendingKey> primary = byExact.get(exact);
+
+            if (dbKey instanceof Number) {
+                // Union: byExact ∪ byNumeric ∪ byRtrim so equivalent siblings ("1", "01", " 1", 1L) all receive the row
+                List<PendingKey> acc = primary;
+                acc = unionKeys(acc, byNumeric.get(exact));
+                acc = unionKeys(acc, byRtrim.get(exact));
+                return acc;
+            }
+            if (dbKey instanceof String) {
+                // Union: byExact ∪ byRtrim ∪ (mysqlCI ? byLower : empty) ∪ Number-only byNumericRawOnly
+                // Never assigns String("01")'s row to String("001")!
+                String s = (String) dbKey;
+                String rt = rtrim(s);
+                List<PendingKey> acc = primary;
+                acc = unionKeys(acc, byRtrim.get(rt));
+                if (caseInsensitiveFallback && byLower != null) {
+                    acc = unionKeys(acc, byLower.get(rt.toLowerCase(Locale.ROOT)));
+                }
+                String num = tryCanonicalNumericString(s);
+                if (num != null) {
+                    acc = unionKeys(acc, byNumericRawOnly.get(num));
+                }
+                return acc;
+            }
+            if (isTemporalValue(dbKey)) {
+                // Union: byExact ∪ byTemporal (matches Timestamp/Date/LocalDate/LocalDateTime and temporal strings)
+                return unionKeys(primary, byTemporal.get(exact));
+            }
+            return primary;
+        }
+
+        private static List<PendingKey> unionKeys(List<PendingKey> acc, List<PendingKey> extra) {
+            if (extra == null || extra.isEmpty()) {
+                return acc;
+            }
+            if (acc == null || acc.isEmpty()) {
+                return extra;
+            }
+            // Fast path: check if every element in extra is already present in acc (avoid copying!)
+            boolean allPresent = true;
+            for (int i = 0; i < extra.size(); i++) {
+                if (!containsRef(acc, extra.get(i))) {
+                    allPresent = false;
+                    break;
+                }
+            }
+            if (allPresent) {
+                return acc;
+            }
+            List<PendingKey> merged = new ArrayList<PendingKey>(acc.size() + extra.size());
+            merged.addAll(acc);
+            for (int i = 0; i < extra.size(); i++) {
+                PendingKey pk = extra.get(i);
+                if (!containsRef(merged, pk)) {
+                    merged.add(pk);
+                }
+            }
+            return merged;
+        }
+
+        private static boolean containsRef(List<PendingKey> list, PendingKey target) {
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i) == target) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void addToMap(Map<String, List<PendingKey>> map, String k, PendingKey pk) {
+            List<PendingKey> list = map.get(k);
+            if (list == null) {
+                list = new ArrayList<PendingKey>(2);
+                map.put(k, list);
+            }
+            list.add(pk);
+        }
+    }
+
+    private static boolean isTemporalValue(Object v) {
+        return v instanceof Timestamp || v instanceof Date || v instanceof Time
+                || v instanceof java.util.Date
+                || v instanceof LocalDateTime || v instanceof LocalDate || v instanceof LocalTime;
+    }
+
+    private static LocalDateTime toLocalDateTimeOrNull(Object v) {
+        if (v instanceof LocalDateTime) {
+            return (LocalDateTime) v;
+        }
+        if (v instanceof LocalDate) {
+            return ((LocalDate) v).atStartOfDay();
+        }
+        if (v instanceof Timestamp) {
+            return ((Timestamp) v).toLocalDateTime();
+        }
+        if (v instanceof Date) {
+            return ((Date) v).toLocalDate().atStartOfDay();
+        }
+        if (v instanceof java.util.Date && !(v instanceof Time)) {
+            return new Timestamp(((java.util.Date) v).getTime()).toLocalDateTime();
+        }
+        return null;
+    }
+
+    private static String formatCanonicalLocalDateTime(LocalDateTime ldt) {
+        StringBuilder sb = new StringBuilder(32);
+        sb.append("TM:");
+        appendZeroPadded(sb, ldt.getYear(), 4);
+        sb.append('-');
+        appendZeroPadded(sb, ldt.getMonthValue(), 2);
+        sb.append('-');
+        appendZeroPadded(sb, ldt.getDayOfMonth(), 2);
+        sb.append(' ');
+        appendZeroPadded(sb, ldt.getHour(), 2);
+        sb.append(':');
+        appendZeroPadded(sb, ldt.getMinute(), 2);
+        sb.append(':');
+        appendZeroPadded(sb, ldt.getSecond(), 2);
+        int nano = ldt.getNano();
+        if (nano != 0) {
+            sb.append('.');
+            String frac = String.format(Locale.ROOT, "%09d", Integer.valueOf(nano));
+            int end = frac.length();
+            while (end > 1 && frac.charAt(end - 1) == '0') {
+                end--;
+            }
+            sb.append(frac, 0, end);
+        }
+        return sb.toString();
+    }
+
+    private static String formatCanonicalLocalTime(LocalTime lt) {
+        StringBuilder sb = new StringBuilder(20);
+        sb.append("TIME:");
+        appendZeroPadded(sb, lt.getHour(), 2);
+        sb.append(':');
+        appendZeroPadded(sb, lt.getMinute(), 2);
+        sb.append(':');
+        appendZeroPadded(sb, lt.getSecond(), 2);
+        int nano = lt.getNano();
+        if (nano != 0) {
+            sb.append('.');
+            String frac = String.format(Locale.ROOT, "%09d", Integer.valueOf(nano));
+            int end = frac.length();
+            while (end > 1 && frac.charAt(end - 1) == '0') {
+                end--;
+            }
+            sb.append(frac, 0, end);
+        }
+        return sb.toString();
+    }
+
+    private static void appendZeroPadded(StringBuilder sb, int value, int width) {
+        String s = Integer.toString(value);
+        for (int i = s.length(); i < width; i++) {
+            sb.append('0');
+        }
+        sb.append(s);
+    }
+
+    private static String canonicalSingleKey(Object v) {
+        if (v == null) {
+            return "";
+        }
+        if (v instanceof String) {
+            return (String) v;
+        }
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte || v instanceof BigInteger) {
+            return v.toString();
+        }
+        if (v instanceof BigDecimal) {
+            BigDecimal bd = (BigDecimal) v;
+            if (bd.compareTo(BigDecimal.ZERO) == 0) {
+                return "0";
+            }
+            BigDecimal stripped = bd.stripTrailingZeros();
+            return stripped.scale() <= 0 ? stripped.toBigInteger().toString() : stripped.toPlainString();
+        }
+        if (v instanceof Double || v instanceof Float) {
+            double d = ((Number) v).doubleValue();
+            if (!Double.isNaN(d) && !Double.isInfinite(d)) {
+                BigDecimal bd = BigDecimal.valueOf(d).stripTrailingZeros();
+                return bd.compareTo(BigDecimal.ZERO) == 0 ? "0" : bd.toPlainString();
+            }
+        }
+        LocalDateTime ldt = toLocalDateTimeOrNull(v);
+        if (ldt != null) {
+            return formatCanonicalLocalDateTime(ldt);
+        }
+        if (v instanceof LocalTime) {
+            return formatCanonicalLocalTime((LocalTime) v);
+        }
+        if (v instanceof Time) {
+            return formatCanonicalLocalTime(((Time) v).toLocalTime());
+        }
+        return String.valueOf(v);
+    }
+
+    private static String buildCompositeKey(Object[] keys, boolean trimStrings, boolean lowerStrings) {
+        StringBuilder sb = new StringBuilder(keys.length * 16);
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i] == null) {
+                return null;
+            }
+            if (i > 0) {
+                sb.append(COMPOSITE_KEY_SEP);
+            }
+            String part = canonicalSingleKey(keys[i]);
+            if (trimStrings && keys[i] instanceof String) {
+                part = rtrim(part);
+            }
+            if (lowerStrings) {
+                part = part.toLowerCase(Locale.ROOT);
+            }
+            sb.append(part);
+        }
+        return sb.toString();
+    }
+
+    private static String buildAlignedCompositeKey(Object[] keys,
+                                                   boolean[] keyPartNumeric,
+                                                   boolean[] keyPartTemporal,
+                                                   boolean lowerStrings) {
+        StringBuilder sb = new StringBuilder(keys.length * 16);
+        for (int i = 0; i < keys.length; i++) {
+            Object k = keys[i];
+            if (k == null) {
+                return null;
+            }
+            if (i > 0) {
+                sb.append(COMPOSITE_KEY_SEP);
+            }
+            String part;
+            if (k instanceof String) {
+                String s = (String) k;
+                if (i < keyPartNumeric.length && keyPartNumeric[i]) {
+                    String num = tryCanonicalNumericString(s);
+                    part = num != null ? num : rtrim(s);
+                } else if (i < keyPartTemporal.length && keyPartTemporal[i]) {
+                    String tm = tryCanonicalTemporalString(s);
+                    part = tm != null ? tm : rtrim(s);
+                } else {
+                    part = rtrim(s);
+                }
+            } else {
+                part = canonicalSingleKey(k);
+            }
+            if (lowerStrings) {
+                part = part.toLowerCase(Locale.ROOT);
+            }
+            sb.append(part);
+        }
+        return sb.toString();
+    }
+
+    private static String rtrim(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        return end == s.length() ? s : s.substring(0, end);
+    }
+
+    private static String tryCanonicalNumericString(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        if (t.isEmpty() || t.length() > 64) {
+            return null;
+        }
+        char c0 = t.charAt(0);
+        if (!((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+')) {
+            return null;
+        }
+        try {
+            BigDecimal bd = new BigDecimal(t);
+            if (bd.compareTo(BigDecimal.ZERO) == 0) {
+                return "0";
+            }
+            BigDecimal stripped = bd.stripTrailingZeros();
+            return stripped.scale() <= 0 ? stripped.toBigInteger().toString() : stripped.toPlainString();
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static String tryCanonicalTemporalString(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        if (t.length() < 8 || t.length() > 35) {
+            return null;
+        }
+        char c0 = t.charAt(0);
+        if (c0 < '0' || c0 > '9') {
+            return null;
+        }
+        if (t.charAt(4) != '-' && t.charAt(4) != '/') {
+            return null;
+        }
+        try {
+            LocalDateTime ldt = GenericTypeMapper.parseLocalDateTime(t, null);
+            return ldt != null ? formatCanonicalLocalDateTime(ldt) : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean constValuesEqual(Object expected, Object actual) {
+        if (expected == actual) {
+            return true;
+        }
+        if (expected == null || actual == null) {
+            return false;
+        }
+        if (expected instanceof Number && actual instanceof Number) {
+            return canonicalSingleKey(expected).equals(canonicalSingleKey(actual));
+        }
+        return expected.equals(actual) || String.valueOf(expected).equals(String.valueOf(actual));
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static boolean isBetterOrderValue(Object newOrd, Object curOrd, boolean desc) {
+        if (newOrd == null) {
+            return false;
+        }
+        if (curOrd == null) {
+            return true;
+        }
+        int cmp;
+        LocalDateTime ldt1 = toLocalDateTimeOrNull(newOrd);
+        LocalDateTime ldt2 = toLocalDateTimeOrNull(curOrd);
+        if (newOrd instanceof Number && curOrd instanceof Number) {
+            BigDecimal b1 = toComparableBigDecimal((Number) newOrd);
+            BigDecimal b2 = toComparableBigDecimal((Number) curOrd);
+            cmp = b1.compareTo(b2);
+        } else if (ldt1 != null && ldt2 != null) {
+            cmp = ldt1.compareTo(ldt2);
+        } else if (newOrd.getClass() == curOrd.getClass() && newOrd instanceof Comparable) {
+            cmp = ((Comparable) newOrd).compareTo(curOrd);
+        } else {
+            cmp = String.valueOf(newOrd).compareTo(String.valueOf(curOrd));
+        }
+        return desc ? (cmp > 0) : (cmp < 0);
+    }
+
+    private static BigDecimal toComparableBigDecimal(Number n) {
+        if (n instanceof BigDecimal) {
+            return (BigDecimal) n;
+        }
+        if (n instanceof BigInteger) {
+            return new BigDecimal((BigInteger) n);
+        }
+        if (n instanceof Long || n instanceof Integer || n instanceof Short || n instanceof Byte) {
+            return BigDecimal.valueOf(n.longValue());
+        }
+        return new BigDecimal(String.valueOf(n));
+    }
+
+    /**
+     * Scans SQL outside string literals and comments to determine if any table reference lacks a schema qualifier.
+     */
+    static boolean analyzeNeedsSessionSchema(String sql) {
+        if (sql == null || sql.isEmpty()) {
+            return false;
+        }
+        List<String> tokens = tokenizeSimpleSql(sql);
+        if (tokens.isEmpty()) {
+            return false;
+        }
+        // Collect CTE names if WITH clause exists
+        Set<String> cteNames = new HashSet<String>();
+        if ("WITH".equalsIgnoreCase(tokens.get(0))) {
+            int depth = 0;
+            for (int i = 1; i < tokens.size(); i++) {
+                String tok = tokens.get(i);
+                if ("(".equals(tok)) {
+                    depth++;
+                } else if (")".equals(tok)) {
+                    depth = Math.max(0, depth - 1);
+                } else if (depth == 0) {
+                    if ("SELECT".equalsIgnoreCase(tok)) {
+                        break;
+                    }
+                    if (i + 1 < tokens.size() && "AS".equalsIgnoreCase(tokens.get(i + 1))) {
+                        cteNames.add(unquoteSqlIdent(tok).toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        }
+
+        boolean expectingTable = false;
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if ("FROM".equalsIgnoreCase(tok) || "JOIN".equalsIgnoreCase(tok)) {
+                expectingTable = true;
+                continue;
+            }
+            if (!expectingTable) {
+                continue;
+            }
+            if ("(".equals(tok)) {
+                expectingTable = false;
+                continue;
+            }
+            if ("LATERAL".equalsIgnoreCase(tok) || "ONLY".equalsIgnoreCase(tok)) {
+                continue;
+            }
+            // Identifier token representing table or schema
+            if (isSqlIdentToken(tok)) {
+                if (i + 2 < tokens.size() && ".".equals(tokens.get(i + 1)) && isSqlIdentToken(tokens.get(i + 2))) {
+                    // Schema-qualified: schema.table
+                    i += 2;
+                } else {
+                    String clean = unquoteSqlIdent(tok);
+                    if (!"DUAL".equalsIgnoreCase(clean) && !cteNames.contains(clean.toLowerCase(Locale.ROOT))) {
+                        return true;
+                    }
+                }
+                // Check for optional alias and comma-separated FROM tables (FROM t1 a, t2 b)
+                int next = i + 1;
+                if (next < tokens.size() && "AS".equalsIgnoreCase(tokens.get(next))) {
+                    next += 2;
+                } else if (next < tokens.size() && isSqlIdentToken(tokens.get(next)) && !isSqlClauseKeyword(tokens.get(next))) {
+                    next += 1;
+                }
+                if (next < tokens.size() && ",".equals(tokens.get(next))) {
+                    i = next;
+                    expectingTable = true;
+                } else {
+                    expectingTable = false;
+                }
+            } else {
+                expectingTable = false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Checks if SQL starts with a CTE (WITH) or already includes a top-level LIMIT / FETCH / ROWNUM / TOP clause.
+     */
+    static boolean analyzeHasTopLevelLimitOrCte(String sql) {
+        List<String> tokens = tokenizeSimpleSql(sql);
+        if (tokens.isEmpty()) {
+            return true;
+        }
+        if ("WITH".equalsIgnoreCase(tokens.get(0))) {
+            return true;
+        }
+        int depth = 0;
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if ("(".equals(tok)) {
+                depth++;
+                continue;
+            }
+            if (")".equals(tok)) {
+                depth = Math.max(0, depth - 1);
+                continue;
+            }
+            if (depth != 0) {
+                continue;
+            }
+            if ("LIMIT".equalsIgnoreCase(tok) || "ROWNUM".equalsIgnoreCase(tok)) {
+                return true;
+            }
+            if ("FETCH".equalsIgnoreCase(tok) && i + 1 < tokens.size()) {
+                String nxt = tokens.get(i + 1);
+                if ("FIRST".equalsIgnoreCase(nxt) || "NEXT".equalsIgnoreCase(nxt)) {
+                    return true;
+                }
+            }
+            if ("TOP".equalsIgnoreCase(tok) && i > 0) {
+                String prev = tokens.get(i - 1);
+                if ("SELECT".equalsIgnoreCase(prev) || "DISTINCT".equalsIgnoreCase(prev)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<String> tokenizeSimpleSql(String sql) {
+        List<String> out = new ArrayList<String>(32);
+        int len = sql.length();
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = Math.min(len, i + 2);
+                continue;
+            }
+            if (c == '\'') {
+                i++;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                out.add("''");
+                continue;
+            }
+            if (c == '"' || c == '`') {
+                char q = c;
+                int start = i++;
+                while (i < len) {
+                    if (sql.charAt(i) == q) {
+                        if (i + 1 < len && sql.charAt(i + 1) == q) {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                out.add(sql.substring(start, i));
+                continue;
+            }
+            if (c == '(' || c == ')' || c == ',' || c == '.' || c == '*') {
+                out.add(String.valueOf(c));
+                i++;
+                continue;
+            }
+            if (Character.isLetterOrDigit(c) || c == '_' || c == '$') {
+                int start = i++;
+                while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
+                    i++;
+                }
+                out.add(sql.substring(start, i));
+                continue;
+            }
+            out.add(String.valueOf(c));
+            i++;
+        }
+        return out;
+    }
+
+    private static String stripSqlLiteralsAndComments(String sql) {
+        StringBuilder sb = new StringBuilder(sql.length());
+        int len = sql.length();
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i++;
+                sb.append(' ');
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i++;
+                i = Math.min(len, i + 2);
+                sb.append(' ');
+                continue;
+            }
+            if (c == '\'') {
+                i++;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                sb.append(" '' ");
+                continue;
+            }
+            sb.append(c);
+            i++;
+        }
+        return sb.toString();
+    }
+
+    private static boolean isSqlIdentToken(String tok) {
+        if (tok == null || tok.isEmpty()) {
+            return false;
+        }
+        char c0 = tok.charAt(0);
+        return c0 == '"' || c0 == '`' || Character.isLetter(c0) || c0 == '_';
+    }
+
+    private static boolean isSqlClauseKeyword(String tok) {
+        if (tok == null) return false;
+        String u = tok.toUpperCase(Locale.ROOT);
+        return "WHERE".equals(u) || "JOIN".equals(u) || "LEFT".equals(u) || "RIGHT".equals(u)
+                || "INNER".equals(u) || "OUTER".equals(u) || "FULL".equals(u) || "CROSS".equals(u)
+                || "ON".equals(u) || "GROUP".equals(u) || "ORDER".equals(u) || "HAVING".equals(u)
+                || "UNION".equals(u) || "LIMIT".equals(u) || "FETCH".equals(u) || "OFFSET".equals(u)
+                || "SET".equals(u) || "FOR".equals(u);
+    }
+
+    private static String unquoteSqlIdent(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.length() >= 2) {
+            char first = t.charAt(0);
+            char last = t.charAt(t.length() - 1);
+            if ((first == '"' && last == '"') || (first == '`' && last == '`')) {
+                String q = String.valueOf(first);
+                return t.substring(1, t.length() - 1).replace(q + q, q);
+            }
+        }
+        return t;
+    }
+
+    private static String formatMs(double ms) {
+        if (ms == Math.floor(ms)) {
+            return String.valueOf((long) ms);
+        }
+        return String.format(Locale.ROOT, "%.1f", ms);
     }
 
     private static String formatSqlErrorMessage(Throwable e) {
@@ -383,6 +3548,113 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
         String clean = msg.replace('\r', ' ').replace('\n', ' ').trim();
         return clean.length() > 240 ? clean.substring(0, 240) + "..." : clean;
+    }
+
+    private static boolean isMissingTableError(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase(Locale.ROOT);
+                if (low.contains("ora-00942")
+                        || low.contains("table") && (low.contains("not found") || low.contains("does not exist") || low.contains("doesn't exist"))
+                        || low.contains("relation") && low.contains("does not exist")
+                        || low.contains("表或视图不存在") || low.contains("无效的表或视图名")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private static boolean isTransientOrConnectionError(Throwable e) {
+        Throwable cur = e;
+        while (cur != null) {
+            if (cur instanceof SQLTimeoutException
+                    || cur instanceof SQLTransientException
+                    || cur instanceof SQLRecoverableException
+                    || cur instanceof SQLNonTransientConnectionException
+                    || cur instanceof SocketTimeoutException
+                    || cur instanceof ConnectException
+                    || cur instanceof TimeoutException
+                    || cur instanceof InterruptedException) {
+                return true;
+            }
+            if (cur instanceof SQLException) {
+                String state = ((SQLException) cur).getSQLState();
+                if (state != null && (state.startsWith("08") || state.startsWith("40") || state.startsWith("57") || state.startsWith("HYT"))) {
+                    return true;
+                }
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase(Locale.ROOT);
+                if (low.contains("timeout") || low.contains("timed out") || low.contains("connection is not available")
+                        || low.contains("connection closed") || low.contains("connection reset")
+                        || low.contains("broken pipe") || low.contains("ora-01013") || low.contains("cancel")
+                        || low.contains("lock wait") || low.contains("deadlock") || low.contains("超时")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * Returns true ONLY for non-transient SQL syntax / unsupported-feature / ambiguous-column errors
+     * where permanently downgrading wrapLimit or batch IN SQL is warranted.
+     */
+    private static boolean isPermanentSyntaxOrFeatureError(Throwable e) {
+        if (e == null || isTransientOrConnectionError(e)) {
+            return false;
+        }
+        Throwable cur = e;
+        while (cur != null) {
+            if (cur instanceof SQLException) {
+                String sqlState = ((SQLException) cur).getSQLState();
+                if (sqlState != null && (sqlState.startsWith("42") || sqlState.startsWith("0A") || sqlState.startsWith("37"))) {
+                    return true;
+                }
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase(Locale.ROOT);
+                if (low.contains("syntax error") || low.contains("ora-00900") || low.contains("ora-00904")
+                        || low.contains("ora-00907") || low.contains("ora-00911") || low.contains("ora-00918")
+                        || low.contains("ora-00923") || low.contains("ora-00933") || low.contains("ora-00936")
+                        || low.contains("duplicate column") || low.contains("ambiguous")
+                        || low.contains("row_number") || low.contains("window function")
+                        || low.contains("not supported") || low.contains("unsupported")
+                        || low.contains("语法错误") || low.contains("不支持")
+                        || low.contains("列名重复") || low.contains("未明确定义列")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private static boolean isMissingTableOrColumnError(Throwable e) {
+        if (isMissingTableError(e)) {
+            return true;
+        }
+        Throwable cur = e;
+        while (cur != null) {
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase(Locale.ROOT);
+                if (low.contains("ora-00904") || low.contains("unknown column")
+                        || (low.contains("column") && (low.contains("not found") || low.contains("does not exist")))
+                        || low.contains("无效的标识符") || low.contains("对象不存在")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private static boolean isDeterministicQueryError(Throwable e) {
@@ -447,7 +3719,11 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
         }
     }
 
-    private static String buildSqlCacheKey(String sql, Object[] params) {
+    static String buildDbLookupCacheKey(String table, String lookupCol, String returnCol, Object keyVal) {
+        return "TBL|" + table + "|" + lookupCol + "|" + returnCol + "|" + keyVal;
+    }
+
+    static String buildSqlCacheKey(String sql, Object[] params) {
         StringBuilder sb = new StringBuilder(sql.length() + 48);
         sb.append("SQL|").append(sql).append('|');
         if (params != null && params.length > 0) {
@@ -458,6 +3734,10 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
                     sb.append(PARAM_NULL_MARKER);
                 } else if (p instanceof byte[]) {
                     sb.append("B64:").append(Base64.getEncoder().encodeToString((byte[]) p));
+                } else if (p instanceof Long || p instanceof Integer || p instanceof Short || p instanceof Byte) {
+                    sb.append("INT:").append(((Number) p).longValue());
+                } else if (p instanceof BigDecimal) {
+                    sb.append("DEC:").append(canonicalSingleKey(p));
                 } else {
                     sb.append(p.getClass().getSimpleName()).append(':').append(p);
                 }
@@ -470,8 +3750,7 @@ public class TargetLookupCache implements TransformEngine.TargetLookupProvider {
 
     private static Object readCellSafely(ResultSet rs, int index, int jdbcType, String queryLabel) throws SQLException {
         if (jdbcType == Types.TIMESTAMP || jdbcType == Types.TIMESTAMP_WITH_TIMEZONE) {
-            Timestamp ts = rs.getTimestamp(index);
-            return ts;
+            return rs.getTimestamp(index);
         }
         if (jdbcType == Types.DATE) {
             Timestamp ts = rs.getTimestamp(index);

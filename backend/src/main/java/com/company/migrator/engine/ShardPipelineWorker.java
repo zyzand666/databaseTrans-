@@ -66,6 +66,8 @@ public class ShardPipelineWorker {
         private boolean enableStagingUpsert = true;
         private boolean enableClientNotNullPrecheck = true;
         private ShardMetrics metrics;
+        private LookupBatchPrefetcher lookupPrefetcher;
+        private int lookupBatchSize = 300;
 
         public int getCommitBatchCount() { return commitBatchCount; }
         public void setCommitBatchCount(int commitBatchCount) { this.commitBatchCount = Math.max(1, commitBatchCount); }
@@ -81,6 +83,10 @@ public class ShardPipelineWorker {
         public void setEnableClientNotNullPrecheck(boolean enableClientNotNullPrecheck) { this.enableClientNotNullPrecheck = enableClientNotNullPrecheck; }
         public ShardMetrics getMetrics() { return metrics; }
         public void setMetrics(ShardMetrics metrics) { this.metrics = metrics; }
+        public LookupBatchPrefetcher getLookupPrefetcher() { return lookupPrefetcher; }
+        public void setLookupPrefetcher(LookupBatchPrefetcher lookupPrefetcher) { this.lookupPrefetcher = lookupPrefetcher; }
+        public int getLookupBatchSize() { return lookupBatchSize; }
+        public void setLookupBatchSize(int lookupBatchSize) { this.lookupBatchSize = lookupBatchSize > 0 ? lookupBatchSize : 300; }
     }
 
     private static final class WriteTask {
@@ -406,9 +412,19 @@ public class ShardPipelineWorker {
                 });
             }
 
-            // 3. Consume chunks -> transform -> dispatch micro-batches (sync or async double-buffered)
+            // 3. Consume chunks -> batch prefetch lookups -> transform -> dispatch micro-batches (sync or async double-buffered)
             TransformEngine.PreparedTransformPlan preparedPlan = null;
             TransformEngine.ReusableRowEnv reusableEnv = null;
+            final TargetLookupCache targetLookupCache =
+                    (transformCtx != null && transformCtx.getTargetLookup() instanceof TargetLookupCache)
+                            ? (TargetLookupCache) transformCtx.getTargetLookup() : null;
+            final TargetLookupCache sourceLookupCache =
+                    (transformCtx != null && transformCtx.getSourceLookup() instanceof TargetLookupCache)
+                            ? (TargetLookupCache) transformCtx.getSourceLookup() : null;
+            LookupBatchPrefetcher lookupPrefetcher = opts.getLookupPrefetcher();
+            final int lookupBatchSize = opts.getLookupBatchSize() > 0 ? opts.getLookupBatchSize() : 300;
+            boolean hasAnyLookups = (lookupPrefetcher != null && lookupPrefetcher.hasAnyLookups())
+                    || ((targetLookupCache != null || sourceLookupCache != null) && LookupBatchPrefetcher.hasAnyLookups(dsl));
             final TransformEngine.TargetRowSink rowSink = new TransformEngine.TargetRowSink() {
                 @Override
                 public void accept(String targetKey, TargetRow targetRow) {
@@ -439,8 +455,26 @@ public class ShardPipelineWorker {
                             rowSchema, dsl, targetColMetasByTargetId, opts.isEnableClientNotNullPrecheck());
                     reusableEnv = preparedPlan.newReusableEnv();
                 }
+                if (lookupPrefetcher == null && rowSchema != null
+                        && (targetLookupCache != null || sourceLookupCache != null) && hasAnyLookups) {
+                    lookupPrefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
+                    hasAnyLookups = lookupPrefetcher.hasAnyLookups();
+                }
+                if (lookupPrefetcher != null && rowSchema != null && !chunk.isEmpty()
+                        && (targetLookupCache != null || sourceLookupCache != null)) {
+                    if (paused.get() && !hasCommitted.get()) {
+                        stopBeforeCommit.set(true);
+                        metrics.pausedBeforeCommit = true;
+                        break;
+                    }
+                    if (!cancelled.get() && !writerAborted.get() && !dirtySink.isFused()) {
+                        lookupPrefetcher.prefetchChunk(
+                                chunk, rowSchema, targetLookupCache, sourceLookupCache, lookupBatchSize, cancelled);
+                    }
+                }
 
                 long chunkRead = 0L;
+                long lastReadFlushMs = hasAnyLookups ? System.currentTimeMillis() : 0L;
                 for (int rIdx = 0; rIdx < chunk.size(); rIdx++) {
                     RowData row = chunk.get(rIdx);
                     chunk.set(rIdx, null);
@@ -459,11 +493,13 @@ public class ShardPipelineWorker {
                                 tgtDialect.typeMapper(), transformCtx, preparedPlan, reusableEnv, rowSink);
 
                         boolean anyThresholdHit = false;
+                        boolean firstLookupFlush = hasAnyLookups && !hasCommitted.get();
                         for (Map.Entry<String, List<TargetRow>> entry : buffers.entrySet()) {
                             String tKey = entry.getKey();
                             List<TargetRow> buf = entry.getValue();
                             int triggerSize = flushThresholds.get(tKey).intValue();
-                            if (buf.size() >= triggerSize) {
+                            int effectiveTrigger = firstLookupFlush ? Math.min(triggerSize, 1000) : triggerSize;
+                            if (buf.size() >= effectiveTrigger) {
                                 anyThresholdHit = true;
                                 break;
                             }
@@ -505,6 +541,9 @@ public class ShardPipelineWorker {
                         if (chunkRead > 0L) {
                             flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
                             chunkRead = 0L;
+                            if (hasAnyLookups) {
+                                lastReadFlushMs = System.currentTimeMillis();
+                            }
                         }
                         metrics.dirtyRows.incrementAndGet();
                         if (liveBatchDirty != null) {
@@ -518,6 +557,9 @@ public class ShardPipelineWorker {
                         if (chunkRead > 0L) {
                             flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
                             chunkRead = 0L;
+                            if (hasAnyLookups) {
+                                lastReadFlushMs = System.currentTimeMillis();
+                            }
                         }
                         metrics.dirtyRows.incrementAndGet();
                         if (liveBatchDirty != null) {
@@ -527,6 +569,14 @@ public class ShardPipelineWorker {
                         String pk = rowSchema != null ? rowSchema.extractSourcePk(row) : row.getSourcePk();
                         dirtySink.onDirtyRow(firstTable, new TargetRow(pk, row.toMap(rowSchema), null),
                                 "TRANSFORM", "TRANSFORM_ERR", transformEx.getMessage());
+                    }
+                    if (hasAnyLookups && chunkRead > 0L) {
+                        long now = System.currentTimeMillis();
+                        if (chunkRead >= 50L || (now - lastReadFlushMs) >= 1000L) {
+                            flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
+                            chunkRead = 0L;
+                            lastReadFlushMs = now;
+                        }
                     }
                 }
                 if (chunkRead > 0L) {

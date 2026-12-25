@@ -225,6 +225,55 @@ function scoreNameSimilarity(a?: string, b?: string): number {
   return hits * 30;
 }
 
+type CanonicalTypeFamily = 'STRING' | 'NUMBER' | 'DATETIME' | 'BOOLEAN' | 'BINARY' | 'OTHER';
+
+function classifyCanonicalTypeFamily(
+  col?: Pick<ExprSourceColumn, 'canonicalType' | 'nativeType'>
+): CanonicalTypeFamily | null {
+  if (!col) return null;
+  const raw = (col.canonicalType || col.nativeType || '').trim().toUpperCase();
+  if (!raw) return null;
+  if (
+    raw === 'STRING' ||
+    raw === 'TEXT' ||
+    raw === 'CLOB' ||
+    raw === 'CHAR' ||
+    raw === 'VARCHAR' ||
+    raw === 'NVARCHAR' ||
+    raw === 'JSON' ||
+    raw === 'UUID' ||
+    /CHAR|TEXT|CLOB|STRING/.test(raw)
+  ) {
+    return 'STRING';
+  }
+  if (
+    raw === 'INT' ||
+    raw === 'INTEGER' ||
+    raw === 'BIGINT' ||
+    raw === 'SMALLINT' ||
+    raw === 'TINYINT' ||
+    raw === 'LONG' ||
+    raw === 'DECIMAL' ||
+    raw === 'NUMERIC' ||
+    raw === 'NUMBER' ||
+    raw === 'DOUBLE' ||
+    raw === 'FLOAT' ||
+    /INT|DEC|NUM|FLOAT|DOUBLE|LONG|SHORT|REAL|MONEY/.test(raw)
+  ) {
+    return 'NUMBER';
+  }
+  if (raw === 'DATE' || raw === 'TIME' || raw === 'TIMESTAMP' || raw === 'DATETIME' || /DATE|TIME/.test(raw)) {
+    return 'DATETIME';
+  }
+  if (raw === 'BOOLEAN' || raw === 'BOOL' || raw === 'BIT') {
+    return 'BOOLEAN';
+  }
+  if (raw === 'BINARY' || raw === 'BLOB' || raw === 'BYTES' || /BLOB|BIN|BYTEA|RAW/.test(raw)) {
+    return 'BINARY';
+  }
+  return 'OTHER';
+}
+
 function getDefaultSourcePk(dsl: MappingJobDsl, srcColumns: ExprSourceColumn[]): string {
   const isJoin = dsl.source?.mode === 'JOIN';
   const alias = dsl.source?.baseTable?.alias || 't0';
@@ -391,6 +440,22 @@ export default function SmartSourcePicker({
 
   const defaultSourcePk = useMemo(() => getDefaultSourcePk(dsl, srcColumns), [dsl, srcColumns]);
 
+  const exprTargetColMeta = useMemo(
+    () =>
+      targetColMeta
+        ? {
+            name: targetColMeta.name,
+            dataType: targetColMeta.nativeType || targetColMeta.canonicalType,
+            length: targetColMeta.length,
+            maxByteLen:
+              targetColMeta.length && targetColMeta.length > 0 && targetColMeta.charUsed === 'B'
+                ? targetColMeta.length
+                : undefined,
+          }
+        : null,
+    [targetColMeta]
+  );
+
   // Re-initialize form whenever modal opens for a field
   useEffect(() => {
     if (!open) return;
@@ -412,12 +477,27 @@ export default function SmartSourcePicker({
       '';
 
     // Default tab
-    if (it.kind === 'UNMAPPED' || it.kind === 'DIRECT') setTab('DIRECT');
-    else if (it.kind === 'PARENT_PK' || it.kind === 'SHARED_SPLIT_PK') setTab('PARENT_PK');
-    else if (it.kind === 'TARGET_LOOKUP' || it.kind === 'TARGET_LOOKUP_SQL') setTab('TARGET_LOOKUP');
-    else if (it.kind === 'SOURCE_LOOKUP' || it.kind === 'SOURCE_LOOKUP_SQL') setTab('SOURCE_LOOKUP');
-    else if (it.kind === 'ID_GEN') setTab('ID_GEN');
-    else setTab('CONST_EXPR');
+    let nextTab: PickerTab = 'DIRECT';
+    if (it.kind === 'UNMAPPED') {
+      if (field.mode === 'EXPR' || field.mode === 'CONST') {
+        nextTab = 'CONST_EXPR';
+      } else {
+        nextTab = 'DIRECT';
+      }
+    } else if (it.kind === 'DIRECT') {
+      nextTab = 'DIRECT';
+    } else if (it.kind === 'PARENT_PK' || it.kind === 'SHARED_SPLIT_PK') {
+      nextTab = 'PARENT_PK';
+    } else if (it.kind === 'TARGET_LOOKUP' || it.kind === 'TARGET_LOOKUP_SQL') {
+      nextTab = 'TARGET_LOOKUP';
+    } else if (it.kind === 'SOURCE_LOOKUP' || it.kind === 'SOURCE_LOOKUP_SQL') {
+      nextTab = 'SOURCE_LOOKUP';
+    } else if (it.kind === 'ID_GEN') {
+      nextTab = 'ID_GEN';
+    } else {
+      nextTab = 'CONST_EXPR';
+    }
+    setTab(nextTab);
 
     // Init PARENT_PK — NEVER overwrite unmatched manual domain or SHARED_SPLIT_PK with otherProviders[0]
     if (it.kind === 'PARENT_PK') {
@@ -562,23 +642,25 @@ export default function SmartSourcePicker({
     }
 
     // Init CONST / EXPR
-    if (it.kind === 'CONST') {
+    if (it.kind === 'CONST' || (it.kind === 'UNMAPPED' && field.mode === 'CONST')) {
       setConstOrExpr('CONST');
-      setConstVal(it.constVal ?? '');
+      setConstVal(it.kind === 'CONST' ? (it.constVal ?? '') : (field.constVal ?? ''));
       setRawExpr('');
-    } else if (it.kind === 'RAW_EXPR') {
+    } else if (it.kind === 'RAW_EXPR' || (it.kind === 'UNMAPPED' && field.mode === 'EXPR')) {
       setConstOrExpr('EXPR');
       setConstVal(field.constVal ?? '');
-      setRawExpr(it.expr ?? '');
+      setRawExpr(it.kind === 'RAW_EXPR' ? (it.expr ?? '') : (field.expr ?? ''));
     } else {
       setConstOrExpr('EXPR');
       setConstVal(field.constVal ?? '');
       setRawExpr(field.mode === 'EXPR' ? field.expr ?? '' : '');
     }
 
-    window.setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 60);
+    if (nextTab === 'DIRECT') {
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 60);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, targetIdx, fieldIdx]);
 
@@ -1374,8 +1456,100 @@ export default function SmartSourcePicker({
       });
     };
 
+    const sideCols = isTgt ? targetLkpCols : sourceLkpCols;
+    const returnColMeta =
+      draft.visualOrSql === 'VISUAL' && draft.returnCol.trim()
+        ? sideCols.find((c) => c.name.toLowerCase() === draft.returnCol.trim().toLowerCase())
+        : undefined;
+    const suggestParentIdLookup = Boolean(
+      isTgt &&
+        draft.visualOrSql === 'VISUAL' &&
+        detectedUpstreamTargetJob &&
+        returnColMeta?.primaryKey
+    );
+
+    const visualConditionAdvice = (() => {
+      if (draft.visualOrSql !== 'VISUAL' || !draft.table.trim() || sideCols.length === 0) {
+        return null;
+      }
+      const lkpColMap = new Map<string, ExprSourceColumn>();
+      sideCols.forEach((c) => lkpColMap.set(c.name.toLowerCase(), c));
+      const srcColMap = new Map<string, ExprSourceColumn>();
+      srcColumns.forEach((c) => srcColMap.set(c.name.toLowerCase(), c));
+
+      const matchedLkpCols: ExprSourceColumn[] = [];
+      const typeMismatches: Array<{
+        lkpCol: string;
+        lkpType: string;
+        srcCol: string;
+        srcType: string;
+      }> = [];
+
+      draft.conditions.forEach((cond) => {
+        const colName = cond.col.trim();
+        if (!colName) return;
+        const lkpMeta = lkpColMap.get(colName.toLowerCase());
+        if (!lkpMeta) return;
+        matchedLkpCols.push(lkpMeta);
+        if (cond.valType === 'SOURCE_COL' && cond.val.trim()) {
+          const srcMeta = srcColMap.get(cond.val.trim().toLowerCase());
+          const lkpFam = classifyCanonicalTypeFamily(lkpMeta);
+          const srcFam = classifyCanonicalTypeFamily(srcMeta);
+          if (
+            srcMeta &&
+            lkpFam &&
+            srcFam &&
+            lkpFam !== 'OTHER' &&
+            srcFam !== 'OTHER' &&
+            lkpFam !== srcFam
+          ) {
+            typeMismatches.push({
+              lkpCol: lkpMeta.name,
+              lkpType: formatColumnType(lkpMeta) || lkpMeta.canonicalType || lkpFam,
+              srcCol: srcMeta.name,
+              srcType: formatColumnType(srcMeta) || srcMeta.canonicalType || srcFam,
+            });
+          }
+        }
+      });
+
+      if (matchedLkpCols.length === 0) return null;
+      const nonPkCols = matchedLkpCols.some((c) => c.primaryKey)
+        ? []
+        : Array.from(new Set(matchedLkpCols.map((c) => c.name)));
+      if (typeMismatches.length === 0 && nonPkCols.length === 0) return null;
+      return { typeMismatches, nonPkCols };
+    })();
+
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {!isTgt && dsl.source?.mode === 'SINGLE' && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 8,
+              padding: '7px 10px',
+              borderRadius: 6,
+              background: 'var(--brand-soft)',
+              border: '1px solid var(--brand-border)',
+              color: 'var(--text-secondary)',
+              fontSize: 'var(--fs-xs)',
+              lineHeight: 1.5,
+            }}
+          >
+            <Zap
+              size={13}
+              strokeWidth={2.1}
+              color="var(--brand-primary)"
+              style={{ flexShrink: 0, marginTop: 2 }}
+            />
+            <span>
+              <strong style={{ color: 'var(--brand-text)' }}>关联方式提示：</strong>
+              若老库两表为 1:1 / N:1 固定关联，建议在顶部来源区使用「多表合并 (JOIN)」，由老库原生 Hash Join 执行（快 100 倍以上）；当前「查老库表」已内置小表全量预热与批量 <span className="mono">IN</span> 预取，适合维表按条件查值。
+            </span>
+          </div>
+        )}
         {sharedPeerCount > 0 && (
           <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
             <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 }}>
@@ -1699,6 +1873,97 @@ export default function SmartSourcePicker({
               </Col>
             </Row>
 
+            {visualConditionAdvice && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ borderRadius: 6, padding: '6px 10px' }}
+                message={
+                  <span style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.5 }}>
+                    {visualConditionAdvice.nonPkCols.length > 0 && (
+                      <>
+                        匹配列{' '}
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {visualConditionAdvice.nonPkCols.join(', ')}
+                        </span>{' '}
+                        非表主键，请确认在{dbLabel}表{' '}
+                        <span className="mono">{draft.table}</span> 上已建索引以免全表扫描
+                        {visualConditionAdvice.typeMismatches.length > 0 ? '；' : '。'}
+                      </>
+                    )}
+                    {visualConditionAdvice.typeMismatches.length > 0 && (
+                      <>
+                        条件列类型族不一致（
+                        {visualConditionAdvice.typeMismatches
+                          .map((m) => `${m.srcCol}(${m.srcType}) ↔ ${m.lkpCol}(${m.lkpType})`)
+                          .join('、')}
+                        ），跨类型比较可能影响索引命中。
+                      </>
+                    )}
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      {' '}
+                      注：引擎会自动对齐参数类型并启用批量 IN 预取 / 小表预热。
+                    </span>
+                  </span>
+                }
+              />
+            )}
+
+            {suggestParentIdLookup && detectedUpstreamTargetJob && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  padding: '7px 10px',
+                  borderRadius: 6,
+                  background: 'var(--accent-blue-soft)',
+                  border: '1px solid var(--accent-blue-border)',
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 220 }}>
+                  <KeyRound size={13} strokeWidth={2} color="var(--accent-blue-text)" style={{ flexShrink: 0 }} />
+                  <span>
+                    <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {draft.returnCol}
+                    </span>{' '}
+                    是「{detectedUpstreamTargetJob.jobName}」的新表主键，推荐改用「关联主表ID (
+                    <span className="mono">idLookup</span>)」，走本地对照表零查库开销。
+                  </span>
+                </span>
+                <Button
+                  size="small"
+                  type="link"
+                  style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)', fontWeight: 600 }}
+                  onClick={() => {
+                    const firstSrcCond = draft.conditions.find(
+                      (c) => c.valType === 'SOURCE_COL' && c.val.trim()
+                    );
+                    if (firstSrcCond?.val.trim()) {
+                      setParentLocalCol(firstSrcCond.val.trim());
+                    }
+                    const matchedOpt = otherProviders.find(
+                      (x) => x.provider.jobId === detectedUpstreamTargetJob.jobId
+                    );
+                    if (matchedOpt) {
+                      userClearedParentRef.current = false;
+                      setParentJobId(matchedOpt.provider.jobId);
+                      if (matchedOpt.provider.idMappingEnabled && matchedOpt.provider.domain) {
+                        setParentDomainManual(matchedOpt.provider.domain);
+                      }
+                    }
+                    setTab('PARENT_PK');
+                  }}
+                >
+                  切换至关联主表ID →
+                </Button>
+              </div>
+            )}
+
             {isTgt && detectedUpstreamTargetJob && (
               <Alert
                 type="info"
@@ -2001,14 +2266,14 @@ export default function SmartSourcePicker({
               okText="确认清空"
               cancelText="取消"
               okButtonProps={{ danger: true }}
-              disabled={initialIntent.kind === 'UNMAPPED'}
+              disabled={initialIntent.kind === 'UNMAPPED' && field.mode !== 'EXPR' && field.mode !== 'CONST'}
               onConfirm={handleClearSource}
             >
               <Button
                 type="link"
                 size="small"
                 danger
-                disabled={initialIntent.kind === 'UNMAPPED'}
+                disabled={initialIntent.kind === 'UNMAPPED' && field.mode !== 'EXPR' && field.mode !== 'CONST'}
                 style={{ padding: 0 }}
                 icon={<Trash2 size={13} strokeWidth={1.9} />}
               >
@@ -2765,6 +3030,7 @@ export default function SmartSourcePicker({
                     <PickerHelpIcon helpKey="CONST_VALUE" size={12} placement="topLeft" />
                   </div>
                   <Input
+                    autoFocus
                     className="mono"
                     placeholder="如 0、MIGRATION、CNY"
                     value={constVal}
@@ -2806,9 +3072,13 @@ export default function SmartSourcePicker({
                       <ExpressionEditor
                         value={rawExpr}
                         contextData={exprContextData}
+                        targetColMeta={exprTargetColMeta}
+                        explodeItemAlias={exprContextData.explodeItemAlias ?? null}
+                        rowTransforms={field.transforms}
                         sampleRows={exprSampleRows}
                         projectId={projectId}
                         allowClear
+                        autoFocus
                         showInlineMessage
                         placeholder="输入函数或字段，如 concat(A, '-', B)、now()"
                         onChange={setRawExpr}

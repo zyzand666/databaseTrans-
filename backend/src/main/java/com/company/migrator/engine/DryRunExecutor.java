@@ -128,7 +128,7 @@ public class DryRunExecutor {
             try {
                 DbDialect tgtDialect = dialectRegistry.get(targetDs.getDbType());
                 String defaultSchema = project != null ? project.getTargetSchema() : null;
-                lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, defaultSchema, "targetSql/targetRow");
+                lookupCache = createConfiguredLookupCache(targetDs, tgtDialect, defaultSchema, "targetSql/targetRow");
             } catch (Exception ignored) {
             }
         }
@@ -149,9 +149,12 @@ public class DryRunExecutor {
             try {
                 DbDialect srcDialect = dialectRegistry.get(sourceDs.getDbType());
                 String defaultSrcSchema = project != null ? project.getSourceSchema() : null;
-                sourceLookupCache = new TargetLookupCache(dsManager, sourceDs, srcDialect, defaultSrcSchema, "sourceSql/sourceRow");
+                sourceLookupCache = createConfiguredLookupCache(sourceDs, srcDialect, defaultSrcSchema, "sourceSql/sourceRow");
             } catch (Exception ignored) {
             }
+        }
+        if ((lookupCache != null || sourceLookupCache != null) && rows != null && rows.size() > 1) {
+            prefetchSandboxLookups(expr, contextVars, rows, lookupCache, sourceLookupCache);
         }
         DryRunIdMapStore dryIdMap = null;
         try {
@@ -267,9 +270,10 @@ public class DryRunExecutor {
             }
         }
 
-        TargetLookupCache lookupCache = new TargetLookupCache(dsManager, targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
+        TargetLookupCache lookupCache = createConfiguredLookupCache(
+                targetDs, tgtDialect, project.getTargetSchema(), "targetSql/targetRow");
         TargetLookupCache sourceLookupCache = sourceDs != null
-                ? new TargetLookupCache(dsManager, sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
+                ? createConfiguredLookupCache(sourceDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")
                 : null;
         TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), DRY_RUN_OM);
         TableSequenceManager tableSeqManager = new TableSequenceManager(
@@ -299,15 +303,26 @@ public class DryRunExecutor {
             result.setSourceColumns(colNames);
             TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
 
+            List<RowData> bufferedRows = new ArrayList<RowData>(maxRows);
             for (int idx = 0; idx < maxRows; idx++) {
-                int rowNum = idx + 1;
                 Map<String, Object> rawMap = customSourceRows.get(idx);
                 RowData row = new RowData(colNames.size());
                 for (int c = 0; c < colNames.size(); c++) {
                     row.set(c, rawMap != null ? rawMap.get(colNames.get(c)) : null);
                 }
+                bufferedRows.add(row);
                 result.getSourceRows().add(rawMap != null ? new LinkedHashMap<String, Object>(rawMap) : new LinkedHashMap<String, Object>());
-                evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+            }
+
+            if (!bufferedRows.isEmpty()) {
+                LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
+                if (prefetcher.hasBatchableLookups()) {
+                    prefetcher.prefetchChunk(bufferedRows, rowSchema, lookupCache, sourceLookupCache, resolveLookupBatchSize(), null);
+                }
+            }
+
+            for (int idx = 0; idx < bufferedRows.size(); idx++) {
+                evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
             }
 
             if (sandboxWrite) {
@@ -437,6 +452,7 @@ public class DryRunExecutor {
         }
         return result;
         } finally {
+            populateLookupDiagnostics(result, lookupCache, sourceLookupCache);
             if (dryIdMap != null) {
                 dryIdMap.close();
             }
@@ -453,6 +469,8 @@ public class DryRunExecutor {
                                       boolean sandboxWrite,
                                       Map<String, List<SandboxRowEnvelope>> sandboxRowsByTarget,
                                       DryRunResult result) throws Exception {
+        RowSchema rowSchema;
+        List<RowData> bufferedRows = new ArrayList<RowData>(Math.min(limit, 64));
         try (Statement st = srcConn.createStatement()) {
             try { st.setQueryTimeout(30); } catch (Throwable ignored) {}
             try { st.setMaxRows(limit); } catch (Throwable ignored) {}
@@ -466,10 +484,8 @@ public class DryRunExecutor {
                     colTypes.add(i <= compiled.getColumnMetas().size() && compiled.getColumnMetas().get(i - 1) != null
                             ? compiled.getColumnMetas().get(i - 1).getCanonicalType() : CanonicalType.STRING);
                 }
-                RowSchema rowSchema = new RowSchema(colNames, colTypes);
+                rowSchema = new RowSchema(colNames, colTypes);
                 result.setSourceColumns(colNames);
-
-                TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
 
                 int rowNum = 0;
                 while (rowNum < limit && rs.next()) {
@@ -479,11 +495,197 @@ public class DryRunExecutor {
                         ColumnMeta cm = i <= compiled.getColumnMetas().size() ? compiled.getColumnMetas().get(i - 1) : null;
                         row.set(i - 1, srcDialect.typeMapper().readValue(rs, i, cm));
                     }
+                    bufferedRows.add(row);
                     result.getSourceRows().add(row.toMap(rowSchema));
-                    evaluateDryRunRow(rowNum, row, rowSchema, dsl, targetColMetas, tgtDialect, ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
                 }
             }
         }
+
+        TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(rowSchema, dsl, targetColMetas);
+        if (!bufferedRows.isEmpty()) {
+            TargetLookupCache targetCache =
+                    (ctx != null && ctx.getTargetLookup() instanceof TargetLookupCache)
+                            ? (TargetLookupCache) ctx.getTargetLookup() : null;
+            TargetLookupCache sourceCache =
+                    (ctx != null && ctx.getSourceLookup() instanceof TargetLookupCache)
+                            ? (TargetLookupCache) ctx.getSourceLookup() : null;
+            if (targetCache != null || sourceCache != null) {
+                LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compile(dsl, rowSchema);
+                if (prefetcher.hasBatchableLookups()) {
+                    prefetcher.prefetchChunk(bufferedRows, rowSchema, targetCache, sourceCache, resolveLookupBatchSize(), null);
+                }
+            }
+            for (int idx = 0; idx < bufferedRows.size(); idx++) {
+                evaluateDryRunRow(idx + 1, bufferedRows.get(idx), rowSchema, dsl, targetColMetas, tgtDialect,
+                        ctx, plan, sandboxWrite, sandboxRowsByTarget, result);
+            }
+        }
+    }
+
+    private int resolveLookupBatchSize() {
+        return (properties != null && properties.getLookupBatchSize() > 0)
+                ? properties.getLookupBatchSize() : 300;
+    }
+
+    private TargetLookupCache createConfiguredLookupCache(MigDatasource ds,
+                                                          DbDialect dialect,
+                                                          String defaultSchema,
+                                                          String queryLabel) {
+        int maxEntries = (properties != null && properties.getLookupCacheMaxEntries() > 0)
+                ? properties.getLookupCacheMaxEntries() : 200_000;
+        int timeoutSec = (properties != null && properties.getLookupQueryTimeoutSec() > 0)
+                ? properties.getLookupQueryTimeoutSec() : 15;
+        long slowMs = (properties != null && properties.getLookupSlowQueryThresholdMs() > 0L)
+                ? properties.getLookupSlowQueryThresholdMs() : 500L;
+        int poolSize = dsManager != null ? dsManager.getConfiguredDynamicMaxPoolSize() : 40;
+        int maxConcurrent = Math.max(2, Math.min(8, poolSize / 3));
+        return new TargetLookupCache(dsManager, ds, dialect, defaultSchema, queryLabel)
+                .configureRuntime(null, null, null, maxConcurrent, maxEntries, timeoutSec, slowMs)
+                .setColumnMetaResolver(buildCachedColumnMetaResolver(ds != null ? ds.getId() : null, defaultSchema));
+    }
+
+    private java.util.function.BiFunction<String, String, ColumnMeta> buildCachedColumnMetaResolver(
+            final Long dsId, final String defaultSchema) {
+        final ConcurrentHashMap<String, Map<String, ColumnMeta>> tableColCache =
+                new ConcurrentHashMap<String, Map<String, ColumnMeta>>();
+        return (tableName, colName) -> {
+            if (dsId == null || metadataService == null || tableName == null || colName == null) {
+                return null;
+            }
+            String cleanTbl = stripIdentQuotes(tableName.trim());
+            String cleanCol = stripIdentQuotes(colName.trim());
+            if (cleanTbl.isEmpty() || cleanCol.isEmpty()) {
+                return null;
+            }
+            String schema = defaultSchema;
+            String bareTable = cleanTbl;
+            int dot = cleanTbl.indexOf('.');
+            if (dot > 0 && dot < cleanTbl.length() - 1) {
+                schema = stripIdentQuotes(cleanTbl.substring(0, dot).trim());
+                bareTable = stripIdentQuotes(cleanTbl.substring(dot + 1).trim());
+            }
+            String cacheKey = metaCacheKey(schema, bareTable);
+            Map<String, ColumnMeta> colsByLower = tableColCache.get(cacheKey);
+            if (colsByLower == null) {
+                colsByLower = loadTableColumnMetaMap(dsId, schema, bareTable);
+                tableColCache.putIfAbsent(cacheKey, colsByLower);
+            }
+            return colsByLower.get(cleanCol.toLowerCase(java.util.Locale.ROOT));
+        };
+    }
+
+    private Map<String, ColumnMeta> loadTableColumnMetaMap(Long dsId, String schema, String table) {
+        try {
+            TableMeta tm = metadataService.inspectTable(dsId, schema, table);
+            if (tm != null && tm.getColumns() != null && !tm.getColumns().isEmpty()) {
+                Map<String, ColumnMeta> map = new HashMap<String, ColumnMeta>(tm.getColumns().size() * 2);
+                for (ColumnMeta c : tm.getColumns()) {
+                    if (c != null && c.getName() != null) {
+                        map.put(c.getName().trim().toLowerCase(java.util.Locale.ROOT), c);
+                    }
+                }
+                return Collections.unmodifiableMap(map);
+            }
+        } catch (Exception ignored) {
+        }
+        return Collections.emptyMap();
+    }
+
+    private static String stripIdentQuotes(String raw) {
+        if (raw == null || raw.length() < 2) {
+            return raw == null ? "" : raw;
+        }
+        char first = raw.charAt(0);
+        char last = raw.charAt(raw.length() - 1);
+        if ((first == '"' && last == '"')
+                || (first == '`' && last == '`')
+                || (first == '[' && last == ']')) {
+            return raw.substring(1, raw.length() - 1);
+        }
+        return raw;
+    }
+
+    private void prefetchSandboxLookups(String expr,
+                                        List<MappingJobDsl.ContextVarSpec> contextVars,
+                                        List<Map<String, Object>> rows,
+                                        TargetLookupCache targetCache,
+                                        TargetLookupCache sourceCache) {
+        try {
+            List<String> expressions = new ArrayList<String>();
+            if (contextVars != null) {
+                for (MappingJobDsl.ContextVarSpec cv : contextVars) {
+                    if (cv != null && cv.getExpr() != null && !cv.getExpr().trim().isEmpty()) {
+                        expressions.add(cv.getExpr());
+                    }
+                }
+            }
+            if (expr != null && !expr.trim().isEmpty()) {
+                expressions.add(expr);
+            }
+            if (expressions.isEmpty()) {
+                return;
+            }
+            int limit = Math.min(rows.size(), 10);
+            LinkedHashSet<String> allKeys = new LinkedHashSet<String>();
+            for (int i = 0; i < limit; i++) {
+                Map<String, Object> r = rows.get(i);
+                if (r != null) {
+                    for (String k : r.keySet()) {
+                        if (k != null && !k.startsWith("__")) {
+                            allKeys.add(k);
+                        }
+                    }
+                }
+            }
+            if (allKeys.isEmpty()) {
+                return;
+            }
+            List<String> colNames = new ArrayList<String>(allKeys);
+            List<CanonicalType> colTypes = new ArrayList<CanonicalType>(colNames.size());
+            for (int i = 0; i < colNames.size(); i++) {
+                colTypes.add(CanonicalType.STRING);
+            }
+            RowSchema rowSchema = new RowSchema(colNames, colTypes);
+            LookupBatchPrefetcher prefetcher = LookupBatchPrefetcher.compileExpressions(expressions, rowSchema);
+            if (!prefetcher.hasBatchableLookups()) {
+                return;
+            }
+            List<RowData> bufferedRows = new ArrayList<RowData>(limit);
+            for (int i = 0; i < limit; i++) {
+                Map<String, Object> rawMap = rows.get(i);
+                RowData row = new RowData(colNames.size());
+                for (int c = 0; c < colNames.size(); c++) {
+                    row.set(c, rawMap != null ? rawMap.get(colNames.get(c)) : null);
+                }
+                bufferedRows.add(row);
+            }
+            prefetcher.prefetchChunk(bufferedRows, rowSchema, targetCache, sourceCache, resolveLookupBatchSize(), null);
+        } catch (Exception ignored) {
+            // Never block sandbox expression evaluation if prefetch analysis fails on partial/invalid expressions
+        }
+    }
+
+    private static void populateLookupDiagnostics(DryRunResult result,
+                                                  TargetLookupCache targetCache,
+                                                  TargetLookupCache sourceCache) {
+        if (result == null) {
+            return;
+        }
+        List<TargetLookupCache.LookupDiagnosticsSnapshot> list =
+                new ArrayList<TargetLookupCache.LookupDiagnosticsSnapshot>(2);
+        if (targetCache != null) {
+            TargetLookupCache.LookupDiagnosticsSnapshot snap = targetCache.snapshotDiagnostics();
+            if (snap != null && snap.getTotalRequests() > 0L) {
+                list.add(snap);
+            }
+        }
+        if (sourceCache != null) {
+            TargetLookupCache.LookupDiagnosticsSnapshot snap = sourceCache.snapshotDiagnostics();
+            if (snap != null && snap.getTotalRequests() > 0L) {
+                list.add(snap);
+            }
+        }
+        result.setLookupDiagnostics(list);
     }
 
     private String sanitizeSampleWhere(String rawWhere) {
@@ -1225,6 +1427,8 @@ public class DryRunExecutor {
         private int sandboxWriteFailCount;
         private int sandboxSkippedDuplicateCount;
         private List<RowError> sandboxErrors = new ArrayList<RowError>();
+        private List<TargetLookupCache.LookupDiagnosticsSnapshot> lookupDiagnostics =
+                new ArrayList<TargetLookupCache.LookupDiagnosticsSnapshot>();
     }
 
     @Data

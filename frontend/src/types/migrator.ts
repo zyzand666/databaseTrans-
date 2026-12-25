@@ -432,6 +432,23 @@ export interface MigMappingSnapshot {
   createdAt?: string;
 }
 
+export interface LookupDiagnosticsItem {
+  side: 'TARGET' | 'SOURCE';
+  totalRequests: number;
+  cacheHits: number;
+  preloadHits: number;
+  batchSqlCount: number;
+  batchPrefetchedKeys: number;
+  pointSqlCount: number;
+  preloadedTables: string[];
+  avgQueryMs: number;
+  maxQueryMs: number;
+  totalQueryMs: number;
+  slowQueryCount: number;
+  errorCount: number;
+  warnings: string[];
+}
+
 export interface DryRunResult {
   sampleSql: string;
   sourceColumns: string[];
@@ -467,6 +484,7 @@ export interface DryRunResult {
     source?: string;
     message: string;
   }>;
+  lookupDiagnostics?: LookupDiagnosticsItem[];
 }
 
 export interface SourceProfileValueFreq {

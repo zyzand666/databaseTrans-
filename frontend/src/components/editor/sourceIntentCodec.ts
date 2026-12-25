@@ -193,6 +193,29 @@ export interface ApplyFieldIntentOutcome {
   sharedFormulaUpdatedAll?: boolean;
 }
 
+export interface DetachFieldModeOutcome {
+  detachedFromRichIntent: boolean;
+  gcClearedCtxVar?: string;
+  disabledIdMappingOutput?: boolean;
+}
+
+/**
+ * Returns true when a decoded SourceIntent renders as a rich visual pill
+ * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 共享公式) rather than a plain field/const/raw formula.
+ */
+export function isRichSourceIntent(intent: SourceIntent): boolean {
+  return (
+    intent.kind === 'PARENT_PK' ||
+    intent.kind === 'SHARED_SPLIT_PK' ||
+    intent.kind === 'TARGET_LOOKUP' ||
+    intent.kind === 'TARGET_LOOKUP_SQL' ||
+    intent.kind === 'SOURCE_LOOKUP' ||
+    intent.kind === 'SOURCE_LOOKUP_SQL' ||
+    intent.kind === 'ID_GEN' ||
+    (intent.kind === 'RAW_EXPR' && Boolean(intent.backedByCtxVar))
+  );
+}
+
 // =========================================================================
 // Low-level expression & SQL parsing helpers
 // =========================================================================
@@ -2631,6 +2654,142 @@ function gcUnusedManagedContextVars(dsl: MappingJobDsl, candidateVarNames: strin
 }
 
 /**
+ * Switches a field mapping row's mode while safely detaching from any rich visual intent
+ * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 共享公式), cleaning up stale `expr`,
+ * dangling `idMappingOutput` pointers, and orphaned managed `$ctx` variables (and re-syncing
+ * route guards for surviving shared consumers).
+ *
+ * Non-rich transitions (`DIRECT <-> DICT <-> EXPR <-> CONST`) preserve user-typed values cleanly,
+ * except clearing any dormant legacy rich lookup/id-gen/shared `expr` when entering `EXPR`.
+ */
+export function detachFieldFromRichIntent(
+  dsl: MappingJobDsl,
+  targetIdx: number,
+  fieldIdx: number,
+  nextMode: FieldMappingSpec['mode']
+): DetachFieldModeOutcome {
+  const target = dsl.targets?.[targetIdx];
+  const fm = target?.fieldMappings?.[fieldIdx];
+  if (!target || !fm) {
+    return { detachedFromRichIntent: false };
+  }
+
+  const normalizedNext = nextMode === 'TRANSFORM' ? 'DIRECT' : nextMode || 'DIRECT';
+  const prevIntent = decodeFieldIntent(dsl, targetIdx, fieldIdx, fm);
+  const wasRich = isRichSourceIntent(prevIntent);
+
+  if (!wasRich) {
+    fm.mode = normalizedNext;
+    if (normalizedNext === 'CONST') {
+      fm.transforms = [];
+    }
+    if (normalizedNext === 'EXPR' && fm.expr?.trim()) {
+      const dormantIntent = decodeFieldIntent(dsl, targetIdx, fieldIdx, fm);
+      if (isRichSourceIntent(dormantIntent)) {
+        const dormantCtx =
+          'backedByCtxVar' in dormantIntent && dormantIntent.backedByCtxVar
+            ? dormantIntent.backedByCtxVar
+            : dormantIntent.kind === 'SHARED_SPLIT_PK' && dormantIntent.ctxVarName
+              ? dormantIntent.ctxVarName
+              : undefined;
+        fm.expr = '';
+        let disabledIdMappingOutput = false;
+        if (
+          dormantCtx &&
+          (dormantIntent.kind === 'ID_GEN' || /^_(pk|share)_/i.test(dormantCtx)) &&
+          countCtxFieldRefs(dsl, dormantCtx.toLowerCase()).length === 0 &&
+          dsl.idMappingOutput?.enabled &&
+          dsl.idMappingOutput.newKeyExpr?.trim().toLowerCase() === `$ctx.${dormantCtx.toLowerCase()}`
+        ) {
+          dsl.idMappingOutput.enabled = false;
+          disabledIdMappingOutput = true;
+        }
+        const hadCtxBefore = Boolean(
+          dormantCtx &&
+            dsl.contextVars?.some((c) => c.name.trim().toLowerCase() === dormantCtx.toLowerCase())
+        );
+        gcUnusedManagedContextVars(dsl, dormantCtx ? [dormantCtx] : []);
+        const stillHasCtxAfter = Boolean(
+          dormantCtx &&
+            dsl.contextVars?.some((c) => c.name.trim().toLowerCase() === dormantCtx.toLowerCase())
+        );
+        if (dormantCtx && stillHasCtxAfter && dsl.contextVars) {
+          const survivingCv = dsl.contextVars.find(
+            (c) => c.name.trim().toLowerCase() === dormantCtx.toLowerCase()
+          );
+          if (survivingCv) {
+            syncSingleCtxVarRouteGuard(dsl, survivingCv);
+          }
+        }
+        return {
+          detachedFromRichIntent: true,
+          gcClearedCtxVar: hadCtxBefore && !stillHasCtxAfter ? dormantCtx : undefined,
+          disabledIdMappingOutput,
+        };
+      }
+    }
+    return { detachedFromRichIntent: false };
+  }
+
+  const prevBackedCtx =
+    'backedByCtxVar' in prevIntent && prevIntent.backedByCtxVar
+      ? prevIntent.backedByCtxVar
+      : prevIntent.kind === 'SHARED_SPLIT_PK' && prevIntent.ctxVarName
+        ? prevIntent.ctxVarName
+        : undefined;
+
+  fm.mode = normalizedNext;
+  if (normalizedNext === 'EXPR') {
+    fm.expr = '';
+    fm.sourceCol = undefined;
+    fm.constVal = undefined;
+  } else if (normalizedNext === 'CONST') {
+    fm.expr = undefined;
+    fm.transforms = [];
+  } else {
+    // DIRECT / DICT: clear stale rich expr, keep sourceCol if any
+    fm.expr = undefined;
+  }
+
+  let disabledIdMappingOutput = false;
+  if (
+    prevBackedCtx &&
+    (prevIntent.kind === 'ID_GEN' || /^_(pk|share)_/i.test(prevBackedCtx)) &&
+    countCtxFieldRefs(dsl, prevBackedCtx.toLowerCase()).length === 0 &&
+    dsl.idMappingOutput?.enabled &&
+    dsl.idMappingOutput.newKeyExpr?.trim().toLowerCase() === `$ctx.${prevBackedCtx.toLowerCase()}`
+  ) {
+    dsl.idMappingOutput.enabled = false;
+    disabledIdMappingOutput = true;
+  }
+
+  const hadCtxBefore = Boolean(
+    prevBackedCtx &&
+      dsl.contextVars?.some((c) => c.name.trim().toLowerCase() === prevBackedCtx.toLowerCase())
+  );
+  gcUnusedManagedContextVars(dsl, prevBackedCtx ? [prevBackedCtx] : []);
+  const stillHasCtxAfter = Boolean(
+    prevBackedCtx &&
+      dsl.contextVars?.some((c) => c.name.trim().toLowerCase() === prevBackedCtx.toLowerCase())
+  );
+
+  if (prevBackedCtx && stillHasCtxAfter && dsl.contextVars) {
+    const survivingCv = dsl.contextVars.find(
+      (c) => c.name.trim().toLowerCase() === prevBackedCtx.toLowerCase()
+    );
+    if (survivingCv) {
+      syncSingleCtxVarRouteGuard(dsl, survivingCv);
+    }
+  }
+
+  return {
+    detachedFromRichIntent: true,
+    gcClearedCtxVar: hadCtxBefore && !stillHasCtxAfter ? prevBackedCtx : undefined,
+    disabledIdMappingOutput,
+  };
+}
+
+/**
  * Compiles a visual SourceIntent into the target FieldMappingSpec and updates
  * managed contextVars / idMappingOutput / pkStrategy / dependsOn in-place on `dsl`.
  */
@@ -2727,7 +2886,7 @@ export function applyFieldIntent(
       : [];
     const scope = opts.sharedEditScope || 'SELF_ONLY';
 
-    if (prevSharedFormulaCtx && prevPeers.length > 0 && scope === 'ALL_SHARED') {
+    if (prevSharedFormulaCtx && prevPeers.length > 0 && scope === 'ALL_SHARED' && intent.expr.trim()) {
       const existingCv = dsl.contextVars.find(
         (c) => c.name.trim().toLowerCase() === prevSharedFormulaCtx.toLowerCase()
       );

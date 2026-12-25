@@ -23,6 +23,7 @@ import {
   Maximize2,
   MessageSquarePlus,
   MessageSquareText,
+  Pencil,
   Plus,
   Sparkles,
   Trash2,
@@ -761,30 +762,44 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               <div
                 className={`fm-light-box fm-light-expr${sourceStatus ? ` is-${sourceStatus}` : ''}`}
                 style={focusedRingStyle('source')}
-                onClick={() => onActivateCell(uid, 'source')}
-                title={fm.expr || '点击编辑 Aviator 公式'}
+                onClick={() => {
+                  if (onOpenSmartSourcePicker) {
+                    onOpenSmartSourcePicker(uid);
+                  } else {
+                    onActivateCell(uid, 'source');
+                  }
+                }}
+                title={
+                  onOpenSmartSourcePicker
+                    ? fm.expr?.trim()
+                      ? `${fm.expr}（点击打开取值来源配置弹窗，或点右侧图标行内编辑/展开 IDE）`
+                      : '点击打开取值来源配置弹窗（编写公式、选老列、查表或生成ID）'
+                    : fm.expr || '点击编辑 Aviator 公式'
+                }
               >
                 <Code2 size={12} strokeWidth={1.9} className="fm-light-icon" />
                 <span className={`mono fm-light-text${fm.expr?.trim() ? '' : ' is-placeholder'}`}>
-                  {fm.expr?.trim() || '点击编写公式（空框即提示，也可输入 @ 或点 fx）'}
+                  {fm.expr?.trim() || '点击打开配置弹窗编写公式，或点右侧快速编辑'}
                 </span>
                 {onOpenSmartSourcePicker && (
                   <button
                     type="button"
                     className="fm-light-action"
-                    title="改为选老列 / 关联主表 / 查表 / 生成ID"
+                    title="行内快速编辑公式"
+                    aria-label="行内快速编辑公式"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenSmartSourcePicker(uid);
+                      onActivateCell(uid, 'source');
                     }}
                   >
-                    <Sparkles size={11} strokeWidth={2} />
+                    <Pencil size={11} strokeWidth={2} />
                   </button>
                 )}
                 <button
                   type="button"
                   className="fm-light-action"
                   title="直接展开多行 IDE 编辑器与沙盒试算"
+                  aria-label="直接展开多行 IDE 编辑器与沙盒试算"
                   onClick={(e) => {
                     e.stopPropagation();
                     onActivateCell(uid, 'source', true);
@@ -820,23 +835,42 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               <div
                 className={`fm-light-box fm-light-const${sourceStatus ? ` is-${sourceStatus}` : ''}`}
                 style={focusedRingStyle('source')}
-                onClick={() => onActivateCell(uid, 'source')}
-                title="点击编辑固定常量值"
+                onClick={() => {
+                  if (onOpenSmartSourcePicker) {
+                    onOpenSmartSourcePicker(uid);
+                  } else {
+                    onActivateCell(uid, 'source');
+                  }
+                }}
+                title={
+                  onOpenSmartSourcePicker
+                    ? fm.constVal !== undefined && fm.constVal !== ''
+                      ? `固定值：${fm.constVal}（点击打开取值来源配置弹窗，或点右侧铅笔行内编辑）`
+                      : '点击打开取值来源配置弹窗（填写固定值、选老列、查表或公式）'
+                    : '点击编辑固定常量值'
+                }
               >
-                <span className={`mono fm-light-text${fm.constVal ? '' : ' is-placeholder'}`}>
-                  {fm.constVal !== undefined && fm.constVal !== '' ? fm.constVal : '点击填写固定值'}
+                <span
+                  className={`mono fm-light-text${
+                    fm.constVal !== undefined && fm.constVal !== '' ? '' : ' is-placeholder'
+                  }`}
+                >
+                  {fm.constVal !== undefined && fm.constVal !== ''
+                    ? fm.constVal
+                    : '点击打开配置弹窗填写固定值'}
                 </span>
                 {onOpenSmartSourcePicker && (
                   <button
                     type="button"
                     className="fm-light-action"
-                    title="切换取值方式"
+                    title="行内快速编辑固定值"
+                    aria-label="行内快速编辑固定值"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenSmartSourcePicker(uid);
+                      onActivateCell(uid, 'source');
                     }}
                   >
-                    <Sparkles size={11} strokeWidth={2} />
+                    <Pencil size={11} strokeWidth={2} />
                   </button>
                 )}
               </div>
@@ -927,14 +961,17 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
             autoFocus
             defaultOpen
             style={{ width: '100%' }}
-            value={normalizedMode}
+            value={showRichVisualIntent ? undefined : normalizedMode}
+            placeholder={showRichVisualIntent ? modeDisplay.label : undefined}
             optionRender={renderDualOption}
             popupMatchSelectWidth={false}
             styles={{ popup: { root: { minWidth: 340, maxWidth: 430 } } }}
             options={fieldModeOptions}
             onBlur={onDeactivateCell}
-            onChange={(v) => {
-              onChangeMode(uid, v);
+            onSelect={(v: FieldMappingSpec['mode']) => {
+              if (showRichVisualIntent || v !== normalizedMode) {
+                onChangeMode(uid, v);
+              }
               onDeactivateCell();
             }}
           />

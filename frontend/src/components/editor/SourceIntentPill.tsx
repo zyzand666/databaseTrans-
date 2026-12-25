@@ -9,7 +9,7 @@ import {
   Search,
 } from 'lucide-react';
 import type { TableSequenceEntry } from '../../types/migrator';
-import type { SourceIntent } from './sourceIntentCodec';
+import { isRichSourceIntent, type SourceIntent } from './sourceIntentCodec';
 
 export interface SemanticBridgeDisplay {
   label: string;
@@ -41,16 +41,7 @@ export function getSemanticBridgeDisplay(
 }
 
 export function isRichVisualIntent(intent: SourceIntent): boolean {
-  return (
-    intent.kind === 'PARENT_PK' ||
-    intent.kind === 'SHARED_SPLIT_PK' ||
-    intent.kind === 'TARGET_LOOKUP' ||
-    intent.kind === 'TARGET_LOOKUP_SQL' ||
-    intent.kind === 'SOURCE_LOOKUP' ||
-    intent.kind === 'SOURCE_LOOKUP_SQL' ||
-    intent.kind === 'ID_GEN' ||
-    (intent.kind === 'RAW_EXPR' && Boolean(intent.backedByCtxVar))
-  );
+  return isRichSourceIntent(intent);
 }
 
 export interface SourceIntentPillProps {
