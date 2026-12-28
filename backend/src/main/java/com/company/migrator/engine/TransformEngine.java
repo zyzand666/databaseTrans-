@@ -72,7 +72,9 @@ public class TransformEngine {
     private static final Pattern PARAM_FUNC = Pattern.compile("^([A-Z0-9_]+)\\((.*)\\)$");
     private static final Pattern SQL_IS_NULL_PATTERN = Pattern.compile("(?i)\\bIS\\s+(NOT\\s+)?NULL\\b");
     private static final Pattern SQL_LOGIC_OP_PATTERN = Pattern.compile("(?i)\\b(AND|OR)\\b");
-    private static final Pattern SINGLE_ASSIGN_EQ_PATTERN = Pattern.compile("(?<![=!<>])=(?![=~])");
+    private static final Pattern NOT_BOOLEAN_ERROR_PATTERN = Pattern.compile("(<[^>]+>)\\s+is not a boolean value", Pattern.CASE_INSENSITIVE);
+    private static final Pattern COULD_NOT_OP_ERROR_PATTERN = Pattern.compile("Could not\\s+(?:compare|add|sub|mul|div|mod|neg|not|bit\\w*)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FUNC_NOT_FOUND_ERROR_PATTERN = Pattern.compile("(?:Function not found|No such function)[:\\s]+([^\\s,;]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern MULTI_WHITESPACE_PATTERN = Pattern.compile("\\s+");
     private static final Pattern FAST_CTX_VAR = Pattern.compile("^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
     private static final Pattern FAST_TGT_VAR = Pattern.compile("^\\$tgt\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
@@ -2700,16 +2702,20 @@ public class TransformEngine {
 
     private static final class CompiledContextVar {
         final String name;
+        final String rawExpr;
         final CompiledExpr expr;
         boolean skipEval;
 
-        CompiledContextVar(String name, CompiledExpr expr) {
+        CompiledContextVar(String name, String rawExpr, CompiledExpr expr) {
             this.name = name;
+            this.rawExpr = rawExpr;
             this.expr = expr;
         }
     }
 
     private static final class CompiledFieldPlan {
+        final String targetCol;
+        final String rawExpr;
         final FieldMode mode;
         final int sourceColIdx;
         final String sourceCol;
@@ -2723,10 +2729,15 @@ public class TransformEngine {
         final ColumnMeta targetColMeta;
         final ConvertOptions convertOptions;
 
-        CompiledFieldPlan(FieldMode mode, int sourceColIdx, String sourceCol, String constVal,
-                          String dictCode, String defaultVal, CompiledExpr expr,
+        CompiledFieldPlan(String targetCol, String rawExpr, FieldMode mode, int sourceColIdx, String sourceCol,
+                          String constVal, String dictCode, String defaultVal, CompiledExpr expr,
                           CompiledTransformOp[] normalOps, CompiledTransformOp[] fallbackOps,
                           ColumnMeta targetColMeta, ConvertOptions convertOptions) {
+            String resolvedCol = (targetCol != null && !targetCol.isEmpty())
+                    ? targetCol
+                    : (targetColMeta != null && targetColMeta.getName() != null ? targetColMeta.getName() : "");
+            this.targetCol = resolvedCol;
+            this.rawExpr = rawExpr;
             this.mode = mode;
             this.sourceColIdx = sourceColIdx;
             this.sourceCol = sourceCol;
@@ -2745,6 +2756,7 @@ public class TransformEngine {
     private static final class CompiledTargetPlan {
         final String targetKey;
         final String tableName;
+        final String rawRouteCondition;
         final CompiledExpr routeCondition;
         final MappingJobDsl.RowExplodeSpec rowExplode;
         final boolean explodeEnabled;
@@ -2755,12 +2767,13 @@ public class TransformEngine {
         final boolean usesTargetRowInAviator;
         final boolean enableClientNotNullPrecheck;
 
-        CompiledTargetPlan(String targetKey, String tableName, CompiledExpr routeCondition,
+        CompiledTargetPlan(String targetKey, String tableName, String rawRouteCondition, CompiledExpr routeCondition,
                            MappingJobDsl.RowExplodeSpec rowExplode, CompiledFieldPlan[] fields,
                            int[] evalOrder, Map<String, Integer> targetColIndex, boolean usesTargetRowInAviator,
                            boolean enableClientNotNullPrecheck) {
             this.targetKey = targetKey;
             this.tableName = tableName;
+            this.rawRouteCondition = rawRouteCondition;
             this.routeCondition = routeCondition;
             this.rowExplode = rowExplode;
             this.explodeEnabled = rowExplode != null && rowExplode.isEnabled();
@@ -3075,6 +3088,8 @@ public class TransformEngine {
         final CompiledContextVar[] contextVars;
         final boolean idMapEnabled;
         final String idMapDomain;
+        final String rawIdMapOldKeyExpr;
+        final String rawIdMapNewKeyExpr;
         final CompiledExpr idMapOldKeyExpr;
         final CompiledExpr idMapNewKeyExpr;
         final CompiledTargetPlan[] targets;
@@ -3083,6 +3098,7 @@ public class TransformEngine {
         PreparedTransformPlan(boolean needsAviatorEnv, boolean hasActiveContextVars, boolean stripNul,
                               CompiledContextVar[] contextVars,
                               boolean idMapEnabled, String idMapDomain,
+                              String rawIdMapOldKeyExpr, String rawIdMapNewKeyExpr,
                               CompiledExpr idMapOldKeyExpr, CompiledExpr idMapNewKeyExpr,
                               CompiledTargetPlan[] targets, EnvLayout envLayout) {
             this.needsAviatorEnv = needsAviatorEnv;
@@ -3091,6 +3107,8 @@ public class TransformEngine {
             this.contextVars = contextVars;
             this.idMapEnabled = idMapEnabled;
             this.idMapDomain = idMapDomain;
+            this.rawIdMapOldKeyExpr = rawIdMapOldKeyExpr;
+            this.rawIdMapNewKeyExpr = rawIdMapNewKeyExpr;
             this.idMapOldKeyExpr = idMapOldKeyExpr;
             this.idMapNewKeyExpr = idMapNewKeyExpr;
             this.targets = targets;
@@ -3168,8 +3186,15 @@ public class TransformEngine {
                     throw new IllegalArgumentException(
                             "上下文变量 [$ctx." + cv.getName() + "] 中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段");
                 }
-                CompiledExpr ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots,
-                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                CompiledExpr ce;
+                try {
+                    ce = compileExprFast(cv.getExpr(), sourceSchema, ctxVarSlots,
+                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                } catch (RuntimeException ex) {
+                    throw new IllegalArgumentException(
+                            "[上下文变量 $ctx." + cv.getName() + "] 表达式编译失败："
+                                    + humanizeTransformError(ex) + formatExprSnippet(cv.getExpr()), ex);
+                }
                 if (ce.needsAviatorEnv()) {
                     needsAviatorEnv = true;
                 }
@@ -3177,7 +3202,7 @@ public class TransformEngine {
                     pushedRowByCtxSlot.put(Integer.valueOf(i), ce.pushedLookup.withGuardCols(ce.guardColIndices));
                 }
                 ctxVarSlots.put(cv.getName(), i);
-                compiledCtxVars[i] = new CompiledContextVar(cv.getName(), ce);
+                compiledCtxVars[i] = new CompiledContextVar(cv.getName(), cv.getExpr(), ce);
             }
         } else {
             compiledCtxVars = new CompiledContextVar[0];
@@ -3186,6 +3211,8 @@ public class TransformEngine {
         MappingJobDsl.IdMappingOutputSpec idOut = dsl.getIdMappingOutput();
         boolean idMapEnabled = idOut != null && idOut.isEnabled();
         String idMapDomain = idMapEnabled ? idOut.getDomain() : null;
+        String rawIdOldExpr = idMapEnabled ? idOut.getOldKeyExpr() : null;
+        String rawIdNewExpr = idMapEnabled ? idOut.getNewKeyExpr() : null;
         CompiledExpr idOldExpr = null;
         CompiledExpr idNewExpr = null;
         if (idMapEnabled) {
@@ -3193,10 +3220,22 @@ public class TransformEngine {
                 throw new IllegalArgumentException(
                         "跨表 ID 映射配置中禁止引用 $tgt.：$tgt. 仅可在目标表字段映射公式中引用同表目标字段");
             }
-            idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots,
-                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
-            idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots,
-                    pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+            try {
+                idOldExpr = compileExprFast(idOut.getOldKeyExpr(), sourceSchema, ctxVarSlots,
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+            } catch (RuntimeException ex) {
+                throw new IllegalArgumentException(
+                        "[ID映射键 oldKey] 表达式编译失败："
+                                + humanizeTransformError(ex) + formatExprSnippet(idOut.getOldKeyExpr()), ex);
+            }
+            try {
+                idNewExpr = compileExprFast(idOut.getNewKeyExpr(), sourceSchema, ctxVarSlots,
+                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+            } catch (RuntimeException ex) {
+                throw new IllegalArgumentException(
+                        "[ID映射键 newKey] 表达式编译失败："
+                                + humanizeTransformError(ex) + formatExprSnippet(idOut.getNewKeyExpr()), ex);
+            }
             if (idOldExpr.needsAviatorEnv() || idNewExpr.needsAviatorEnv()) {
                 needsAviatorEnv = true;
             }
@@ -3215,8 +3254,14 @@ public class TransformEngine {
             String rc = tSpec.getRouteCondition();
             CompiledExpr routeExpr = null;
             if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {
-                routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots,
-                        pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                try {
+                    routeExpr = compileExprFast(rc, sourceSchema, ctxVarSlots,
+                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey, null);
+                } catch (RuntimeException ex) {
+                    throw new IllegalArgumentException(
+                            "[表 " + tSpec.getTable() + " 路由条件] 表达式编译失败："
+                                    + humanizeTransformError(ex) + formatExprSnippet(rc), ex);
+                }
                 if (routeExpr.needsAviatorEnv()) {
                     needsAviatorEnv = true;
                 }
@@ -3258,8 +3303,15 @@ public class TransformEngine {
 
                 CompiledExpr compiledExpr = null;
                 if (mode == FieldMode.EXPR) {
-                    compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots,
-                            pushedRowByCtxSlot, pushedIndex, pushedByExprKey, tgtColSlotsLower);
+                    try {
+                        compiledExpr = compileExprFast(fm.getExpr(), sourceSchema, ctxVarSlots,
+                                pushedRowByCtxSlot, pushedIndex, pushedByExprKey, tgtColSlotsLower);
+                    } catch (RuntimeException ex) {
+                        String colLabel = fm.getTargetCol() != null ? fm.getTargetCol().trim() : ("#" + i);
+                        throw new IllegalArgumentException(
+                                "[字段 " + colLabel + "] 表达式编译失败："
+                                        + humanizeTransformError(ex) + formatExprSnippet(fm.getExpr()), ex);
+                    }
                     if (compiledExpr.needsAviatorEnv()) {
                         needsAviatorEnv = true;
                     }
@@ -3292,6 +3344,8 @@ public class TransformEngine {
                     }
                 }
                 fieldPlans[i] = new CompiledFieldPlan(
+                        fm.getTargetCol() != null ? fm.getTargetCol().trim() : "",
+                        fm.getExpr(),
                         mode,
                         idx != null ? idx.intValue() : -1,
                         fm.getSourceCol(),
@@ -3319,7 +3373,7 @@ public class TransformEngine {
                 }
             }
 
-            compiledTargets[t] = new CompiledTargetPlan(targetKey, tSpec.getTable(), routeExpr,
+            compiledTargets[t] = new CompiledTargetPlan(targetKey, tSpec.getTable(), rc, routeExpr,
                     tSpec.getRowExplode(), fieldPlans,
                     depResult.getEvalOrder(), targetColIndex, targetUsesTargetRowInAviator,
                     enableClientNotNullPrecheck);
@@ -3360,7 +3414,7 @@ public class TransformEngine {
 
         EnvLayout envLayout = needsAviatorEnv ? new EnvLayout(sourceSchema) : null;
         return new PreparedTransformPlan(needsAviatorEnv, hasActiveContextVars, stripNul, compiledCtxVars,
-                idMapEnabled, idMapDomain, idOldExpr, idNewExpr, compiledTargets, envLayout);
+                idMapEnabled, idMapDomain, rawIdOldExpr, rawIdNewExpr, idOldExpr, idNewExpr, compiledTargets, envLayout);
     }
 
     private static void markCtxSlotRef(CompiledExpr ce, boolean[] slotReferenced) {
@@ -5206,15 +5260,39 @@ public class TransformEngine {
                 if (cv.skipEval) {
                     continue;
                 }
-                Object val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx, null);
+                Object val;
+                try {
+                    val = evalCompiledExpr(cv.expr, sourceRow, env, runtimeCtx, null);
+                } catch (RuntimeException ex) {
+                    String firstTargetTable = activePlan.targets.length > 0 ? activePlan.targets[0].tableName : "UNKNOWN";
+                    String msg = "[上下文变量 $ctx." + cv.name + "] 表达式求值失败："
+                            + humanizeTransformError(ex) + formatExprSnippet(cv.rawExpr);
+                    throw new TransformRowException(firstTargetTable, null, "TRANSFORM_ERR", msg, null, ex);
+                }
                 env.putCtxVar(i, cv.name, val);
             }
         }
 
         // 2. Record cross-job old_id -> new_id mapping if configured (supports Long and String/UUID new keys)
         if (activePlan.idMapEnabled && runtimeCtx.getIdMapStore() != null) {
-            Object oldKey = evalCompiledExpr(activePlan.idMapOldKeyExpr, sourceRow, env, runtimeCtx, null);
-            Object newKey = evalCompiledExpr(activePlan.idMapNewKeyExpr, sourceRow, env, runtimeCtx, null);
+            Object oldKey;
+            try {
+                oldKey = evalCompiledExpr(activePlan.idMapOldKeyExpr, sourceRow, env, runtimeCtx, null);
+            } catch (RuntimeException ex) {
+                String firstTargetTable = activePlan.targets.length > 0 ? activePlan.targets[0].tableName : "UNKNOWN";
+                String msg = "[ID映射键 oldKey] 表达式求值失败："
+                        + humanizeTransformError(ex) + formatExprSnippet(activePlan.rawIdMapOldKeyExpr);
+                throw new TransformRowException(firstTargetTable, null, "TRANSFORM_ERR", msg, null, ex);
+            }
+            Object newKey;
+            try {
+                newKey = evalCompiledExpr(activePlan.idMapNewKeyExpr, sourceRow, env, runtimeCtx, null);
+            } catch (RuntimeException ex) {
+                String firstTargetTable = activePlan.targets.length > 0 ? activePlan.targets[0].tableName : "UNKNOWN";
+                String msg = "[ID映射键 newKey] 表达式求值失败："
+                        + humanizeTransformError(ex) + formatExprSnippet(activePlan.rawIdMapNewKeyExpr);
+                throw new TransformRowException(firstTargetTable, null, "TRANSFORM_ERR", msg, null, ex);
+            }
             if (oldKey != null && newKey != null) {
                 runtimeCtx.getIdMapStore().putValue(activePlan.idMapDomain, String.valueOf(oldKey), newKey);
             }
@@ -5226,7 +5304,14 @@ public class TransformEngine {
         for (int t = 0; t < activePlan.targets.length; t++) {
             CompiledTargetPlan tPlan = activePlan.targets[t];
             if (tPlan.routeCondition != null) {
-                Object cond = evalCompiledExpr(tPlan.routeCondition, sourceRow, env, runtimeCtx, null);
+                Object cond;
+                try {
+                    cond = evalCompiledExpr(tPlan.routeCondition, sourceRow, env, runtimeCtx, null);
+                } catch (RuntimeException ex) {
+                    String msg = "[表 " + tPlan.tableName + " 路由条件] 表达式求值失败："
+                            + humanizeTransformError(ex) + formatExprSnippet(tPlan.rawRouteCondition);
+                    throw new TransformRowException(tPlan.tableName, null, "TRANSFORM_ERR", msg, null, ex);
+                }
                 if (!isTruthyValue(cond)) {
                     sink.onSkipped(tPlan.targetKey);
                     continue;
@@ -5270,14 +5355,19 @@ public class TransformEngine {
         }
         RuntimeException firstColError = null;
         String firstErrType = null;
+        String firstFailedCol = null;
+        String firstErrMsg = null;
+        int extraColErrors = 0;
         try {
             for (int step = 0; step < mSize; step++) {
                 int i = (order != null) ? order[step] : step;
                 CompiledFieldPlan fp = fields[i];
                 Object rawVal = null;
+                boolean inTypeConvert = false;
                 try {
                     rawVal = resolveCompiledField(fp, sourceRow, sourceSchema, env, runtimeCtx, stripNul, targetTypeMapper, values);
                     if (fp.targetColMeta != null && targetTypeMapper != null) {
+                        inTypeConvert = true;
                         rawVal = targetTypeMapper.convertForTarget(rawVal, fp.targetColMeta, fp.convertOptions);
                     }
                     if (rawVal == null && tPlan.enableClientNotNullPrecheck && fp.targetColMeta != null
@@ -5288,13 +5378,32 @@ public class TransformEngine {
                             firstColError = new IllegalArgumentException(
                                     "Target column [" + fp.targetColMeta.getName() + "] is NOT NULL (client pre-check)");
                             firstErrType = "NOT_NULL";
+                            firstFailedCol = fp.targetColMeta.getName();
+                            firstErrMsg = "[字段 " + fp.targetColMeta.getName() + "] 非空校验失败：" + firstColError.getMessage();
+                        } else {
+                            extraColErrors++;
                         }
                     }
                     values[i] = rawVal;
                 } catch (RuntimeException colEx) {
                     values[i] = rawVal;
                     if (firstColError == null) {
+                        String colName = !fp.targetCol.isEmpty() ? fp.targetCol : ("#" + i);
                         firstColError = colEx;
+                        firstFailedCol = colName;
+                        if (inTypeConvert) {
+                            String typeLabel = (fp.targetColMeta != null && fp.targetColMeta.getNativeType() != null
+                                    && !fp.targetColMeta.getNativeType().isEmpty())
+                                    ? (" -> " + fp.targetColMeta.getNativeType()) : "";
+                            firstErrMsg = "[字段 " + colName + typeLabel + "] 类型转换失败：" + humanizeTransformError(colEx);
+                        } else if (fp.mode == FieldMode.EXPR) {
+                            firstErrMsg = "[字段 " + colName + "] 表达式求值失败："
+                                    + humanizeTransformError(colEx) + formatExprSnippet(fp.rawExpr);
+                        } else {
+                            firstErrMsg = "[字段 " + colName + "] 字段转换失败：" + humanizeTransformError(colEx);
+                        }
+                    } else {
+                        extraColErrors++;
                     }
                 }
             }
@@ -5304,11 +5413,15 @@ public class TransformEngine {
             }
         }
         if (firstColError != null) {
-            String errMsg = firstColError.getMessage() != null ? firstColError.getMessage() : firstColError.toString();
+            String rawOrig = firstColError.getMessage() != null ? firstColError.getMessage() : firstColError.toString();
+            String finalMsg = firstErrMsg != null ? firstErrMsg : rawOrig;
+            if (extraColErrors > 0) {
+                finalMsg = finalMsg + "（本行另有 " + extraColErrors + " 个字段同时报错）";
+            }
             String errType = firstErrType != null
                     ? firstErrType
-                    : (errMsg.toLowerCase().contains("exceeds column") ? "LENGTH_EXCEED" : "TRANSFORM_ERR");
-            throw new TransformRowException(tPlan.tableName, values, errType, errMsg, firstColError);
+                    : (rawOrig.toLowerCase(Locale.ROOT).contains("exceeds column") ? "LENGTH_EXCEED" : "TRANSFORM_ERR");
+            throw new TransformRowException(tPlan.tableName, values, errType, finalMsg, firstFailedCol, firstColError);
         }
         // Lazy sourcePk & sourceRowSnapshot: only materialize if this row hits a write error
         return new TargetRow(sourceRow.getSourcePk(), sourceRow, sourceSchema, values);
@@ -6425,13 +6538,9 @@ public class TransformEngine {
             if (!lookupErrors.isEmpty()) {
                 return new CachedExprValidation(lookupErrors.get(0), Collections.<String>emptyList());
             }
-            if (isCondition) {
-                // Detect accidental single '=' assignment (exclude ==, !=, >=, <=, =~)
-                if (SINGLE_ASSIGN_EQ_PATTERN.matcher(scrubbed).find()) {
-                    return new CachedExprValidation(
-                            "条件判断相等请使用 ==（双等号），单个 = 为赋值运算会导致条件恒为 false",
-                            Collections.<String>emptyList());
-                }
+            String suspiciousErr = detectSuspiciousBooleanOrAssignError(trimmed, isCondition);
+            if (suspiciousErr != null) {
+                return new CachedExprValidation(suspiciousErr, Collections.<String>emptyList());
             }
             List<String> vars = compiled.getVariableFullNames();
             List<String> copy = (vars != null && !vars.isEmpty())
@@ -6439,9 +6548,14 @@ public class TransformEngine {
                     : Collections.<String>emptyList();
             return new CachedExprValidation("", copy);
         } catch (Exception ex) {
-            String msg = ex.getMessage() != null
-                    ? MULTI_WHITESPACE_PATTERN.matcher(ex.getMessage()).replaceAll(" ").trim()
-                    : "表达式语法错误";
+            String suspicious = detectSuspiciousBooleanOrAssignError(trimmed, isCondition);
+            if (suspicious != null) {
+                return new CachedExprValidation(suspicious, Collections.<String>emptyList());
+            }
+            String msg = humanizeTransformError(ex);
+            if (msg == null || msg.isEmpty()) {
+                msg = "表达式语法错误";
+            }
             return new CachedExprValidation("语法错误：" + msg, Collections.<String>emptyList());
         }
     }
@@ -6545,7 +6659,7 @@ public class TransformEngine {
         } catch (Exception ex) {
             ExprEvalItem err = new ExprEvalItem();
             err.setOk(false);
-            err.setError("编译失败：" + ex.getMessage());
+            err.setError("编译失败：" + humanizeTransformError(ex));
             out.add(err);
             return out;
         }
@@ -6571,7 +6685,7 @@ public class TransformEngine {
                     ctxVarNames.add(cvName);
                     ctxVarCompiled.add(ce);
                 } catch (Exception ex) {
-                    ctxCompileErrors.put(cvName, "编译失败：" + (ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName()));
+                    ctxCompileErrors.put(cvName, "编译失败：" + humanizeTransformError(ex));
                 }
             }
         }
@@ -6634,7 +6748,7 @@ public class TransformEngine {
                     ctxMap.put(cName, cvVal);
                 } catch (Exception ex) {
                     ctxMap.put(cName, null);
-                    rowCtxErrors.put(cName, ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                    rowCtxErrors.put(cName, humanizeTransformError(ex));
                 }
             }
             Map<String, Object> rawTargetRow = (targetRows != null && i < targetRows.size())
@@ -6673,7 +6787,7 @@ public class TransformEngine {
                 }
             } catch (Exception ex) {
                 item.setOk(false);
-                item.setError(ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
+                item.setError(humanizeTransformError(ex));
             }
             out.add(item);
         }
@@ -6874,20 +6988,555 @@ public class TransformEngine {
         public Map<String, Integer> getSkippedByTarget() { return skippedByTarget; }
     }
 
+    /**
+     * Translates raw Aviator / Java runtime exceptions into actionable Chinese diagnostics
+     * while preserving the underlying cause message for engineering triage.
+     */
+    static String humanizeTransformError(Throwable ex) {
+        if (ex == null) {
+            return "未知转换异常";
+        }
+        // Unwrap Aviator CompileExpressionErrorException / ExecutionException wrappers to inspect root cause
+        Throwable target = ex;
+        int depth = 0;
+        while (target.getCause() != null && target.getCause() != target && depth < 6) {
+            String clsName = target.getClass().getSimpleName();
+            if ("CompileExpressionErrorException".equals(clsName) || "ExecutionException".equals(clsName)) {
+                target = target.getCause();
+                depth++;
+            } else {
+                break;
+            }
+        }
+        String raw = target.getMessage();
+        if (raw == null || raw.trim().isEmpty()) {
+            raw = target.getClass().getSimpleName();
+        } else {
+            raw = MULTI_WHITESPACE_PATTERN.matcher(raw).replaceAll(" ").trim();
+        }
+
+        Matcher notBool = NOT_BOOLEAN_ERROR_PATTERN.matcher(raw);
+        if (notBool.find()) {
+            String valDesc = notBool.group(1);
+            if (valDesc.startsWith("<Nil") || valDesc.endsWith(", null, null>")) {
+                return "条件位得到空值 " + valDesc
+                        + "（Aviator 要求布尔条件，不能为 nil；请先判空如 x != nil 或用 isTruthy(...) 包装）";
+            }
+            return "条件位得到非布尔值 " + valDesc
+                    + "（常见原因：把 == 写成了单等号 =、||/&& 右侧漏写字段名如 x == 2 || 3，或三元/if 条件表达式未返回 true/false）";
+        }
+        if (COULD_NOT_OP_ERROR_PATTERN.matcher(raw).find()) {
+            return "运算符两侧类型不兼容或含空值 nil（建议先用 ifNull/toDecimal/str 统一类型）— 原始错误: " + raw;
+        }
+        Matcher fnNotFound = FUNC_NOT_FOUND_ERROR_PATTERN.matcher(raw);
+        if (fnNotFound.find()) {
+            return "函数 " + fnNotFound.group(1) + " 未定义（注意函数名区分大小写，不支持未注册的 SQL 函数）— 原始错误: " + raw;
+        }
+        if (target instanceof NullPointerException || raw.contains("NullPointerException")) {
+            return "空指针异常（引用的列或 $ctx 变量为 nil，建议先判空或使用 ifNull）— 原始错误: " + raw;
+        }
+        String low = raw.toLowerCase(Locale.ROOT);
+        if (target instanceof ArithmeticException || low.contains("/ by zero") || low.contains("division by zero")
+                || low.contains("non-terminating decimal")) {
+            return "算术运算异常（如除数为 0 或小数除不尽）— 原始错误: " + raw;
+        }
+        return raw;
+    }
+
+    private static String formatExprSnippet(String rawExpr) {
+        if (rawExpr == null) {
+            return "";
+        }
+        String clean = MULTI_WHITESPACE_PATTERN.matcher(rawExpr).replaceAll(" ").trim();
+        if (clean.isEmpty()) {
+            return "";
+        }
+        if (clean.length() > 160) {
+            clean = clean.substring(0, 157) + "...";
+        }
+        return "｜公式：" + clean;
+    }
+
+    private enum ExprTokKind {
+        IDENT, NUMBER, STRING, OP, PUNCT
+    }
+
+    private static final class ExprTok {
+        final ExprTokKind kind;
+        final String text;
+
+        ExprTok(ExprTokKind kind, String text) {
+            this.kind = kind;
+            this.text = text;
+        }
+    }
+
+    private static List<ExprTok> tokenizeAviatorExpr(String expr) {
+        List<ExprTok> tokens = new ArrayList<ExprTok>();
+        int n = expr.length();
+        int i = 0;
+        while (i < n) {
+            char c = expr.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            // Aviator single-line comment ## ...
+            if (c == '#' && i + 1 < n && expr.charAt(i + 1) == '#') {
+                i = skipAviatorLineComment(expr, i);
+                continue;
+            }
+            // String literal '...' or "..."
+            if (c == '\'' || c == '"') {
+                int end = skipAviatorStringLiteral(expr, i);
+                tokens.add(new ExprTok(ExprTokKind.STRING, expr.substring(i, Math.min(end, n))));
+                i = end;
+                continue;
+            }
+            // Regex literal /.../ (only when '/' cannot be division, i.e., after =~ or start/operator/open-paren)
+            if (c == '/' && isRegexStartContext(tokens)) {
+                int j = i + 1;
+                boolean closed = false;
+                while (j < n) {
+                    char rc = expr.charAt(j);
+                    if (rc == '\\' && j + 1 < n) {
+                        j += 2;
+                        continue;
+                    }
+                    if (rc == '/') {
+                        j++;
+                        closed = true;
+                        break;
+                    }
+                    if (rc == '\n' || rc == '\r') {
+                        break;
+                    }
+                    j++;
+                }
+                if (closed) {
+                    tokens.add(new ExprTok(ExprTokKind.STRING, expr.substring(i, j)));
+                    i = j;
+                    continue;
+                }
+            }
+            // Number literal (supports decimal, hex 0x..., scientific notation, Aviator suffixes M/N/L/D)
+            if (Character.isDigit(c)) {
+                int j = i + 1;
+                if (c == '0' && j < n && (expr.charAt(j) == 'x' || expr.charAt(j) == 'X')) {
+                    j++;
+                    while (j < n && (Character.isDigit(expr.charAt(j))
+                            || (expr.charAt(j) >= 'a' && expr.charAt(j) <= 'f')
+                            || (expr.charAt(j) >= 'A' && expr.charAt(j) <= 'F')
+                            || expr.charAt(j) == '_')) {
+                        j++;
+                    }
+                } else {
+                    boolean seenDot = false;
+                    while (j < n) {
+                        char nc = expr.charAt(j);
+                        if (Character.isDigit(nc) || nc == '_') {
+                            j++;
+                        } else if (nc == '.' && !seenDot && j + 1 < n && Character.isDigit(expr.charAt(j + 1))) {
+                            seenDot = true;
+                            j++;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (j < n && (expr.charAt(j) == 'e' || expr.charAt(j) == 'E')) {
+                        int ej = j + 1;
+                        if (ej < n && (expr.charAt(ej) == '+' || expr.charAt(ej) == '-')) ej++;
+                        if (ej < n && Character.isDigit(expr.charAt(ej))) {
+                            while (ej < n && Character.isDigit(expr.charAt(ej))) ej++;
+                            j = ej;
+                        }
+                    }
+                }
+                if (j < n && (expr.charAt(j) == 'M' || expr.charAt(j) == 'm'
+                        || expr.charAt(j) == 'N' || expr.charAt(j) == 'n'
+                        || expr.charAt(j) == 'L' || expr.charAt(j) == 'l'
+                        || expr.charAt(j) == 'D' || expr.charAt(j) == 'd')) {
+                    j++;
+                }
+                tokens.add(new ExprTok(ExprTokKind.NUMBER, expr.substring(i, j)));
+                i = j;
+                continue;
+            }
+            // Identifier (supports $, _, Unicode Chinese, alphanumeric)
+            if (c == '$' || c == '_' || Character.isLetter(c)) {
+                int j = i + 1;
+                while (j < n) {
+                    char ic = expr.charAt(j);
+                    if (ic == '_' || ic == '$' || Character.isLetterOrDigit(ic)) {
+                        j++;
+                    } else {
+                        break;
+                    }
+                }
+                tokens.add(new ExprTok(ExprTokKind.IDENT, expr.substring(i, j)));
+                i = j;
+                continue;
+            }
+            // Multi-char operators
+            if (i + 1 < n) {
+                char c2 = expr.charAt(i + 1);
+                if (i + 2 < n && c == '>' && c2 == '>' && expr.charAt(i + 2) == '>') {
+                    tokens.add(new ExprTok(ExprTokKind.OP, ">>>"));
+                    i += 3;
+                    continue;
+                }
+                String two = "" + c + c2;
+                if ("==".equals(two) || "!=".equals(two) || ">=".equals(two) || "<=".equals(two)
+                        || "=~".equals(two) || "&&".equals(two) || "||".equals(two)
+                        || "+=".equals(two) || "-=".equals(two) || "*=".equals(two) || "/=".equals(two)
+                        || "%=".equals(two) || "<<".equals(two) || ">>".equals(two) || "**".equals(two)
+                        || "->".equals(two)) {
+                    tokens.add(new ExprTok(ExprTokKind.OP, two));
+                    i += 2;
+                    continue;
+                }
+            }
+            // Punctuation vs single-char operator
+            if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+                    || c == ',' || c == ';' || c == '.' || c == '?' || c == ':') {
+                tokens.add(new ExprTok(ExprTokKind.PUNCT, String.valueOf(c)));
+            } else {
+                tokens.add(new ExprTok(ExprTokKind.OP, String.valueOf(c)));
+            }
+            i++;
+        }
+        return tokens;
+    }
+
+    private static boolean isRegexStartContext(List<ExprTok> tokens) {
+        if (tokens.isEmpty()) return true;
+        ExprTok prev = tokens.get(tokens.size() - 1);
+        if (prev.kind == ExprTokKind.OP) {
+            return true;
+        }
+        if (prev.kind == ExprTokKind.PUNCT) {
+            String t = prev.text;
+            return "(".equals(t) || ",".equals(t) || "?".equals(t) || ":".equals(t)
+                    || ";".equals(t) || "{".equals(t) || "[".equals(t);
+        }
+        if (prev.kind == ExprTokKind.IDENT) {
+            return "return".equals(prev.text);
+        }
+        return false;
+    }
+
+    private static boolean isNonBoolBareLiteralTok(ExprTok tok) {
+        return tok.kind == ExprTokKind.NUMBER
+                || tok.kind == ExprTokKind.STRING
+                || (tok.kind == ExprTokKind.IDENT && "nil".equals(tok.text));
+    }
+
+    private static boolean isRightBoundaryAfterBoolLiteral(List<ExprTok> tokens, int idx) {
+        if (idx >= tokens.size()) return true;
+        String t = tokens.get(idx).text;
+        return ")".equals(t) || "&&".equals(t) || "||".equals(t) || "?".equals(t)
+                || ":".equals(t) || ",".equals(t) || ";".equals(t) || "}".equals(t);
+    }
+
+    private static boolean isLeftBoundaryBeforeBoolLiteral(List<ExprTok> tokens, int idx) {
+        if (idx < 0) return true;
+        ExprTok tok = tokens.get(idx);
+        String t = tok.text;
+        return "(".equals(t) || "&&".equals(t) || "||".equals(t) || "?".equals(t)
+                || ":".equals(t) || ",".equals(t) || ";".equals(t) || "{".equals(t)
+                || "!".equals(t) || "=".equals(t)
+                || (tok.kind == ExprTokKind.IDENT && "return".equals(t));
+    }
+
+    /**
+     * Checks if tokens starting at {@code start} (moving right) represent a bare number/string/nil literal
+     * (optionally parenthesized or with unary +/-) immediately followed by a boolean-expression boundary.
+     */
+    private static String matchBareLiteralRight(List<ExprTok> tokens, int start) {
+        int n = tokens.size();
+        int i = start;
+        int openParens = 0;
+        String sign = "";
+        while (i < n && "(".equals(tokens.get(i).text)) {
+            openParens++;
+            i++;
+        }
+        if (i >= n) return null;
+        if (tokens.get(i).kind == ExprTokKind.OP && ("+".equals(tokens.get(i).text) || "-".equals(tokens.get(i).text))) {
+            sign = tokens.get(i).text;
+            i++;
+            while (i < n && "(".equals(tokens.get(i).text)) {
+                openParens++;
+                i++;
+            }
+            if (i >= n || tokens.get(i).kind != ExprTokKind.NUMBER) {
+                return null;
+            }
+        }
+        ExprTok tok = tokens.get(i);
+        if (!isNonBoolBareLiteralTok(tok)) {
+            return null;
+        }
+        String litText = sign + tok.text;
+        i++;
+        for (int p = 0; p < openParens; p++) {
+            if (i >= n || !")".equals(tokens.get(i).text)) {
+                return null;
+            }
+            i++;
+        }
+        return isRightBoundaryAfterBoolLiteral(tokens, i) ? litText : null;
+    }
+
+    /**
+     * Checks if tokens ending at {@code end} (moving left) represent a bare number/string/nil literal
+     * (optionally parenthesized or with unary +/-) immediately preceded by a boolean-expression boundary.
+     */
+    private static String matchBareLiteralLeft(List<ExprTok> tokens, int end) {
+        int i = end;
+        int closeParens = 0;
+        while (i >= 0 && ")".equals(tokens.get(i).text)) {
+            closeParens++;
+            i--;
+        }
+        if (i < 0) return null;
+        ExprTok tok = tokens.get(i);
+        if (!isNonBoolBareLiteralTok(tok)) {
+            return null;
+        }
+        String litText = tok.text;
+        i--;
+        if (tok.kind == ExprTokKind.NUMBER && i >= 0 && tokens.get(i).kind == ExprTokKind.OP
+                && ("+".equals(tokens.get(i).text) || "-".equals(tokens.get(i).text))) {
+            if (i == 0 || isLeftBoundaryBeforeBoolLiteral(tokens, i - 1)) {
+                litText = tokens.get(i).text + litText;
+                i--;
+            } else {
+                return null;
+            }
+        }
+        for (int p = 0; p < closeParens; p++) {
+            if (i < 0 || !"(".equals(tokens.get(i).text)) {
+                return null;
+            }
+            i--;
+        }
+        if (tok.kind == ExprTokKind.NUMBER && i >= 0 && tokens.get(i).kind == ExprTokKind.OP
+                && ("+".equals(tokens.get(i).text) || "-".equals(tokens.get(i).text))) {
+            if (i == 0 || isLeftBoundaryBeforeBoolLiteral(tokens, i - 1)) {
+                litText = tokens.get(i).text + litText;
+                i--;
+            } else {
+                return null;
+            }
+        }
+        return isLeftBoundaryBeforeBoolLiteral(tokens, i) ? litText : null;
+    }
+
+    /**
+     * Detects whether token index {@code eqIdx} sits inside an {@code if (...)} / {@code elsif (...)} / {@code while (...)}
+     * condition, or directly participates in a boolean/ternary condition (e.g. {@code ((x = 3)) ? ...},
+     * {@code a == 1 || (x = 3)}, {@code !(x = 3)}).
+     */
+    private static boolean isAssignInsideBooleanContext(List<ExprTok> tokens, int eqIdx) {
+        // 1. Check if inside if (...) / elsif (...) / while (...) header parens
+        int depth = 0;
+        int outerOpenParen = -1;
+        for (int j = eqIdx - 1; j >= 0; j--) {
+            String t = tokens.get(j).text;
+            if (")".equals(t)) {
+                depth++;
+            } else if ("(".equals(t)) {
+                if (depth == 0) {
+                    outerOpenParen = j;
+                    if (j > 0 && tokens.get(j - 1).kind == ExprTokKind.IDENT) {
+                        String kw = tokens.get(j - 1).text;
+                        if ("if".equals(kw) || "elsif".equals(kw) || "while".equals(kw)) {
+                            return true;
+                        }
+                    }
+                    // Continue scanning outer parens in case of if ((x = 3))
+                } else {
+                    depth--;
+                }
+            }
+        }
+        // 2. Check if wrapped in one or more (...) immediately followed by '?', '&&', or '||'
+        int rDepth = 0;
+        for (int j = eqIdx + 1; j < tokens.size(); j++) {
+            String t = tokens.get(j).text;
+            if ("(".equals(t) || "[".equals(t) || "{".equals(t)) {
+                rDepth++;
+            } else if (")".equals(t) || "]".equals(t) || "}".equals(t)) {
+                if (rDepth == 0) {
+                    if (")".equals(t)) {
+                        int k = j + 1;
+                        while (k < tokens.size() && ")".equals(tokens.get(k).text)) {
+                            k++;
+                        }
+                        if (k < tokens.size()) {
+                            String after = tokens.get(k).text;
+                            if ("?".equals(after) || "&&".equals(after) || "||".equals(after)) {
+                                return true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                rDepth--;
+            } else if (rDepth == 0 && (";".equals(t) || ",".equals(t))) {
+                break;
+            }
+        }
+        // 3. Check left side before LHS variable (and any wrapping '(') for '&&' / '||' / '!'
+        int lhsStart = eqIdx - 1;
+        while (lhsStart >= 0 && (tokens.get(lhsStart).kind == ExprTokKind.IDENT
+                || ".".equals(tokens.get(lhsStart).text)
+                || "(".equals(tokens.get(lhsStart).text))) {
+            lhsStart--;
+        }
+        if (lhsStart >= 0) {
+            String before = tokens.get(lhsStart).text;
+            if ("&&".equals(before) || "||".equals(before) || "!".equals(before)) {
+                return true;
+            }
+        }
+        if (outerOpenParen > 0) {
+            String beforeOuter = tokens.get(outerOpenParen - 1).text;
+            if ("&&".equals(beforeOuter) || "||".equals(beforeOuter) || "!".equals(beforeOuter)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Statically detects high-frequency Aviator pitfalls that compile cleanly but fail at runtime
+     * with {@code <Type, Val> is not a boolean value}:
+     * 1) Accidental single '=' assignment instead of '==' (allowing valid {@code let x = ...} local variables)
+     * 2) Bare number/string/nil literals directly combined with '&&' / '||' (e.g. {@code x == 2 || 3})
+     * 3) Bare number/string/nil literals used directly as ternary '?' or if/elsif/while condition
+     */
+    static String detectSuspiciousBooleanOrAssignError(String rawExpr, boolean isCondition) {
+        if (rawExpr == null || rawExpr.isEmpty()) {
+            return null;
+        }
+        List<ExprTok> tokens = tokenizeAviatorExpr(rawExpr);
+        if (tokens.isEmpty()) {
+            return null;
+        }
+
+        // Collect all local variables explicitly declared via `let <name>`
+        Set<String> letVars = new HashSet<String>();
+        for (int i = 0; i + 1 < tokens.size(); i++) {
+            if (tokens.get(i).kind == ExprTokKind.IDENT && "let".equals(tokens.get(i).text)
+                    && tokens.get(i + 1).kind == ExprTokKind.IDENT) {
+                letVars.add(tokens.get(i + 1).text);
+            }
+        }
+
+        for (int i = 0; i < tokens.size(); i++) {
+            ExprTok tok = tokens.get(i);
+            // 1. Standalone '=' check
+            if (tok.kind == ExprTokKind.OP && "=".equals(tok.text)) {
+                boolean isLetDecl = (i >= 2
+                        && tokens.get(i - 2).kind == ExprTokKind.IDENT && "let".equals(tokens.get(i - 2).text)
+                        && tokens.get(i - 1).kind == ExprTokKind.IDENT);
+                if (isLetDecl) {
+                    continue;
+                }
+                if (isCondition) {
+                    return "条件判断相等请使用 ==（双等号），单个 = 为赋值运算会导致条件判断异常或报 is not a boolean value";
+                }
+                boolean isLetReassign = (i >= 1
+                        && tokens.get(i - 1).kind == ExprTokKind.IDENT
+                        && letVars.contains(tokens.get(i - 1).text)
+                        && !(i >= 2 && ".".equals(tokens.get(i - 2).text)));
+                if (isLetReassign && !isAssignInsideBooleanContext(tokens, i)) {
+                    continue;
+                }
+                return "检测到单等号 =（赋值运算），判断相等请使用 ==（双等号）；若需声明局部变量请使用 let 变量 = ...";
+            }
+
+            // 2. Bare literal directly on either side of '&&' / '||'
+            if (tok.kind == ExprTokKind.OP && ("&&".equals(tok.text) || "||".equals(tok.text))) {
+                String rightLit = matchBareLiteralRight(tokens, i + 1);
+                if (rightLit != null) {
+                    return "逻辑运算符 " + tok.text + " 两侧必须为布尔表达式，不能直接写字面量 " + rightLit
+                            + "（例如 x == 2 || 3 应改为 x == 2 || x == 3 或 inList(x, 2, 3)）";
+                }
+                String leftLit = matchBareLiteralLeft(tokens, i - 1);
+                if (leftLit != null) {
+                    return "逻辑运算符 " + tok.text + " 两侧必须为布尔表达式，不能直接写字面量 " + leftLit
+                            + "（例如 x == 2 || 3 应改为 x == 2 || x == 3 或 inList(x, 2, 3)）";
+                }
+            }
+
+            // 3. Bare literal directly as ternary '?' condition
+            if (tok.kind == ExprTokKind.PUNCT && "?".equals(tok.text)) {
+                String condLit = matchBareLiteralLeft(tokens, i - 1);
+                if (condLit != null) {
+                    return "三元表达式 ? 左侧条件必须为布尔表达式，不能直接写字面量 " + condLit;
+                }
+            }
+
+            // 4. Bare literal directly inside if (...) / elsif (...) / while (...) condition
+            if (tok.kind == ExprTokKind.IDENT
+                    && ("if".equals(tok.text) || "elsif".equals(tok.text) || "while".equals(tok.text))
+                    && i + 1 < tokens.size() && "(".equals(tokens.get(i + 1).text)) {
+                int condStart = i + 2;
+                int pDepth = 1;
+                int condEnd = -1;
+                for (int k = condStart; k < tokens.size(); k++) {
+                    String kt = tokens.get(k).text;
+                    if ("(".equals(kt)) pDepth++;
+                    else if (")".equals(kt)) {
+                        pDepth--;
+                        if (pDepth == 0) {
+                            condEnd = k - 1;
+                            break;
+                        }
+                    }
+                }
+                if (condEnd >= condStart) {
+                    String condLit = matchBareLiteralRight(tokens, condStart);
+                    if (condLit != null) {
+                        // Confirm the bare literal spans the entire (...) condition
+                        int checkEnd = condEnd;
+                        while (checkEnd >= condStart && ")".equals(tokens.get(checkEnd).text)) checkEnd--;
+                        String condLitLeft = matchBareLiteralLeft(tokens, condEnd);
+                        if (condLitLeft != null && condLit.equals(condLitLeft)) {
+                            return tok.text + " (...) 条件必须为布尔表达式，不能直接写字面量 " + condLit;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     public static class TransformRowException extends RuntimeException {
         private final String targetTable;
         private final Object[] partialValues;
         private final String errorType;
+        private final String failedColumn;
 
         public TransformRowException(String targetTable, Object[] partialValues, String errorType, String message, Throwable cause) {
+            this(targetTable, partialValues, errorType, message, null, cause);
+        }
+
+        public TransformRowException(String targetTable, Object[] partialValues, String errorType,
+                                     String message, String failedColumn, Throwable cause) {
             super(message, cause);
             this.targetTable = targetTable;
             this.partialValues = partialValues;
             this.errorType = errorType;
+            this.failedColumn = failedColumn;
         }
 
         public String getTargetTable() { return targetTable; }
         public Object[] getPartialValues() { return partialValues; }
         public String getErrorType() { return errorType; }
+        public String getFailedColumn() { return failedColumn; }
     }
 }

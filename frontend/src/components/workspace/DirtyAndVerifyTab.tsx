@@ -68,6 +68,87 @@ import { KpiCard, StatusPill } from '../ui/GeistUI';
 const { Text } = Typography;
 const BucketVerifyDrawer = lazy(() => import('./BucketVerifyDrawer'));
 
+interface ParsedDirtyError {
+  locationLabel?: string;
+  targetCol?: string;
+  locationKind?: 'field' | 'ctx' | 'route' | 'idmap';
+  body: string;
+  formula?: string;
+  extraNote?: string;
+}
+
+const JUMPABLE_MAPPING_ERROR_TYPES = new Set([
+  'LEN_OVERFLOW',
+  'LENGTH_EXCEED',
+  'TRANSFORM_ERR',
+  'NOT_NULL',
+]);
+
+function parseDirtyErrorMsg(raw?: string | null): ParsedDirtyError {
+  const text = (raw || '').trim();
+  if (!text) {
+    return { body: '' };
+  }
+
+  let rest = text;
+  let extraNote: string | undefined;
+  const extraMatch = rest.match(/（(本行另有\s*\d+\s*个字段同时报错)）$/);
+  if (extraMatch) {
+    extraNote = extraMatch[1];
+    rest = rest.slice(0, rest.length - extraMatch[0].length).trim();
+  }
+
+  let formula: string | undefined;
+  const formulaSepIdx = rest.indexOf('｜公式：');
+  if (formulaSepIdx >= 0) {
+    formula = rest.slice(formulaSepIdx + '｜公式：'.length).trim() || undefined;
+    rest = rest.slice(0, formulaSepIdx).trim();
+  }
+
+  let locationLabel: string | undefined;
+  let targetCol: string | undefined;
+  let locationKind: ParsedDirtyError['locationKind'];
+
+  const fieldMatch = rest.match(/^\[字段\s+(.+?)(?:\s*->\s*([^\]]+))?\]\s*/);
+  if (fieldMatch) {
+    targetCol = fieldMatch[1].trim();
+    const colType = fieldMatch[2]?.trim();
+    locationLabel = colType ? `字段 ${targetCol} → ${colType}` : `字段 ${targetCol}`;
+    locationKind = 'field';
+    rest = rest.slice(fieldMatch[0].length).trim();
+  } else {
+    const ctxMatch = rest.match(/^\[上下文变量\s+([^\]]+)\]\s*/);
+    if (ctxMatch) {
+      locationLabel = ctxMatch[1].trim();
+      locationKind = 'ctx';
+      rest = rest.slice(ctxMatch[0].length).trim();
+    } else {
+      const routeMatch = rest.match(/^\[表\s+[^\]]+\s+路由条件\]\s*/);
+      if (routeMatch) {
+        locationLabel = '路由条件';
+        locationKind = 'route';
+        rest = rest.slice(routeMatch[0].length).trim();
+      } else {
+        const idMapMatch = rest.match(/^\[(ID映射键\s+[^\]]+)\]\s*/);
+        if (idMapMatch) {
+          locationLabel = idMapMatch[1].trim();
+          locationKind = 'idmap';
+          rest = rest.slice(idMapMatch[0].length).trim();
+        }
+      }
+    }
+  }
+
+  return {
+    locationLabel,
+    targetCol,
+    locationKind,
+    body: rest || (locationLabel || formula ? '' : text),
+    formula,
+    extraNote,
+  };
+}
+
 interface Props {
   project: MigProject;
   selectedBatchId?: string;
@@ -89,7 +170,10 @@ const BATCH_STATUS_LABEL: Record<string, string> = {
 };
 
 const COMMON_ERROR_TYPES = [
+  'TRANSFORM_ERR',
+  'LENGTH_EXCEED',
   'LEN_OVERFLOW',
+  'NOT_NULL',
   'TYPE_MISMATCH',
   'NULL_CONSTRAINT',
   'UNIQUE_CONFLICT',
@@ -1097,8 +1181,21 @@ export default function DirtyAndVerifyTab({
 
   const offendingColSet = useMemo(() => {
     const set = new Set<string>();
-    const msg = (fixingRecord?.errorMsg || '').toUpperCase();
-    if (!msg) return set;
+    const rawMsg = fixingRecord?.errorMsg || '';
+    if (!rawMsg) return set;
+    const parsed = parseDirtyErrorMsg(rawMsg);
+    if (parsed.targetCol) {
+      const exactUpper = parsed.targetCol.toUpperCase();
+      for (const col of Object.keys(editFields)) {
+        if (col.toUpperCase() === exactUpper) {
+          set.add(col);
+        }
+      }
+      if (set.size > 0) {
+        return set;
+      }
+    }
+    const msg = rawMsg.toUpperCase();
     for (const col of Object.keys(editFields)) {
       const upper = col.toUpperCase();
       if (upper.length >= 2 && msg.includes(upper)) {
@@ -1107,6 +1204,17 @@ export default function DirtyAndVerifyTab({
     }
     return set;
   }, [fixingRecord?.errorMsg, editFields]);
+
+  const buildEditorJumpUrl = useCallback(
+    (jobId: string, targetTable?: string, targetCol?: string) => {
+      const params = new URLSearchParams();
+      if (targetTable) params.set('targetTable', targetTable);
+      if (targetCol) params.set('targetCol', targetCol);
+      const qs = params.toString();
+      return `/projects/${project.id}/jobs/${jobId}/editor${qs ? `?${qs}` : ''}`;
+    },
+    [project.id]
+  );
 
   const filteredModalEntries = useMemo(() => {
     const entries = Object.entries(editFields);
@@ -2242,7 +2350,7 @@ export default function DirtyAndVerifyTab({
               size="small"
               rowKey="id"
               loading={loading}
-              scroll={{ x: 1080 }}
+              scroll={{ x: 1260 }}
               dataSource={dirtyRecords}
               rowSelection={{
                 selectedRowKeys: selectedDirtyIds,
@@ -2306,25 +2414,34 @@ export default function DirtyAndVerifyTab({
                 {
                   title: '错误类型',
                   dataIndex: 'errorType',
-                  width: 176,
+                  width: 184,
                   render: (v: string, r: MigDirtyRecord) => {
-                    const jobId = v === 'LEN_OVERFLOW' ? resolveJobIdForDirty(r) : undefined;
+                    const errUpper = (v || '').toUpperCase();
+                    const canJump = JUMPABLE_MAPPING_ERROR_TYPES.has(errUpper);
+                    const jobId = canJump ? resolveJobIdForDirty(r) : undefined;
+                    const parsed = canJump ? parseDirtyErrorMsg(r.errorMsg) : undefined;
+                    const jumpTip =
+                      errUpper === 'LEN_OVERFLOW' || errUpper === 'LENGTH_EXCEED'
+                        ? parsed?.targetCol
+                          ? `直达映射编辑器定位到字段 ${parsed.targetCol}，调整超长截断策略或生成扩列 DDL`
+                          : '直达该任务映射编辑器调整超长截断策略或生成扩列 DDL'
+                        : parsed?.targetCol
+                          ? `直达映射编辑器并高亮定位到报错字段 ${parsed.targetCol}`
+                          : '直达该任务映射编辑器检查并修改字段映射规则';
                     return (
                       <Space size={4} wrap>
                         <StatusPill tone="red" mono>
                           {v}
                         </StatusPill>
                         {jobId && (
-                          <Tooltip title="直达该任务映射编辑器调整超长截断策略或生成扩列 DDL">
+                          <Tooltip title={jumpTip}>
                             <Button
                               size="small"
                               type="link"
                               style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
                               icon={<ExternalLink size={11} strokeWidth={2} />}
                               onClick={() =>
-                                navigate(
-                                  `/projects/${project.id}/jobs/${jobId}/editor?targetTable=${encodeURIComponent(r.targetTable)}`
-                                )
+                                navigate(buildEditorJumpUrl(jobId, r.targetTable, parsed?.targetCol))
                               }
                             >
                               改映射
@@ -2338,13 +2455,114 @@ export default function DirtyAndVerifyTab({
                 {
                   title: '精确报错原因',
                   dataIndex: 'errorMsg',
-                  width: 240,
-                  ellipsis: true,
-                  render: (v: string) => (
-                    <Tooltip title={v} placement="topLeft">
-                      <span>{v}</span>
-                    </Tooltip>
-                  ),
+                  width: 340,
+                  render: (v: string) => {
+                    const parsed = parseDirtyErrorMsg(v);
+                    const locTone =
+                      parsed.locationKind === 'field'
+                        ? 'amber'
+                        : parsed.locationKind
+                          ? 'violet'
+                          : 'neutral';
+                    const tooltipContent = (
+                      <div style={{ maxWidth: 460, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {parsed.locationLabel && (
+                          <div style={{ fontWeight: 600 }} className="mono">
+                            定位：{parsed.locationLabel}
+                          </div>
+                        )}
+                        {parsed.body && (
+                          <div style={{ wordBreak: 'break-word', lineHeight: 1.5 }}>{parsed.body}</div>
+                        )}
+                        {parsed.formula && (
+                          <div
+                            className="mono"
+                            style={{
+                              padding: '4px 8px',
+                              borderRadius: 4,
+                              background: 'rgba(255, 255, 255, 0.1)',
+                              fontSize: 'var(--fs-xs)',
+                              wordBreak: 'break-all',
+                              whiteSpace: 'pre-wrap',
+                            }}
+                          >
+                            公式：{parsed.formula}
+                          </div>
+                        )}
+                        {parsed.extraNote && (
+                          <div style={{ opacity: 0.85, fontSize: 'var(--fs-xs)' }}>{parsed.extraNote}</div>
+                        )}
+                      </div>
+                    );
+                    return (
+                      <Tooltip title={tooltipContent} placement="topLeft" overlayStyle={{ maxWidth: 500 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 3,
+                            minWidth: 0,
+                            maxWidth: 320,
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              minWidth: 0,
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {parsed.locationLabel && (
+                              <StatusPill
+                                tone={locTone}
+                                mono
+                                style={{
+                                  maxWidth: 180,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  display: 'inline-block',
+                                  flexShrink: 0,
+                                  verticalAlign: 'middle',
+                                }}
+                              >
+                                {parsed.locationLabel}
+                              </StatusPill>
+                            )}
+                            {parsed.body && (
+                              <span
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  minWidth: 0,
+                                  flex: 1,
+                                }}
+                              >
+                                {parsed.body}
+                              </span>
+                            )}
+                          </div>
+                          {parsed.formula && (
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 'var(--fs-xs)',
+                                color: 'var(--text-muted)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              公式: {parsed.formula}
+                            </span>
+                          )}
+                        </div>
+                      </Tooltip>
+                    );
+                  },
                 },
                 {
                   title: '修复状态',
@@ -2571,30 +2789,83 @@ export default function DirtyAndVerifyTab({
           </div>
         }
       >
-        {fixingRecord && (
+        {fixingRecord && (() => {
+          const parsedFixErr = parseDirtyErrorMsg(fixingRecord.errorMsg);
+          const fixErrUpper = (fixingRecord.errorType || '').toUpperCase();
+          const fixJobId = JUMPABLE_MAPPING_ERROR_TYPES.has(fixErrUpper)
+            ? resolveJobIdForDirty(fixingRecord)
+            : undefined;
+          const fixJumpLabel =
+            fixErrUpper === 'LEN_OVERFLOW' || fixErrUpper === 'LENGTH_EXCEED'
+              ? '去映射编辑器改超长策略'
+              : parsedFixErr.targetCol
+                ? fixErrUpper === 'NOT_NULL'
+                  ? `定位字段 ${parsedFixErr.targetCol} 改映射`
+                  : `定位字段 ${parsedFixErr.targetCol} 改公式`
+                : '去映射编辑器改映射';
+          return (
           <Spin spinning={fixModalLoading} tip="正在加载失败记录完整字段快照...">
             <div>
               <Alert
                 type="error"
                 showIcon
                 style={{ marginBottom: 14 }}
-                message={`[${fixingRecord.errorType}] ${fixingRecord.errorMsg}`}
+                message={
+                  <Space size={6} wrap align="center">
+                    <StatusPill tone="red" mono>
+                      {fixingRecord.errorType}
+                    </StatusPill>
+                    {parsedFixErr.locationLabel && (
+                      <StatusPill
+                        tone={parsedFixErr.locationKind === 'field' ? 'amber' : 'violet'}
+                        mono
+                      >
+                        {parsedFixErr.locationLabel}
+                      </StatusPill>
+                    )}
+                    <span style={{ wordBreak: 'break-word' }}>{parsedFixErr.body}</span>
+                  </Space>
+                }
+                description={
+                  parsedFixErr.formula || parsedFixErr.extraNote ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                      {parsedFixErr.formula && (
+                        <div
+                          className="mono"
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--border-default)',
+                            color: 'var(--text-primary)',
+                            fontSize: 'var(--fs-xs)',
+                            wordBreak: 'break-all',
+                          }}
+                        >
+                          报错公式：{parsedFixErr.formula}
+                        </div>
+                      )}
+                      {parsedFixErr.extraNote && (
+                        <Text type="secondary" style={{ fontSize: 'var(--fs-xs)' }}>
+                          {parsedFixErr.extraNote}
+                        </Text>
+                      )}
+                    </div>
+                  ) : undefined
+                }
                 action={
-                  fixingRecord.errorType === 'LEN_OVERFLOW' && resolveJobIdForDirty(fixingRecord) ? (
+                  fixJobId ? (
                     <Button
                       size="small"
                       icon={<ExternalLink size={12} strokeWidth={1.8} />}
                       onClick={() => {
-                        const jid = resolveJobIdForDirty(fixingRecord);
-                        if (jid) {
-                          closeFixModal();
-                          navigate(
-                            `/projects/${project.id}/jobs/${jid}/editor?targetTable=${encodeURIComponent(fixingRecord.targetTable)}`
-                          );
-                        }
+                        closeFixModal();
+                        navigate(
+                          buildEditorJumpUrl(fixJobId, fixingRecord.targetTable, parsedFixErr.targetCol)
+                        );
                       }}
                     >
-                      去映射编辑器改超长策略
+                      {fixJumpLabel}
                     </Button>
                   ) : undefined
                 }
@@ -2899,7 +3170,8 @@ export default function DirtyAndVerifyTab({
             </div>
             </div>
           </Spin>
-        )}
+          );
+        })()}
       </Drawer>
 
       {/* Batch Column Patch & Replay Modal */}

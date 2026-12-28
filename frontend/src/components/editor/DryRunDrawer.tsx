@@ -388,7 +388,9 @@ export default function DryRunDrawer({
                               <span>
                                 {err.rowIndex > 0 ? `第 ${err.rowIndex} 行 ` : ''}
                                 {targetTable ? `[${targetTable}]` : err.targetId ? `[${err.targetId}]` : ''}{' '}
-                                {err.columnName ? `列 ${err.columnName}: ` : ''}
+                                {err.columnName && !(err.message || '').startsWith('[字段 ')
+                                  ? `列 ${err.columnName}: `
+                                  : ''}
                                 {err.message}
                               </span>
                               <span

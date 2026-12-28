@@ -617,7 +617,35 @@ public class DryRunExecutor {
             RowError err = new RowError();
             err.setRowIndex(-1);
             err.setSource("PLAN_CHECK");
-            err.setMessage(planEx.getMessage() != null ? planEx.getMessage() : planEx.toString());
+            String planMsg = planEx.getMessage() != null ? planEx.getMessage() : planEx.toString();
+            err.setMessage(planMsg);
+            if (planMsg != null && dsl != null && dsl.getTargets() != null) {
+                java.util.regex.Matcher fm = java.util.regex.Pattern
+                        .compile("^\\[字段\\s+(.+?)(?:\\s*->\\s*[^\\]]+)?\\]")
+                        .matcher(planMsg);
+                if (fm.find()) {
+                    String failedCol = fm.group(1).trim();
+                    err.setColumnName(failedCol);
+                    for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
+                        if (ts == null) continue;
+                        for (MappingJobDsl.FieldMappingSpec spec : MappingJobDsl.effectiveFieldMappings(ts)) {
+                            if (MappingJobDsl.hasTargetCol(spec)
+                                    && spec.getTargetCol().trim().equalsIgnoreCase(failedCol)) {
+                                err.setTargetId(ts.getTargetId() != null ? ts.getTargetId() : ts.getTable());
+                                break;
+                            }
+                        }
+                        if (err.getTargetId() != null) break;
+                    }
+                } else {
+                    java.util.regex.Matcher rm = java.util.regex.Pattern
+                            .compile("^\\[表\\s+([^\\]]+)\\s+路由条件\\]")
+                            .matcher(planMsg);
+                    if (rm.find()) {
+                        err.setTargetId(resolveTargetIdByLabel(dsl, rm.group(1)));
+                    }
+                }
+            }
             result.getErrors().add(err);
             return null;
         }
@@ -894,7 +922,15 @@ public class DryRunExecutor {
                     for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                         if (tgtTbl.equalsIgnoreCase(ts.getTable())) {
                             err.setTargetId(ts.getTargetId() != null ? ts.getTargetId() : ts.getTable());
-                            err.setColumnName(inferColumnFromTransformError(errMsg, MappingJobDsl.effectiveFieldMappings(ts)));
+                            String col = tre.getFailedColumn();
+                            boolean nonFieldScopedErr = errMsg != null
+                                    && (errMsg.startsWith("[上下文变量 ")
+                                            || errMsg.startsWith("[ID映射键 ")
+                                            || errMsg.startsWith("[表 "));
+                            if ((col == null || col.trim().isEmpty()) && !nonFieldScopedErr) {
+                                col = inferColumnFromTransformError(errMsg, MappingJobDsl.effectiveFieldMappings(ts));
+                            }
+                            err.setColumnName(col);
                             break;
                         }
                     }
