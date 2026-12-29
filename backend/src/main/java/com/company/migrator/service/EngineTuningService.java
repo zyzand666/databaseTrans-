@@ -35,7 +35,12 @@ public class EngineTuningService {
     private static final Logger log = LoggerFactory.getLogger(EngineTuningService.class);
     private static final String TUNING_FILE = "engine-tuning.json";
     private static final String RECOMMENDED_8C32G_JVM_ARGS =
-            "java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899";
+            "java -Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m "
+            + "-XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 "
+            + "-XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication "
+            + "-XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g "
+            + "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs/heapdump.hprof "
+            + "-jar db-migrator-app.jar --server.port=8899";
     private static final String RECOMMENDED_WINDOWS_JVM_ARGS =
             "java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899";
 
@@ -519,7 +524,7 @@ public class EngineTuningService {
         turbo.setCode("DEDICATED_8C32G_TURBO");
         turbo.setName("8C32G 独享服务器极限模式");
         turbo.setTag("百万级拉满");
-        turbo.setDescription("专为 8核 32G 内存 200G 硬盘独享内网服务器打造（建议 -Xms8g -Xmx16g，余下 16G 供 OS Page Cache 加速堆外 MapDB）：32 并发分片、96 连接池、50万行 L1 全内存预热 + 500万行 L2 堆外预热 + 100万热点缓存。");
+        turbo.setDescription("专为 8核 32G 内存 200G 硬盘独享内网服务器打造（推荐 -Xms16g -Xmx16g + G1 16m Region + 字符串去重，余下 16G 供 OS Page Cache 加速 4000 万级堆外 MapDB）：32 并发分片、96 连接池、50万行 L1 全内存预热 + 500万行 L2 堆外预热 + 100万热点缓存。");
         turbo.setConfig(turboCfg);
         list.add(turbo);
 

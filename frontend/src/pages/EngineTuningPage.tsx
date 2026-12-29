@@ -52,7 +52,7 @@ type BooleanConfigKey = {
 }[keyof NormalizedTuningConfig];
 
 const FALLBACK_8C32G_JVM_ARGS =
-  'java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -jar db-migrator-app.jar --server.port=8899';
+  'java -Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m -XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs/heapdump.hprof -jar db-migrator-app.jar --server.port=8899';
 
 const FALLBACK_WINDOWS_JVM_ARGS =
   'java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899';
@@ -1170,10 +1170,11 @@ export default function EngineTuningPage() {
               {startupEnvTab === 'linux_8c32g' ? (
                 <>
                   <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                    32G 独享服务器推荐 <span className="mono">-Xms8g -Xmx16g</span>，余下{' '}
+                    32G 独享服务器推荐 <span className="mono">-Xms16g -Xmx16g</span>（锁定堆大小防扩容抖动 +{' '}
+                    <span className="mono">16m Region</span> 防大对象进 Humongous + 字符串去重），余下{' '}
                     <span className="mono">16G OS Page Cache</span> 专供堆外{' '}
                     <span className="mono">MapDB</span> L2 索引与 <span className="mono">IdMapStore</span>{' '}
-                    高速缓存，可拉满 50 万 L1 / 500 万 L2 预热。
+                    高速缓存，可稳撑 4000 万级单表迁移与流式精校。
                   </div>
                   <div
                     className="terminal-box"

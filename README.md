@@ -265,9 +265,13 @@ databaseTrans/
    - 平台内置「一键体验示例」沙盒，可在项目页直接体验老订单、1:N 拆表、JOIN、炸裂、脏数据修复完整闭环。
 
 ### 生产 8C32G 独享服务器推荐启动参数
-面向千万级内网迁移（8 核 32G 内存 200G 硬盘），推荐配合页面 **「引擎性能调优 → 8C32G 独享服务器极限模式」** 使用以下 JVM 参数（堆占 16G，预留 16G 给 OS Page Cache 加速堆外 MapDB Mmap）：
+面向 4000 万级内网迁移与全量精校（8 核 32G 内存 200G 硬盘），推荐配合页面 **「引擎性能调优 → 8C32G 独享服务器极限模式」**，直接使用内置脚本 `./start-8c32g.sh start` 或以下 JVM 参数（锁定 16G 堆 + G1 16m Region + 字符串去重，预留 16G 给 OS Page Cache 加速堆外 MapDB Mmap）：
 ```bash
-java -Xms8g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch \
+java -Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m \
+  -XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 \
+  -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication \
+  -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs/heapdump.hprof \
   -jar backend/target/db-migrator-app.jar --server.port=8899
 ```
 
