@@ -38,12 +38,12 @@ import org.mapdb.volume.Volume;
  *    before closing FileChannel so Windows releases file handles immediately for delete/reopen.
  */
 @Slf4j
-final class Jdk8SafeMmapVolume extends Volume {
+public final class Jdk8SafeMmapVolume extends Volume {
 
     /** 16MB slices (1 << 24): only 64 slices for a 1GB store, well within OS mmap limits. */
-    static final int DEFAULT_SLICE_SHIFT = 24;
+    public static final int DEFAULT_SLICE_SHIFT = 24;
     /** 4MB slices (1 << 22): low initial disk footprint for short-lived L2 lookup spill files. */
-    static final int TEMP_LOOKUP_SLICE_SHIFT = 22;
+    public static final int TEMP_LOOKUP_SLICE_SHIFT = 22;
 
     private static final byte[] ZERO_CHUNK = new byte[4096];
 
@@ -140,23 +140,23 @@ final class Jdk8SafeMmapVolume extends Volume {
      * Works for both brand-new files and reopening existing files (including legacy RandomAccessFileVol idmap.db).
      * Gracefully falls back to DBMaker.fileDB(dbFile) (RandomAccessFileVol — NOT FileChannelVol!) if mmap fails.
      */
-    static DB openDb(File dbFile,
-                     long allocateStartSize,
-                     long allocateIncrement,
-                     int concurrencyScale,
-                     boolean syncDisabled,
-                     boolean closeOnShutdownWeak) {
+    public static DB openDb(File dbFile,
+                            long allocateStartSize,
+                            long allocateIncrement,
+                            int concurrencyScale,
+                            boolean syncDisabled,
+                            boolean closeOnShutdownWeak) {
         return openDb(dbFile, DEFAULT_SLICE_SHIFT, allocateStartSize, allocateIncrement,
                 concurrencyScale, syncDisabled, closeOnShutdownWeak);
     }
 
-    static DB openDb(File dbFile,
-                     int sliceShift,
-                     long allocateStartSize,
-                     long allocateIncrement,
-                     int concurrencyScale,
-                     boolean syncDisabled,
-                     boolean closeOnShutdownWeak) {
+    public static DB openDb(File dbFile,
+                            int sliceShift,
+                            long allocateStartSize,
+                            long allocateIncrement,
+                            int concurrencyScale,
+                            boolean syncDisabled,
+                            boolean closeOnShutdownWeak) {
         boolean existed = dbFile.exists() && dbFile.length() > 0L;
         try {
             long initSize = existed ? Math.max(dbFile.length(), allocateStartSize) : allocateStartSize;

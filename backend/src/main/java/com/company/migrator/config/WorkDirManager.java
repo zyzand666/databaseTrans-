@@ -97,7 +97,9 @@ public class WorkDirManager {
         if ("idmap.db".equals(lowerFileName) || lowerFileName.startsWith("idmap.db.")) {
             return false;
         }
-        boolean hasLookupPrefix = lowerFileName.startsWith("lookup_l2_") || lowerFileName.startsWith("lkp-");
+        boolean hasLookupPrefix = lowerFileName.startsWith("lookup_l2_")
+                || lowerFileName.startsWith("lkp-")
+                || lowerFileName.startsWith("fullverify_");
         if (!hasLookupPrefix) {
             return false;
         }

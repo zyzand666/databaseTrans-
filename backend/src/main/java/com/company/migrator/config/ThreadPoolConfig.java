@@ -94,6 +94,20 @@ public class ThreadPoolConfig {
     }
 
     /**
+     * 4000万级异步全量逐行全字段精校专用有界线程池（守护线程），与迁移主链路隔离。
+     */
+    @Bean(name = "fullRowVerifyExecutor", destroyMethod = "shutdown")
+    public ExecutorService fullRowVerifyExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                4, 16,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(256),
+                namedFactory("full-verify-"));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    /**
      * 共享轻量级 SSE 调度线程池（守护线程）。
      */
     @Bean(name = "controlPlaneScheduler", destroyMethod = "shutdown")

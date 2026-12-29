@@ -309,6 +309,7 @@ public final class MetaStoreSchemaInitializer {
     ));
 
     public enum MigrationKind {
+        CREATE_TABLE,
         ADD_COLUMN,
         MODIFY_COLUMN,
         DROP_COLUMN,
@@ -416,7 +417,86 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "post_sql_status", "{VC16}"),
             new IncrementalChange(
                     "V5", "2026-12-23", "功能增强：为批次任务运行态表新增迁后清洗 SQL 执行明细报告列 post_sql_report_json",
-                    MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "post_sql_report_json", "{TEXT}")
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "post_sql_report_json", "{TEXT}"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：新增全量逐行精校运行主表 migzyz_full_verify_run",
+                    MigrationKind.CREATE_TABLE, "migzyz_full_verify_run", "全量逐行精校运行主表",
+                    "id {BIGINT} PRIMARY KEY,"
+                            + " project_id {BIGINT} NOT NULL,"
+                            + " batch_id {BIGINT} NOT NULL,"
+                            + " batch_no {VC64},"
+                            + " scope_mode {VC16} DEFAULT 'ALL' NOT NULL,"
+                            + " status {VC32} DEFAULT 'RUNNING' NOT NULL,"
+                            + " yield_on_migration {VC16} DEFAULT 'PAUSE' NOT NULL,"
+                            + " pause_reason {VC512},"
+                            + " pause_count {INT} DEFAULT 0 NOT NULL,"
+                            + " paused_duration_ms {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " client_ip {VC64},"
+                            + " table_total {INT} DEFAULT 0 NOT NULL,"
+                            + " table_done {INT} DEFAULT 0 NOT NULL,"
+                            + " table_passed {INT} DEFAULT 0 NOT NULL,"
+                            + " table_diff {INT} DEFAULT 0 NOT NULL,"
+                            + " table_failed {INT} DEFAULT 0 NOT NULL,"
+                            + " total_source_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " total_target_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " checked_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " diff_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " config_json {TEXT},"
+                            + " error_msg {TEXT},"
+                            + " start_time {TS},"
+                            + " end_time {TS},"
+                            + " created_at {TS} DEFAULT CURRENT_TIMESTAMP NOT NULL"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：新增全量逐行精校表级状态表 migzyz_full_verify_table",
+                    MigrationKind.CREATE_TABLE, "migzyz_full_verify_table", "全量逐行精校表级状态表",
+                    "id {BIGINT} PRIMARY KEY,"
+                            + " run_id {BIGINT} NOT NULL,"
+                            + " batch_id {BIGINT} NOT NULL,"
+                            + " job_run_id {BIGINT},"
+                            + " job_code {VC64},"
+                            + " target_table {VC128} NOT NULL,"
+                            + " strategy {VC32} NOT NULL,"
+                            + " status {VC32} DEFAULT 'PENDING' NOT NULL,"
+                            + " shard_total {INT} DEFAULT 0 NOT NULL,"
+                            + " shard_done {INT} DEFAULT 0 NOT NULL,"
+                            + " source_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " target_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " checked_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " missing_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " extra_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " mismatch_rows {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " stored_diff_count {INT} DEFAULT 0 NOT NULL,"
+                            + " skipped_cols_json {TEXT},"
+                            + " elapsed_ms {BIGINT} DEFAULT 0 NOT NULL,"
+                            + " error_msg {TEXT},"
+                            + " start_time {TS},"
+                            + " end_time {TS}"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：新增全量逐行精校差异明细表 migzyz_full_verify_diff",
+                    MigrationKind.CREATE_TABLE, "migzyz_full_verify_diff", "全量逐行精校差异明细表",
+                    "id {BIGINT} PRIMARY KEY,"
+                            + " run_id {BIGINT} NOT NULL,"
+                            + " table_run_id {BIGINT} NOT NULL,"
+                            + " batch_id {BIGINT} NOT NULL,"
+                            + " target_table {VC128} NOT NULL,"
+                            + " pk_value {VC256},"
+                            + " diff_type {VC32} NOT NULL,"
+                            + " diff_cols_count {INT} DEFAULT 0 NOT NULL,"
+                            + " diff_fields_json {TEXT},"
+                            + " fix_status {VC16} DEFAULT 'UNFIXED' NOT NULL,"
+                            + " created_at {TS} DEFAULT CURRENT_TIMESTAMP NOT NULL"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：为精校运行主表补充 (batch_id, id) 索引",
+                    MigrationKind.ADD_INDEX, "migzyz_full_verify_run", "idx_migzyz_fv_run_batch", "(batch_id, id)"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：为精校表级状态表补充 (run_id, id) 索引",
+                    MigrationKind.ADD_INDEX, "migzyz_full_verify_table", "idx_migzyz_fv_tbl_run", "(run_id, id)"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：为精校差异明细表补充 (run_id, table_run_id, id) 索引",
+                    MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_run_tbl", "(run_id, table_run_id, id)"),
+            new IncrementalChange(
+                    "V6", "2026-12-29", "全量精校：为精校差异明细表补充 (table_run_id, diff_type, id) 索引",
+                    MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_tbl_type", "(table_run_id, diff_type, id)")
     ));
 
     private MetaStoreSchemaInitializer() {
@@ -460,15 +540,20 @@ public final class MetaStoreSchemaInitializer {
         }
 
         // Apply ordered V2+ incremental migrations idempotently (preserves all existing data)
-        applyIncrementalMigrations(conn, dt, cleanSchema);
+        createdCount += applyIncrementalMigrations(conn, dt, cleanSchema);
         return createdCount;
     }
 
-    private static void applyIncrementalMigrations(Connection conn, String dt, String schema) {
+    private static int applyIncrementalMigrations(Connection conn, String dt, String schema) {
         String cleanSchema = sanitizeSchema(schema);
+        int incrementalCreatedTables = 0;
         for (IncrementalChange ch : INCREMENTAL_MIGRATIONS) {
             try {
-                if (ch.kind == MigrationKind.ADD_COLUMN) {
+                if (ch.kind == MigrationKind.CREATE_TABLE) {
+                    if (tableExists(conn, dt, cleanSchema, ch.tableName)) {
+                        continue;
+                    }
+                } else if (ch.kind == MigrationKind.ADD_COLUMN) {
                     if (columnExists(conn, dt, cleanSchema, ch.tableName, ch.objectName)) {
                         continue;
                     }
@@ -483,6 +568,9 @@ public final class MetaStoreSchemaInitializer {
                 }
                 try (Statement st = conn.createStatement()) {
                     st.execute(sql);
+                    if (ch.kind == MigrationKind.CREATE_TABLE) {
+                        incrementalCreatedTables++;
+                    }
                     log.info("Applied incremental control-plane migration [{}] {} on {}", ch.version, ch.description, dt);
                 } catch (SQLException ex) {
                     // Already-applied index/column/modify notes are ignored idempotently; DBA scripts cover restricted accounts
@@ -492,6 +580,7 @@ public final class MetaStoreSchemaInitializer {
                 log.debug("Incremental migration [{}] check skipped on {}: {}", ch.version, ch.tableName, ex.getMessage());
             }
         }
+        return incrementalCreatedTables;
     }
 
     private static boolean columnExists(Connection conn, String dbType, String schema, String tableName, String colName) {
@@ -524,6 +613,26 @@ public final class MetaStoreSchemaInitializer {
         String def = ch.definitionTemplate != null ? renderColumnTypes(ch.definitionTemplate, dt) : "";
 
         switch (ch.kind) {
+            case CREATE_TABLE: {
+                if (forExportScript) {
+                    String formattedBody = renderFormattedColumns(ch.definitionTemplate, dt);
+                    StringBuilder createSb = new StringBuilder();
+                    if (isOg || isPg || isMysql || isH2) {
+                        createSb.append("CREATE TABLE IF NOT EXISTS ").append(qualifiedTbl).append(" (\n");
+                    } else {
+                        createSb.append("CREATE TABLE ").append(qualifiedTbl).append(" (\n");
+                    }
+                    createSb.append(formattedBody).append("\n)");
+                    if (isMysql) {
+                        String label = (ch.objectName != null && !ch.objectName.trim().isEmpty())
+                                ? ch.objectName.trim() : ch.tableName;
+                        createSb.append(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='DB Migrator - ")
+                                .append(label).append("'");
+                    }
+                    return createSb.toString();
+                }
+                return "CREATE TABLE " + qualifiedTbl + " (" + def + ")";
+            }
             case ADD_COLUMN:
                 if (isPg || isH2) {
                     return "ALTER TABLE " + qualifiedTbl + " ADD COLUMN IF NOT EXISTS " + col + " " + def;
@@ -992,6 +1101,14 @@ public final class MetaStoreSchemaInitializer {
                 }
                 sb.append("-- [").append(ch.version).append("] ").append(ch.description).append("\n");
                 sb.append(renderIncrementalSql(ch, dt, cleanSchema, true)).append(";\n");
+                if (ch.kind == MigrationKind.CREATE_TABLE
+                        && (isDm || isOg || isPg || isOracle)
+                        && ch.objectName != null && !ch.objectName.trim().isEmpty()) {
+                    String tblDisplay = (isDm || isOracle) ? ch.tableName.toUpperCase() : ch.tableName.toLowerCase();
+                    String qualified = formatDdlTableRef(dt, cleanSchema, tblDisplay);
+                    sb.append("COMMENT ON TABLE ").append(qualified)
+                            .append(" IS 'DB Migrator 管控库 - ").append(ch.objectName.trim()).append("';\n");
+                }
             }
             sb.append("\n");
         }
