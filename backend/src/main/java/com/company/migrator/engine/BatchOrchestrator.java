@@ -466,6 +466,32 @@ public class BatchOrchestrator {
         return !activeBatches.isEmpty();
     }
 
+    public int getActiveBatchCount() {
+        return activeBatches.size();
+    }
+
+    public boolean isProjectMigrating(Long projectId) {
+        if (projectId == null) {
+            return false;
+        }
+        for (RunningBatchHandle h : activeBatches.values()) {
+            if (h != null && projectId.equals(h.projectId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public List<String> getActiveBatchNumbers() {
+        List<String> out = new ArrayList<String>();
+        for (RunningBatchHandle h : activeBatches.values()) {
+            if (h != null && h.batchNo != null) {
+                out.add(h.batchNo);
+            }
+        }
+        return out;
+    }
+
     public LiveBatchMetrics getLiveMetrics(Long batchId) {
         RunningBatchHandle h = activeBatches.get(batchId);
         if (h != null) {
@@ -533,7 +559,7 @@ public class BatchOrchestrator {
             }
         }
         int totalJobCount = batch.getTotalJobs() != null ? batch.getTotalJobs() : jobRuns.size();
-        RunningBatchHandle handle = new RunningBatchHandle(batch.getId(), batch.getBatchNo(), totalJobCount);
+        RunningBatchHandle handle = new RunningBatchHandle(batch.getId(), project.getId(), batch.getBatchNo(), totalJobCount);
         activeBatches.put(batch.getId(), handle);
         MigDatasource sourceDs = datasourceMapper.selectById(project.getSourceDsId());
         MigDatasource targetDs = datasourceMapper.selectById(project.getTargetDsId());
@@ -3135,6 +3161,7 @@ public class BatchOrchestrator {
 
     private static class RunningBatchHandle {
         final Long batchId;
+        final Long projectId;
         final String batchNo;
         final int totalJobs;
         final AtomicInteger finishedJobs = new AtomicInteger(0);
@@ -3147,8 +3174,9 @@ public class BatchOrchestrator {
         final long startEpochMs = System.currentTimeMillis();
         final Set<Statement> activeStatements = Collections.newSetFromMap(new ConcurrentHashMap<Statement, Boolean>());
 
-        RunningBatchHandle(Long batchId, String batchNo, int totalJobs) {
+        RunningBatchHandle(Long batchId, Long projectId, String batchNo, int totalJobs) {
             this.batchId = batchId;
+            this.projectId = projectId;
             this.batchNo = batchNo;
             this.totalJobs = totalJobs;
         }

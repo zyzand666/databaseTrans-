@@ -34,6 +34,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileCheck2,
   FileSpreadsheet,
   FileText,
   GitBranch,
@@ -55,6 +56,8 @@ import {
   type BucketVerifyBatchResult,
   type TableBucketVerifyResult,
 } from '../../api/bucketVerifyApi';
+import type { ActiveFullVerifySummary } from '../../api/fullRowVerifyApi';
+import FullRowVerifyPanel, { isFullVerifyActiveStatus } from './FullRowVerifyPanel';
 import type {
   BatchPatchReplayRequest,
   DirtyErrorSummaryItem,
@@ -327,6 +330,8 @@ export default function DirtyAndVerifyTab({
   const [bucketVerifyOpen, setBucketVerifyOpen] = useState(false);
   const [bucketVerifyResult, setBucketVerifyResult] = useState<BucketVerifyBatchResult | null>(null);
   const [bucketDrawerTableKey, setBucketDrawerTableKey] = useState<string | undefined>(undefined);
+  const [fullVerifyStartOpen, setFullVerifyStartOpen] = useState(false);
+  const [activeFullVerify, setActiveFullVerify] = useState<ActiveFullVerifySummary | null>(null);
   const [batches, setBatches] = useState<MigExecBatch[]>([]);
   const [batchId, setBatchId] = useState<string | undefined>(selectedBatchId);
   const [dirtyRecords, setDirtyRecords] = useState<MigDirtyRecord[]>([]);
@@ -1399,6 +1404,35 @@ export default function DirtyAndVerifyTab({
               )}
             </Button>
           )}
+          <Tooltip
+            title={
+              activeFullVerify && isFullVerifyActiveStatus(activeFullVerify.status)
+                ? activeFullVerify.status === 'PAUSED_FOR_MIGRATION'
+                  ? `全平台精校任务正礼让迁移自动暂停（发起人：${activeFullVerify.operatorName || activeFullVerify.clientIp || '未知'} · 批次 ${activeFullVerify.batchNo || activeFullVerify.batchId}）`
+                  : `全平台精校任务运行中（发起人：${activeFullVerify.operatorName || activeFullVerify.clientIp || '未知'} · 批次 ${activeFullVerify.batchNo || activeFullVerify.batchId}）`
+                : '发起 4000 万级异步流式逐行全字段精校（支持整批次或勾选指定表，默认迁移优先自动暂停让路）'
+            }
+          >
+            <Button
+              disabled={!batchId}
+              icon={<FileCheck2 size={14} strokeWidth={1.8} />}
+              onClick={() => setFullVerifyStartOpen(true)}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>全量逐行精校</span>
+                {activeFullVerify && isFullVerifyActiveStatus(activeFullVerify.status) && (
+                  <StatusPill
+                    tone={activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? 'amber' : 'blue'}
+                    dot
+                    pulse
+                    style={{ padding: '0 6px', fontSize: 11, lineHeight: '18px' }}
+                  >
+                    {activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? '礼让暂停' : '运行中'}
+                  </StatusPill>
+                )}
+              </span>
+            </Button>
+          </Tooltip>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Button
               type="primary"
@@ -2061,12 +2095,22 @@ export default function DirtyAndVerifyTab({
             )}
           </Card>
 
+          <FullRowVerifyPanel
+            batchId={batchId}
+            batchNo={activeBatchMeta?.batchNo}
+            startModalOpen={fullVerifyStartOpen}
+            onOpenStartModal={() => setFullVerifyStartOpen(true)}
+            onCloseStartModal={() => setFullVerifyStartOpen(false)}
+            onActiveSummaryChange={setActiveFullVerify}
+            onOpenRowXRay={onOpenRowXRay}
+          />
+
           <Card
             size="small"
             styles={{ body: { padding: 0 } }}
             title={
               <Space size={8} wrap>
-                <span>2. 迁移失败记录处理（可在线修改并重试）</span>
+                <span>3. 迁移失败记录处理（可在线修改并重试）</span>
                 <StatusPill tone={dirtyTotal > 0 ? 'amber' : 'neutral'} mono>
                   {dirtyTotal.toLocaleString()} 条
                 </StatusPill>
