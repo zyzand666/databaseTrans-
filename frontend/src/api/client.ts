@@ -1,6 +1,8 @@
 import axios from 'axios';
 import type {
   ApiResult,
+  AuditOperatorDirectoryView,
+  AuditOperatorImportResult,
   AuditPageResult,
   AutoMatchPairResult,
   BatchDetailPayload,
@@ -1072,7 +1074,18 @@ export const api = {
   ) => unwrap<AuditPageResult>(http.get('/audit-logs/page', { params, signal })),
   listAuditActions: (module?: string) =>
     unwrap<string[]>(http.get('/audit-logs/actions', { params: module ? { module } : undefined })),
-  getClientIp: () => unwrap<{ clientIp: string }>(http.get('/audit-logs/client-ip')),
+  getClientIp: () =>
+    unwrap<{ clientIp: string; operatorName?: string }>(http.get('/audit-logs/client-ip')),
+  listAuditOperators: () =>
+    unwrap<AuditOperatorDirectoryView>(http.get('/audit-logs/operators')),
+  upsertAuditOperator: (payload: { ip: string; name: string }) =>
+    unwrap<AuditOperatorDirectoryView>(http.post('/audit-logs/operators', payload)),
+  deleteAuditOperator: (ip: string) =>
+    unwrap<AuditOperatorDirectoryView>(http.delete('/audit-logs/operators', { params: { ip } })),
+  importAuditOperatorsText: (payload: { text: string; mode: 'MERGE' | 'REPLACE' }) =>
+    unwrap<AuditOperatorImportResult>(http.post('/audit-logs/operators/import-text', payload)),
+  resetAuditOperators: () =>
+    unwrap<AuditOperatorDirectoryView>(http.post('/audit-logs/operators/reset')),
 
   // Migration Coverage Audit (Table & Column Lineage)
   getTableCoverage: (projectId: string, refresh = false, summaryOnly = false) =>

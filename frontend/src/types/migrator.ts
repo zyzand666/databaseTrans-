@@ -736,6 +736,7 @@ export interface MigVerifyReport {
 export interface MigAuditLog {
   id: string;
   clientIp: string;
+  operatorName?: string;
   module: string;
   action: string;
   resourceName?: string;
@@ -751,6 +752,27 @@ export interface AuditPageResult {
   total: number;
   page: number;
   pageSize: number;
+}
+
+export interface AuditOperatorEntry {
+  ip: string;
+  name: string;
+  builtIn: boolean;
+}
+
+export interface AuditOperatorDirectoryView {
+  entries: AuditOperatorEntry[];
+  totalCount: number;
+  builtInCount: number;
+  customized: boolean;
+}
+
+export interface AuditOperatorImportResult {
+  parsedCount: number;
+  addedCount: number;
+  updatedCount: number;
+  skippedLines: string[];
+  directory: AuditOperatorDirectoryView;
 }
 
 export interface MigJobWatermark {

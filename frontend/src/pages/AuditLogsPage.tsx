@@ -1,9 +1,39 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Button, Card, Col, DatePicker, Input, Row, Select, Space, Table, Tooltip, message } from 'antd';
-import { Check, Copy, Download, ExternalLink, RefreshCw, RotateCcw, Search, ShieldCheck } from 'lucide-react';
+import {
+  Button,
+  Card,
+  Col,
+  DatePicker,
+  Input,
+  Modal,
+  Popconfirm,
+  Radio,
+  Row,
+  Select,
+  Space,
+  Table,
+  Tabs,
+  Tooltip,
+  message,
+} from 'antd';
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  Users,
+} from 'lucide-react';
 import { api } from '../api/client';
-import type { MigAuditLog } from '../types/migrator';
+import type { AuditOperatorDirectoryView, AuditOperatorEntry, MigAuditLog } from '../types/migrator';
 import { PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
 
@@ -136,6 +166,8 @@ const ACTION_CATALOG: ActionMeta[] = [
   { code: 'RESET_BRANDING', label: '恢复默认品牌', tone: 'neutral', modules: ['SYSTEM'] },
   { code: 'UPDATE_TUNING', label: '更新性能调优', tone: 'blue', modules: ['SYSTEM'] },
   { code: 'RESET_TUNING', label: '恢复默认调优', tone: 'neutral', modules: ['SYSTEM'] },
+  { code: 'UPDATE_IP_DIRECTORY', label: '更新人员IP映射', tone: 'blue', modules: ['SYSTEM'] },
+  { code: 'RESET_IP_DIRECTORY', label: '恢复默认IP映射', tone: 'neutral', modules: ['SYSTEM'] },
   { code: 'EVICT_POOL', label: '释放连接池', tone: 'amber', modules: ['SYSTEM'] },
   { code: 'SWITCH_STORAGE', label: '切换系统存储库', tone: 'amber', modules: ['META_STORE'] },
   { code: 'UPDATE_CONFIG', label: '更新策略配置', tone: 'blue', modules: ['MCP', 'META_BACKUP'] },
@@ -243,11 +275,159 @@ export default function AuditLogsPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [myIp, setMyIp] = useState<string>('');
+  const [myOperatorName, setMyOperatorName] = useState<string>('');
   const [observedActions, setObservedActions] = useState<string[]>([]);
   const [draftFilters, setDraftFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<AuditFilters>(EMPTY_FILTERS);
   const [timeRange, setTimeRange] = useState<RangePickerValue>(null);
   const [appliedTimeRange, setAppliedTimeRange] = useState<RangePickerValue>(null);
+
+  // 人员 IP 映射管理弹窗状态
+  const [dirModalOpen, setDirModalOpen] = useState(false);
+  const [dirTab, setDirTab] = useState<'list' | 'import'>('list');
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirSaving, setDirSaving] = useState(false);
+  const [dirData, setDirData] = useState<AuditOperatorDirectoryView | null>(null);
+  const [dirSearch, setDirSearch] = useState('');
+  const [editIp, setEditIp] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editingOriginalIp, setEditingOriginalIp] = useState<string | null>(null);
+  const [importText, setImportText] = useState('');
+  const [importMode, setImportMode] = useState<'MERGE' | 'REPLACE'>('MERGE');
+
+  const refreshClientIdentity = () => {
+    api
+      .getClientIp()
+      .then((r) => {
+        setMyIp(r.clientIp || '');
+        setMyOperatorName(r.operatorName || '');
+      })
+      .catch(() => {});
+  };
+
+  const loadDirectory = async () => {
+    setDirLoading(true);
+    try {
+      const view = await api.listAuditOperators();
+      setDirData(view);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载人员 IP 映射失败');
+    } finally {
+      setDirLoading(false);
+    }
+  };
+
+  const handleOpenDirectoryModal = () => {
+    setDirModalOpen(true);
+    setDirTab('list');
+    setEditingOriginalIp(null);
+    setEditIp('');
+    setEditName('');
+    loadDirectory();
+  };
+
+  const handleDirectoryMutated = (nextView: AuditOperatorDirectoryView) => {
+    setDirData(nextView);
+    refreshClientIdentity();
+    loadLogs(page, pageSize, appliedFilters, appliedTimeRange);
+  };
+
+  const handleSaveOperator = async () => {
+    const ip = editIp.trim();
+    const name = editName.trim();
+    if (!name) {
+      message.warning('请输入姓名');
+      return;
+    }
+    if (!ip) {
+      message.warning('请输入终端 IP');
+      return;
+    }
+    setDirSaving(true);
+    try {
+      let view = await api.upsertAuditOperator({ ip, name });
+      if (editingOriginalIp && editingOriginalIp !== ip) {
+        view = await api.deleteAuditOperator(editingOriginalIp);
+      }
+      setEditIp('');
+      setEditName('');
+      setEditingOriginalIp(null);
+      message.success(`已保存映射：${name} (${ip})`);
+      handleDirectoryMutated(view);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '保存映射失败');
+    } finally {
+      setDirSaving(false);
+    }
+  };
+
+  const handleDeleteOperator = async (entry: AuditOperatorEntry) => {
+    setDirSaving(true);
+    try {
+      const view = await api.deleteAuditOperator(entry.ip);
+      if (editingOriginalIp === entry.ip) {
+        setEditingOriginalIp(null);
+        setEditIp('');
+        setEditName('');
+      }
+      message.success(`已删除：${entry.name} (${entry.ip})`);
+      handleDirectoryMutated(view);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '删除映射失败');
+    } finally {
+      setDirSaving(false);
+    }
+  };
+
+  const handleImportOperatorsText = async () => {
+    if (!importText.trim()) {
+      message.warning('请粘贴需要导入的姓名与 IP 名单');
+      return;
+    }
+    setDirSaving(true);
+    try {
+      const res = await api.importAuditOperatorsText({ text: importText, mode: importMode });
+      const skipHint =
+        res.skippedLines && res.skippedLines.length > 0
+          ? `，忽略 ${res.skippedLines.length} 行无法识别内容`
+          : '';
+      message.success(
+        `导入完成：识别 ${res.parsedCount} 条（新增 ${res.addedCount}，更新 ${res.updatedCount}${skipHint}）`
+      );
+      setImportText('');
+      setDirTab('list');
+      handleDirectoryMutated(res.directory);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '批量导入失败');
+    } finally {
+      setDirSaving(false);
+    }
+  };
+
+  const handleResetOperators = async () => {
+    setDirSaving(true);
+    try {
+      const view = await api.resetAuditOperators();
+      setEditingOriginalIp(null);
+      setEditIp('');
+      setEditName('');
+      message.success(`已恢复内置默认名单（共 ${view.totalCount} 人）`);
+      handleDirectoryMutated(view);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '恢复默认名单失败');
+    } finally {
+      setDirSaving(false);
+    }
+  };
+
+  const filteredDirectoryEntries = useMemo(() => {
+    const entries = dirData?.entries || [];
+    const q = dirSearch.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter(
+      (item) => item.name.toLowerCase().includes(q) || item.ip.toLowerCase().includes(q)
+    );
+  }, [dirData, dirSearch]);
 
   const loadLogs = async (
     p = page,
@@ -289,7 +469,7 @@ export default function AuditLogsPage() {
   };
 
   useEffect(() => {
-    api.getClientIp().then((r) => setMyIp(r.clientIp)).catch(() => {});
+    refreshClientIdentity();
     loadLogs(1, pageSize, EMPTY_FILTERS, null);
   }, []);
 
@@ -373,6 +553,7 @@ export default function AuditLogsPage() {
     }
     const headers = [
       '操作时间',
+      '姓名',
       '终端IP',
       '模块',
       '动作',
@@ -385,6 +566,7 @@ export default function AuditLogsPage() {
     const rows = records.map((r) =>
       [
         r.createdAt ? r.createdAt.replace('T', ' ').slice(0, 19) : '',
+        r.operatorName || '',
         r.clientIp || '',
         `${r.module || ''}${MODULE_LABEL[r.module] ? ` (${MODULE_LABEL[r.module]})` : ''}`,
         r.action
@@ -416,6 +598,7 @@ export default function AuditLogsPage() {
   const handleCopyDetail = async (r: MigAuditLog) => {
     const lines = [
       `时间: ${r.createdAt ? r.createdAt.replace('T', ' ').slice(0, 19) : '-'}`,
+      ...(r.operatorName ? [`姓名: ${r.operatorName}`] : []),
       `终端IP: ${r.clientIp}`,
       `模块: ${r.module} (${MODULE_LABEL[r.module] || r.module})`,
       `动作: ${getActionLabel(r.action)} (${r.action})`,
@@ -465,12 +648,18 @@ export default function AuditLogsPage() {
                   style={{ cursor: 'pointer', display: 'inline-flex' }}
                 >
                   <StatusPill tone={isFilteringMyIp ? 'green' : 'blue'} mono dot>
-                    当前终端 IP: {myIp}
+                    {myOperatorName ? `当前终端: ${myOperatorName} · ${myIp}` : `当前终端 IP: ${myIp}`}
                     {isFilteringMyIp ? ' · 已筛选' : ''}
                   </StatusPill>
                 </span>
               </Tooltip>
             )}
+            <Button
+              icon={<Users size={14} strokeWidth={1.8} />}
+              onClick={handleOpenDirectoryModal}
+            >
+              人员 IP 映射
+            </Button>
             <Button
               icon={<Download size={14} strokeWidth={1.8} />}
               disabled={records.length === 0}
@@ -492,9 +681,8 @@ export default function AuditLogsPage() {
         <Row gutter={[12, 10]} align="middle">
           <Col xs={24} sm={12} lg={5}>
             <Input
-              className="mono"
               allowClear
-              placeholder="操作终端 IP（如 192.168.）"
+              placeholder="姓名或终端 IP（如 苏鑫哲 / 99.6.）"
               value={draftFilters.clientIp}
               onChange={(e) => {
                 const val = e.target.value;
@@ -576,7 +764,7 @@ export default function AuditLogsPage() {
           <Col xs={24} sm={12} lg={5}>
             <Input
               allowClear
-              placeholder="搜索对象名称或详情关键词"
+              placeholder="搜索姓名、对象名称或详情关键词"
               value={draftFilters.keyword}
               onChange={(e) => {
                 const val = e.target.value;
@@ -654,7 +842,7 @@ export default function AuditLogsPage() {
           size="small"
           rowKey="id"
           loading={loading}
-          scroll={{ x: 1060 }}
+          scroll={{ x: 1160 }}
           dataSource={records}
           expandable={{
             rowExpandable: (r) => Boolean(r.detailText || r.errorMsg || r.projectId),
@@ -783,6 +971,17 @@ export default function AuditLogsPage() {
               ),
             },
             {
+              title: '姓名',
+              dataIndex: 'operatorName',
+              width: 96,
+              render: (v?: string) =>
+                v ? (
+                  <span style={{ fontWeight: 500, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                    {v}
+                  </span>
+                ) : null,
+            },
+            {
               title: '终端 IP',
               dataIndex: 'clientIp',
               width: 148,
@@ -875,6 +1074,243 @@ export default function AuditLogsPage() {
           ]}
         />
       </Card>
+
+      <Modal
+        title={
+          <Space size={8}>
+            <Users size={16} strokeWidth={1.8} />
+            <span>人员 IP 映射管理</span>
+            {dirData && (
+              <StatusPill tone="neutral" mono>
+                共 {dirData.totalCount} 人
+              </StatusPill>
+            )}
+            {dirData && (
+              <StatusPill tone={dirData.customized ? 'blue' : 'green'}>
+                {dirData.customized ? '已自定义（data 持久化）' : '内置默认名单'}
+              </StatusPill>
+            )}
+          </Space>
+        }
+        open={dirModalOpen}
+        onCancel={() => setDirModalOpen(false)}
+        width={680}
+        destroyOnClose
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <Popconfirm
+              title="确认恢复内置默认名单？"
+              description={`将清除本地自定义修改并恢复 JAR 内置的 ${dirData?.builtInCount ?? 0} 位同事映射`}
+              okText="确认恢复"
+              cancelText="取消"
+              disabled={!dirData?.customized || dirSaving}
+              onConfirm={handleResetOperators}
+            >
+              <Button
+                icon={<RotateCcw size={13} strokeWidth={1.8} />}
+                disabled={!dirData?.customized || dirSaving}
+              >
+                恢复内置默认 ({dirData?.builtInCount ?? 0} 人)
+              </Button>
+            </Popconfirm>
+            <Button onClick={() => setDirModalOpen(false)}>关闭</Button>
+          </div>
+        }
+      >
+        <Tabs
+          activeKey={dirTab}
+          onChange={(k) => setDirTab(k as 'list' | 'import')}
+          items={[
+            {
+              key: 'list',
+              label: `人员名单 (${dirData?.totalCount ?? 0})`,
+              children: (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="form-section-group">
+                    <div className="form-section-title">
+                      {editingOriginalIp ? `编辑映射 (${editingOriginalIp})` : '新增 / 更新映射'}
+                    </div>
+                    <Row gutter={12} align="middle">
+                      <Col span={8}>
+                        <Input
+                          placeholder="姓名（如 苏鑫哲）"
+                          maxLength={40}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          onPressEnter={handleSaveOperator}
+                        />
+                      </Col>
+                      <Col span={10}>
+                        <Input
+                          className="mono"
+                          placeholder="终端 IP（如 99.6.147.81）"
+                          maxLength={64}
+                          value={editIp}
+                          onChange={(e) => setEditIp(e.target.value)}
+                          onPressEnter={handleSaveOperator}
+                        />
+                      </Col>
+                      <Col span={6} style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                        <Button
+                          type="primary"
+                          icon={<Plus size={13} strokeWidth={2} />}
+                          loading={dirSaving}
+                          onClick={handleSaveOperator}
+                        >
+                          {editingOriginalIp ? '保存' : '添加'}
+                        </Button>
+                        {editingOriginalIp && (
+                          <Button
+                            onClick={() => {
+                              setEditingOriginalIp(null);
+                              setEditIp('');
+                              setEditName('');
+                            }}
+                          >
+                            取消
+                          </Button>
+                        )}
+                      </Col>
+                    </Row>
+                  </div>
+
+                  <Row gutter={12} align="middle">
+                    <Col span={14}>
+                      <Input
+                        allowClear
+                        prefix={<Search size={13} style={{ color: 'var(--text-subtle)' }} />}
+                        placeholder="按姓名或 IP 筛选当前名单"
+                        value={dirSearch}
+                        onChange={(e) => setDirSearch(e.target.value)}
+                      />
+                    </Col>
+                    <Col span={10} style={{ textAlign: 'right', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                      未匹配到姓名的终端 IP 在审计日志中自动留空
+                    </Col>
+                  </Row>
+
+                  <Table<AuditOperatorEntry>
+                    size="small"
+                    rowKey="ip"
+                    loading={dirLoading}
+                    dataSource={filteredDirectoryEntries}
+                    pagination={{
+                      pageSize: 8,
+                      size: 'small',
+                      showTotal: (t) => `共 ${t} 条`,
+                    }}
+                    columns={[
+                      {
+                        title: '姓名',
+                        dataIndex: 'name',
+                        width: 140,
+                        render: (v: string) => (
+                          <span style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{v}</span>
+                        ),
+                      },
+                      {
+                        title: '终端 IP',
+                        dataIndex: 'ip',
+                        width: 180,
+                        render: (v: string) => (
+                          <StatusPill tone="neutral" mono>
+                            {v}
+                          </StatusPill>
+                        ),
+                      },
+                      {
+                        title: '来源',
+                        dataIndex: 'builtIn',
+                        width: 96,
+                        render: (builtIn: boolean) => (
+                          <StatusPill tone={builtIn ? 'neutral' : 'blue'}>
+                            {builtIn ? '内置' : '自定义'}
+                          </StatusPill>
+                        ),
+                      },
+                      {
+                        title: '操作',
+                        width: 120,
+                        align: 'right',
+                        render: (_: unknown, record: AuditOperatorEntry) => (
+                          <Space size={4}>
+                            <Button
+                              type="link"
+                              size="small"
+                              icon={<Pencil size={12} strokeWidth={1.8} />}
+                              onClick={() => {
+                                setEditingOriginalIp(record.ip);
+                                setEditIp(record.ip);
+                                setEditName(record.name);
+                              }}
+                            >
+                              编辑
+                            </Button>
+                            <Popconfirm
+                              title={`确认删除「${record.name}」的映射？`}
+                              okText="删除"
+                              cancelText="取消"
+                              onConfirm={() => handleDeleteOperator(record)}
+                            >
+                              <Button
+                                type="link"
+                                size="small"
+                                danger
+                                icon={<Trash2 size={12} strokeWidth={1.8} />}
+                              >
+                                删除
+                              </Button>
+                            </Popconfirm>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                </div>
+              ),
+            },
+            {
+              key: 'import',
+              label: '批量粘贴导入',
+              children: (
+                <div className="form-section-group" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="form-section-title">批量粘贴文本导入</div>
+                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                    支持整段直接粘贴，自动识别 <span className="code-inline">姓名-IP</span>、
+                    <span className="code-inline">姓名：IP</span>、
+                    <span className="code-inline">IP 姓名</span> 以及「上一行姓名、下一行 IP」的换行格式。
+                  </div>
+                  <Radio.Group
+                    value={importMode}
+                    onChange={(e) => setImportMode(e.target.value)}
+                    options={[
+                      { value: 'MERGE', label: '合并追加（保留现有，同 IP 自动更新姓名）' },
+                      { value: 'REPLACE', label: '全量覆盖（用本次粘贴名单替换全部）' },
+                    ]}
+                  />
+                  <Input.TextArea
+                    className="mono"
+                    rows={9}
+                    placeholder={'示例：\n苏鑫哲-99.6.147.81\n马潇畅：99.6.147.57\n马敬川\n99.6.147.44'}
+                    value={importText}
+                    onChange={(e) => setImportText(e.target.value)}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <Button
+                      type="primary"
+                      icon={<Upload size={13} strokeWidth={1.8} />}
+                      loading={dirSaving}
+                      onClick={handleImportOperatorsText}
+                    >
+                      解析并导入
+                    </Button>
+                  </div>
+                </div>
+              ),
+            },
+          ]}
+        />
+      </Modal>
     </div>
   );
 }

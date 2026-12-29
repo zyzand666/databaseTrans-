@@ -55,6 +55,9 @@ public class AuditLogService {
     @Autowired(required = false)
     private ObjectProvider<MetaBackupService> metaBackupServiceProvider;
 
+    @Autowired(required = false)
+    private AuditOperatorDirectoryService operatorDirectoryService;
+
     public AuditLogService(MigAuditLogMapper auditLogMapper) {
         this.auditLogMapper = auditLogMapper;
         final AtomicInteger threadSeq = new AtomicInteger(1);
@@ -172,8 +175,17 @@ public class AuditLogService {
         int safeSize = Math.min(200, Math.max(1, pageSize));
         LambdaQueryWrapper<MigAuditLog> qw = new LambdaQueryWrapper<MigAuditLog>();
         if (StringUtils.hasText(clientIp)) {
-            String ipPrefix = escapeLikePattern(clientIp.trim()) + "%";
-            qw.apply("client_ip LIKE {0} ESCAPE '!'", ipPrefix);
+            String ipTrim = clientIp.trim();
+            String ipPrefix = escapeLikePattern(ipTrim) + "%";
+            List<String> matchedIps = findIpsByOperatorName(ipTrim);
+            if (matchedIps.isEmpty()) {
+                qw.apply("client_ip LIKE {0} ESCAPE '!'", ipPrefix);
+            } else {
+                qw.and(w -> {
+                    w.apply("client_ip LIKE {0} ESCAPE '!'", ipPrefix);
+                    appendInChunks(w, matchedIps);
+                });
+            }
         }
         if (StringUtils.hasText(module)) {
             qw.eq(MigAuditLog::getModule, module.trim().toUpperCase(Locale.ROOT));
@@ -196,20 +208,54 @@ public class AuditLogService {
             String kwTrim = keyword.trim();
             String kwPattern = "%" + escapeLikePattern(kwTrim) + "%";
             String kwUpperPattern = "%" + escapeLikePattern(kwTrim.toUpperCase(Locale.ROOT)) + "%";
-            qw.and(w -> w.apply("UPPER(resource_name) LIKE {0} ESCAPE '!'", kwUpperPattern)
-                    .or().apply("detail_text LIKE {0} ESCAPE '!'", kwPattern)
-                    .or().apply("UPPER(client_ip) LIKE {0} ESCAPE '!'", kwUpperPattern)
-                    .or().apply("error_msg LIKE {0} ESCAPE '!'", kwPattern));
+            List<String> matchedIps = findIpsByOperatorName(kwTrim);
+            qw.and(w -> {
+                w.apply("UPPER(resource_name) LIKE {0} ESCAPE '!'", kwUpperPattern)
+                        .or().apply("detail_text LIKE {0} ESCAPE '!'", kwPattern)
+                        .or().apply("UPPER(client_ip) LIKE {0} ESCAPE '!'", kwUpperPattern)
+                        .or().apply("error_msg LIKE {0} ESCAPE '!'", kwPattern);
+                if (!matchedIps.isEmpty()) {
+                    appendInChunks(w, matchedIps);
+                }
+            });
         }
         qw.orderByDesc(MigAuditLog::getCreatedAt).orderByDesc(MigAuditLog::getId);
 
         Page<MigAuditLog> mpPage = auditLogMapper.selectPage(new Page<MigAuditLog>(safePage, safeSize), qw);
+        List<MigAuditLog> records = mpPage.getRecords();
+        enrichOperatorNames(records);
         AuditPageResult res = new AuditPageResult();
-        res.setRecords(mpPage.getRecords());
+        res.setRecords(records);
         res.setTotal(mpPage.getTotal());
         res.setPage(safePage);
         res.setPageSize(safeSize);
         return res;
+    }
+
+    private List<String> findIpsByOperatorName(String keyword) {
+        if (operatorDirectoryService == null || !StringUtils.hasText(keyword)) {
+            return Collections.emptyList();
+        }
+        return operatorDirectoryService.findIpsByNameKeyword(keyword);
+    }
+
+    private void appendInChunks(LambdaQueryWrapper<MigAuditLog> wrapper, List<String> ips) {
+        final int chunkSize = 500;
+        for (int i = 0; i < ips.size(); i += chunkSize) {
+            List<String> slice = ips.subList(i, Math.min(i + chunkSize, ips.size()));
+            wrapper.or().in(MigAuditLog::getClientIp, slice);
+        }
+    }
+
+    private void enrichOperatorNames(List<MigAuditLog> records) {
+        if (operatorDirectoryService == null || records == null || records.isEmpty()) {
+            return;
+        }
+        for (MigAuditLog row : records) {
+            if (row != null && StringUtils.hasText(row.getClientIp())) {
+                row.setOperatorName(operatorDirectoryService.resolveName(row.getClientIp()));
+            }
+        }
     }
 
     public List<String> listDistinctActions(String module) {
