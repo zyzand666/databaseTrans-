@@ -64,6 +64,7 @@ public class McpServerController {
     private final McpToolService toolService;
     private final McpAccessPolicyService policyService;
     private final McpKnowledgeProvider knowledgeProvider;
+    private final McpUiPlaybookProvider uiPlaybookProvider;
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
     private final int serverPort;
@@ -91,6 +92,7 @@ public class McpServerController {
             McpToolService toolService,
             McpAccessPolicyService policyService,
             McpKnowledgeProvider knowledgeProvider,
+            McpUiPlaybookProvider uiPlaybookProvider,
             AuditLogService auditLogService,
             ObjectMapper objectMapper,
             @Value("${server.port:8899}") int serverPort
@@ -98,6 +100,7 @@ public class McpServerController {
         this.toolService = toolService;
         this.policyService = policyService;
         this.knowledgeProvider = knowledgeProvider;
+        this.uiPlaybookProvider = uiPlaybookProvider;
         this.auditLogService = auditLogService;
         this.objectMapper = objectMapper;
         this.serverPort = serverPort > 0 ? serverPort : 8899;
@@ -147,12 +150,18 @@ public class McpServerController {
                 ? UUID.randomUUID().toString()
                 : sessionId.trim();
         String effectiveProfile = resolveAndRememberProfile(effectiveSession, profileParam, profileHeader);
-        boolean forceStructured = "true".equalsIgnoreCase(request.getHeader("X-MIG-AI-Structured"));
+        String protoHeader = request.getHeader("MCP-Protocol-Version");
+        boolean forceStructured = "true".equalsIgnoreCase(request.getHeader("X-MIG-AI-Structured"))
+                || "2025-06-18".equals(protoHeader != null ? protoHeader.trim() : "");
 
         Map<String, Object> rpcResponse = handleJsonRpc(body, "MCP_HTTP", clientIp, effectiveSession, effectiveProfile, forceStructured);
         HttpHeaders headers = new HttpHeaders();
         headers.add("Mcp-Session-Id", effectiveSession);
         headers.add("X-MIG-AI-Profile", effectiveProfile);
+        String negotiatedProtoHeader = sessionProtocols.get(effectiveSession);
+        if (negotiatedProtoHeader != null && !negotiatedProtoHeader.isEmpty()) {
+            headers.add("MCP-Protocol-Version", negotiatedProtoHeader);
+        }
         return new ResponseEntity<Object>(rpcResponse, headers, HttpStatus.OK);
     }
 
@@ -459,7 +468,12 @@ public class McpServerController {
     private Map<String, Object> handleResourceRead(Object id, String uri) {
         Object payload;
         try {
-            if ("mig://guide/dsl-schema".equals(uri)) {
+            if ("mig://guide/ui-playbook".equals(uri)) {
+                payload = uiPlaybookProvider.getFullPlaybookResource("all");
+            } else if (uri.startsWith("mig://guide/ui-playbook/")) {
+                String topic = uri.substring("mig://guide/ui-playbook/".length()).trim();
+                payload = uiPlaybookProvider.getFullPlaybookResource(topic);
+            } else if ("mig://guide/dsl-schema".equals(uri)) {
                 payload = knowledgeProvider.getDslGuide("dslSchema");
             } else if ("mig://guide/functions-and-transforms".equals(uri)) {
                 Map<String, Object> m = new LinkedHashMap<String, Object>();

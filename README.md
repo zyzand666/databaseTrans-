@@ -349,14 +349,15 @@ npm run dev
 
 ## 内置 MCP Server（AI 助手接入）
 
-平台原生内置 MCP Server（可在页面 **「AI / MCP 接入」** 开启、生成 Bearer Token、切换只读/完整模式并在线调试）：
+平台原生内置 MCP Server（可在页面 **「AI / MCP 接入」** 开启、生成 Bearer Token、切换只读/完整模式、复制多客户端 JSON 模板并在线调试）：
 
 - **协议端点**：
-  - Streamable HTTP：`POST /mcp`（推荐）
+  - Streamable HTTP：`POST /mcp`（推荐，兼容通用客户端与 IDEA 插件显式 `type` 配置）
   - Legacy SSE：`GET /mcp/sse` + `POST /mcp/messages`
-- **内置 11 个高内聚工具**（面向 128k 上下文深度压缩）：
-  - **只读分析类**：`mig_query_platform`、`mig_inspect_metadata`、`mig_query_projects_and_dicts`、`mig_query_jobs`、`mig_query_runtime_and_audit`、`mig_design_and_dryrun`
-  - **受控写配置类**（仅 `default` 模式开放，全部记录审计日志）：`mig_upsert_project`、`mig_upsert_dict`、`mig_create_mapping_job`、`mig_update_mapping_job`、`mig_batch_generate_jobs`
+- **内置 12 个高内聚工具**（面向 128k 上下文深度压缩，7 只读问答/诊断 + 5 受控配置写）：
+  - **Web 界面操作引导与场景答疑（1 个只读）**：`mig_query_ui_guide`（配合 `mig://guide/ui-playbook` / `mig://guide/ui-playbook/{topic}` 资源与 `guide_how_to_use` Prompt，覆盖 1 拆多表共享主键防跳号、同表 `$tgt` 联动推导、项目级业务序列表 `tableSeq`、迁前/迁后清洗 SQL 与 `EXPLAIN` 预检、全项目批量体检与字段审阅追踪、单行 X 光追踪与分桶指纹核验等高频场景，直接给出「菜单 → 按钮 → 弹窗 → 输入框」精确指引）
+  - **只读分析与全栈诊断类（6 个）**：`mig_query_platform`、`mig_inspect_metadata`、`mig_query_projects_and_dicts`、`mig_query_jobs`、`mig_query_runtime_and_audit`、`mig_design_and_dryrun`
+  - **受控写配置类（5 个，仅 `default` 模式开放，全部记录审计日志与快照）**：`mig_upsert_project`、`mig_upsert_dict`、`mig_create_mapping_job`、`mig_update_mapping_job`、`mig_batch_generate_jobs`
 
 **MCP 客户端配置示例（Streamable HTTP）：**
 ```json

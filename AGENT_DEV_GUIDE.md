@@ -75,7 +75,7 @@
 
 ### 🟡 黄区：受控变更区（需保持接口兼容 + 补对应单测）
 - **工作台治理模块**：`ExcelMappingService` / `ExcelMappingModal`、`CoverageAuditService`、`LineageService`、`ImplicitFkDiscoveryService`、`PreflightChaosService`、`BucketFingerprintVerifyService`、`RowXRayService`、`FieldReviewTrackerDrawer`、`MetaBackupService`、`EngineTuningService`。
-- **内置 MCP Server**（`backend/.../mcp/*`）：对外暴露的 11 个高内聚工具已针对 128k 上下文深度压缩，**禁止随意新增大量碎片化工具或返回未裁剪的超大 JSON**；写操作必须受只读模式开关管控并记录审计日志。
+- **内置 MCP Server**（`backend/.../mcp/*`）：对外暴露的 12 个高内聚工具（含界面操作问答导航 `mig_query_ui_guide`）已针对 128k 上下文深度压缩，**禁止随意新增大量碎片化工具或返回未裁剪的超大 JSON**；写操作必须受只读模式开关管控并记录审计日志；**防漂移硬约束**：凡新增核心功能、DSL 字段、内置 Aviator 函数或 Web UI 菜单/按钮/弹窗入口，**必须同步更新 MCP 知识库（`McpUiPlaybookProvider` / `McpKnowledgeProvider`）并确保防漂移单测通过**。
 - **规则**：新增 REST 接口/DTO 字段必须向后兼容（旧前端/旧 JSON 不报错）；改动后必须运行对应 `*Test.java`。
 
 ---
@@ -194,6 +194,8 @@ Windows PowerShell 5.1 的 `Invoke-RestMethod` / `Invoke-WebRequest` 在响应�
     mvn.cmd test
     ```
   - 必须 0 失败、0 错误，严禁删除或注释失败用例。
+- **新增功能 / UI 入口防漂移自检**：
+  - 凡新增或调整 Web UI 菜单、按钮、弹窗入口、核心业务能力、DSL 字段或内置 Aviator 函数，**必须同步更新 MCP 知识库（`McpUiPlaybookProvider` / `McpKnowledgeProvider`）与对应防漂移单测**，确保内网 AI 助手的界面操作引导与真实代码 100% 一致。
 
 ### 6.2 强制重新打包与重启 `8899` 服务（验证真实交付包）
 无论改了前端还是后端，验证完成并交付前都必须执行完整单 Fat JAR 重打与重启流程：

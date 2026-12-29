@@ -5,12 +5,16 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.config.WorkDirManager;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.datasource.DynamicDriverLoader;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
 import com.company.migrator.engine.DryRunExecutor;
+import com.company.migrator.engine.PostSqlExecutor;
 import com.company.migrator.engine.SourceSqlBuilder;
 import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.engine.UnionColumnAligner;
@@ -31,17 +35,23 @@ import com.company.migrator.mapper.MigExecJobRunMapper;
 import com.company.migrator.mapper.MigExecShardMapper;
 import com.company.migrator.mapper.MigJobWatermarkMapper;
 import com.company.migrator.service.AuditLogService;
+import com.company.migrator.service.BucketFingerprintVerifyService;
 import com.company.migrator.service.CoverageAuditService;
 import com.company.migrator.service.DatasourceService;
 import com.company.migrator.service.DdlMigrationService;
 import com.company.migrator.service.DictService;
 import com.company.migrator.service.DirtyRecordService;
 import com.company.migrator.service.EngineTuningService;
+import com.company.migrator.service.ImplicitFkDiscoveryService;
 import com.company.migrator.service.LineageService;
 import com.company.migrator.service.MappingJobService;
+import com.company.migrator.service.MetaBackupService;
 import com.company.migrator.service.MetaStoreService;
 import com.company.migrator.service.MetadataService;
+import com.company.migrator.service.PreflightChaosService;
 import com.company.migrator.service.ProjectService;
+import com.company.migrator.service.RowXRayService;
+import com.company.migrator.service.TableSequenceService;
 import com.company.migrator.service.VerifyService;
 import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
@@ -50,6 +60,7 @@ import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -58,6 +69,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -73,28 +85,32 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.PreDestroy;
 import org.springframework.stereotype.Service;
 
 /**
- * 高内聚 11 工具 MCP 执行与注册中心（6 纯只读 + 5 受控配置写），专为内网 128k 上下文大模型优化：
+ * 高内聚 12 工具 MCP 执行与注册中心（7 纯只读 + 5 受控配置写），专为内网 128k 上下文大模型优化：
  * <ul>
- *   <li>严格安全边界：不提供任何删除接口（数据源/项目/任务/字典/快照），不提供任何执行/DDL落库/迁前导入/重跑接口；</li>
+ *   <li>严格安全边界：不提供任何删除接口（数据源/项目/任务/字典/快照），不提供任何执行/DDL落库/清洗SQL执行/分桶回写修复/迁前导入/重跑接口；</li>
  *   <li>数据源绝对只读且脱敏（绝不回传密码与 SSH 密钥）；</li>
- *   <li>默认精简投影（compact=true）+ 整库体检/DDL只读预览/批量生成1:1 + 智能自动补全 + 宽表局部 Patch + 快照一键回滚，极大降低 Token 消耗；</li>
- *   <li>所有写操作自动走严格校验、生成历史版本快照并写入审计日志。</li>
+ *   <li>默认精简投影（compact=true）+ 界面操作指南检索 + 全库批量体检/极值雷区体检/隐式外键嗅探/单行X光追踪/分桶核验定位 + 宽表局部 Patch + 快照一键回滚，极大降低 Token 消耗；</li>
+ *   <li>所有写操作自动受 readonly 硬拦截、走严格校验（或显式 forceSave 草稿）、生成历史版本快照并写入审计日志。</li>
  * </ul>
  */
 @Service
 public class McpToolService {
     private static final Pattern FUZZY_SEP_PATTERN = Pattern.compile("[\\s_\\-./\\\\:,;()\\[\\]{}<>→|]+");
+    private static final Pattern LINT_ID_LOOKUP_DOMAIN_PATTERN = Pattern.compile("idLookup\\s*\\(\\s*['\"]([^'\"]+)['\"]");
     private static final int MAX_DRY_RUN_SAMPLES = 30;
     private static final int MAX_PREVIEW_ROWS = 30;
     private static final int MAX_CELL_STR_LEN = 300;
     private static final int MAX_INSPECT_TABLES_PER_CALL = 25;
     private static final int MAX_DDL_PREVIEW_TABLES = 15;
     private static final int MAX_BATCH_GENERATE_ITEMS = 500;
+    private static final int MAX_TABLE_SEQ_PREVIEW_ENTRIES = 50;
+    private static final int MAX_RECENT_BACKUPS = 20;
 
     private final DatasourceService datasourceService;
     private final MetadataService metadataService;
@@ -110,17 +126,26 @@ public class McpToolService {
     private final EngineTuningService engineTuningService;
     private final DynamicDriverLoader driverLoader;
     private final DynamicDataSourceManager dsManager;
+    private final HotSwappableControlDataSource controlDs;
     private final DialectRegistry dialectRegistry;
     private final DryRunExecutor dryRunExecutor;
+    private final PostSqlExecutor postSqlExecutor;
     private final WorkDirManager workDirManager;
     private final MigExecBatchMapper batchMapper;
     private final MigExecJobRunMapper jobRunMapper;
     private final MigExecShardMapper shardMapper;
     private final MigJobWatermarkMapper watermarkMapper;
     private final McpKnowledgeProvider knowledgeProvider;
+    private final McpUiPlaybookProvider uiPlaybookProvider;
     private final McpSemanticAnalyzer semanticAnalyzer;
     private final BatchOrchestrator batchOrchestrator;
     private final LineageService lineageService;
+    private final TableSequenceService tableSequenceService;
+    private final PreflightChaosService preflightChaosService;
+    private final ImplicitFkDiscoveryService implicitFkDiscoveryService;
+    private final RowXRayService rowXRayService;
+    private final BucketFingerprintVerifyService bucketFingerprintVerifyService;
+    private final MetaBackupService metaBackupService;
     private final ObjectMapper objectMapper;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(3L));
     private final ExecutorService parallelMetaPool = Executors.newFixedThreadPool(4, new ThreadFactory() {
@@ -161,17 +186,26 @@ public class McpToolService {
             EngineTuningService engineTuningService,
             DynamicDriverLoader driverLoader,
             DynamicDataSourceManager dsManager,
+            HotSwappableControlDataSource controlDs,
             DialectRegistry dialectRegistry,
             DryRunExecutor dryRunExecutor,
+            PostSqlExecutor postSqlExecutor,
             WorkDirManager workDirManager,
             MigExecBatchMapper batchMapper,
             MigExecJobRunMapper jobRunMapper,
             MigExecShardMapper shardMapper,
             MigJobWatermarkMapper watermarkMapper,
             McpKnowledgeProvider knowledgeProvider,
+            McpUiPlaybookProvider uiPlaybookProvider,
             McpSemanticAnalyzer semanticAnalyzer,
             BatchOrchestrator batchOrchestrator,
             LineageService lineageService,
+            TableSequenceService tableSequenceService,
+            PreflightChaosService preflightChaosService,
+            ImplicitFkDiscoveryService implicitFkDiscoveryService,
+            RowXRayService rowXRayService,
+            BucketFingerprintVerifyService bucketFingerprintVerifyService,
+            MetaBackupService metaBackupService,
             ObjectMapper objectMapper
     ) {
         this.datasourceService = datasourceService;
@@ -188,17 +222,26 @@ public class McpToolService {
         this.engineTuningService = engineTuningService;
         this.driverLoader = driverLoader;
         this.dsManager = dsManager;
+        this.controlDs = controlDs;
         this.dialectRegistry = dialectRegistry;
         this.dryRunExecutor = dryRunExecutor;
+        this.postSqlExecutor = postSqlExecutor;
         this.workDirManager = workDirManager;
         this.batchMapper = batchMapper;
         this.jobRunMapper = jobRunMapper;
         this.shardMapper = shardMapper;
         this.watermarkMapper = watermarkMapper;
         this.knowledgeProvider = knowledgeProvider;
+        this.uiPlaybookProvider = uiPlaybookProvider;
         this.semanticAnalyzer = semanticAnalyzer;
         this.batchOrchestrator = batchOrchestrator;
         this.lineageService = lineageService;
+        this.tableSequenceService = tableSequenceService;
+        this.preflightChaosService = preflightChaosService;
+        this.implicitFkDiscoveryService = implicitFkDiscoveryService;
+        this.rowXRayService = rowXRayService;
+        this.bucketFingerprintVerifyService = bucketFingerprintVerifyService;
+        this.metaBackupService = metaBackupService;
         this.objectMapper = objectMapper;
         registerAllTools();
     }
@@ -294,23 +337,25 @@ public class McpToolService {
         return handleQueryJobs(McpSchemaBuilder.example("action", "detail", "jobId", jobId, "compactFields", Boolean.TRUE));
     }
 
-    // ==================== 注册全部 11 个高内聚聚合工具 ====================
+    // ==================== 注册全部 12 个高内聚聚合工具 ====================
 
     private void registerAllTools() {
-        // 1. READ: 平台概览 / 脱敏数据源 / 驱动 / 存储库 / 调优 / DSL 权威手册
+        // 1. READ: 平台概览 / 脱敏数据源 / 驱动 / 存储库 / 调优 / 连接池 / 备份 / DSL 规范与界面操作手册
         register(
                 new McpToolDefinition(
                         "mig_query_platform",
-                        "平台概览、脱敏数据源与 DSL 规范手册",
+                        "平台概览、脱敏数据源、连接池、备份策略、调优预设与手册",
                         "PLATFORM",
                         "平台与知识库",
                         McpToolDefinition.ACCESS_READ,
-                        "聚合查询系统概览、脱敏数据源清单（不含密码）、方言驱动、管控库状态、引擎调优参数，以及 MappingJobDsl 规范/Aviator 函数/清洗规则/复杂编排范式手册。默认返回 overview + datasources。",
-                        "纯只读，数据源严格脱敏",
+                        "聚合查询系统概览、脱敏数据源清单（不含密码）、方言驱动、管控库状态、实时连接池监控（pools）、核心配置自动备份策略与近期快照（backups）、引擎调优参数与宿主机/预设档位（tuning，含 DEDICATED_8C32G_TURBO），以及 MappingJobDsl 规范手册（dslGuide）与 Web 界面操作指南（uiGuide）。默认返回 overview + datasources。",
+                        "纯只读，数据源严格脱敏，不暴露密码与敏感目录",
                         McpSchemaBuilder.object()
-                                .stringArrayProp("sections", "按需分片：overview / datasources / drivers / metastore / tuning / dslGuide（默认 [\"overview\",\"datasources\"]）", false)
+                                .stringArrayProp("sections", "按需分片：overview / datasources / drivers / metastore / tuning / pools / backups / dslGuide / uiGuide（默认 [\"overview\",\"datasources\"]）", false)
                                 .enumProp("guideTopic", "sections 含 dslGuide 时按需精简主题：all / dslSchema / transforms / functions / patterns", McpSchemaBuilder.list("all", "dslSchema", "transforms", "functions", "patterns"), false)
-                                .stringProp("keyword", "datasources 时的关键字模糊过滤（名称/类型/Schema）", false)
+                                .enumProp("uiTopic", "sections 含 uiGuide 时的界面操作指南主题（默认 all）", McpSchemaBuilder.list("all", "navigation", "datasources", "dicts", "prepare_and_ddl", "mapping_editor", "smart_picker", "post_sql", "table_seq", "dag_and_batch", "monitor", "dirty_and_verify", "excel_and_review", "tuning_and_ops", "troubleshooting"), false)
+                                .stringProp("keyword", "datasources / pools / uiGuide 时的关键字模糊过滤", false)
+                                .intProp("limit", "uiGuide 返回最大条数（默认 6，最大 15）", false)
                                 .build(),
                         McpSchemaBuilder.example("sections", Arrays.asList("overview", "datasources"))
                 ),
@@ -346,25 +391,28 @@ public class McpToolService {
                 (args, ip) -> handleInspectMetadata(args)
         );
 
-        // 3. READ: 项目 / 字典 / 覆盖度盘点 / 血缘透视 / 历史映射记忆 / 跨任务 ID 映射域 / 迁前风险预检
+        // 3. READ: 项目 / 字典 / 业务序列表 / 审阅标旗 / 主表对照提供者 / 覆盖度盘点 / 血缘透视 / 历史映射记忆 / 跨任务 ID 映射域 / 迁前风险预检
         register(
                 new McpToolDefinition(
                         "mig_query_projects_and_dicts",
-                        "查询迁移项目、代码字典、覆盖度盘点、项目血缘、历史映射记忆、ID 映射域与迁前风险预检",
+                        "查询迁移项目、业务序列表、代码字典、审阅标旗、主表对照、覆盖度、血缘、映射记忆与预检",
                         "PROJECT_DICT",
                         "项目与字典",
                         McpToolDefinition.ACCESS_READ,
-                        "聚合查询迁移项目清单/详情、全局与项目代码字典及明细项、老库表级/字段级防漏迁覆盖度盘点、全项目表/列级血缘依赖图（lineage，5分钟指纹缓存）、历史字段规则记忆（mappingMemory）、跨任务 idMappingOutput 映射域，以及全库迁前风险预检（precheck）。",
+                        "聚合查询迁移项目清单/详情（含业务序列表摘要）、项目级业务序列表配置及编码只读预览（tableSequence）、全局与项目代码字典、项目跨表字段审阅标旗汇总（fieldReviews）、可作为主表主键对照提供者的任务清单（idMapProviders）、老库表级/字段级防漏迁覆盖度盘点、全项目表/列级血缘依赖图（lineage）、历史字段规则记忆（mappingMemory）、跨任务 idMappingOutput 映射域，以及全库迁前风险预检（precheck）。",
                         "纯只读查询",
                         McpSchemaBuilder.object()
-                                .enumProp("scope", "projects / projectDetail / dicts / coverage / columnCoverage / lineage / mappingMemory / idDomains / precheck（默认 projects；仅传 projectId 时默认 projectDetail）", McpSchemaBuilder.list("projects", "projectDetail", "dicts", "coverage", "columnCoverage", "lineage", "mappingMemory", "idDomains", "precheck"), false)
-                                .stringProp("projectId", "项目 ID（查 projectDetail/coverage/columnCoverage/lineage/mappingMemory/idDomains/precheck 必填，查 dicts 可选）", false)
+                                .enumProp("scope", "projects / projectDetail / tableSequence / dicts / fieldReviews / idMapProviders / coverage / columnCoverage / lineage / mappingMemory / idDomains / precheck（默认 projects；仅传 projectId 时默认 projectDetail）", McpSchemaBuilder.list("projects", "projectDetail", "tableSequence", "dicts", "fieldReviews", "idMapProviders", "coverage", "columnCoverage", "lineage", "mappingMemory", "idDomains", "precheck"), false)
+                                .stringProp("projectId", "项目 ID（除 projects/dicts 外均必填）", false)
+                                .stringProp("jobId", "fieldReviews 可选按单个任务 ID 过滤", false)
+                                .enumProp("reviewStatus", "scope=\"fieldReviews\" 按审阅状态过滤：all / PENDING / AI_DRAFT / REMARKED / CONFIRMED", McpSchemaBuilder.list("all", "PENDING", "AI_DRAFT", "REMARKED", "CONFIRMED"), false)
+                                .boolProp("onlyWithRemark", "scope=\"fieldReviews\" 是否仅返回带有字段备注的项（默认 false）", false)
                                 .stringProp("sourceTable", "老库表名（columnCoverage 必填；lineage 可选按老表过滤）", false)
                                 .stringProp("targetTable", "lineage 可选按新表过滤", false)
                                 .stringProp("excludeJobId", "mappingMemory 可选排除当前正在编辑的任务 ID", false)
                                 .boolProp("includeColumnEdges", "lineage 是否返回字段级血缘边（传了 sourceTable/targetTable/keyword 时默认 true，否则默认 false 省 Token）", false)
                                 .enumProp("level", "scope=\"precheck\" 时按风险级别过滤：WARN / INFO", McpSchemaBuilder.list("WARN", "INFO"), false)
-                                .stringProp("keyword", "模糊过滤关键字（项目名/编码/字典名/覆盖表名/血缘表列/记忆列名/预检表名）", false)
+                                .stringProp("keyword", "模糊过滤关键字（项目名/编码/字典名/审阅字段/主表对照/覆盖表名/血缘表列/记忆列名/预检表名）", false)
                                 .boolProp("unmappedOnly", "scope=\"coverage\" 时是否仅返回未映射表（默认 false）", false)
                                 .boolProp("includeItems", "scope=\"dicts\" 时是否返回字典明细项（默认 true）", false)
                                 .boolProp("refresh", "scope=\"precheck\" / \"lineage\" 时是否跳过缓存强刷（默认 false）", false)
@@ -412,26 +460,40 @@ public class McpToolService {
                 (args, ip) -> handleQueryJobs(args)
         );
 
-        // 5. READ: 历史批次 / 分片 / 脏数据聚合与明细 / 单任务最近脏样本 / 核对报告 / 水位线 / DDL 历史 / 审计日志
+        // 5. READ: 历史批次 / 分片 / 脏数据 / 单行 X 光追踪 / 分桶指纹核验与二分定位 / 核对报告 / 水位线 / DDL 历史 / 审计日志
         register(
                 new McpToolDefinition(
                         "mig_query_runtime_and_audit",
-                        "只读查询批次实时指标、分片、脏数据聚合/单任务最近脏样本、核对报告、水位线与审计日志",
+                        "只读查询批次、分片、脏数据、单行 X 光追踪、分桶指纹核验/二分定位、核对报告与审计日志",
                         "RUNTIME_AUDIT",
                         "运行态与审计",
                         McpToolDefinition.ACCESS_READ,
-                        "只读观测历史批次与实时进度指标（liveMetrics）、单个失败分片详情（shardDetail）、脏数据按表/错误类型聚合分布与单条完整源行（dirty/dirtyDetail）、单任务最近一次运行的脏数据抽样（jobRecentDirty）、核对报告、水位线、DDL 历史与审计日志。",
-                        "纯只读诊断，不触发任何执行/重跑/重置",
+                        "只读观测历史批次与实时进度指标（liveMetrics）、单个失败分片详情（shardDetail）、脏数据按表/错误类型聚合分布与单条完整源行（dirty/dirtyDetail）、单任务最近一次运行的脏数据抽样（jobRecentDirty）、单行数据 X 光追踪（rowXRay：未传 pkValue 列出可追踪目标表，传入 pkValue 追踪源行→转换→目标行逐列链路）、千万级只读分桶指纹核验与二分差异定位（bucketVerify：支持 verify/bisect，严格禁止 repair 回写）、核对报告、水位线、DDL 历史与审计日志。",
+                        "纯只读诊断，绝不触发执行、重跑、重置或分桶回写修复",
                         McpSchemaBuilder.object()
-                                .enumProp("scope", "batches / batchDetail / shardDetail / dirty / dirtyDetail / jobRecentDirty / verify / watermarks / ddlHistory / auditLogs", McpSchemaBuilder.list("batches", "batchDetail", "shardDetail", "dirty", "dirtyDetail", "jobRecentDirty", "verify", "watermarks", "ddlHistory", "auditLogs"), true)
-                                .stringProp("projectId", "项目 ID（batches / watermarks / ddlHistory 必填，jobRecentDirty 按 jobCode 查找时必填）", false)
-                                .stringProp("batchId", "批次 ID（batchDetail / dirty / verify 必填）", false)
-                                .stringProp("jobId", "任务 ID（jobRecentDirty 必填或与 projectId+jobCode 二选一）", false)
-                                .stringProp("jobCode", "任务编码（jobRecentDirty 可替代 jobId）", false)
+                                .enumProp("scope", "batches / batchDetail / shardDetail / dirty / dirtyDetail / jobRecentDirty / verify / rowXRay / bucketVerify / watermarks / ddlHistory / auditLogs", McpSchemaBuilder.list("batches", "batchDetail", "shardDetail", "dirty", "dirtyDetail", "jobRecentDirty", "verify", "rowXRay", "bucketVerify", "watermarks", "ddlHistory", "auditLogs"), true)
+                                .stringProp("projectId", "项目 ID（batches / rowXRay / watermarks / ddlHistory 必填，jobRecentDirty 按 jobCode 查找时必填）", false)
+                                .stringProp("batchId", "批次 ID（batchDetail / dirty / verify / bucketVerify 必填）", false)
+                                .stringProp("jobId", "任务 ID（jobRecentDirty 必填或与 projectId+jobCode 二选一；rowXRay 可选指定任务）", false)
+                                .stringProp("jobCode", "任务编码（jobRecentDirty / bucketVerify 可选过滤）", false)
                                 .stringProp("dirtyId", "单条脏数据 ID（dirtyDetail 必填，返回完整 sourceRowJson/transformedRowJson/errorMsg）", false)
                                 .stringProp("shardId", "单个分片 ID（shardDetail 必填，返回完整 splitRangeJson 与错误堆栈）", false)
-                                .stringProp("targetTable", "dirty 过滤：目标表名", false)
-                                .stringProp("fixStatus", "dirty 过滤：PENDING / FIXED_SUCCESS / IGNORED", false)
+                                .stringProp("targetTable", "dirty / rowXRay / bucketVerify 目标表名", false)
+                                .stringProp("pkValue", "rowXRay 待追踪主键值（留空则返回可追踪目标表清单）", false)
+                                .stringProp("sourcePkValue", "rowXRay 源主键值别名（等价于 lookupBy=SOURCE_PK 时的 pkValue）", false)
+                                .enumProp("lookupBy", "rowXRay 主键查询方向：SOURCE_PK（默认）/ TARGET_PK", McpSchemaBuilder.list("SOURCE_PK", "TARGET_PK"), false)
+                                .stringProp("pkColumn", "rowXRay 可选显式指定主键列名", false)
+                                .boolProp("onlyMismatches", "rowXRay 是否仅返回差异/异常字段以节省宽表 Token（默认 false）", false)
+                                .enumProp("mode", "bucketVerify 模式：verify（分桶指纹汇总，默认）/ bisect（指定差异桶范围二分定位具体差异行；严禁 repair）", McpSchemaBuilder.list("verify", "bisect"), false)
+                                .intProp("bucketCount", "bucketVerify(verify) 分桶数（默认 16，范围 4~64）", false)
+                                .stringArrayProp("compareColumns", "bucketVerify(verify) 可选限定比对列名列表", false)
+                                .stringProp("minPk", "bucketVerify(bisect) 待二分定位桶的最小主键值", false)
+                                .stringProp("maxPk", "bucketVerify(bisect) 待二分定位桶的最大主键值", false)
+                                .boolProp("pkIsNumeric", "bucketVerify(bisect) 主键是否为数值类型（可选）", false)
+                                .boolProp("minInclusive", "bucketVerify(bisect) 下界是否闭区间（默认 true）", false)
+                                .boolProp("maxInclusive", "bucketVerify(bisect) 上界是否闭区间（默认 true）", false)
+                                .intProp("maxDiffRows", "bucketVerify(bisect) 最大返回差异行数（默认 30，最大 100）", false)
+                                .stringProp("fixStatus", "dirty 过滤：UNFIXED（待修复，兼容传 PENDING）/ FIXED_SUCCESS / IGNORED", false)
                                 .stringProp("errorType", "dirty 过滤：错误类型（如 DATA_TOO_LONG / NOT_NULL / TRANSFORM_ERR）", false)
                                 .stringProp("module", "auditLogs 过滤：MCP / JOB / PROJECT / BATCH / DICT 等", false)
                                 .stringProp("auditAction", "auditLogs 过滤：具体动作名", false)
@@ -446,25 +508,40 @@ public class McpToolService {
                 (args, ip) -> handleQueryRuntimeAndAudit(args)
         );
 
-        // 6. READ: 智能匹配 / 整库预览 / DDL 预览 / 扩列 DDL 建议 / 公式沙盒 / 列值画像 / UNION 对齐 / 语义校验 / 源预览 / 试跑
+        // 6. READ: 智能匹配 / 整库预览 / DDL & 序列预览 / 扩列 DDL 建议 / 批量体检 / 极值雷区体检 / 隐式外键嗅探 / 清洗 SQL 预检 / 公式沙盒 / 列值画像 / UNION 对齐 / 语义校验 / 源预览 / 试跑
         register(
                 new McpToolDefinition(
                         "mig_design_and_dryrun",
-                        "智能匹配、整库预览、DDL/扩列建议、公式沙盒、列值画像、UNION 对齐、语义校验与试跑",
+                        "智能匹配、整库预览、DDL/序列预览、批量/极值体检、隐式外键、清洗 SQL 预检、公式沙盒与试跑",
                         "DESIGN_VERIFY",
                         "智能辅助与试跑",
                         McpToolDefinition.ACCESS_READ,
-                        "聚合 10 项零副作用设计期工具：autoMatch（两表字段匹配）、batchPreview（整库推荐预览）、previewDdl（目标建表与索引 SQL 预览，单次≤15表）、suggestWidenDdl（按实测长度生成目标方言无损扩列 ALTER SQL）、evalExpr（单条 Aviator 公式纯内存沙盒试算）、profileColumn（采样列值分布/空值率/最大长度/日期格式画像）、unionAlign（多表 UNION 对齐）、validateDsl（语法+Schema语义体检）、previewSource（只读 LIMIT 预览，15s超时）、dryRun（内存试跑，零写库）。",
-                        "纯只读与内存模拟，绝不执行 DDL 或写入目标库",
+                        "聚合 15 项零副作用设计期只读工具：autoMatch（两表字段匹配）、batchPreview（整库推荐预览）、previewDdl（目标建表与索引 SQL 预览，单次≤15表）、previewSequences（列出源库序列并预览目标方言建序列 DDL）、suggestWidenDdl（按实测长度生成目标方言无损扩列 ALTER SQL）、evalExpr（Aviator 公式沙盒试算，支持 $ctx 与 targetRows/$tgt.<COL>）、profileColumn（列值分布画像）、unionAlign（多表 UNION 对齐）、validateDsl（深度语法+字典+目标表结构+语义体检，区分 errorCount/warnCount）、batchLint（全项目一键批量体检）、chaosScan（只读长尾极值雷区体检+可选扩列 DDL 预览）、discoverImplicitFk（只读隐式主外键嗅探+可选孤儿扫描）、validatePostSql（迁前/迁后清洗 SQL 静态安全校验+可选 EXPLAIN 预检）、previewSource（只读 LIMIT 预览）、dryRun（内存试跑，零写库）。",
+                        "纯只读与内存模拟，绝不执行 DDL/DML、不应用修复、不改写依赖、不写入目标库",
                         McpSchemaBuilder.object()
-                                .enumProp("action", "autoMatch / batchPreview / previewDdl / suggestWidenDdl / evalExpr / profileColumn / unionAlign / validateDsl / previewSource / dryRun", McpSchemaBuilder.list("autoMatch", "batchPreview", "previewDdl", "suggestWidenDdl", "evalExpr", "profileColumn", "unionAlign", "validateDsl", "previewSource", "dryRun"), true)
+                                .enumProp("action", "autoMatch / batchPreview / previewDdl / previewSequences / suggestWidenDdl / evalExpr / profileColumn / unionAlign / validateDsl / batchLint / chaosScan / discoverImplicitFk / validatePostSql / previewSource / dryRun", McpSchemaBuilder.list("autoMatch", "batchPreview", "previewDdl", "previewSequences", "suggestWidenDdl", "evalExpr", "profileColumn", "unionAlign", "validateDsl", "batchLint", "chaosScan", "discoverImplicitFk", "validatePostSql", "previewSource", "dryRun"), true)
                                 .stringProp("projectId", "项目 ID", false)
-                                .stringProp("jobId", "已有任务 ID（validateDsl/previewSource/dryRun）", false)
+                                .stringProp("jobId", "已有任务 ID（validateDsl / validatePostSql / previewSource / dryRun）", false)
+                                .stringArrayProp("jobIds", "batchLint / chaosScan 可选限定任务 ID 列表", false)
+                                .boolProp("issuesOnly", "batchLint 是否仅返回存在错误或警告的任务明细（默认 true）", false)
+                                .enumProp("scanMode", "chaosScan 扫描模式：FAST_SAMPLE（默认快速采样）/ FULL_SCAN（全表聚合下推）", McpSchemaBuilder.list("FAST_SAMPLE", "FULL_SCAN"), false)
+                                .boolProp("includeWidenDdl", "chaosScan 是否附带只读生成扩列 ALTER DDL 预览（默认 false，绝不执行）", false)
+                                .numberProp("minConfidence", "discoverImplicitFk 最低置信度阈值（默认 0.55，范围 0.1~1.0）", false)
+                                .boolProp("onlyMappedTables", "discoverImplicitFk 是否仅扫描已配置映射任务的源表（默认 true）", false)
+                                .boolProp("checkOrphans", "discoverImplicitFk 是否顺带对高风险关系执行只读孤儿数据扫描（默认 false，最多扫描前 5 组）", false)
+                                .boolProp("refresh", "discoverImplicitFk / previewSequences 是否跳过缓存强刷（默认 false）", false)
+                                .stringProp("sql", "validatePostSql 单条待预检的迁前/迁后清洗 SQL", false)
+                                .enumProp("phase", "validatePostSql SQL 执行阶段：PRE（迁前）/ POST（迁后，默认）", McpSchemaBuilder.list("PRE", "POST"), false)
+                                .stringProp("targetSchema", "validatePostSql 可选目标 Schema（默认项目目标 Schema）", false)
+                                .objectArrayProp("postSqls", "validatePostSql 批量预检清洗 SQL 列表 [{name?, phase?, targetTable?, targetSchema?, sql}]（单次≤20条）", false)
+                                .boolProp("explainCheck", "validatePostSql 是否连接目标库执行只读 EXPLAIN 语法预检（默认 false，绝不执行 DML）", false)
+                                .stringArrayProp("sourceSequences", "previewSequences 指定要预览的源库序列名列表（留空自动列出并预览前 30 个）", false)
+                                .intProp("startOffset", "previewSequences 序列起始值额外安全偏移量（默认 0）", false)
                                 .enumProp("side", "profileColumn 时探查端：source（默认）/ target", McpSchemaBuilder.list("source", "target"), false)
                                 .objectProp("dsl", "validateDsl / dryRun 的 MappingJobDsl 草稿", false)
                                 .objectProp("source", "previewSource 的 MappingJobDsl.source", false)
                                 .stringProp("sourceTable", "表名（autoMatch / profileColumn / 单表 previewDdl，也兼容 table）", false)
-                                .stringProp("targetTable", "目标表名（autoMatch / unionAlign / 单列 suggestWidenDdl）", false)
+                                .stringProp("targetTable", "目标表名（autoMatch / unionAlign / validatePostSql / 单列 suggestWidenDdl）", false)
                                 .stringProp("targetCol", "单列 suggestWidenDdl 的目标列名", false)
                                 .intProp("measuredLen", "单列 suggestWidenDdl 的源端实测最大长度", false)
                                 .intProp("currentCap", "单列 suggestWidenDdl 可选当前列容量", false)
@@ -472,40 +549,67 @@ public class McpToolService {
                                 .stringProp("expr", "evalExpr 待试算的 Aviator 公式或路由条件", false)
                                 .enumProp("exprMode", "evalExpr 模式：expr（默认）/ route / context", McpSchemaBuilder.list("expr", "route", "context"), false)
                                 .objectArrayProp("rows", "evalExpr 样例输入行数组（最多 20 行，省略则用单行空对象试算无参函数）", false)
+                                .objectArrayProp("targetRows", "evalExpr 与 rows 对齐的本表已算出目标列样例值数组（最多 20 行，用于试算含 $tgt.<COL> 的公式）", false)
                                 .objectArrayProp("contextVars", "evalExpr 可选前置公共变量 [{name, expr}]", false)
                                 .stringProp("sourceAlias", "autoMatch 源列前缀别名（如 t0）", false)
-                                .stringArrayProp("sourceTables", "previewDdl 源表列表（≤15张，也兼容 tables）", false)
+                                .stringArrayProp("sourceTables", "previewDdl / chaosScan 源表列表（previewDdl 单次≤15张，也兼容 tables）", false)
                                 .stringArrayProp("columns", "profileColumn 要画像的列名列表（≤12列，留空自动抽前12个非大对象列）", false)
-                                .stringProp("targetTablePrefix", "previewDdl 目标表前缀", false)
+                                .stringProp("targetTablePrefix", "previewDdl / previewSequences 目标对象前缀", false)
                                 .numberProp("varcharScale", "previewDdl VARCHAR 放宽倍数（默认 1.5）", false)
-                                .enumProp("casePolicy", "previewDdl 大小写策略：UPPER / LOWER / KEEP", McpSchemaBuilder.list("UPPER", "LOWER", "KEEP"), false)
+                                .enumProp("casePolicy", "previewDdl / previewSequences 大小写策略：UPPER / LOWER / KEEP", McpSchemaBuilder.list("UPPER", "LOWER", "KEEP"), false)
                                 .boolProp("includeComments", "previewDdl 是否含注释 SQL（默认 true）", false)
                                 .boolProp("includeIndexes", "previewDdl 是否含二级索引 SQL（默认 true）", false)
                                 .stringArrayProp("unionTables", "unionAlign 源表列表（≥2张）", false)
                                 .boolProp("unmappedOnly", "batchPreview 仅看未映射且未忽略表（默认 true）", false)
                                 .boolProp("matchedOnly", "batchPreview 仅看已推荐匹配项（默认 false）", false)
-                                .stringProp("keyword", "batchPreview 模糊过滤", false)
-                                .intProp("page", "batchPreview 页码（默认 1）", false)
-                                .intProp("pageSize", "batchPreview 每页条数（默认 30，最大 100）", false)
-                                .intProp("sampleSize", "抽样行数（dryRun/previewSource 默认5上限30；profileColumn 默认5000上限20000）", false)
+                                .stringProp("keyword", "batchPreview / discoverImplicitFk / previewSequences 模糊过滤", false)
+                                .intProp("limit", "previewSequences 最大预览条数（默认 30，最大 100）", false)
+                                .intProp("page", "batchPreview / batchLint / chaosScan / discoverImplicitFk 页码（默认 1）", false)
+                                .intProp("pageSize", "分页每页条数（默认 30，最大 100）", false)
+                                .intProp("sampleSize", "抽样行数（dryRun/previewSource 默认5上限30；profileColumn 默认5000上限20000；chaosScan 默认5000上限50000；discoverImplicitFk 默认300上限1000）", false)
                                 .build(),
                         McpSchemaBuilder.example("action", "validateDsl", "dsl", Collections.emptyMap())
                 ),
                 (args, ip) -> handleDesignAndDryRun(args)
         );
 
-        // 7. CONTROLLED_WRITE: 新增或修改迁移项目（支持标记/取消忽略无需迁移的老表，禁止删除）
+        // 7. READ: Web 界面操作指南与业务场景权威手册检索（第 12 个工具，纯只读）
+        register(
+                new McpToolDefinition(
+                        "mig_query_ui_guide",
+                        "Web 界面操作指南与业务场景手册检索",
+                        "GUIDE",
+                        "界面操作指南",
+                        McpToolDefinition.ACCESS_READ,
+                        "专门用于回答同事“系统怎么用、某个业务场景点哪个按钮、打开什么弹窗/Tab、每个输入框填什么、遇到报错在哪排查”的权威 Web 界面操作手册检索工具。覆盖全站导航、数据源配置、代码字典、DDL 预备、可视化映射编辑器、智能选源器、迁前/迁后清洗 SQL、业务序列表、DAG 与批次执行、实时监控、脏数据与核验、Excel/审阅标旗、性能调优运维及常见排障。",
+                        "纯只读界面操作指南检索",
+                        McpSchemaBuilder.object()
+                                .enumProp("topic", "按功能模块主题筛选（默认 all）", McpSchemaBuilder.list(
+                                        "all", "navigation", "datasources", "dicts", "prepare_and_ddl",
+                                        "mapping_editor", "smart_picker", "post_sql", "table_seq",
+                                        "dag_and_batch", "monitor", "dirty_and_verify", "excel_and_review",
+                                        "tuning_and_ops", "troubleshooting"
+                                ), false)
+                                .stringProp("keyword", "业务场景或控件关键词（如“1拆多表”、“联动本表”、“业务序列表”、“迁前清洗”、“分桶核验”、“X光”、“审阅标旗”等）", false)
+                                .intProp("limit", "最多返回指南条数（默认 6，最大 15）", false)
+                                .build(),
+                        McpSchemaBuilder.example("topic", "mapping_editor", "keyword", "1拆多表", "limit", Integer.valueOf(6))
+                ),
+                (args, ip) -> handleQueryUiGuide(args)
+        );
+
+        // 8. CONTROLLED_WRITE: 新增或修改迁移项目（支持业务序列表配置及标记/取消忽略无需迁移的老表，禁止删除）
         register(
                 new McpToolDefinition(
                         "mig_upsert_project",
-                        "新增或修改迁移项目及无需迁移忽略表清单（不含删除）",
+                        "新增或修改迁移项目、业务序列表配置及忽略表清单（不含删除）",
                         "WRITE_CONFIG",
                         "安全配置写",
                         McpToolDefinition.ACCESS_CONTROLLED_WRITE,
-                        "创建新迁移项目，或修改已有项目的名称/数据源/Schema/备注，以及批量标记或取消标记老库「无需迁移（忽略）」表清单（ignoredTables / unignoreTables，可随时恢复，自动拒绝忽略已存在启用任务的表）。数据源用途约束：sourceDsId 须为 SOURCE 或 BOTH 用途，targetDsId 须为 TARGET 或 BOTH 用途。传 projectId 为修改，不传为新建。严禁删除项目。",
-                        "仅允许新增与修改项目及忽略标记，严禁删除",
+                        "创建新迁移项目，或修改已有项目的名称/数据源/Schema/备注、配置项目级「业务序列表（tableSequence，用于 tableSeq() 发号）」，以及批量标记或取消标记老库「无需迁移（忽略）」表清单（ignoredTables / unignoreTables，可随时恢复，自动拒绝忽略已存在启用任务的表）。数据源用途约束：sourceDsId 须为 SOURCE 或 BOTH 用途，targetDsId 须为 TARGET 或 BOTH 用途。传 projectId 为修改，不传为新建。严禁删除项目。",
+                        "仅允许新增与修改项目、业务序列表配置及忽略标记，严禁删除",
                         McpSchemaBuilder.object()
-                                .stringProp("projectId", "可选；传入则更新已有项目（或仅维护忽略表清单），省略则新建项目", false)
+                                .stringProp("projectId", "可选；传入则更新已有项目（或仅维护业务序列表/忽略表清单），省略则新建项目", false)
                                 .stringProp("name", "项目名称（新建必填，项目名全局唯一）", false)
                                 .stringProp("projectCode", "项目编码（可选，新建留空自动生成）", false)
                                 .stringProp("sourceDsId", "来源数据源 ID（新建必填，须为 SOURCE 或 BOTH 用途，可先用 mig_query_platform 查询）", false)
@@ -513,6 +617,7 @@ public class McpToolService {
                                 .stringProp("targetDsId", "目标数据源 ID（新建必填，须为 TARGET 或 BOTH 用途，可先用 mig_query_platform 查询）", false)
                                 .stringProp("targetSchema", "目标 Schema（新建必填）", false)
                                 .stringProp("remark", "项目备注说明（可选）", false)
+                                .objectProp("tableSequence", "可选：项目级业务序列表配置 {enabled, schema?, tableName, codeColumn, valueColumn, prefixColumn?, lengthColumn?, valueMode?(LAST_USED|NEXT_VALUE), autoSync?, padWidth?}", false)
                                 .stringArrayProp("ignoredTables", "标记为「无需迁移（忽略）」的老库表名列表（须传 projectId，可单次批量标记）", false)
                                 .stringArrayProp("unignoreTables", "恢复为「待迁移」的老库表名列表（须传 projectId）", false)
                                 .stringProp("ignoreReason", "标记忽略的原因说明（如：临时备份表/历史归档表）", false)
@@ -546,15 +651,15 @@ public class McpToolService {
                 (args, ip) -> handleUpsertDict(args)
         );
 
-        // 9. CONTROLLED_WRITE: 新建映射任务（支持完整复杂 DSL + 智能自动补全常规字段，默认已启用）
+        // 10. CONTROLLED_WRITE: 新建映射任务（支持完整复杂 DSL + 智能自动补全常规字段 + 草稿强存，默认已启用）
         register(
                 new McpToolDefinition(
                         "mig_create_mapping_job",
-                        "新建表映射任务（支持联表/合表/拆表/$ctx变量/智能补全）",
+                        "新建表映射任务（支持联表/合表/拆表/$ctx/$tgt/postSqls/智能补全）",
                         "WRITE_CONFIG",
                         "安全配置写",
                         McpToolDefinition.ACCESS_CONTROLLED_WRITE,
-                        "在指定项目下创建映射任务（默认 enabled=1 已启用，自动严格校验并生成快照 v1）。完整支持 SINGLE/JOIN/UNION/CUSTOM_SQL、1:1/N:1/1:N/M:N、contextVars($ctx)、idMappingOutput、routeCondition、rowExplode、dependsOn。强烈建议复杂宽表只显式填写特殊逻辑字段并设 autoFillRemainingFields=true，由服务端自动补全其余同名/相似列并挂非空兜底，极大节省 Token。",
+                        "在指定项目下创建映射任务（默认 enabled=1 已启用，自动严格校验并生成快照 v1；若配置未就绪可显式传 forceSave=true 保存草稿版本）。完整支持 SINGLE/JOIN/UNION/CUSTOM_SQL、1:1/N:1/1:N/M:N、contextVars($ctx)、$tgt.<COL>、idMappingOutput、routeCondition、rowExplode、postSqls（迁前/迁后清洗 SQL）、dependsOn。强烈建议复杂宽表只显式填写特殊逻辑字段并设 autoFillRemainingFields=true，由服务端自动补全其余同名/相似列并挂非空兜底，极大节省 Token。",
                         "仅创建配置与快照，不执行真实迁移，严禁删除",
                         McpSchemaBuilder.object()
                                 .stringProp("projectId", "所属迁移项目 ID（必填）", true)
@@ -565,6 +670,7 @@ public class McpToolService {
                                 .boolProp("autoFillRemainingFields", "自动智能补全未显式配置的目标表常规列（宽表推荐 true）", false)
                                 .boolProp("defaultNullFallback", "配合 autoFillRemainingFields 自动给非空非主键列加 NULL_TO_DEFAULT（默认 true）", false)
                                 .boolProp("confirmTruncate", "高危确认：若 DSL 中任意目标表配了 preCleanMode=\"TRUNCATE\"，必须显式传 true 才允许保存", false)
+                                .boolProp("forceSave", "强制保存草稿版本（默认 false；设为 true 时允许在部分字段或公式尚未就绪时保存草稿）", false)
                                 .boolProp("validateOnly", "仅校验并执行语义体检，不落库（默认 false）", false)
                                 .stringProp("changeNote", "版本快照变更说明（选填）", false)
                                 .build(),
@@ -573,32 +679,36 @@ public class McpToolService {
                 (args, ip) -> handleCreateMappingJob(args)
         );
 
-        // 10. CONTROLLED_WRITE: 修改已有映射任务（支持宽表局部 Patch、整包更新、批量启停与历史快照一键回滚）
+        // 11. CONTROLLED_WRITE: 修改已有映射任务（支持宽表局部 Patch、整包更新、批量启停、批量改配置、字段审阅消标、一键主表对照与历史快照回滚）
         register(
                 new McpToolDefinition(
                         "mig_update_mapping_job",
-                        "修改已有映射任务（局部 Patch / 整包更新 / 批量启停 / 快照回滚）",
+                        "修改映射任务（局部 Patch / 整包 / 批量启停 / 批量改配置 / 审阅消标 / 开启主表对照 / 快照回滚）",
                         "WRITE_CONFIG",
                         "安全配置写",
                         McpToolDefinition.ACCESS_CONTROLLED_WRITE,
-                        "修改已有映射任务配置、按清单高性能批量启停任务（无 CLOB 读写），或回滚至指定历史版本快照（配置修改与回滚均自动生成新快照可追溯）。优先推荐使用 patch 局部增量更新；批量启停传 projectId + jobIds/jobCodes + enabled(1|0)；回滚传 rollbackSnapshotId / rollbackToVersion。",
-                        "仅修改配置、批量启停或回滚，不执行真实迁移，严禁删除",
+                        "修改已有映射任务配置或执行受控批量运维操作（均生成审计与版本快照）：1) 局部 patch（含 postSqls 增删改）；2) 整包 dsl 替换（支持 forceSave=true 强存草稿）；3) 批量启停（projectId + jobIds/jobCodes + enabled）；4) 批量改配置（projectId + jobIds/jobCodes + batchConfig，TRUNCATE 须 confirmTruncate=true）；5) 字段审阅消标/批注（resolveFieldReviews）；6) 一键开启主表对照（enableIdMapping）；7) 回滚历史快照（rollbackSnapshotId / rollbackToVersion）。上述模式彼此互斥。",
+                        "仅修改配置、批量启停、审阅标旗、开启主表对照或回滚，不执行真实迁移，严禁删除",
                         McpSchemaBuilder.object()
-                                .stringProp("jobId", "目标任务 ID（单任务修改时与 projectId+jobCode 二选一）", false)
-                                .stringProp("projectId", "项目 ID（按 jobCode 查找或批量启停时必填）", false)
-                                .stringProp("jobCode", "任务编码（单任务修改可替代 jobId）", false)
-                                .stringArrayProp("jobIds", "批量启停时的任务 ID 列表（配合 projectId + enabled 使用，单次 SQL 批更新）", false)
-                                .stringArrayProp("jobCodes", "批量启停时的任务编码列表（配合 projectId + enabled 使用，可替代 jobIds）", false)
+                                .stringProp("jobId", "目标任务 ID（单任务操作时与 projectId+jobCode 二选一）", false)
+                                .stringProp("projectId", "项目 ID（按 jobCode 查找、批量启停或批量改配置时必填）", false)
+                                .stringProp("jobCode", "任务编码（单任务操作可替代 jobId）", false)
+                                .stringArrayProp("jobIds", "批量启停或 batchConfig 时的任务 ID 列表（配合 projectId 使用）", false)
+                                .stringArrayProp("jobCodes", "批量启停或 batchConfig 时的任务编码列表（配合 projectId 使用，可替代 jobIds）", false)
                                 .intProp("enabled", "批量启停目标状态：1=批量启用，0=批量停用（与 jobIds/jobCodes 配合使用）", false)
-                                .objectProp("patch", "局部增量补丁：可含 jobName / enabled / dependsOn / addDependsOn / removeDependsOn / source / runtimePolicy / upsertContextVars / removeContextVars / idMappingOutput / upsertTargets / removeTargets / upsertFieldMappings / removeFieldMappings（[\"COL_A\"] 或 [{targetTable|targetId, targetCols:[...]}]）", false)
-                                .objectProp("dsl", "可选：直接整包替换的完整 MappingJobDsl（与 patch / rollback 互斥）", false)
-                                .stringProp("rollbackSnapshotId", "一键回滚至指定历史快照 ID（与 patch/dsl 互斥）", false)
+                                .objectProp("batchConfig", "批量改配置对象（配合 projectId + jobIds/jobCodes 使用）：{writeMode?, preCleanMode?, batchSize?, fetchSize?, parallelShards?, maxDirtyRows?, maxDirtyRatio?, whereClause?, clearWhereClause?, onExceedLen?}", false)
+                                .objectProp("resolveFieldReviews", "单任务字段审阅消标/批注对象：{targetTable?, targetCols:[...], reviewStatus?(CONFIRMED|PENDING|AI_DRAFT), remark?, keepExistingRemark?} 或 {items:[{targetTable?, targetIdx?, targetCol?, rowIdx?, reviewStatus?, remark?, keepExistingRemark?}]}", false)
+                                .objectProp("enableIdMapping", "一键为当前主表任务开启跨任务主键对照：{domain?, oldKeyExpr?, newKeyExpr?, targetTable?, trimOldKey?, triggeredByJobName?}", false)
+                                .objectProp("patch", "局部增量补丁：可含 jobName / enabled / dependsOn / addDependsOn / removeDependsOn / source / runtimePolicy / upsertContextVars / removeContextVars / idMappingOutput / upsertTargets（含 postSqls）/ removeTargets / upsertFieldMappings / removeFieldMappings / upsertPostSqls / removePostSqls", false)
+                                .objectProp("dsl", "可选：直接整包替换的完整 MappingJobDsl（与 patch / rollback / batchConfig / resolveFieldReviews / enableIdMapping 互斥）", false)
+                                .stringProp("rollbackSnapshotId", "一键回滚至指定历史快照 ID（与其他修改模式互斥）", false)
                                 .intProp("rollbackToVersion", "一键回滚至指定历史版本号（可替代 rollbackSnapshotId）", false)
                                 .intProp("expectedVersion", "可选乐观锁版本号：若当前任务版本不等于此值则拒绝覆盖（防并发冲突）", false)
-                                .boolProp("confirmTruncate", "高危确认：若修改后含 preCleanMode=\"TRUNCATE\"，必须显式传 true 才允许保存", false)
+                                .boolProp("confirmTruncate", "高危确认：若修改后或 batchConfig 含 preCleanMode=\"TRUNCATE\"，必须显式传 true 才允许保存", false)
+                                .boolProp("forceSave", "强制保存草稿版本（默认 false；设为 true 时允许在部分字段或公式尚未就绪时保存草稿）", false)
                                 .boolProp("autoFillRemainingFields", "更新后自动补全未映射常规列（默认 false）", false)
                                 .boolProp("defaultNullFallback", "配合 autoFillRemainingFields（默认 true）", false)
-                                .boolProp("validateOnly", "仅校验合并/语义体检、批量启停预览或回滚预览，不落库（默认 false）", false)
+                                .boolProp("validateOnly", "仅校验预览，不落库（默认 false）", false)
                                 .stringProp("changeNote", "版本快照变更说明（选填）", false)
                                 .build(),
                         McpSchemaBuilder.example("jobId", "", "patch", McpSchemaBuilder.example("upsertContextVars", Collections.singletonList(McpSchemaBuilder.example("name", "newId", "expr", "snowflake()"))), "changeNote", "补充共享雪花主键变量")
@@ -606,20 +716,21 @@ public class McpToolService {
                 (args, ip) -> handleUpdateMappingJob(args)
         );
 
-        // 11. CONTROLLED_WRITE: 整库批量生成 1:1 映射任务（单事务批插 + 智能字段匹配）
+        // 12. CONTROLLED_WRITE: 整库批量生成 1:1 映射任务（单事务批插 + 智能字段匹配 + 支持未匹配表停用骨架）
         register(
                 new McpToolDefinition(
                         "mig_batch_generate_jobs",
-                        "整库批量生成 1:1 映射任务（支持高置信度自动筛选）",
+                        "整库批量生成 1:1 映射任务（支持高置信度筛选与停用骨架任务）",
                         "WRITE_CONFIG",
                         "安全配置写",
                         McpToolDefinition.ACCESS_CONTROLLED_WRITE,
-                        "单事务批量创建多张表的 1:1 映射任务并生成初始快照 v1（自动智能字段匹配与非空列 NULL_TO_DEFAULT 兜底，默认 enabled=1 且 preCleanMode=NONE）。支持传 items 显式指定表对 [{sourceTable, targetTable, jobName?}]，或设 autoSelectMatched=true 按 minMatchScore 自动筛选 batchPreview 中未映射的高置信度匹配表（强烈建议先设 validateOnly=true 核对清单）。",
-                        "仅批量创建 1:1 映射配置与快照，不执行真实迁移，严禁删除",
+                        "单事务批量创建多张表的 1:1 映射任务并生成初始快照 v1（自动智能字段匹配与非空列 NULL_TO_DEFAULT 兜底，默认 enabled=1 且 preCleanMode=NONE）。支持传 items 显式指定表对 [{sourceTable, targetTable?, jobName?}]（targetTable 留空时自动创建停用骨架任务），或设 autoSelectMatched=true 按 minMatchScore 自动筛选高置信度匹配表（可同步设 createSkeletonForUnmatched=true 为未匹配表自动生成停用骨架任务）。返回 emptyFieldCount 与 noTargetCount。",
+                        "仅批量创建 1:1 映射配置与骨架快照，不执行真实迁移，严禁删除",
                         McpSchemaBuilder.object()
                                 .stringProp("projectId", "所属迁移项目 ID（必填）", true)
-                                .objectArrayProp("items", "显式指定待生成的表对 [{sourceTable, targetTable, jobName?}]（单次最多 500 张）", false)
+                                .objectArrayProp("items", "显式指定待生成的表对 [{sourceTable, targetTable?, jobName?}]（targetTable 留空创建停用骨架，单次最多 500 张）", false)
                                 .boolProp("autoSelectMatched", "未传 items 时，是否自动从 batchPreview 选取未映射且未忽略的高置信度匹配表（默认 false）", false)
+                                .boolProp("createSkeletonForUnmatched", "配合 autoSelectMatched=true 时，是否将未匹配到目标表的老库表自动生成停用骨架任务（默认 false）", false)
                                 .intProp("minMatchScore", "配合 autoSelectMatched=true 的最低置信度分（默认 90，范围 50~100）", false)
                                 .stringProp("keyword", "配合 autoSelectMatched=true 的源表模糊过滤关键字", false)
                                 .stringArrayProp("excludeTables", "配合 autoSelectMatched=true 时排除的源表名列表", false)
@@ -692,11 +803,225 @@ public class McpToolService {
             } else if ("metastore".equals(key)) {
                 out.put("metastore", sanitizeSensitiveKeys(objectMapper.convertValue(metaStoreService.getStatus(), Object.class)));
             } else if ("tuning".equals(key)) {
-                out.put("tuning", engineTuningService.getTuningView().getCurrent());
+                out.put("tuning", buildTuningViewSnapshot());
+            } else if ("pools".equals(key)) {
+                out.put("pools", buildConnectionPoolsSnapshot(keyword));
+            } else if ("backups".equals(key)) {
+                out.put("backups", buildBackupsSnapshot());
             } else if ("dslguide".equals(key) || "guide".equals(key)) {
                 out.put("dslGuide", knowledgeProvider.getDslGuide(guideTopic));
+            } else if ("uiguide".equals(key)) {
+                String uiTopic = getString(args, "uiTopic");
+                if (uiTopic.isEmpty()) uiTopic = !guideTopic.isEmpty() ? guideTopic : "all";
+                int limit = clamp(getInt(args, "limit", 6), 1, 15);
+                out.put("uiGuide", uiPlaybookProvider.queryPlaybook(uiTopic, keyword, limit));
             }
         }
+        return out;
+    }
+
+    private Map<String, Object> handleQueryUiGuide(Map<String, Object> args) {
+        String topic = getString(args, "topic");
+        if (topic.isEmpty()) {
+            topic = "all";
+        }
+        String keyword = getString(args, "keyword");
+        int limit = clamp(getInt(args, "limit", 6), 1, 15);
+        return uiPlaybookProvider.queryPlaybook(topic, keyword, limit);
+    }
+
+    private Map<String, Object> buildTuningViewSnapshot() {
+        EngineTuningService.EngineTuningView tv = engineTuningService.getTuningView();
+        Map<String, Object> tuning = new LinkedHashMap<String, Object>();
+        tuning.put("current", tv.getCurrent());
+        tuning.put("customized", Boolean.valueOf(tv.isCustomized()));
+        tuning.put("activeBatchRunning", Boolean.valueOf(tv.isActiveBatchRunning()));
+
+        Map<String, Object> hostInfo = new LinkedHashMap<String, Object>();
+        hostInfo.put("detectedCpuCores", Integer.valueOf(tv.getDetectedCpuCores()));
+        hostInfo.put("detectedJvmMaxHeapMb", Long.valueOf(tv.getDetectedJvmMaxHeapMb()));
+        hostInfo.put("detectedOsName", tv.getDetectedOsName());
+        hostInfo.put("recommended8c32gJvmArgs", tv.getRecommended8c32gJvmArgs());
+        hostInfo.put("recommendedWindowsJvmArgs", tv.getRecommendedWindowsJvmArgs());
+        tuning.put("hostInfo", hostInfo);
+
+        List<Map<String, Object>> presets = new ArrayList<Map<String, Object>>();
+        if (tv.getPresets() != null) {
+            for (EngineTuningService.EngineTuningPreset p : tv.getPresets()) {
+                if (p == null) continue;
+                Map<String, Object> pm = new LinkedHashMap<String, Object>();
+                pm.put("code", p.getCode());
+                pm.put("name", p.getName());
+                pm.put("tag", p.getTag());
+                pm.put("description", p.getDescription());
+                pm.put("config", p.getConfig());
+                presets.add(pm);
+            }
+        }
+        tuning.put("presets", presets);
+        return tuning;
+    }
+
+    private Map<String, Object> buildConnectionPoolsSnapshot(String keyword) {
+        MetaStoreConfig ms = controlDs.getCurrentConfig();
+        HikariDataSource ctrlHikari = controlDs.getActivePool();
+        DynamicDataSourceManager.PoolRuntimeStats ctrlStats =
+                DynamicDataSourceManager.extractPoolStats(null, ctrlHikari, false, false);
+
+        Map<String, Object> ctrlItem = toPoolStatsMap(ctrlStats);
+        ctrlItem.put("kind", "CONTROL_PLANE");
+        ctrlItem.put("name", "系统管控库");
+        ctrlItem.put("role", "CONTROL_PLANE");
+        ctrlItem.put("dbType", ms != null && ms.getDbType() != null ? ms.getDbType() : "H2");
+        ctrlItem.put("schema", ms != null ? safeStr(ms.getSchema()) : "");
+        ctrlItem.put("storageType", ms != null ? safeStr(ms.getStorageType()) : "EMBEDDED_H2");
+
+        Map<Long, DynamicDataSourceManager.PoolRuntimeStats> dynMap = dsManager.snapshotPools();
+        List<MigDatasource> allDs = datasourceService.listAll();
+        int defaultDynMax = dsManager.getConfiguredDynamicMaxPoolSize();
+
+        List<Map<String, Object>> dsItems = new ArrayList<Map<String, Object>>();
+        int active = ctrlStats.getActiveConnections();
+        int idle = ctrlStats.getIdleConnections();
+        int total = ctrlStats.getTotalConnections();
+        int max = ctrlStats.getMaxPoolSize();
+        int awaiting = ctrlStats.getThreadsAwaitingConnection();
+        int activeDynamicCount = 0;
+
+        if (allDs != null) {
+            for (MigDatasource ds : allDs) {
+                if (ds == null || ds.getId() == null) continue;
+                DynamicDataSourceManager.PoolRuntimeStats s = dynMap.get(ds.getId());
+                Map<String, Object> item;
+                if (s != null && s.isInitialized()) {
+                    activeDynamicCount++;
+                    active += s.getActiveConnections();
+                    idle += s.getIdleConnections();
+                    total += s.getTotalConnections();
+                    max += s.getMaxPoolSize();
+                    awaiting += s.getThreadsAwaitingConnection();
+                    item = toPoolStatsMap(s);
+                } else {
+                    DynamicDataSourceManager.PoolRuntimeStats idleStub = new DynamicDataSourceManager.PoolRuntimeStats();
+                    idleStub.setDatasourceId(ds.getId());
+                    idleStub.setInitialized(false);
+                    idleStub.setMaxPoolSize(defaultDynMax);
+                    idleStub.setSshEnabled(dsManager.isSshTunnelEnabled(ds));
+                    idleStub.setSshAlive(false);
+                    item = toPoolStatsMap(idleStub);
+                }
+                if (!matchesFuzzy(keyword, ds.getName(), ds.getDbType(), ds.getDefaultSchema(), ds.getRole(), ds.getHost())) {
+                    continue;
+                }
+                item.put("kind", "DATASOURCE");
+                item.put("datasourceId", String.valueOf(ds.getId()));
+                item.put("name", ds.getName());
+                item.put("role", ds.getRole());
+                item.put("dbType", ds.getDbType());
+                item.put("host", ds.getHost());
+                item.put("port", ds.getPort());
+                item.put("schema", ds.getDefaultSchema());
+                dsItems.add(item);
+            }
+        }
+
+        Collections.sort(dsItems, new Comparator<Map<String, Object>>() {
+            @Override
+            public int compare(Map<String, Object> a, Map<String, Object> b) {
+                boolean initA = Boolean.TRUE.equals(a.get("initialized"));
+                boolean initB = Boolean.TRUE.equals(b.get("initialized"));
+                if (initA != initB) return initA ? -1 : 1;
+                int waitCmp = Integer.compare(mapIntVal(b.get("threadsAwaitingConnection")), mapIntVal(a.get("threadsAwaitingConnection")));
+                if (waitCmp != 0) return waitCmp;
+                int actCmp = Integer.compare(mapIntVal(b.get("activeConnections")), mapIntVal(a.get("activeConnections")));
+                if (actCmp != 0) return actCmp;
+                return Integer.compare(mapIntVal(b.get("totalConnections")), mapIntVal(a.get("totalConnections")));
+            }
+        });
+
+        Map<String, Object> summary = new LinkedHashMap<String, Object>();
+        summary.put("poolCount", Integer.valueOf((ctrlStats.isInitialized() ? 1 : 0) + activeDynamicCount));
+        summary.put("dynamicPoolCount", Integer.valueOf(activeDynamicCount));
+        summary.put("configuredDatasourceCount", Integer.valueOf(allDs != null ? allDs.size() : 0));
+        summary.put("activeConnections", Integer.valueOf(active));
+        summary.put("idleConnections", Integer.valueOf(idle));
+        summary.put("totalConnections", Integer.valueOf(total));
+        summary.put("maxPoolSize", Integer.valueOf(max));
+        summary.put("threadsAwaitingConnection", Integer.valueOf(awaiting));
+
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("capturedAt", Long.valueOf(System.currentTimeMillis()));
+        out.put("summary", summary);
+        out.put("controlPlane", ctrlItem);
+        out.put("datasources", dsItems);
+        return out;
+    }
+
+    private static Map<String, Object> toPoolStatsMap(DynamicDataSourceManager.PoolRuntimeStats s) {
+        Map<String, Object> m = new LinkedHashMap<String, Object>();
+        m.put("initialized", Boolean.valueOf(s.isInitialized()));
+        if (!isBlank(s.getPoolName())) m.put("poolName", s.getPoolName());
+        m.put("activeConnections", Integer.valueOf(s.getActiveConnections()));
+        m.put("idleConnections", Integer.valueOf(s.getIdleConnections()));
+        m.put("totalConnections", Integer.valueOf(s.getTotalConnections()));
+        m.put("maxPoolSize", Integer.valueOf(s.getMaxPoolSize()));
+        m.put("minIdle", Integer.valueOf(s.getMinIdle()));
+        m.put("threadsAwaitingConnection", Integer.valueOf(s.getThreadsAwaitingConnection()));
+        m.put("sshEnabled", Boolean.valueOf(s.isSshEnabled()));
+        m.put("sshAlive", Boolean.valueOf(s.isSshAlive()));
+        return m;
+    }
+
+    private static int mapIntVal(Object o) {
+        return o instanceof Number ? ((Number) o).intValue() : 0;
+    }
+
+    private Map<String, Object> buildBackupsSnapshot() {
+        MetaBackupService.BackupOverviewVo ov = metaBackupService.getOverview();
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        MetaBackupService.BackupConfig cfg = ov.getConfig();
+        if (cfg != null) {
+            Map<String, Object> safeCfg = new LinkedHashMap<String, Object>();
+            safeCfg.put("enabled", Boolean.valueOf(cfg.isEnabled()));
+            safeCfg.put("intervalMinutes", Integer.valueOf(cfg.getIntervalMinutes()));
+            safeCfg.put("maxRetainCount", Integer.valueOf(cfg.getMaxRetainCount()));
+            safeCfg.put("backupOnChange", Boolean.valueOf(cfg.isBackupOnChange()));
+            safeCfg.put("changeDebounceSeconds", Integer.valueOf(cfg.getChangeDebounceSeconds()));
+            if (!isBlank(cfg.getUpdatedAt())) safeCfg.put("updatedAt", cfg.getUpdatedAt());
+            safeCfg.put("customDirConfigured", Boolean.valueOf(!isBlank(cfg.getBackupDir())));
+            out.put("policy", safeCfg);
+        }
+        out.put("backupCount", Integer.valueOf(ov.getBackupCount()));
+        out.put("totalSizeBytes", Long.valueOf(ov.getTotalSizeBytes()));
+        out.put("lastRunTime", ov.getLastRunTime());
+        out.put("lastRunStatus", ov.getLastRunStatus());
+        out.put("lastRunMessage", ov.getLastRunMessage());
+        out.put("lastBackupId", ov.getLastBackupId());
+        out.put("coreTables", ov.getCoreTables());
+
+        List<Map<String, Object>> recent = new ArrayList<Map<String, Object>>();
+        if (ov.getBackups() != null) {
+            int cap = Math.min(ov.getBackups().size(), MAX_RECENT_BACKUPS);
+            for (int i = 0; i < cap; i++) {
+                MetaBackupService.BackupRecordVo rec = ov.getBackups().get(i);
+                if (rec == null) continue;
+                Map<String, Object> rm = new LinkedHashMap<String, Object>();
+                rm.put("backupId", rec.getBackupId());
+                rm.put("createdAt", rec.getCreatedAt());
+                rm.put("trigger", rec.getTrigger());
+                rm.put("reason", rec.getReason());
+                rm.put("sourceDbType", rec.getSourceDbType());
+                rm.put("sourceSchema", rec.getSourceSchema());
+                rm.put("fileSizeBytes", Long.valueOf(rec.getFileSizeBytes()));
+                rm.put("summary", rec.getSummary());
+                recent.add(rm);
+            }
+        }
+        out.put("returnedCount", Integer.valueOf(recent.size()));
+        if (ov.getBackups() != null && ov.getBackups().size() > MAX_RECENT_BACKUPS) {
+            out.put("truncated", Boolean.TRUE);
+        }
+        out.put("recentBackups", recent);
         return out;
     }
 
@@ -951,6 +1276,138 @@ public class McpToolService {
             out.put("jobCount", Integer.valueOf(jobs.size()));
             out.put("enabledJobCount", Integer.valueOf(enabledCnt));
             out.put("idMappingDomains", mappingJobService.listIdMappingDomains(projectId));
+            out.put("tableSequence", toTableSequenceSummary(tableSequenceService.getConfig(projectId)));
+            return out;
+        }
+
+        if ("tablesequence".equals(scope)) {
+            requireNotNull(projectId, "scope=\"tableSequence\" 必须提供 projectId");
+            TableSequenceConfig cfg = tableSequenceService.getConfig(projectId);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("config", cfg);
+            if (cfg != null && !isBlank(cfg.getTableName()) && !isBlank(cfg.getCodeColumn()) && !isBlank(cfg.getValueColumn())) {
+                try {
+                    TableSequenceConfig.TableSequencePreviewRes prev = tableSequenceService.previewEntries(projectId, null);
+                    Map<String, Object> prevMap = new LinkedHashMap<String, Object>();
+                    prevMap.put("valid", Boolean.valueOf(prev.isValid()));
+                    prevMap.put("message", prev.getMessage());
+                    prevMap.put("resolvedSchema", prev.getResolvedSchema());
+                    prevMap.put("tableName", prev.getTableName());
+                    prevMap.put("valueMode", prev.getValueMode());
+                    prevMap.put("totalCount", Integer.valueOf(prev.getTotalCount()));
+                    if (prev.getInvalidRowCount() > 0) {
+                        prevMap.put("invalidRowCount", Integer.valueOf(prev.getInvalidRowCount()));
+                    }
+                    List<TableSequenceConfig.TableSequenceEntry> entries = prev.getEntries() != null
+                            ? prev.getEntries() : Collections.<TableSequenceConfig.TableSequenceEntry>emptyList();
+                    boolean truncated = prev.isTruncated() || entries.size() > MAX_TABLE_SEQ_PREVIEW_ENTRIES;
+                    List<TableSequenceConfig.TableSequenceEntry> slice = entries.size() > MAX_TABLE_SEQ_PREVIEW_ENTRIES
+                            ? entries.subList(0, MAX_TABLE_SEQ_PREVIEW_ENTRIES) : entries;
+                    prevMap.put("returnedEntryCount", Integer.valueOf(slice.size()));
+                    prevMap.put("truncated", Boolean.valueOf(truncated));
+                    prevMap.put("entries", slice);
+                    out.put("preview", prevMap);
+                } catch (Exception ex) {
+                    Map<String, Object> prevErr = new LinkedHashMap<String, Object>();
+                    prevErr.put("valid", Boolean.FALSE);
+                    prevErr.put("message", "只读预览序列表失败: " + ex.getMessage());
+                    out.put("preview", prevErr);
+                }
+            } else {
+                out.put("preview", null);
+                out.put("tip", "项目尚未配置业务序列表，可通过 mig_upsert_project(projectId=\"" + projectId
+                        + "\", tableSequence={enabled:true, tableName:..., codeColumn:..., valueColumn:...}) 启用配置。");
+            }
+            return out;
+        }
+
+        if ("fieldreviews".equals(scope)) {
+            requireNotNull(projectId, "scope=\"fieldReviews\" 必须提供 projectId");
+            Long filterJobId = getLong(args, "jobId");
+            String reviewStatus = getString(args, "reviewStatus").toLowerCase(Locale.ROOT);
+            boolean onlyWithRemark = getBool(args, "onlyWithRemark", false);
+            String svcScope;
+            if ("pending".equals(reviewStatus)) {
+                svcScope = "pending";
+            } else if ("ai_draft".equals(reviewStatus) || "aidraft".equals(reviewStatus)) {
+                svcScope = "ai_draft";
+            } else if ("remarked".equals(reviewStatus)) {
+                svcScope = "remarked";
+            } else if ("confirmed".equals(reviewStatus)) {
+                svcScope = "remarked";
+            } else {
+                svcScope = onlyWithRemark ? "remarked" : "all";
+            }
+            MappingJobService.ProjectFieldReviewResponse resp = mappingJobService.listProjectFieldReviews(
+                    projectId, svcScope, filterJobId, keyword.isEmpty() ? null : keyword);
+            List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
+            if (resp.getItems() != null) {
+                for (MappingJobService.ProjectFieldReviewItem item : resp.getItems()) {
+                    if (item == null) continue;
+                    if (onlyWithRemark && isBlank(item.getRemark())) continue;
+                    if ("confirmed".equals(reviewStatus) && !"CONFIRMED".equalsIgnoreCase(safeStr(item.getReviewStatus()))) {
+                        continue;
+                    }
+                    Map<String, Object> rm = new LinkedHashMap<String, Object>();
+                    rm.put("jobId", item.getJobId() != null ? String.valueOf(item.getJobId()) : null);
+                    rm.put("jobCode", item.getJobCode());
+                    rm.put("jobName", item.getJobName());
+                    rm.put("enabled", item.getEnabled());
+                    rm.put("targetTable", item.getTargetTable());
+                    rm.put("targetCol", item.getTargetCol());
+                    rm.put("rowIdx", Integer.valueOf(item.getRowIdx()));
+                    rm.put("mode", item.getMode());
+                    if (!isBlank(item.getSourceSummary())) rm.put("sourceSummary", truncateStr(item.getSourceSummary(), 180));
+                    rm.put("reviewStatus", item.getReviewStatus());
+                    if (!isBlank(item.getRemark())) rm.put("remark", truncateStr(item.getRemark(), 300));
+                    if (!isBlank(item.getRemarkUpdatedAt())) rm.put("remarkUpdatedAt", item.getRemarkUpdatedAt());
+                    rows.add(rm);
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("totalPendingCount", Integer.valueOf(resp.getTotalPendingCount()));
+            out.put("totalAiDraftCount", Integer.valueOf(resp.getTotalAiDraftCount()));
+            out.put("totalRemarkedCount", Integer.valueOf(resp.getTotalRemarkedCount()));
+            out.put("totalJobCount", Integer.valueOf(resp.getTotalJobCount()));
+            out.putAll(paginateList("items", rows, page, pageSize));
+            return out;
+        }
+
+        if ("idmapproviders".equals(scope)) {
+            requireNotNull(projectId, "scope=\"idMapProviders\" 必须提供 projectId");
+            List<MappingJobService.IdMapProviderDto> providers = mappingJobService.listIdMapProviders(projectId);
+            List<Map<String, Object>> filtered = new ArrayList<Map<String, Object>>();
+            if (providers != null) {
+                for (MappingJobService.IdMapProviderDto p : providers) {
+                    if (p == null) continue;
+                    if (!matchesFuzzy(keyword, p.getJobCode(), p.getJobName(), p.getSourceTable(), p.getPrimaryTargetTable(), p.getDomain())) {
+                        continue;
+                    }
+                    Map<String, Object> pm = new LinkedHashMap<String, Object>();
+                    pm.put("jobId", p.getJobId() != null ? String.valueOf(p.getJobId()) : null);
+                    pm.put("jobCode", p.getJobCode());
+                    pm.put("jobName", p.getJobName());
+                    pm.put("enabled", p.getEnabled());
+                    pm.put("sourceMode", p.getSourceMode());
+                    pm.put("sourceTable", p.getSourceTable());
+                    if (p.getSourcePkCols() != null && !p.getSourcePkCols().isEmpty()) pm.put("sourcePkCols", p.getSourcePkCols());
+                    pm.put("primaryTargetTable", p.getPrimaryTargetTable());
+                    if (p.getTargetTables() != null && p.getTargetTables().size() > 1) pm.put("targetTables", p.getTargetTables());
+                    pm.put("targetPkCol", p.getTargetPkCol());
+                    if (!isBlank(p.getPkGenExpr())) pm.put("pkGenExpr", p.getPkGenExpr());
+                    pm.put("idMappingEnabled", Boolean.valueOf(p.isIdMappingEnabled()));
+                    pm.put("canAutoEnable", Boolean.valueOf(p.isCanAutoEnable()));
+                    if (!isBlank(p.getDomain())) pm.put("domain", p.getDomain());
+                    if (!isBlank(p.getOldKeyExpr())) pm.put("oldKeyExpr", p.getOldKeyExpr());
+                    if (!isBlank(p.getNewKeyExpr())) pm.put("newKeyExpr", p.getNewKeyExpr());
+                    filtered.add(pm);
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.putAll(paginateList("providers", filtered, page, pageSize));
             return out;
         }
 
@@ -1427,14 +1884,20 @@ public class McpToolService {
                     ? compactDslView(dsl, includeFields, nonDirectOnly, fieldKeyword)
                     : dsl);
             if (dsl != null) {
-                out.put("validation", runStrictValidationReport(dsl));
+                MigProject proj = null;
                 try {
-                    MigProject proj = projectService.getById(job.getProjectId());
-                    Map<String, Object> lint = semanticAnalyzer.lintDsl(proj, dsl);
-                    if (lint.get("warnings") instanceof List && !((List<?>) lint.get("warnings")).isEmpty()) {
-                        out.put("lintWarnings", lint.get("warnings"));
-                    }
+                    proj = projectService.getById(job.getProjectId());
                 } catch (Exception ignored) {
+                }
+                out.put("validation", runStrictValidationReport(proj, dsl));
+                if (proj != null) {
+                    try {
+                        Map<String, Object> lint = semanticAnalyzer.lintDsl(proj, dsl);
+                        if (lint.get("warnings") instanceof List && !((List<?>) lint.get("warnings")).isEmpty()) {
+                            out.put("lintWarnings", lint.get("warnings"));
+                        }
+                    } catch (Exception ignored) {
+                    }
                 }
             }
             return out;
@@ -1519,6 +1982,9 @@ public class McpToolService {
             requireNotNull(batchId, "scope=\"dirty\" 必须提供 batchId");
             String targetTable = getString(args, "targetTable");
             String fixStatus = getString(args, "fixStatus");
+            if ("PENDING".equalsIgnoreCase(fixStatus)) {
+                fixStatus = "UNFIXED";
+            }
             String errorType = getString(args, "errorType");
             DirtyRecordService.DirtyPageResult pr = dirtyRecordService.pageByBatch(
                     batchId, targetTable.isEmpty() ? null : targetTable,
@@ -1659,6 +2125,342 @@ public class McpToolService {
             return out;
         }
 
+        if ("rowxray".equals(scope)) {
+            requireNotNull(projectId, "scope=\"rowXRay\" 必须提供 projectId");
+            String pkValue = getString(args, "pkValue");
+            if (pkValue.isEmpty()) pkValue = getString(args, "sourcePkValue");
+            String targetTable = getString(args, "targetTable");
+            Long jobId = getLong(args, "jobId");
+            String lookupBy = getString(args, "lookupBy");
+            String pkColumn = getString(args, "pkColumn");
+            boolean onlyMismatches = getBool(args, "onlyMismatches", false);
+
+            if (pkValue.isEmpty()) {
+                RowXRayService.XRayTargetsResult targetsRes = rowXRayService.listTargets(projectId);
+                List<Map<String, Object>> filteredTargets = new ArrayList<Map<String, Object>>();
+                if (targetsRes.getTargets() != null) {
+                    for (RowXRayService.XRayTargetOption opt : targetsRes.getTargets()) {
+                        if (opt == null) continue;
+                        if (!targetTable.isEmpty() && !targetTable.equalsIgnoreCase(safeStr(opt.getTargetTable()))) {
+                            continue;
+                        }
+                        if (!matchesFuzzy(keyword, opt.getJobCode(), opt.getJobName(), opt.getSourceTable(), opt.getTargetTable())) {
+                            continue;
+                        }
+                        Map<String, Object> tm = new LinkedHashMap<String, Object>();
+                        tm.put("jobId", opt.getJobId() != null ? String.valueOf(opt.getJobId()) : null);
+                        tm.put("jobCode", opt.getJobCode());
+                        tm.put("jobName", opt.getJobName());
+                        tm.put("enabled", Boolean.valueOf(opt.isEnabled()));
+                        tm.put("sourceMode", opt.getSourceMode());
+                        tm.put("sourceTable", opt.getSourceTable());
+                        if (opt.getSourcePkColumns() != null && !opt.getSourcePkColumns().isEmpty()) {
+                            tm.put("sourcePkColumns", opt.getSourcePkColumns());
+                        }
+                        tm.put("targetTable", opt.getTargetTable());
+                        tm.put("targetPkColumn", opt.getTargetPkColumn());
+                        tm.put("pkStrategyMode", opt.getPkStrategyMode());
+                        if (opt.isIdMappingEnabled()) tm.put("idMappingDomain", opt.getIdMappingDomain());
+                        tm.put("fieldCount", Integer.valueOf(opt.getFieldCount()));
+                        filteredTargets.add(tm);
+                    }
+                }
+                Map<String, Object> out = new LinkedHashMap<String, Object>();
+                out.put("mode", "LIST_TARGETS");
+                out.put("projectId", String.valueOf(projectId));
+                out.put("projectName", targetsRes.getProjectName());
+                out.put("sourceSchema", targetsRes.getSourceSchema());
+                out.put("targetSchema", targetsRes.getTargetSchema());
+                out.put("idMapAvailable", Boolean.valueOf(targetsRes.isIdMapAvailable()));
+                if (targetsRes.getIdMapDomains() != null && !targetsRes.getIdMapDomains().isEmpty()) {
+                    out.put("idMapDomains", targetsRes.getIdMapDomains());
+                }
+                out.putAll(paginateList("targets", filteredTargets, page, pageSize));
+                out.put("traceTip", "传入 targetTable + pkValue（或 sourcePkValue）即可执行单行 X 光全链路追踪。");
+                return out;
+            }
+
+            RowXRayService.TraceRequest traceReq = new RowXRayService.TraceRequest();
+            if (jobId != null) traceReq.setJobId(String.valueOf(jobId));
+            if (!targetTable.isEmpty()) traceReq.setTargetTable(targetTable);
+            traceReq.setLookupBy(!lookupBy.isEmpty() ? lookupBy.toUpperCase(Locale.ROOT) : "SOURCE_PK");
+            traceReq.setPkValue(pkValue);
+            if (!pkColumn.isEmpty()) traceReq.setPkColumn(pkColumn);
+
+            RowXRayService.RowXRayResult tr = rowXRayService.trace(projectId, traceReq);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("mode", "TRACE");
+            out.put("projectId", String.valueOf(projectId));
+            out.put("jobId", tr.getJobId() != null ? String.valueOf(tr.getJobId()) : null);
+            out.put("jobCode", tr.getJobCode());
+            out.put("jobName", tr.getJobName());
+            out.put("overallStatus", tr.getOverallStatus());
+            out.put("lookupBy", tr.getLookupBy());
+            out.put("lookupPkValue", tr.getLookupPkValue());
+            out.put("sourceTable", tr.getSourceTable());
+            out.put("sourcePkCol", tr.getSourcePkCol());
+            out.put("sourcePkValue", tr.getSourcePkValue());
+            out.put("sourceFound", Boolean.valueOf(tr.isSourceFound()));
+            if (tr.isSourceWhereFiltered()) out.put("sourceWhereFiltered", Boolean.TRUE);
+            out.put("targetTable", tr.getTargetTable());
+            out.put("targetPkCol", tr.getTargetPkCol());
+            out.put("targetPkValue", tr.getTargetPkValue());
+            out.put("targetFound", Boolean.valueOf(tr.isTargetFound()));
+            out.put("pkStrategyMode", tr.getPkStrategyMode());
+            out.put("pkResolutionMode", tr.getPkResolutionMode());
+            if (!isBlank(tr.getRouteCondition())) {
+                out.put("routeCondition", tr.getRouteCondition());
+                out.put("routeMatched", Boolean.valueOf(tr.isRouteMatched()));
+            }
+            if (tr.getExplodedCount() != null) out.put("explodedCount", tr.getExplodedCount());
+            if (tr.getIdMapping() != null && tr.getIdMapping().isEnabled()) out.put("idMapping", tr.getIdMapping());
+            if (tr.getContextVars() != null && !tr.getContextVars().isEmpty()) out.put("contextVars", tr.getContextVars());
+            out.put("summary", tr.getSummary());
+            if (tr.getWarnings() != null && !tr.getWarnings().isEmpty()) out.put("warnings", tr.getWarnings());
+            if (tr.getDirtyRecords() != null && !tr.getDirtyRecords().isEmpty()) {
+                out.put("dirtyRecords", tr.getDirtyRecords());
+            }
+            out.put("elapsedMs", Long.valueOf(tr.getElapsedMs()));
+
+            if (tr.getSourceRow() != null) {
+                Map<String, Object> compactSrc = new LinkedHashMap<String, Object>();
+                for (Map.Entry<String, Object> en : tr.getSourceRow().entrySet()) {
+                    compactSrc.put(en.getKey(), compactCellValue(en.getValue()));
+                }
+                out.put("sourceRow", compactSrc);
+            }
+            if (tr.getTargetRow() != null) {
+                Map<String, Object> compactTgt = new LinkedHashMap<String, Object>();
+                for (Map.Entry<String, Object> en : tr.getTargetRow().entrySet()) {
+                    compactTgt.put(en.getKey(), compactCellValue(en.getValue()));
+                }
+                out.put("targetRow", compactTgt);
+            }
+
+            List<Map<String, Object>> fieldViews = new ArrayList<Map<String, Object>>();
+            int totalFields = tr.getFields() != null ? tr.getFields().size() : 0;
+            if (tr.getFields() != null) {
+                List<RowXRayService.FieldTraceItem> ordered = new ArrayList<RowXRayService.FieldTraceItem>(tr.getFields());
+                Collections.sort(ordered, new Comparator<RowXRayService.FieldTraceItem>() {
+                    @Override
+                    public int compare(RowXRayService.FieldTraceItem a, RowXRayService.FieldTraceItem b) {
+                        int pa = "MATCH".equalsIgnoreCase(safeStr(a.getStatus())) ? 1 : 0;
+                        int pb = "MATCH".equalsIgnoreCase(safeStr(b.getStatus())) ? 1 : 0;
+                        return Integer.compare(pa, pb);
+                    }
+                });
+                int maxFields = 80;
+                for (RowXRayService.FieldTraceItem fi : ordered) {
+                    if (fi == null) continue;
+                    if (onlyMismatches && "MATCH".equalsIgnoreCase(safeStr(fi.getStatus())) && isBlank(fi.getEvalError())) {
+                        continue;
+                    }
+                    if (fieldViews.size() >= maxFields) {
+                        out.put("fieldsTruncated", Boolean.TRUE);
+                        break;
+                    }
+                    Map<String, Object> fm = new LinkedHashMap<String, Object>();
+                    fm.put("targetCol", fi.getTargetCol());
+                    fm.put("mode", fi.getMode());
+                    fm.put("status", fi.getStatus());
+                    if (!isBlank(fi.getSourceCol())) fm.put("sourceCol", fi.getSourceCol());
+                    if (!isBlank(fi.getDictCode())) fm.put("dictCode", fi.getDictCode());
+                    if (!isBlank(fi.getExpr())) fm.put("expr", truncateStr(fi.getExpr(), 200));
+                    if (fi.getRawValue() != null) fm.put("rawValue", truncateStr(fi.getRawValue(), MAX_CELL_STR_LEN));
+                    if (fi.getExpectedValue() != null) fm.put("expectedValue", truncateStr(fi.getExpectedValue(), MAX_CELL_STR_LEN));
+                    if (fi.getActualValue() != null) fm.put("actualValue", truncateStr(fi.getActualValue(), MAX_CELL_STR_LEN));
+                    if (!isBlank(fi.getEvalError())) fm.put("evalError", fi.getEvalError());
+                    if (!isBlank(fi.getDiffNote())) fm.put("diffNote", fi.getDiffNote());
+                    if (fi.getTransformSteps() != null && !fi.getTransformSteps().isEmpty()) {
+                        fm.put("transformSteps", fi.getTransformSteps());
+                    }
+                    fieldViews.add(fm);
+                }
+            }
+            out.put("totalFieldCount", Integer.valueOf(totalFields));
+            out.put("returnedFieldCount", Integer.valueOf(fieldViews.size()));
+            out.put("fields", fieldViews);
+            return out;
+        }
+
+        if ("bucketverify".equals(scope)) {
+            requireNotNull(batchId, "scope=\"bucketVerify\" 必须提供 batchId");
+            String mode = getString(args, "mode").toLowerCase(Locale.ROOT);
+            if (mode.isEmpty()) mode = "verify";
+            if ("repair".equals(mode)) {
+                throw new McpToolRecoveryException("MCP_SAFETY_BLOCKED",
+                        "安全红线拦截：MCP 严禁调用分桶差异回写修复（repair），仅允许只读 verify 核验与 bisect 二分定位；如需修复请由用户在 Web 界面复核后执行。",
+                        null);
+            }
+            String jobCode = getString(args, "jobCode");
+            String targetTable = getString(args, "targetTable");
+
+            if ("verify".equals(mode)) {
+                BucketFingerprintVerifyService.BucketVerifyReq req = new BucketFingerprintVerifyService.BucketVerifyReq();
+                if (!jobCode.isEmpty()) req.setJobCode(jobCode);
+                if (!targetTable.isEmpty()) req.setTargetTable(targetTable);
+                req.setBucketCount(Integer.valueOf(clamp(getInt(args, "bucketCount", 16), 4, 64)));
+                List<String> compareCols = getStringList(args, "compareColumns");
+                if (!compareCols.isEmpty()) req.setCompareColumns(compareCols);
+
+                BucketFingerprintVerifyService.BucketVerifyBatchResult res =
+                        bucketFingerprintVerifyService.runBucketVerify(batchId, req);
+
+                List<Map<String, Object>> tableViews = new ArrayList<Map<String, Object>>();
+                if (res.getTables() != null) {
+                    for (BucketFingerprintVerifyService.TableBucketVerifyResult tb : res.getTables()) {
+                        if (tb == null) continue;
+                        Map<String, Object> tm = new LinkedHashMap<String, Object>();
+                        tm.put("jobCode", tb.getJobCode());
+                        tm.put("jobName", tb.getJobName());
+                        tm.put("targetTable", tb.getTargetTable());
+                        tm.put("pkColumn", tb.getPkColumn());
+                        tm.put("pkIsNumeric", Boolean.valueOf(tb.isPkIsNumeric()));
+                        tm.put("status", tb.getStatus());
+                        tm.put("passed", Boolean.valueOf(tb.isPassed()));
+                        tm.put("sourceTotalRows", Long.valueOf(tb.getSourceTotalRows()));
+                        tm.put("targetTotalRows", Long.valueOf(tb.getTargetTotalRows()));
+                        tm.put("matchedBucketCount", Integer.valueOf(tb.getMatchedBucketCount()));
+                        tm.put("mismatchBucketCount", Integer.valueOf(tb.getMismatchBucketCount()));
+                        if (!isBlank(tb.getSkipReason())) tm.put("skipReason", tb.getSkipReason());
+                        if (!isBlank(tb.getErrorMessage())) tm.put("errorMessage", tb.getErrorMessage());
+                        if (tb.getCompareColumns() != null && !tb.getCompareColumns().isEmpty()) {
+                            tm.put("compareColumns", tb.getCompareColumns());
+                        }
+                        if (tb.getWarnings() != null && !tb.getWarnings().isEmpty()) {
+                            tm.put("warnings", tb.getWarnings());
+                        }
+                        if (tb.getBuckets() != null) {
+                            List<Map<String, Object>> mismatchBuckets = new ArrayList<Map<String, Object>>();
+                            for (BucketFingerprintVerifyService.BucketFingerprintItem bk : tb.getBuckets()) {
+                                if (bk == null || !"MISMATCH".equalsIgnoreCase(bk.getStatus())) continue;
+                                Map<String, Object> bm = new LinkedHashMap<String, Object>();
+                                bm.put("bucketIndex", Integer.valueOf(bk.getBucketIndex()));
+                                bm.put("minPk", bk.getMinPk());
+                                bm.put("maxPk", bk.getMaxPk());
+                                bm.put("minInclusive", Boolean.valueOf(bk.isMinInclusive()));
+                                bm.put("maxInclusive", Boolean.valueOf(bk.isMaxInclusive()));
+                                bm.put("sourceCount", Long.valueOf(bk.getSourceCount()));
+                                bm.put("targetCount", Long.valueOf(bk.getTargetCount()));
+                                bm.put("countDiff", Long.valueOf(bk.getCountDiff()));
+                                if (!isBlank(bk.getMismatchSummary())) bm.put("mismatchSummary", bk.getMismatchSummary());
+                                if (bk.getMismatchColumns() != null && !bk.getMismatchColumns().isEmpty()) {
+                                    bm.put("mismatchColumns", bk.getMismatchColumns());
+                                }
+                                mismatchBuckets.add(bm);
+                            }
+                            if (!mismatchBuckets.isEmpty()) {
+                                tm.put("mismatchBuckets", mismatchBuckets);
+                            }
+                        }
+                        tableViews.add(tm);
+                    }
+                }
+                Map<String, Object> out = new LinkedHashMap<String, Object>();
+                out.put("mode", "verify");
+                out.put("batchId", String.valueOf(batchId));
+                out.put("batchNo", res.getBatchNo());
+                out.put("sourceDbType", res.getSourceDbType());
+                out.put("targetDbType", res.getTargetDbType());
+                out.put("bucketCount", Integer.valueOf(res.getBucketCount()));
+                out.put("verifiedTableCount", Integer.valueOf(res.getVerifiedTableCount()));
+                out.put("passedTableCount", Integer.valueOf(res.getPassedTableCount()));
+                out.put("mismatchTableCount", Integer.valueOf(res.getMismatchTableCount()));
+                out.put("skippedTableCount", Integer.valueOf(res.getSkippedTableCount()));
+                out.put("totalBucketCount", Integer.valueOf(res.getTotalBucketCount()));
+                out.put("mismatchBucketCount", Integer.valueOf(res.getMismatchBucketCount()));
+                out.put("totalSourceRows", Long.valueOf(res.getTotalSourceRows()));
+                out.put("totalTargetRows", Long.valueOf(res.getTotalTargetRows()));
+                out.put("allPassed", Boolean.valueOf(res.isAllPassed()));
+                out.put("elapsedMs", Long.valueOf(res.getElapsedMs()));
+                out.putAll(paginateList("tables", tableViews, page, pageSize));
+                out.put("bisectTip", "发现异常桶后，可调用 scope=\"bucketVerify\", mode=\"bisect\", batchId=\"" + batchId
+                        + "\", targetTable=..., minPk=..., maxPk=... 只读二分定位具体差异行（严禁自动回写）。");
+                return out;
+            }
+
+            if ("bisect".equals(mode)) {
+                String minPk = getString(args, "minPk");
+                String maxPk = getString(args, "maxPk");
+                if (targetTable.isEmpty() && jobCode.isEmpty()) {
+                    throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                            "mode=\"bisect\" 必须提供 targetTable 或 jobCode", null);
+                }
+                requireNotBlank(minPk, "mode=\"bisect\" 必须提供 minPk");
+                requireNotBlank(maxPk, "mode=\"bisect\" 必须提供 maxPk");
+
+                BucketFingerprintVerifyService.BisectReq req = new BucketFingerprintVerifyService.BisectReq();
+                if (!jobCode.isEmpty()) req.setJobCode(jobCode);
+                if (!targetTable.isEmpty()) req.setTargetTable(targetTable);
+                req.setMinPk(minPk);
+                req.setMaxPk(maxPk);
+                if (args.containsKey("pkIsNumeric") && args.get("pkIsNumeric") != null) {
+                    req.setPkIsNumeric(Boolean.valueOf(getBool(args, "pkIsNumeric", false)));
+                }
+                req.setMinInclusive(Boolean.valueOf(getBool(args, "minInclusive", true)));
+                req.setMaxInclusive(Boolean.valueOf(getBool(args, "maxInclusive", true)));
+                req.setMaxDiffRows(Integer.valueOf(clamp(getInt(args, "maxDiffRows", 30), 1, 100)));
+
+                BucketFingerprintVerifyService.BisectResult res =
+                        bucketFingerprintVerifyService.bisectBucket(batchId, req);
+
+                List<Map<String, Object>> compactDiffs = new ArrayList<Map<String, Object>>();
+                if (res.getDiffRows() != null) {
+                    for (BucketFingerprintVerifyService.DiffRowItem dr : res.getDiffRows()) {
+                        if (dr == null) continue;
+                        Map<String, Object> dm = new LinkedHashMap<String, Object>();
+                        dm.put("pkValue", dr.getPkValue());
+                        dm.put("diffType", dr.getDiffType());
+                        if (!isBlank(dr.getSummary())) dm.put("summary", truncateStr(dr.getSummary(), 300));
+                        if (dr.getDiffColumns() != null && !dr.getDiffColumns().isEmpty()) {
+                            List<Map<String, Object>> dcols = new ArrayList<Map<String, Object>>();
+                            for (BucketFingerprintVerifyService.ColumnDiffItem ci : dr.getDiffColumns()) {
+                                if (ci == null) continue;
+                                Map<String, Object> cm = new LinkedHashMap<String, Object>();
+                                cm.put("col", ci.getCol());
+                                cm.put("expected", truncateStr(ci.getExpected(), MAX_CELL_STR_LEN));
+                                cm.put("actual", truncateStr(ci.getActual(), MAX_CELL_STR_LEN));
+                                if (!isBlank(ci.getMappingMode())) cm.put("mappingMode", ci.getMappingMode());
+                                dcols.add(cm);
+                            }
+                            dm.put("diffColumns", dcols);
+                        }
+                        compactDiffs.add(dm);
+                    }
+                }
+                Map<String, Object> out = new LinkedHashMap<String, Object>();
+                out.put("mode", "bisect");
+                out.put("batchId", String.valueOf(batchId));
+                out.put("jobCode", res.getJobCode());
+                out.put("targetTable", res.getTargetTable());
+                out.put("pkColumn", res.getPkColumn());
+                out.put("pkIsNumeric", Boolean.valueOf(res.isPkIsNumeric()));
+                out.put("minPk", res.getMinPk());
+                out.put("maxPk", res.getMaxPk());
+                out.put("totalSteps", Integer.valueOf(res.getTotalSteps()));
+                out.put("prunedSteps", Integer.valueOf(res.getPrunedSteps()));
+                out.put("leafInspections", Integer.valueOf(res.getLeafInspections()));
+                out.put("maxDepthReached", Integer.valueOf(res.getMaxDepthReached()));
+                out.put("totalDiffRows", Integer.valueOf(res.getTotalDiffRows()));
+                out.put("missingCount", Integer.valueOf(res.getMissingCount()));
+                out.put("extraCount", Integer.valueOf(res.getExtraCount()));
+                out.put("valueMismatchCount", Integer.valueOf(res.getValueMismatchCount()));
+                out.put("truncated", Boolean.valueOf(res.isTruncated()));
+                out.put("leafTruncated", Boolean.valueOf(res.isLeafTruncated()));
+                if (res.getWarnings() != null && !res.getWarnings().isEmpty()) out.put("warnings", res.getWarnings());
+                out.put("elapsedMs", Long.valueOf(res.getElapsedMs()));
+                if (res.getBisectPath() != null && !res.getBisectPath().isEmpty()) {
+                    out.put("bisectPath", res.getBisectPath().size() > 30 ? res.getBisectPath().subList(0, 30) : res.getBisectPath());
+                }
+                out.put("diffRows", compactDiffs);
+                out.put("safetyNote", "纯只读二分差异定位，未修改目标库任何数据；如需修复请由用户在 Web 界面确认操作。");
+                return out;
+            }
+
+            throw new McpToolRecoveryException("MCP_ARG_INVALID",
+                    "bucketVerify 不支持的 mode: " + mode + "，仅支持 verify 或 bisect（严禁 repair）", null);
+        }
+
         if ("auditlogs".equals(scope)) {
             String module = getString(args, "module");
             String auditAction = getString(args, "auditAction");
@@ -1780,8 +2582,12 @@ public class McpToolService {
             out.put("unmappedMatchedCount", Integer.valueOf(unmappedMatchedCnt));
             out.put("unmappedHighConfidenceCount", Integer.valueOf(highConfCnt));
             out.putAll(paginateList("items", filtered, page, pageSize));
-            out.put("nextStepTip", "确认高置信度匹配表后，可调用 mig_batch_generate_jobs(projectId=\"" + projectId
-                    + "\", autoSelectMatched=true, minMatchScore=90, validateOnly=true) 预览或批量生成 1:1 任务。");
+            if (unmappedCnt > 0) {
+                out.put("nextStepTip", "确认高置信度匹配表后，可调用 mig_batch_generate_jobs(projectId=\"" + projectId
+                        + "\", autoSelectMatched=true, minMatchScore=90, validateOnly=true) 预览或批量生成 1:1 任务。");
+            } else {
+                out.put("nextStepTip", "源表已全部映射或标记忽略，无需再批量生成 1:1 任务。");
+            }
             return out;
         }
 
@@ -1916,11 +2722,623 @@ public class McpToolService {
                 project = projectService.getById(projectId);
                 fillMissingSchemas(dsl, project);
             }
-            Map<String, Object> rep = runStrictValidationReport(dsl);
+            Map<String, Object> rep = runStrictValidationReport(project, dsl);
+            int errorCount = Boolean.TRUE.equals(rep.get("valid")) ? 0 : 1;
+            int warnCount = 0;
             if (project != null) {
-                rep.put("semanticLint", semanticAnalyzer.lintDsl(project, dsl));
+                Map<String, Object> lint = semanticAnalyzer.lintDsl(project, dsl);
+                rep.put("semanticLint", lint);
+                Object rawWarnings = lint.get("warnings");
+                if (rawWarnings instanceof List) {
+                    List<Map<String, Object>> structuredIssues = new ArrayList<Map<String, Object>>();
+                    for (Object wObj : (List<?>) rawWarnings) {
+                        if (wObj == null) continue;
+                        String msg = String.valueOf(wObj).trim();
+                        if (msg.isEmpty()) continue;
+                        Map<String, Object> issue = buildStructuredLintIssue(msg, dsl, null);
+                        if ("ERROR".equals(issue.get("severity"))) {
+                            errorCount++;
+                        } else {
+                            warnCount++;
+                        }
+                        structuredIssues.add(issue);
+                    }
+                    if (!structuredIssues.isEmpty()) {
+                        rep.put("issues", structuredIssues);
+                    }
+                }
             }
+            rep.put("errorCount", Integer.valueOf(errorCount));
+            rep.put("warnCount", Integer.valueOf(warnCount));
+            rep.put("validationSummary", errorCount == 0 && warnCount == 0
+                    ? "严格校验与语义体检全部通过（0 错误，0 警告）"
+                    : ("发现 " + errorCount + " 个阻断级错误（ERROR）、" + warnCount + " 个提示级警告（WARN）"));
             return rep;
+        }
+
+        if ("batchlint".equals(action)) {
+            requireNotNull(projectId, "action=\"batchLint\" 必须提供 projectId");
+            boolean issuesOnly = getBool(args, "issuesOnly", true);
+            int page = Math.max(1, getInt(args, "page", 1));
+            int pageSize = clamp(getInt(args, "pageSize", 30), 1, 100);
+            List<String> reqJobIdStrs = getStringList(args, "jobIds");
+            Set<Long> filterIds = null;
+            if (!reqJobIdStrs.isEmpty()) {
+                filterIds = new LinkedHashSet<Long>();
+                for (String s : reqJobIdStrs) {
+                    try {
+                        filterIds.add(Long.valueOf(s.trim()));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+
+            MigProject project = projectService.getById(projectId);
+            List<MigMappingJob> allJobs = mappingJobService.listByProject(projectId);
+            Set<String> dictCodesUpper = dictService.listDictCodesUpper(projectId);
+            Map<String, String> idDomainProducerCode = buildIdDomainProducerCodeMap(allJobs);
+
+            // Batch prefetch target metas across selected jobs to keep batchLint fast
+            Map<String, Set<String>> tgtTablesBySchema = new LinkedHashMap<String, Set<String>>();
+            List<MigMappingJob> selectedJobs = new ArrayList<MigMappingJob>();
+            Map<Long, MappingJobDsl> parsedDsls = new HashMap<Long, MappingJobDsl>();
+            for (MigMappingJob job : allJobs) {
+                if (job == null) continue;
+                if (filterIds != null && !filterIds.contains(job.getId())) continue;
+                selectedJobs.add(job);
+                MappingJobDsl dsl = parseDslQuietly(job.getDslJson());
+                if (dsl != null) {
+                    parsedDsls.put(job.getId(), dsl);
+                    if (dsl.getTargets() != null) {
+                        for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+                            if (t == null || isBlank(t.getTable())) continue;
+                            String sc = !isBlank(t.getSchema()) ? t.getSchema().trim() : safeStr(project.getTargetSchema());
+                            tgtTablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(t.getTable().trim());
+                        }
+                    }
+                }
+            }
+            Map<String, TableMeta> prefetchedTargetMetas = new HashMap<String, TableMeta>();
+            for (Map.Entry<String, Set<String>> en : tgtTablesBySchema.entrySet()) {
+                try {
+                    Map<String, TableMeta> batchMeta = metadataService.inspectTablesBatch(
+                            project.getTargetDsId(), en.getKey().isEmpty() ? null : en.getKey(),
+                            new ArrayList<String>(en.getValue()), false);
+                    if (batchMeta != null) {
+                        for (Map.Entry<String, TableMeta> me : batchMeta.entrySet()) {
+                            if (me.getKey() != null && me.getValue() != null) {
+                                prefetchedTargetMetas.put(me.getKey().trim().toLowerCase(Locale.ROOT), me.getValue());
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            int totalJobs = 0;
+            int passedJobs = 0;
+            int errorJobs = 0;
+            int warningJobs = 0;
+            List<Map<String, Object>> resultRows = new ArrayList<Map<String, Object>>();
+
+            for (MigMappingJob job : selectedJobs) {
+                totalJobs++;
+                List<Map<String, Object>> issues = new ArrayList<Map<String, Object>>();
+                int errCnt = 0;
+                int warnCnt = 0;
+                MappingJobDsl dsl = parsedDsls.get(job.getId());
+                if (dsl == null) {
+                    errCnt++;
+                    Map<String, Object> parseErr = new LinkedHashMap<String, Object>();
+                    parseErr.put("severity", "ERROR");
+                    parseErr.put("code", "DSL_PARSE");
+                    parseErr.put("message", "DSL 为空或 JSON 解析失败");
+                    issues.add(parseErr);
+                } else {
+                    try {
+                        MappingJobService.validateDslStrict(dsl, exprValidator, dictCodesUpper, prefetchedTargetMetas);
+                    } catch (BizException be) {
+                        errCnt++;
+                        Map<String, Object> strictIssue = new LinkedHashMap<String, Object>();
+                        strictIssue.put("severity", "ERROR");
+                        strictIssue.put("code", "DSL_STRICT");
+                        strictIssue.put("message", be.getMessage());
+                        issues.add(strictIssue);
+                    }
+                    try {
+                        Map<String, Object> rawLint = semanticAnalyzer.lintDsl(project, dsl);
+                        Object rw = rawLint.get("warnings");
+                        if (rw instanceof List) {
+                            for (Object wObj : (List<?>) rw) {
+                                if (wObj == null) continue;
+                                String msg = String.valueOf(wObj).trim();
+                                if (msg.isEmpty()) continue;
+                                Map<String, Object> item = buildStructuredLintIssue(msg, dsl, idDomainProducerCode);
+                                if ("ERROR".equals(item.get("severity"))) errCnt++;
+                                else warnCnt++;
+                                if (issues.size() < 15) {
+                                    issues.add(item);
+                                }
+                            }
+                        }
+                    } catch (Exception lintEx) {
+                        warnCnt++;
+                        Map<String, Object> w = new LinkedHashMap<String, Object>();
+                        w.put("severity", "WARN");
+                        w.put("code", "LINT_RUNTIME");
+                        w.put("message", "语义体检部分降级: " + lintEx.getMessage());
+                        if (issues.size() < 15) issues.add(w);
+                    }
+                }
+                boolean passed = (errCnt == 0 && warnCnt == 0);
+                if (passed) {
+                    passedJobs++;
+                } else if (errCnt > 0) {
+                    errorJobs++;
+                } else {
+                    warningJobs++;
+                }
+                if (!issuesOnly || !passed) {
+                    Map<String, Object> jr = new LinkedHashMap<String, Object>();
+                    jr.put("jobId", String.valueOf(job.getId()));
+                    jr.put("jobCode", job.getJobCode());
+                    jr.put("jobName", job.getJobName());
+                    jr.put("enabled", job.getEnabled());
+                    jr.put("passed", Boolean.valueOf(passed));
+                    jr.put("errorCount", Integer.valueOf(errCnt));
+                    jr.put("warningCount", Integer.valueOf(warnCnt));
+                    if (!issues.isEmpty()) jr.put("issues", issues);
+                    resultRows.add(jr);
+                }
+            }
+
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("totalJobs", Integer.valueOf(totalJobs));
+            out.put("passedJobs", Integer.valueOf(passedJobs));
+            out.put("errorJobs", Integer.valueOf(errorJobs));
+            out.put("warningJobs", Integer.valueOf(warningJobs));
+            out.put("issuesOnly", Boolean.valueOf(issuesOnly));
+            out.putAll(paginateList("results", resultRows, page, pageSize));
+            return out;
+        }
+
+        if ("chaosscan".equals(action)) {
+            requireNotNull(projectId, "action=\"chaosScan\" 必须提供 projectId");
+            String scanMode = getString(args, "scanMode").toUpperCase(Locale.ROOT);
+            if (!"FULL_SCAN".equals(scanMode)) scanMode = PreflightChaosService.MODE_FAST_SAMPLE;
+            int sampleSize = clamp(getInt(args, "sampleSize", 5000), 100, 50000);
+            boolean includeWidenDdl = getBool(args, "includeWidenDdl", false);
+            int page = Math.max(1, getInt(args, "page", 1));
+            int pageSize = clamp(getInt(args, "pageSize", 30), 1, 100);
+
+            List<String> reqJobIdStrs = getStringList(args, "jobIds");
+            List<String> reqSourceTables = getStringList(args, "sourceTables");
+            if (reqSourceTables.isEmpty()) reqSourceTables = getStringList(args, "tables");
+            if (reqSourceTables.isEmpty()) {
+                String singleTbl = getString(args, "sourceTable");
+                if (!singleTbl.isEmpty()) reqSourceTables = Collections.singletonList(singleTbl);
+            }
+            Set<String> sourceTableFilterLower = new HashSet<String>();
+            for (String t : reqSourceTables) {
+                sourceTableFilterLower.add(t.trim().toLowerCase(Locale.ROOT));
+            }
+
+            List<Long> resolvedJobIds = new ArrayList<Long>();
+            for (String s : reqJobIdStrs) {
+                try {
+                    resolvedJobIds.add(Long.valueOf(s.trim()));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (resolvedJobIds.isEmpty() && !sourceTableFilterLower.isEmpty()) {
+                List<MigMappingJob> allJobs = mappingJobService.listByProject(projectId);
+                for (MigMappingJob j : allJobs) {
+                    if (j == null || isBlank(j.getDslJson())) continue;
+                    MappingJobDsl d = parseDslQuietly(j.getDslJson());
+                    if (d != null && dslReferencesAnySourceTable(d, sourceTableFilterLower)) {
+                        resolvedJobIds.add(j.getId());
+                    }
+                }
+                if (resolvedJobIds.isEmpty()) {
+                    Map<String, Object> empty = new LinkedHashMap<String, Object>();
+                    empty.put("projectId", String.valueOf(projectId));
+                    empty.put("scannedJobs", Integer.valueOf(0));
+                    empty.put("totalRisks", Integer.valueOf(0));
+                    empty.put("risks", Collections.emptyList());
+                    empty.put("hint", "未找到引用指定源表 " + reqSourceTables + " 的映射任务，无法执行映射列级极值体检。");
+                    return empty;
+                }
+            }
+
+            PreflightChaosService.ChaosScanReq scanReq = new PreflightChaosService.ChaosScanReq();
+            scanReq.setMode(scanMode);
+            scanReq.setSampleLimit(Integer.valueOf(sampleSize));
+            if (!resolvedJobIds.isEmpty()) {
+                scanReq.setJobIds(resolvedJobIds);
+            }
+
+            PreflightChaosService.ChaosScanReport report = preflightChaosService.runChaosScan(projectId, scanReq);
+            List<PreflightChaosService.ChaosRiskItem> matchedRisks = new ArrayList<PreflightChaosService.ChaosRiskItem>();
+            if (report.getRisks() != null) {
+                for (PreflightChaosService.ChaosRiskItem r : report.getRisks()) {
+                    if (r == null) continue;
+                    if (!sourceTableFilterLower.isEmpty()
+                            && !sourceTableFilterLower.contains(safeStr(r.getSourceTable()).toLowerCase(Locale.ROOT))) {
+                        continue;
+                    }
+                    matchedRisks.add(r);
+                }
+            }
+
+            List<Map<String, Object>> riskViews = new ArrayList<Map<String, Object>>(matchedRisks.size());
+            for (PreflightChaosService.ChaosRiskItem r : matchedRisks) {
+                Map<String, Object> rm = new LinkedHashMap<String, Object>();
+                rm.put("riskType", r.getRiskType());
+                rm.put("severity", r.getSeverity());
+                rm.put("jobId", r.getJobId() != null ? String.valueOf(r.getJobId()) : null);
+                rm.put("jobCode", r.getJobCode());
+                rm.put("sourceTable", r.getSourceTable());
+                rm.put("sourceColumn", r.getSourceColumn());
+                rm.put("targetTable", r.getTargetTable());
+                rm.put("targetColumn", r.getTargetColumn());
+                rm.put("affectedRows", Long.valueOf(r.getAffectedRows()));
+                rm.put("measuredValue", r.getMeasuredValue());
+                rm.put("targetLimit", r.getTargetLimit());
+                if (r.getRecommendedLength() != null) rm.put("recommendedLength", r.getRecommendedLength());
+                if (r.getRecommendedPrecision() != null) rm.put("recommendedPrecision", r.getRecommendedPrecision());
+                if (r.getRecommendedScale() != null) rm.put("recommendedScale", r.getRecommendedScale());
+                rm.put("canWidenDdl", Boolean.valueOf(r.isCanWidenDdl()));
+                if (!isBlank(r.getSuggestedAction())) rm.put("suggestedAction", r.getSuggestedAction());
+                rm.put("message", r.getMessage());
+                riskViews.add(rm);
+            }
+
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("sourceDbType", report.getSourceDbType());
+            out.put("targetDbType", report.getTargetDbType());
+            out.put("scanMode", report.getScanMode());
+            out.put("sampleLimit", Integer.valueOf(report.getSampleLimit()));
+            out.put("scannedJobs", Integer.valueOf(report.getScannedJobs()));
+            out.put("scannedTables", Integer.valueOf(report.getScannedTables()));
+            out.put("scannedColumns", Integer.valueOf(report.getScannedColumns()));
+            out.put("scannedRows", Long.valueOf(report.getScannedRows()));
+            out.put("totalRisks", Integer.valueOf(matchedRisks.size()));
+            out.put("highRiskCount", Integer.valueOf(report.getHighRiskCount()));
+            out.put("mediumRiskCount", Integer.valueOf(report.getMediumRiskCount()));
+            out.put("riskTypeCounts", report.getRiskTypeCounts());
+            out.put("elapsedMs", Long.valueOf(report.getElapsedMs()));
+            out.putAll(paginateList("risks", riskViews, page, pageSize));
+            if (report.getWarnings() != null && !report.getWarnings().isEmpty()) {
+                out.put("warnings", report.getWarnings().size() > 20 ? report.getWarnings().subList(0, 20) : report.getWarnings());
+            }
+
+            if (includeWidenDdl) {
+                PreflightChaosService.WidenDdlReq widenReq = new PreflightChaosService.WidenDdlReq();
+                for (PreflightChaosService.ChaosRiskItem r : matchedRisks) {
+                    if (!r.isCanWidenDdl()) continue;
+                    if (widenReq.getItems().size() >= 30) break;
+                    PreflightChaosService.WidenDdlItemReq wi = new PreflightChaosService.WidenDdlItemReq();
+                    wi.setTargetSchema(r.getTargetSchema());
+                    wi.setTargetTable(r.getTargetTable());
+                    wi.setTargetColumn(r.getTargetColumn());
+                    wi.setRecommendedLength(r.getRecommendedLength());
+                    wi.setMeasuredLength(r.getMeasuredLength());
+                    wi.setRecommendedPrecision(r.getRecommendedPrecision());
+                    wi.setRecommendedScale(r.getRecommendedScale());
+                    wi.setCanonicalType(r.getCanonicalType());
+                    wi.setCharUsed(r.getCharUsed());
+                    widenReq.getItems().add(wi);
+                }
+                if (!widenReq.getItems().isEmpty()) {
+                    PreflightChaosService.WidenDdlReport ddlRep = preflightChaosService.generateWidenDdl(projectId, widenReq);
+                    Map<String, Object> ddlMap = new LinkedHashMap<String, Object>();
+                    ddlMap.put("targetDialect", ddlRep.getTargetDialect());
+                    ddlMap.put("statementCount", Integer.valueOf(ddlRep.getStatementCount()));
+                    ddlMap.put("combinedSql", ddlRep.getCombinedSql());
+                    ddlMap.put("statements", ddlRep.getStatements());
+                    out.put("widenDdl", ddlMap);
+                }
+            }
+            out.put("safetyNote", "纯只读极值体检与扩列 DDL 预览，未修改任何任务配置（不调用 applyFixes）也未在目标库执行 DDL。");
+            return out;
+        }
+
+        if ("discoverimplicitfk".equals(action)) {
+            requireNotNull(projectId, "action=\"discoverImplicitFk\" 必须提供 projectId");
+            int sampleSize = clamp(getInt(args, "sampleSize", 300), 50, 1000);
+            double minConfidence = Math.max(0.1, Math.min(1.0, getDouble(args, "minConfidence", 0.55)));
+            boolean onlyMappedTables = getBool(args, "onlyMappedTables", true);
+            boolean refresh = getBool(args, "refresh", false);
+            boolean checkOrphans = getBool(args, "checkOrphans", false);
+            String keyword = getString(args, "keyword");
+            int page = Math.max(1, getInt(args, "page", 1));
+            int pageSize = clamp(getInt(args, "pageSize", 30), 1, 100);
+
+            ImplicitFkDiscoveryService.DiscoverRequest req = new ImplicitFkDiscoveryService.DiscoverRequest();
+            req.setSampleSize(Integer.valueOf(sampleSize));
+            req.setMinConfidence(Double.valueOf(minConfidence));
+            req.setOnlyMappedTables(Boolean.valueOf(onlyMappedTables));
+            req.setForceRefresh(Boolean.valueOf(refresh));
+
+            ImplicitFkDiscoveryService.DiscoverResponse resp = implicitFkDiscoveryService.discover(projectId, req);
+            List<ImplicitFkDiscoveryService.ImplicitFkRelation> matchedRels = new ArrayList<ImplicitFkDiscoveryService.ImplicitFkRelation>();
+            List<Map<String, Object>> relViews = new ArrayList<Map<String, Object>>();
+            if (resp.getRelations() != null) {
+                for (ImplicitFkDiscoveryService.ImplicitFkRelation r : resp.getRelations()) {
+                    if (r == null) continue;
+                    if (!matchesFuzzy(keyword, r.getChildTable(), r.getChildColumn(), r.getParentTable(), r.getParentColumn(), r.getChildJobCode(), r.getParentJobCode())) {
+                        continue;
+                    }
+                    matchedRels.add(r);
+                    Map<String, Object> rm = new LinkedHashMap<String, Object>();
+                    rm.put("childTable", r.getChildTable());
+                    rm.put("childColumn", r.getChildColumn());
+                    rm.put("parentTable", r.getParentTable());
+                    rm.put("parentColumn", r.getParentColumn());
+                    rm.put("physicalFk", Boolean.valueOf(r.isPhysicalFk()));
+                    rm.put("confidence", Double.valueOf(r.getConfidence()));
+                    rm.put("inclusionRatio", Double.valueOf(r.getInclusionRatio()));
+                    rm.put("orphanRatio", Double.valueOf(r.getOrphanRatio()));
+                    rm.put("orphanSampleCount", Integer.valueOf(r.getOrphanSampleCount()));
+                    if (!isBlank(r.getChildJobCode())) rm.put("childJobCode", r.getChildJobCode());
+                    if (!isBlank(r.getParentJobCode())) rm.put("parentJobCode", r.getParentJobCode());
+                    rm.put("alreadyInDag", Boolean.valueOf(r.isAlreadyInDag()));
+                    if (r.isWouldCreateCycle()) rm.put("wouldCreateCycle", Boolean.TRUE);
+                    rm.put("canApplyDep", Boolean.valueOf(r.isCanApplyDep()));
+                    if (!isBlank(r.getRecommendedIdLookupExpr())) rm.put("recommendedIdLookupExpr", r.getRecommendedIdLookupExpr());
+                    if (r.getSampleOrphanValues() != null && !r.getSampleOrphanValues().isEmpty()) {
+                        rm.put("sampleOrphanValues", r.getSampleOrphanValues().size() > 5
+                                ? r.getSampleOrphanValues().subList(0, 5) : r.getSampleOrphanValues());
+                    }
+                    relViews.add(rm);
+                }
+            }
+
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("sourceSchema", resp.getSourceSchema());
+            out.put("sourceDbType", resp.getSourceDbType());
+            out.put("fromCache", Boolean.valueOf(resp.isFromCache()));
+            out.put("totalTablesScanned", Integer.valueOf(resp.getTotalTablesScanned()));
+            out.put("discoveredCount", Integer.valueOf(resp.getDiscoveredCount()));
+            out.put("actionableDepCount", Integer.valueOf(resp.getActionableDepCount()));
+            out.put("alreadyInDagCount", Integer.valueOf(resp.getAlreadyInDagCount()));
+            out.put("orphanRiskCount", Integer.valueOf(resp.getOrphanRiskCount()));
+            out.put("physicalFkCount", Integer.valueOf(resp.getPhysicalFkCount()));
+            out.put("elapsedMs", Long.valueOf(resp.getElapsedMs()));
+            out.putAll(paginateList("relations", relViews, page, pageSize));
+
+            if (checkOrphans && !matchedRels.isEmpty()) {
+                List<ImplicitFkDiscoveryService.ImplicitFkRelation> orphanTargets = new ArrayList<ImplicitFkDiscoveryService.ImplicitFkRelation>();
+                for (ImplicitFkDiscoveryService.ImplicitFkRelation r : matchedRels) {
+                    if (r.getOrphanSampleCount() > 0) {
+                        orphanTargets.add(r);
+                        if (orphanTargets.size() >= 5) break;
+                    }
+                }
+                if (orphanTargets.isEmpty()) {
+                    for (int i = 0; i < Math.min(3, matchedRels.size()); i++) {
+                        orphanTargets.add(matchedRels.get(i));
+                    }
+                }
+                List<Map<String, Object>> orphanReports = new ArrayList<Map<String, Object>>();
+                for (ImplicitFkDiscoveryService.ImplicitFkRelation r : orphanTargets) {
+                    try {
+                        ImplicitFkDiscoveryService.OrphanScanRequest oReq = new ImplicitFkDiscoveryService.OrphanScanRequest();
+                        oReq.setChildTable(r.getChildTable());
+                        oReq.setChildColumn(r.getChildColumn());
+                        oReq.setParentTable(r.getParentTable());
+                        oReq.setParentColumn(r.getParentColumn());
+                        oReq.setSampleLimit(Integer.valueOf(10));
+                        ImplicitFkDiscoveryService.OrphanScanResponse oRes = implicitFkDiscoveryService.scanOrphans(projectId, oReq);
+                        Map<String, Object> om = new LinkedHashMap<String, Object>();
+                        om.put("childTable", oRes.getChildTable());
+                        om.put("childColumn", oRes.getChildColumn());
+                        om.put("parentTable", oRes.getParentTable());
+                        om.put("parentColumn", oRes.getParentColumn());
+                        om.put("orphanRowCount", Long.valueOf(oRes.getOrphanRowCount()));
+                        om.put("distinctOrphanKeyCount", Long.valueOf(oRes.getDistinctOrphanKeyCount()));
+                        om.put("countExact", Boolean.valueOf(oRes.isCountExact()));
+                        om.put("countCapped", Boolean.valueOf(oRes.isCountCapped()));
+                        om.put("samples", oRes.getSamples());
+                        orphanReports.add(om);
+                    } catch (Exception ex) {
+                        Map<String, Object> oErr = new LinkedHashMap<String, Object>();
+                        oErr.put("childTable", r.getChildTable());
+                        oErr.put("childColumn", r.getChildColumn());
+                        oErr.put("parentTable", r.getParentTable());
+                        oErr.put("error", ex.getMessage());
+                        orphanReports.add(oErr);
+                    }
+                }
+                out.put("orphanReports", orphanReports);
+            }
+            out.put("safetyNote", "纯只读隐式外键嗅探与孤儿数据扫描，未自动修改任何任务 dependsOn 依赖关系。");
+            return out;
+        }
+
+        if ("validatepostsql".equals(action)) {
+            boolean explainCheck = getBool(args, "explainCheck", false);
+            List<Map<String, Object>> sqlEntries = new ArrayList<Map<String, Object>>();
+
+            Object rawList = args.get("postSqls");
+            if (rawList instanceof Collection) {
+                for (Object item : (Collection<?>) rawList) {
+                    if (sqlEntries.size() >= 20) break;
+                    if (item instanceof Map) {
+                        sqlEntries.add((Map<String, Object>) item);
+                    }
+                }
+            }
+            String singleSql = getString(args, "sql");
+            if (sqlEntries.isEmpty() && !singleSql.isEmpty()) {
+                Map<String, Object> one = new LinkedHashMap<String, Object>();
+                one.put("name", getString(args, "name"));
+                one.put("phase", getString(args, "phase"));
+                one.put("targetTable", getString(args, "targetTable"));
+                one.put("targetSchema", getString(args, "targetSchema"));
+                one.put("sql", singleSql);
+                sqlEntries.add(one);
+            }
+            if (sqlEntries.isEmpty() && jobId != null) {
+                MigMappingJob job = mappingJobService.getById(jobId);
+                if (projectId == null) projectId = job.getProjectId();
+                MappingJobDsl jobDsl = parseDslQuietly(job.getDslJson());
+                if (jobDsl != null && jobDsl.getTargets() != null) {
+                    for (MappingJobDsl.TargetTableSpec t : jobDsl.getTargets()) {
+                        if (t == null || t.getPostSqls() == null) continue;
+                        for (MappingJobDsl.PostSqlSpec ps : t.getPostSqls()) {
+                            if (ps == null || sqlEntries.size() >= 20) continue;
+                            Map<String, Object> e = new LinkedHashMap<String, Object>();
+                            e.put("name", ps.getName());
+                            e.put("phase", MappingJobDsl.normalizePostSqlPhase(ps.getPhase()));
+                            e.put("targetTable", t.getTable());
+                            e.put("targetSchema", t.getSchema());
+                            e.put("sql", ps.getSql());
+                            sqlEntries.add(e);
+                        }
+                    }
+                }
+            }
+            if (sqlEntries.isEmpty()) {
+                throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                        "action=\"validatePostSql\" 必须提供 sql、postSqls 数组或包含 postSqls 的 jobId", null);
+            }
+
+            MigProject project = null;
+            MigDatasource tgtDs = null;
+            DbDialect tgtDialect = null;
+            if (projectId != null) {
+                project = projectService.getById(projectId);
+                if (explainCheck) {
+                    tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+                    tgtDialect = dialectRegistry.get(tgtDs.getDbType());
+                }
+            } else if (explainCheck) {
+                throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                        "开启 explainCheck=true 对目标库做 EXPLAIN 语法预检时必须提供 projectId（或 jobId）", null);
+            }
+
+            int validCount = 0;
+            int invalidCount = 0;
+            List<Map<String, Object>> results = new ArrayList<Map<String, Object>>(sqlEntries.size());
+            for (int i = 0; i < sqlEntries.size(); i++) {
+                Map<String, Object> entry = sqlEntries.get(i);
+                String sql = getString(entry, "sql");
+                String tTable = getString(entry, "targetTable");
+                if (tTable.isEmpty()) tTable = getString(args, "targetTable");
+                String tSchema = getString(entry, "targetSchema");
+                if (tSchema.isEmpty()) tSchema = getString(args, "targetSchema");
+                if (tSchema.isEmpty() && project != null) tSchema = safeStr(project.getTargetSchema());
+                String phase = MappingJobDsl.normalizePostSqlPhase(getString(entry, "phase"));
+                String name = getString(entry, "name");
+
+                PostSqlExecutor.PostSqlValidateResult vr;
+                if (explainCheck && tgtDs != null && tgtDialect != null) {
+                    vr = postSqlExecutor.validate(tgtDs, tgtDialect, tSchema, tTable, sql);
+                } else {
+                    String rendered;
+                    try {
+                        rendered = PostSqlExecutor.renderPlaceholders(sql, tSchema, tTable, "PREVIEW_BATCH");
+                        vr = PostSqlExecutor.validateStatic(rendered);
+                        vr.setRenderedSql(rendered);
+                    } catch (BizException be) {
+                        vr = new PostSqlExecutor.PostSqlValidateResult();
+                        vr.setValid(false);
+                        vr.setError(be.getMessage());
+                    }
+                }
+                if (vr.isValid()) validCount++;
+                else invalidCount++;
+
+                Map<String, Object> rm = new LinkedHashMap<String, Object>();
+                rm.put("index", Integer.valueOf(i));
+                if (!name.isEmpty()) rm.put("name", name);
+                rm.put("phase", phase);
+                if (!tTable.isEmpty()) rm.put("targetTable", tTable);
+                rm.put("valid", Boolean.valueOf(vr.isValid()));
+                if (!isBlank(vr.getStatementType())) rm.put("statementType", vr.getStatementType());
+                if (!isBlank(vr.getRenderedSql())) rm.put("renderedSql", truncateStr(vr.getRenderedSql(), 800));
+                if (vr.getWarnings() != null && !vr.getWarnings().isEmpty()) rm.put("warnings", vr.getWarnings());
+                if (!isBlank(vr.getError())) rm.put("error", vr.getError());
+                rm.put("explainChecked", Boolean.valueOf(vr.isExplainChecked()));
+                if (!isBlank(vr.getExplainError())) rm.put("explainError", vr.getExplainError());
+                results.add(rm);
+            }
+
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            if (projectId != null) out.put("projectId", String.valueOf(projectId));
+            out.put("explainCheck", Boolean.valueOf(explainCheck));
+            out.put("totalChecked", Integer.valueOf(results.size()));
+            out.put("validCount", Integer.valueOf(validCount));
+            out.put("invalidCount", Integer.valueOf(invalidCount));
+            out.put("results", results);
+            out.put("safetyNote", "纯只读静态安全校验与 EXPLAIN 语法预检，绝不实际执行任何清洗 DML。");
+            return out;
+        }
+
+        if ("previewsequences".equals(action)) {
+            requireNotNull(projectId, "action=\"previewSequences\" 必须提供 projectId");
+            boolean refresh = getBool(args, "refresh", false);
+            String keyword = getString(args, "keyword");
+            int limit = clamp(getInt(args, "limit", 30), 1, 100);
+            List<String> reqSeqs = getStringList(args, "sourceSequences");
+
+            List<DdlMigrationService.DdlSequenceSummary> allSummaries = ddlMigrationService.listSourceSequences(projectId, refresh);
+            List<DdlMigrationService.DdlSequenceSummary> filteredSummaries = new ArrayList<DdlMigrationService.DdlSequenceSummary>();
+            Set<String> reqUpper = new HashSet<String>();
+            for (String s : reqSeqs) reqUpper.add(s.trim().toUpperCase(Locale.ROOT));
+
+            List<String> previewNames = new ArrayList<String>();
+            for (DdlMigrationService.DdlSequenceSummary s : allSummaries) {
+                if (s == null || isBlank(s.getSequenceName())) continue;
+                if (!reqUpper.isEmpty() && !reqUpper.contains(s.getSequenceName().trim().toUpperCase(Locale.ROOT))) {
+                    continue;
+                }
+                if (!matchesFuzzy(keyword, s.getSequenceName())) continue;
+                filteredSummaries.add(s);
+                if (previewNames.size() < limit) {
+                    previewNames.add(s.getSequenceName());
+                }
+            }
+
+            List<DdlMigrationService.DdlSequencePreview> previews = Collections.emptyList();
+            String previewNote = null;
+            if (!previewNames.isEmpty()) {
+                DdlMigrationService.DdlSequencePreviewReq seqReq = new DdlMigrationService.DdlSequencePreviewReq();
+                seqReq.setSourceSequences(previewNames);
+                String prefix = getString(args, "targetTablePrefix");
+                if (!prefix.isEmpty()) seqReq.setTargetTablePrefix(prefix);
+                String casePolicy = getString(args, "casePolicy");
+                if (!casePolicy.isEmpty()) seqReq.setCasePolicy(casePolicy.toUpperCase(Locale.ROOT));
+                long startOffset = Math.max(0L, (long) getInt(args, "startOffset", 0));
+                seqReq.setStartOffset(Long.valueOf(startOffset));
+                seqReq.setForceRefresh(Boolean.valueOf(refresh));
+                try {
+                    previews = ddlMigrationService.previewSequences(projectId, seqReq);
+                } catch (BizException be) {
+                    previewNote = be.getMessage();
+                }
+            }
+
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("projectId", String.valueOf(projectId));
+            out.put("totalSourceSequences", Integer.valueOf(allSummaries.size()));
+            out.put("matchedCount", Integer.valueOf(filteredSummaries.size()));
+            out.put("returnedCount", Integer.valueOf(previews.size()));
+            if (filteredSummaries.size() > limit) {
+                out.put("truncated", Boolean.TRUE);
+            }
+            if (previewNote != null) {
+                out.put("previewNote", previewNote);
+                out.put("summaries", filteredSummaries.size() > limit ? filteredSummaries.subList(0, limit) : filteredSummaries);
+            } else {
+                out.put("previews", previews);
+            }
+            out.put("safetyNote", "纯只读源库序列列表与目标方言 CREATE SEQUENCE DDL 预览，未在目标库执行任何建序列语句。");
+            return out;
         }
 
         if ("previewsource".equals(action)) {
@@ -2049,6 +3467,20 @@ public class McpToolService {
             String exprMode = getString(args, "exprMode");
             if (exprMode.isEmpty()) exprMode = "expr";
 
+            List<Map<String, Object>> targetRows = null;
+            Object rawTargetRows = args.get("targetRows");
+            if (rawTargetRows instanceof Collection) {
+                targetRows = new ArrayList<Map<String, Object>>();
+                for (Object item : (Collection<?>) rawTargetRows) {
+                    if (targetRows.size() >= 20) break;
+                    if (item instanceof Map) {
+                        targetRows.add(new LinkedHashMap<String, Object>((Map<String, Object>) item));
+                    } else {
+                        targetRows.add(new LinkedHashMap<String, Object>());
+                    }
+                }
+            }
+
             List<Map<String, Object>> rows = new ArrayList<Map<String, Object>>();
             Object rawRows = args.get("rows");
             if (rawRows instanceof Collection) {
@@ -2059,7 +3491,12 @@ public class McpToolService {
                     }
                 }
             }
-            if (rows.isEmpty()) {
+            int targetCount = targetRows != null ? targetRows.size() : 0;
+            if (targetCount > rows.size()) {
+                while (rows.size() < targetCount && rows.size() < 20) {
+                    rows.add(new LinkedHashMap<String, Object>());
+                }
+            } else if (rows.isEmpty()) {
                 rows.add(new LinkedHashMap<String, Object>());
             }
 
@@ -2081,7 +3518,7 @@ public class McpToolService {
             }
 
             List<TransformEngine.ExprEvalItem> results = mappingJobService.evalExprSandbox(
-                    projectId, expr, exprMode, rows, contextVars);
+                    projectId, expr, exprMode, rows, contextVars, targetRows);
             int passCount = 0;
             int errCount = 0;
             List<Map<String, Object>> compactRes = new ArrayList<Map<String, Object>>(results.size());
@@ -2257,6 +3694,8 @@ public class McpToolService {
         List<String> ignoredTables = getStringList(args, "ignoredTables");
         List<String> unignoreTables = getStringList(args, "unignoreTables");
         String ignoreReason = getString(args, "ignoreReason");
+        Object rawTableSeq = args.get("tableSequence");
+        boolean hasTableSeqUpdate = rawTableSeq instanceof Map;
 
         if (projectId == null) {
             if (!ignoredTables.isEmpty() || !unignoreTables.isEmpty()) {
@@ -2284,6 +3723,12 @@ public class McpToolService {
             MigProject created = projectService.create(req, true);
             Map<String, Object> out = toProjectSummary(created, indexDatasources());
             out.put("operation", "CREATED");
+            if (hasTableSeqUpdate) {
+                TableSequenceConfig tsCfg = objectMapper.convertValue(rawTableSeq, TableSequenceConfig.class);
+                TableSequenceConfig savedTs = tableSequenceService.saveConfig(created.getId(), tsCfg);
+                out.put("tableSequenceUpdated", Boolean.TRUE);
+                out.put("tableSequence", savedTs);
+            }
             return out;
         } else {
             boolean hasMetaUpdate = !name.isEmpty() || !projectCode.isEmpty()
@@ -2293,7 +3738,7 @@ public class McpToolService {
             boolean hasIgnoreUpdate = !ignoredTables.isEmpty() || !unignoreTables.isEmpty();
 
             MigProject current = projectService.getById(projectId);
-            if (hasMetaUpdate || !hasIgnoreUpdate) {
+            if (hasMetaUpdate || (!hasIgnoreUpdate && !hasTableSeqUpdate)) {
                 MigProject req = new MigProject();
                 req.setName(!name.isEmpty() ? name : current.getName());
                 req.setProjectCode(!projectCode.isEmpty() ? projectCode : current.getProjectCode());
@@ -2307,6 +3752,12 @@ public class McpToolService {
                 datasourceService.getEntityRaw(req.getSourceDsId());
                 datasourceService.getEntityRaw(req.getTargetDsId());
                 current = projectService.update(projectId, req, true);
+            }
+
+            TableSequenceConfig savedTs = null;
+            if (hasTableSeqUpdate) {
+                TableSequenceConfig tsCfg = objectMapper.convertValue(rawTableSeq, TableSequenceConfig.class);
+                savedTs = tableSequenceService.saveConfig(projectId, tsCfg);
             }
 
             int ignoredChanged = 0;
@@ -2326,7 +3777,17 @@ public class McpToolService {
             }
 
             Map<String, Object> out = toProjectSummary(current, indexDatasources());
-            out.put("operation", hasIgnoreUpdate && !hasMetaUpdate ? "IGNORED_TABLES_UPDATED" : "UPDATED");
+            String op = "UPDATED";
+            if (!hasMetaUpdate && hasTableSeqUpdate && !hasIgnoreUpdate) {
+                op = "TABLE_SEQUENCE_UPDATED";
+            } else if (!hasMetaUpdate && hasIgnoreUpdate && !hasTableSeqUpdate) {
+                op = "IGNORED_TABLES_UPDATED";
+            }
+            out.put("operation", op);
+            if (hasTableSeqUpdate) {
+                out.put("tableSequenceUpdated", Boolean.TRUE);
+                out.put("tableSequence", savedTs);
+            }
             if (hasIgnoreUpdate) {
                 out.put("ignoredTablesUpdated", Integer.valueOf(ignoredChanged));
                 out.put("unignoredTablesUpdated", Integer.valueOf(unignoredChanged));
@@ -2402,6 +3863,7 @@ public class McpToolService {
         boolean autoFill = getBool(args, "autoFillRemainingFields", false);
         boolean defaultNullFallback = getBool(args, "defaultNullFallback", true);
         boolean confirmTruncate = getBool(args, "confirmTruncate", false);
+        boolean forceSave = getBool(args, "forceSave", false);
         boolean validateOnly = getBool(args, "validateOnly", false);
         String changeNote = getString(args, "changeNote");
 
@@ -2422,10 +3884,11 @@ public class McpToolService {
             autoFilledCount = autoFillRemainingTargetFields(project, dsl, defaultNullFallback);
         }
 
-        Map<String, Object> valReport = runStrictValidationReport(dsl);
-        if (!Boolean.TRUE.equals(valReport.get("valid"))) {
+        Map<String, Object> valReport = runStrictValidationReport(project, dsl);
+        boolean strictValid = Boolean.TRUE.equals(valReport.get("valid"));
+        if (!strictValid && !forceSave) {
             throw new McpToolRecoveryException("DSL_VALIDATION_FAILED",
-                    "映射 DSL 校验未通过: " + valReport.get("errorMessage"),
+                    "映射 DSL 校验未通过: " + valReport.get("errorMessage") + "（若需先保存草稿可显式传 forceSave=true）",
                     valReport);
         }
 
@@ -2433,7 +3896,11 @@ public class McpToolService {
         if (validateOnly) {
             Map<String, Object> preview = new LinkedHashMap<String, Object>();
             preview.put("validateOnly", Boolean.TRUE);
-            preview.put("valid", Boolean.TRUE);
+            preview.put("valid", Boolean.valueOf(strictValid));
+            if (!strictValid) {
+                preview.put("forceSave", Boolean.valueOf(forceSave));
+                preview.put("validationError", valReport.get("errorMessage"));
+            }
             preview.put("autoFilledFieldCount", Integer.valueOf(autoFilledCount));
             if (!lintWarns.isEmpty()) preview.put("warnings", lintWarns);
             preview.put("dsl", compactDslView(dsl));
@@ -2450,9 +3917,15 @@ public class McpToolService {
         req.setDslJson(objectMapper.writeValueAsString(dsl));
         req.setDependsOnJson(objectMapper.writeValueAsString(dsl.getDependsOn() != null ? dsl.getDependsOn() : Collections.emptyList()));
 
-        String note = !changeNote.isEmpty() ? changeNote : "MCP AI 新建映射任务";
-        MigMappingJob saved = mappingJobService.save(req, note, false);
+        String note = !changeNote.isEmpty() ? changeNote : (forceSave ? "MCP AI 强制保存映射任务草稿" : "MCP AI 新建映射任务");
+        MigMappingJob saved = mappingJobService.save(req, note, false, forceSave);
         Map<String, Object> summary = buildCompactSavedJobSummary(saved, dsl, "CREATED", autoFilledCount);
+        if (forceSave) {
+            summary.put("forceSaved", Boolean.TRUE);
+            if (!strictValid) {
+                summary.put("validationWarning", valReport.get("errorMessage"));
+            }
+        }
         if (!lintWarns.isEmpty()) summary.put("warnings", lintWarns);
         return summary;
     }
@@ -2471,49 +3944,176 @@ public class McpToolService {
         Integer rollbackToVersion = getNullableInt(args, "rollbackToVersion");
         Integer expectedVersion = getNullableInt(args, "expectedVersion");
         boolean confirmTruncate = getBool(args, "confirmTruncate", false);
+        boolean forceSave = getBool(args, "forceSave", false);
         boolean autoFill = getBool(args, "autoFillRemainingFields", false);
         boolean defaultNullFallback = getBool(args, "defaultNullFallback", true);
         boolean validateOnly = getBool(args, "validateOnly", false);
         String changeNote = getString(args, "changeNote");
 
-        // 高性能批量启停模式（单条批量 UPDATE，零 CLOB 读写、零快照冗余）
-        if (!batchJobIdStrs.isEmpty() || !batchJobCodes.isEmpty()) {
-            if (args.get("patch") != null || args.get("dsl") != null || rollbackSnapshotId != null || rollbackToVersion != null) {
-                throw new McpToolRecoveryException("MCP_ARG_CONFLICT",
-                        "批量启停（jobIds / jobCodes）不能与 patch、dsl 或 rollback 同时使用", null);
+        boolean hasBatchConfig = args.get("batchConfig") instanceof Map;
+        boolean hasResolveReviews = args.get("resolveFieldReviews") instanceof Map;
+        boolean hasEnableIdMap = args.get("enableIdMapping") instanceof Map;
+        boolean hasPatch = args.get("patch") instanceof Map;
+        boolean hasDsl = args.get("dsl") != null;
+        boolean hasRollback = rollbackSnapshotId != null || rollbackToVersion != null;
+        boolean hasBatchIds = !batchJobIdStrs.isEmpty() || !batchJobCodes.isEmpty();
+
+        // 互斥检查：单任务修改 / 回滚 / 批量改配置 / 审阅消标 / 开启主表对照 / 批量启停不能混用
+        int modeCount = 0;
+        if (hasBatchConfig) modeCount++;
+        if (hasResolveReviews) modeCount++;
+        if (hasEnableIdMap) modeCount++;
+        if (hasPatch || hasDsl) modeCount++;
+        if (hasRollback) modeCount++;
+        if (hasBatchIds && !hasBatchConfig) modeCount++;
+        if (modeCount > 1) {
+            throw new McpToolRecoveryException("MCP_ARG_CONFLICT",
+                    "mig_update_mapping_job 每次调用仅允许选择一种更新模式（patch/dsl、rollback、batchConfig、resolveFieldReviews、enableIdMapping、批量启停彼此互斥）",
+                    null);
+        }
+
+        // 受控模式 1：批量改配置（batchConfig + projectId + jobIds/jobCodes）
+        if (hasBatchConfig) {
+            requireNotNull(projectId, "batchConfig 模式必须提供 projectId");
+            Map<String, Object> bcMap = (Map<String, Object>) args.get("batchConfig");
+            List<String> effIdStrs = !batchJobIdStrs.isEmpty() ? batchJobIdStrs : getStringList(bcMap, "jobIds");
+            List<String> effCodes = !batchJobCodes.isEmpty() ? batchJobCodes : getStringList(bcMap, "jobCodes");
+            if (effIdStrs.isEmpty() && effCodes.isEmpty()) {
+                throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                        "batchConfig 模式必须提供 jobIds 或 jobCodes 指定待批量修改的任务", null);
             }
+            List<MigMappingJob> matchedJobs = resolveMatchedProjectJobs(projectId, effIdStrs, effCodes);
+            if (matchedJobs.isEmpty()) {
+                throw new McpToolRecoveryException("JOB_NOT_FOUND",
+                        "在项目 " + projectId + " 中未匹配到任何待批量改配置的任务", null);
+            }
+            List<Long> matchedIds = new ArrayList<Long>(matchedJobs.size());
+            List<Map<String, Object>> matchedItems = new ArrayList<Map<String, Object>>();
+            for (MigMappingJob j : matchedJobs) {
+                matchedIds.add(j.getId());
+                if (matchedItems.size() < 50) {
+                    Map<String, Object> jm = new LinkedHashMap<String, Object>();
+                    jm.put("jobId", String.valueOf(j.getId()));
+                    jm.put("jobCode", j.getJobCode());
+                    jm.put("jobName", j.getJobName());
+                    matchedItems.add(jm);
+                }
+            }
+
+            MappingJobService.BatchUpdateConfigReq req = new MappingJobService.BatchUpdateConfigReq();
+            req.setJobIds(matchedIds);
+            Map<String, Object> appliedChanges = new LinkedHashMap<String, Object>();
+            String writeMode = getString(bcMap, "writeMode");
+            if (!writeMode.isEmpty()) {
+                req.setWriteMode(writeMode.toUpperCase(Locale.ROOT));
+                appliedChanges.put("writeMode", req.getWriteMode());
+            }
+            String preCleanMode = getString(bcMap, "preCleanMode");
+            if (!preCleanMode.isEmpty()) {
+                req.setPreCleanMode(preCleanMode.toUpperCase(Locale.ROOT));
+                appliedChanges.put("preCleanMode", req.getPreCleanMode());
+            }
+            Integer batchSize = getNullableInt(bcMap, "batchSize");
+            if (batchSize != null && batchSize.intValue() > 0) {
+                req.setBatchSize(batchSize);
+                appliedChanges.put("batchSize", batchSize);
+            }
+            Integer fetchSize = getNullableInt(bcMap, "fetchSize");
+            if (fetchSize != null && fetchSize.intValue() > 0) {
+                req.setFetchSize(fetchSize);
+                appliedChanges.put("fetchSize", fetchSize);
+            }
+            Integer parallelShards = getNullableInt(bcMap, "parallelShards");
+            if (parallelShards != null && parallelShards.intValue() > 0) {
+                req.setParallelShards(parallelShards);
+                appliedChanges.put("parallelShards", parallelShards);
+            }
+            Integer maxDirtyRows = getNullableInt(bcMap, "maxDirtyRows");
+            if (maxDirtyRows != null && maxDirtyRows.intValue() > 0) {
+                req.setMaxDirtyRows(maxDirtyRows);
+                appliedChanges.put("maxDirtyRows", maxDirtyRows);
+            }
+            if (bcMap.containsKey("maxDirtyRatio") && bcMap.get("maxDirtyRatio") != null) {
+                double ratio = getDouble(bcMap, "maxDirtyRatio", -1.0);
+                if (ratio > 0.0 && ratio <= 1.0) {
+                    req.setMaxDirtyRatio(Double.valueOf(ratio));
+                    appliedChanges.put("maxDirtyRatio", Double.valueOf(ratio));
+                }
+            }
+            if (bcMap.containsKey("clearWhereClause") && getBool(bcMap, "clearWhereClause", false)) {
+                req.setClearWhereClause(Boolean.TRUE);
+                appliedChanges.put("clearWhereClause", Boolean.TRUE);
+            } else if (bcMap.containsKey("whereClause") && bcMap.get("whereClause") != null) {
+                String wc = getString(bcMap, "whereClause");
+                if (!wc.isEmpty()) {
+                    req.setWhereClause(wc);
+                    appliedChanges.put("whereClause", wc);
+                }
+            }
+            String onExceedLen = getString(bcMap, "onExceedLen");
+            if (!onExceedLen.isEmpty()) {
+                req.setOnExceedLen(onExceedLen.toUpperCase(Locale.ROOT));
+                appliedChanges.put("onExceedLen", req.getOnExceedLen());
+            }
+            if (appliedChanges.isEmpty()) {
+                throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                        "batchConfig 中未指定任何有效配置修改项（writeMode/preCleanMode/batchSize/fetchSize/parallelShards/maxDirtyRows/maxDirtyRatio/whereClause/clearWhereClause/onExceedLen）",
+                        null);
+            }
+
+            if (validateOnly) {
+                Map<String, Object> out = new LinkedHashMap<String, Object>();
+                out.put("validateOnly", Boolean.TRUE);
+                out.put("operation", "BATCH_CONFIG_PREVIEW");
+                out.put("projectId", String.valueOf(projectId));
+                out.put("matchedCount", Integer.valueOf(matchedIds.size()));
+                out.put("changes", appliedChanges);
+                if ("TRUNCATE".equalsIgnoreCase(req.getPreCleanMode())) {
+                    out.put("warning", "batchConfig 包含高危 preCleanMode=\"TRUNCATE\"，正式保存时必须同步传 confirmTruncate=true。");
+                }
+                out.put("jobs", matchedItems);
+                return out;
+            }
+
+            if ("TRUNCATE".equalsIgnoreCase(req.getPreCleanMode()) && !confirmTruncate) {
+                throw new McpToolRecoveryException("TRUNCATE_CONFIRM_REQUIRED",
+                        "高危安全拦截：batchConfig 将把 " + matchedIds.size()
+                                + " 个任务的 preCleanMode 改为 TRUNCATE（后续迁移将清空目标表）。若用户明确要求，请显式传 confirmTruncate=true。",
+                        McpSchemaBuilder.example("affectedJobCount", Integer.valueOf(matchedIds.size()), "requiredParam", "confirmTruncate=true"));
+            }
+
+            MappingJobService.BatchUpdateConfigResult res = mappingJobService.batchUpdateConfig(projectId, req);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("operation", "BATCH_CONFIG_UPDATED");
+            out.put("projectId", String.valueOf(projectId));
+            out.put("matchedCount", Integer.valueOf(matchedIds.size()));
+            out.put("updatedCount", Integer.valueOf(res.getUpdatedCount()));
+            out.put("skippedCount", Integer.valueOf(res.getSkippedCount()));
+            out.put("changes", appliedChanges);
+            if (res.getErrors() != null && !res.getErrors().isEmpty()) out.put("errors", res.getErrors());
+            out.put("jobs", matchedItems);
+            return out;
+        }
+
+        // 高性能批量启停模式（单条批量 UPDATE，零 CLOB 读写、零快照冗余）
+        if (hasBatchIds) {
             requireNotNull(projectId, "批量启停任务必须提供 projectId");
             if (batchEnabled == null || (batchEnabled.intValue() != 0 && batchEnabled.intValue() != 1)) {
                 throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
                         "批量启停必须提供 enabled=1（启用）或 enabled=0（停用）", null);
             }
-            Set<Long> reqIds = new LinkedHashSet<Long>();
-            for (String s : batchJobIdStrs) {
-                try {
-                    reqIds.add(Long.valueOf(s.trim()));
-                } catch (NumberFormatException ignored) {
-                }
-            }
-            Set<String> reqCodesLower = new LinkedHashSet<String>();
-            for (String c : batchJobCodes) {
-                if (c != null && !c.trim().isEmpty()) reqCodesLower.add(c.trim().toLowerCase(Locale.ROOT));
-            }
-            List<MigMappingJob> summaries = mappingJobService.listSummaryByProject(projectId);
+            List<MigMappingJob> matchedJobs = resolveMatchedProjectJobs(projectId, batchJobIdStrs, batchJobCodes);
             List<Long> matchedIds = new ArrayList<Long>();
             List<Map<String, Object>> matchedItems = new ArrayList<Map<String, Object>>();
-            for (MigMappingJob j : summaries) {
-                boolean hit = reqIds.contains(j.getId())
-                        || (j.getJobCode() != null && reqCodesLower.contains(j.getJobCode().trim().toLowerCase(Locale.ROOT)));
-                if (hit) {
-                    matchedIds.add(j.getId());
-                    Map<String, Object> jm = new LinkedHashMap<String, Object>();
-                    jm.put("jobId", String.valueOf(j.getId()));
-                    jm.put("jobCode", j.getJobCode());
-                    jm.put("jobName", j.getJobName());
-                    jm.put("previousEnabled", j.getEnabled());
-                    jm.put("nextEnabled", batchEnabled);
-                    matchedItems.add(jm);
-                }
+            for (MigMappingJob j : matchedJobs) {
+                matchedIds.add(j.getId());
+                Map<String, Object> jm = new LinkedHashMap<String, Object>();
+                jm.put("jobId", String.valueOf(j.getId()));
+                jm.put("jobCode", j.getJobCode());
+                jm.put("jobName", j.getJobName());
+                jm.put("previousEnabled", j.getEnabled());
+                jm.put("nextEnabled", batchEnabled);
+                matchedItems.add(jm);
             }
             if (matchedIds.isEmpty()) {
                 throw new McpToolRecoveryException("JOB_NOT_FOUND",
@@ -2548,14 +4148,123 @@ public class McpToolService {
                             "expectedVersion", expectedVersion
                     ));
         }
+
+        // 受控模式 2：字段审阅消标/批注（resolveFieldReviews）
+        if (hasResolveReviews) {
+            Map<String, Object> rrMap = (Map<String, Object>) args.get("resolveFieldReviews");
+            List<MappingJobService.FieldReviewResolveItemReq> resolveItems = parseFieldReviewResolveItems(rrMap);
+            if (resolveItems.isEmpty()) {
+                throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
+                        "resolveFieldReviews 必须提供 targetCols（或 items 数组）指定待审阅/批注的字段", null);
+            }
+            if (validateOnly) {
+                Map<String, Object> preview = new LinkedHashMap<String, Object>();
+                preview.put("validateOnly", Boolean.TRUE);
+                preview.put("operation", "FIELD_REVIEWS_RESOLVE_PREVIEW");
+                preview.put("jobId", String.valueOf(existing.getId()));
+                preview.put("jobCode", existing.getJobCode());
+                preview.put("itemCount", Integer.valueOf(resolveItems.size()));
+                preview.put("items", resolveItems);
+                return preview;
+            }
+            MappingJobService.FieldReviewResolveResult res = mappingJobService.resolveJobFieldReviews(
+                    existing.getId(), resolveItems, existing.getProjectId(), expectedVersion);
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("operation", "FIELD_REVIEWS_RESOLVED");
+            out.put("jobId", String.valueOf(existing.getId()));
+            out.put("jobCode", existing.getJobCode());
+            out.put("jobName", existing.getJobName());
+            out.put("updatedCount", Integer.valueOf(res.getUpdatedCount()));
+            out.put("pendingReviewFieldCount", Integer.valueOf(res.getPendingReviewFieldCount()));
+            out.put("remarkedFieldCount", Integer.valueOf(res.getRemarkedFieldCount()));
+            out.put("version", Integer.valueOf(res.getVersion()));
+            return out;
+        }
+
+        // 受控模式 3：一键开启主表对照（enableIdMapping）
+        if (hasEnableIdMap) {
+            Map<String, Object> emMap = (Map<String, Object>) args.get("enableIdMapping");
+            MappingJobService.EnableIdMappingReq req = new MappingJobService.EnableIdMappingReq();
+            req.setProjectId(existing.getProjectId());
+            req.setExpectedVersion(expectedVersion);
+            String domain = getString(emMap, "domain");
+            if (!domain.isEmpty()) req.setDomain(domain);
+            String oldKeyExpr = getString(emMap, "oldKeyExpr");
+            if (!oldKeyExpr.isEmpty()) req.setOldKeyExpr(oldKeyExpr);
+            String targetTable = getString(emMap, "targetTable");
+            if (!targetTable.isEmpty()) req.setTargetTable(targetTable);
+            if (emMap.containsKey("trimOldKey") && emMap.get("trimOldKey") != null) {
+                req.setTrimOldKey(Boolean.valueOf(getBool(emMap, "trimOldKey", false)));
+            }
+            String triggeredBy = getString(emMap, "triggeredByJobName");
+            req.setTriggeredByJobName(!triggeredBy.isEmpty() ? triggeredBy : "MCP");
+            String customNewKeyExpr = getString(emMap, "newKeyExpr");
+
+            if (validateOnly) {
+                Map<String, Object> preview = new LinkedHashMap<String, Object>();
+                preview.put("validateOnly", Boolean.TRUE);
+                preview.put("operation", "ENABLE_ID_MAPPING_PREVIEW");
+                preview.put("jobId", String.valueOf(existing.getId()));
+                preview.put("jobCode", existing.getJobCode());
+                preview.put("jobName", existing.getJobName());
+                preview.put("requestedDomain", domain.isEmpty() ? "(自动推断)" : domain);
+                if (!oldKeyExpr.isEmpty()) preview.put("requestedOldKeyExpr", oldKeyExpr);
+                if (!customNewKeyExpr.isEmpty()) preview.put("requestedNewKeyExpr", customNewKeyExpr);
+                return preview;
+            }
+
+            MappingJobService.IdMapProviderDto res = mappingJobService.enableJobIdMapping(existing.getId(), req);
+            String finalNewKeyExpr = res.getNewKeyExpr();
+            boolean customNewKeyApplied = false;
+            if (!customNewKeyExpr.isEmpty() && !customNewKeyExpr.equals(safeStr(res.getNewKeyExpr()))) {
+                MigMappingJob latest = mappingJobService.getById(existing.getId());
+                MappingJobDsl latestDsl = parseDslQuietly(latest.getDslJson());
+                if (latestDsl != null && latestDsl.getIdMappingOutput() != null) {
+                    latestDsl.getIdMappingOutput().setNewKeyExpr(customNewKeyExpr);
+                    MigProject projForVal = projectService.getById(latest.getProjectId());
+                    Map<String, Object> vr = runStrictValidationReport(projForVal, latestDsl);
+                    if (!Boolean.TRUE.equals(vr.get("valid"))) {
+                        throw new McpToolRecoveryException("DSL_VALIDATION_FAILED",
+                                "自定义 newKeyExpr 校验失败: " + vr.get("errorMessage"), vr);
+                    }
+                    MigMappingJob upd = new MigMappingJob();
+                    upd.setId(latest.getId());
+                    upd.setProjectId(latest.getProjectId());
+                    upd.setJobCode(latest.getJobCode());
+                    upd.setJobName(latest.getJobName());
+                    upd.setEnabled(latest.getEnabled());
+                    upd.setUiLayoutJson(latest.getUiLayoutJson());
+                    upd.setDslJson(objectMapper.writeValueAsString(latestDsl));
+                    upd.setDependsOnJson(latest.getDependsOnJson());
+                    mappingJobService.save(upd, "MCP 开启主表对照并指定 newKeyExpr", false, false);
+                    finalNewKeyExpr = customNewKeyExpr;
+                    customNewKeyApplied = true;
+                }
+            }
+
+            MigMappingJob refreshedAfterIdMap = mappingJobService.getById(existing.getId());
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("operation", "ID_MAPPING_ENABLED");
+            out.put("jobId", String.valueOf(existing.getId()));
+            out.put("jobCode", res.getJobCode());
+            out.put("jobName", res.getJobName());
+            if (refreshedAfterIdMap != null && refreshedAfterIdMap.getVersion() != null) {
+                out.put("version", refreshedAfterIdMap.getVersion());
+            }
+            out.put("idMappingEnabled", Boolean.valueOf(res.isIdMappingEnabled()));
+            out.put("modified", Boolean.valueOf(res.isModified() || customNewKeyApplied));
+            out.put("domain", res.getDomain());
+            out.put("oldKeyExpr", res.getOldKeyExpr());
+            out.put("newKeyExpr", finalNewKeyExpr);
+            out.put("nextStepTip", "子表任务在字段公式中可使用 idLookup('" + safeStr(res.getDomain())
+                    + "', <源外键列>) 翻译新主键，并将本任务编码「" + safeStr(res.getJobCode()) + "」加入子表 dependsOn。");
+            return out;
+        }
+
         MigProject project = projectService.getById(existing.getProjectId());
 
         // 一键回滚至指定历史快照
-        if (rollbackSnapshotId != null || rollbackToVersion != null) {
-            if (args.get("patch") != null || args.get("dsl") != null) {
-                throw new McpToolRecoveryException("MCP_ARG_CONFLICT",
-                        "rollbackSnapshotId/rollbackToVersion 不能与 patch 或 dsl 同时传入", null);
-            }
+        if (hasRollback) {
             MigMappingSnapshot targetSnap = resolveJobSnapshot(existing, rollbackSnapshotId, rollbackToVersion);
             MappingJobDsl snapDsl = parseDslQuietly(targetSnap.getDslJson());
             if (validateOnly) {
@@ -2584,7 +4293,7 @@ public class McpToolService {
         Integer nextEnabled = existing.getEnabled();
         String nextJobName = existing.getJobName();
 
-        if (args.get("dsl") != null) {
+        if (hasDsl) {
             dsl = parseDslArg(args.get("dsl"));
             if (dsl == null) {
                 throw new McpToolRecoveryException("MCP_ARG_INVALID", "dsl 格式无法解析", null);
@@ -2594,7 +4303,7 @@ public class McpToolService {
             } else {
                 dsl.setJobName(nextJobName);
             }
-        } else if (args.get("patch") instanceof Map) {
+        } else if (hasPatch) {
             dsl = parseDslQuietly(existing.getDslJson());
             if (dsl == null) {
                 dsl = new MappingJobDsl();
@@ -2607,7 +4316,8 @@ public class McpToolService {
             }
         } else {
             throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
-                    "更新任务必须提供 patch、dsl 或 rollbackSnapshotId/rollbackToVersion 之一", null);
+                    "更新任务必须提供 patch、dsl、rollbackSnapshotId/rollbackToVersion、batchConfig、resolveFieldReviews 或 enableIdMapping 之一",
+                    null);
         }
 
         dsl.setJobCode(existing.getJobCode());
@@ -2620,10 +4330,11 @@ public class McpToolService {
             autoFilledCount = autoFillRemainingTargetFields(project, dsl, defaultNullFallback);
         }
 
-        Map<String, Object> valReport = runStrictValidationReport(dsl);
-        if (!Boolean.TRUE.equals(valReport.get("valid"))) {
+        Map<String, Object> valReport = runStrictValidationReport(project, dsl);
+        boolean strictValid = Boolean.TRUE.equals(valReport.get("valid"));
+        if (!strictValid && !forceSave) {
             throw new McpToolRecoveryException("DSL_VALIDATION_FAILED",
-                    "修改后的映射 DSL 校验未通过: " + valReport.get("errorMessage"),
+                    "修改后的映射 DSL 校验未通过: " + valReport.get("errorMessage") + "（若需先保存草稿可显式传 forceSave=true）",
                     valReport);
         }
 
@@ -2631,7 +4342,11 @@ public class McpToolService {
         if (validateOnly) {
             Map<String, Object> preview = new LinkedHashMap<String, Object>();
             preview.put("validateOnly", Boolean.TRUE);
-            preview.put("valid", Boolean.TRUE);
+            preview.put("valid", Boolean.valueOf(strictValid));
+            if (!strictValid) {
+                preview.put("forceSave", Boolean.valueOf(forceSave));
+                preview.put("validationError", valReport.get("errorMessage"));
+            }
             preview.put("autoFilledFieldCount", Integer.valueOf(autoFilledCount));
             if (!lintWarns.isEmpty()) preview.put("warnings", lintWarns);
             preview.put("dsl", compactDslView(dsl));
@@ -2650,9 +4365,15 @@ public class McpToolService {
         req.setDslJson(objectMapper.writeValueAsString(dsl));
         req.setDependsOnJson(objectMapper.writeValueAsString(dsl.getDependsOn() != null ? dsl.getDependsOn() : Collections.emptyList()));
 
-        String note = !changeNote.isEmpty() ? changeNote : "MCP AI 增量修改映射任务";
-        MigMappingJob saved = mappingJobService.save(req, note, false);
+        String note = !changeNote.isEmpty() ? changeNote : (forceSave ? "MCP AI 强制保存映射任务草稿" : "MCP AI 增量修改映射任务");
+        MigMappingJob saved = mappingJobService.save(req, note, false, forceSave);
         Map<String, Object> summary = buildCompactSavedJobSummary(saved, dsl, "UPDATED", autoFilledCount);
+        if (forceSave) {
+            summary.put("forceSaved", Boolean.TRUE);
+            if (!strictValid) {
+                summary.put("validationWarning", valReport.get("errorMessage"));
+            }
+        }
         if (!lintWarns.isEmpty()) summary.put("warnings", lintWarns);
         return summary;
     }
@@ -2787,6 +4508,14 @@ public class McpToolService {
                     if (tMap.get("fieldMappings") instanceof List) {
                         upsertTargetFieldMappings(found, (List<?>) tMap.get("fieldMappings"));
                     }
+                    if (tMap.get("postSqls") instanceof List) {
+                        List<?> psList = (List<?>) tMap.get("postSqls");
+                        if (psList.isEmpty()) {
+                            found.setPostSqls(new ArrayList<MappingJobDsl.PostSqlSpec>());
+                        } else {
+                            upsertTargetPostSqls(found, psList);
+                        }
+                    }
                 }
             }
         }
@@ -2874,6 +4603,74 @@ public class McpToolService {
                 removeTargetFieldMappings(dsl.getTargets().get(0), flatCols);
             }
         }
+
+        if (patch.get("upsertPostSqls") instanceof List) {
+            for (Object entryObj : (List<?>) patch.get("upsertPostSqls")) {
+                if (!(entryObj instanceof Map)) continue;
+                Map<String, Object> entry = (Map<String, Object>) entryObj;
+                if (entry.get("postSqls") instanceof List) {
+                    String tId = getString(entry, "targetId");
+                    String tTable = getString(entry, "targetTable");
+                    if (tTable.isEmpty()) tTable = getString(entry, "table");
+                    MappingJobDsl.TargetTableSpec tgt = findTargetSpec(dsl, tId, tTable);
+                    if (tgt == null && dsl.getTargets() != null && dsl.getTargets().size() == 1) {
+                        tgt = dsl.getTargets().get(0);
+                    }
+                    if (tgt == null) {
+                        throw new McpToolRecoveryException("TARGET_NOT_FOUND",
+                                "patch.upsertPostSqls 未找到目标表: " + (!tTable.isEmpty() ? tTable : tId), null);
+                    }
+                    upsertTargetPostSqls(tgt, (List<?>) entry.get("postSqls"));
+                } else {
+                    String tId = getString(entry, "targetId");
+                    String tTable = getString(entry, "targetTable");
+                    MappingJobDsl.TargetTableSpec tgt = (!tId.isEmpty() || !tTable.isEmpty())
+                            ? findTargetSpec(dsl, tId, tTable)
+                            : (dsl.getTargets() != null && !dsl.getTargets().isEmpty() ? dsl.getTargets().get(0) : null);
+                    if (tgt == null) {
+                        throw new McpToolRecoveryException("TARGET_NOT_FOUND",
+                                "patch.upsertPostSqls 未找到目标表: " + (!tTable.isEmpty() ? tTable : tId), null);
+                    }
+                    upsertTargetPostSqls(tgt, Collections.singletonList(entry));
+                }
+            }
+        }
+
+        if (patch.get("removePostSqls") instanceof List) {
+            List<?> rawRem = (List<?>) patch.get("removePostSqls");
+            List<String> flatKeys = new ArrayList<String>();
+            for (Object entryObj : rawRem) {
+                if (entryObj instanceof String) {
+                    String key = ((String) entryObj).trim();
+                    if (!key.isEmpty()) flatKeys.add(key);
+                } else if (entryObj instanceof Map) {
+                    Map<String, Object> entry = (Map<String, Object>) entryObj;
+                    String tId = getString(entry, "targetId");
+                    String tTable = getString(entry, "targetTable");
+                    if (tTable.isEmpty()) tTable = getString(entry, "table");
+                    MappingJobDsl.TargetTableSpec tgt = findTargetSpec(dsl, tId, tTable);
+                    if (tgt == null && dsl.getTargets() != null && dsl.getTargets().size() == 1) {
+                        tgt = dsl.getTargets().get(0);
+                    }
+                    if (tgt == null) {
+                        throw new McpToolRecoveryException("TARGET_NOT_FOUND",
+                                "patch.removePostSqls 未找到目标表: " + (!tTable.isEmpty() ? tTable : tId), null);
+                    }
+                    List<String> keys = new ArrayList<String>();
+                    keys.addAll(getStringList(entry, "ids"));
+                    keys.addAll(getStringList(entry, "names"));
+                    keys.addAll(getStringList(entry, "postSqls"));
+                    String singleId = getString(entry, "id");
+                    if (!singleId.isEmpty()) keys.add(singleId);
+                    String singleName = getString(entry, "name");
+                    if (!singleName.isEmpty()) keys.add(singleName);
+                    removeTargetPostSqls(tgt, keys);
+                }
+            }
+            if (!flatKeys.isEmpty() && dsl.getTargets() != null && !dsl.getTargets().isEmpty()) {
+                removeTargetPostSqls(dsl.getTargets().get(0), flatKeys);
+            }
+        }
         return nextName;
     }
 
@@ -2907,6 +4704,7 @@ public class McpToolService {
         projectService.getById(projectId);
 
         boolean autoSelect = getBool(args, "autoSelectMatched", false);
+        boolean createSkeletonForUnmatched = getBool(args, "createSkeletonForUnmatched", false);
         int minScore = clamp(getInt(args, "minMatchScore", 90), 50, 100);
         String keyword = getString(args, "keyword");
         int limit = clamp(getInt(args, "limit", 100), 1, MAX_BATCH_GENERATE_ITEMS);
@@ -2926,16 +4724,18 @@ public class McpToolService {
                 Map<String, Object> m = (Map<String, Object>) obj;
                 String src = getString(m, "sourceTable");
                 String tgt = getString(m, "targetTable");
-                if (src.isEmpty() || tgt.isEmpty()) continue;
+                if (src.isEmpty()) continue;
                 MappingJobService.BatchGenerateItem it = new MappingJobService.BatchGenerateItem();
                 it.setSourceTable(src);
-                it.setTargetTable(tgt);
+                if (!tgt.isEmpty()) {
+                    it.setTargetTable(tgt);
+                }
                 String jName = getString(m, "jobName");
                 if (!jName.isEmpty()) it.setJobName(jName);
                 items.add(it);
                 if (items.size() >= MAX_BATCH_GENERATE_ITEMS) break;
             }
-        } else if (autoSelect) {
+        } else if (autoSelect || createSkeletonForUnmatched) {
             Set<String> excludedLower = new HashSet<String>();
             for (String ex : getStringList(args, "excludeTables")) {
                 excludedLower.add(ex.toLowerCase(Locale.ROOT));
@@ -2944,22 +4744,32 @@ public class McpToolService {
             if (preview.getItems() != null) {
                 for (MappingJobService.BatchPreviewItem pi : preview.getItems()) {
                     if (pi.isAlreadyMapped() || pi.isIgnored()) continue;
-                    if (isBlank(pi.getMatchedTargetTable())) continue;
-                    if (pi.getMatchScore() == null || pi.getMatchScore().intValue() < minScore) continue;
                     if (excludedLower.contains(pi.getSourceTable().trim().toLowerCase(Locale.ROOT))) continue;
                     if (!matchesFuzzy(keyword, pi.getSourceTable(), pi.getSourceComment(), pi.getMatchedTargetTable())) {
                         continue;
                     }
-                    MappingJobService.BatchGenerateItem it = new MappingJobService.BatchGenerateItem();
-                    it.setSourceTable(pi.getSourceTable());
-                    it.setTargetTable(pi.getMatchedTargetTable());
-                    items.add(it);
+                    boolean matched = !isBlank(pi.getMatchedTargetTable())
+                            && pi.getMatchScore() != null
+                            && pi.getMatchScore().intValue() >= minScore;
+                    if (matched) {
+                        MappingJobService.BatchGenerateItem it = new MappingJobService.BatchGenerateItem();
+                        it.setSourceTable(pi.getSourceTable());
+                        it.setTargetTable(pi.getMatchedTargetTable());
+                        items.add(it);
+                    } else if (createSkeletonForUnmatched) {
+                        MappingJobService.BatchGenerateItem it = new MappingJobService.BatchGenerateItem();
+                        it.setSourceTable(pi.getSourceTable());
+                        it.setTargetTable(null);
+                        items.add(it);
+                    } else {
+                        continue;
+                    }
                     if (items.size() >= limit) break;
                 }
             }
         } else {
             throw new McpToolRecoveryException("MCP_ARG_REQUIRED",
-                    "请传 items 数组 [{sourceTable, targetTable}]，或设 autoSelectMatched=true 自动选取高置信度匹配表",
+                    "请传 items 数组 [{sourceTable, targetTable?}]，或设 autoSelectMatched=true 自动选取高置信度匹配表",
                     McpSchemaBuilder.example("hint", "建议先调 mig_design_and_dryrun(action=\"batchPreview\", projectId=\"" + projectId + "\") 查看推荐匹配情况"));
         }
 
@@ -2978,17 +4788,21 @@ public class McpToolService {
             Set<String> tgtExisting = loadTableNameSetLower(project.getTargetDsId(), project.getTargetSchema());
             List<String> missingSrc = new ArrayList<String>();
             List<String> missingTgt = new ArrayList<String>();
+            int skeletonNoTargetCount = 0;
             List<Map<String, Object>> previewPairs = new ArrayList<Map<String, Object>>(items.size());
             for (MappingJobService.BatchGenerateItem it : items) {
                 boolean sOk = srcExisting.isEmpty() || srcExisting.contains(it.getSourceTable().trim().toLowerCase(Locale.ROOT));
-                boolean tOk = tgtExisting.isEmpty() || tgtExisting.contains(it.getTargetTable().trim().toLowerCase(Locale.ROOT));
+                boolean hasTarget = !isBlank(it.getTargetTable());
+                boolean tOk = !hasTarget || tgtExisting.isEmpty() || tgtExisting.contains(it.getTargetTable().trim().toLowerCase(Locale.ROOT));
                 if (!sOk) missingSrc.add(it.getSourceTable());
-                if (!tOk) missingTgt.add(it.getTargetTable());
+                if (hasTarget && !tOk) missingTgt.add(it.getTargetTable());
+                if (!hasTarget) skeletonNoTargetCount++;
                 Map<String, Object> pm = new LinkedHashMap<String, Object>();
                 pm.put("sourceTable", it.getSourceTable());
-                pm.put("targetTable", it.getTargetTable());
+                pm.put("targetTable", hasTarget ? it.getTargetTable() : null);
+                if (!hasTarget) pm.put("skeletonDisabled", Boolean.TRUE);
                 if (!sOk) pm.put("sourceExists", Boolean.FALSE);
-                if (!tOk) pm.put("targetExists", Boolean.FALSE);
+                if (hasTarget && !tOk) pm.put("targetExists", Boolean.FALSE);
                 if (!isBlank(it.getJobName())) pm.put("jobName", it.getJobName());
                 previewPairs.add(pm);
             }
@@ -2996,6 +4810,10 @@ public class McpToolService {
             out.put("validateOnly", Boolean.TRUE);
             out.put("projectId", String.valueOf(projectId));
             out.put("candidateCount", Integer.valueOf(previewPairs.size()));
+            if (skeletonNoTargetCount > 0) {
+                out.put("noTargetCount", Integer.valueOf(skeletonNoTargetCount));
+                out.put("skeletonNoTargetCount", Integer.valueOf(skeletonNoTargetCount));
+            }
             out.put("writeMode", writeMode.toUpperCase(Locale.ROOT));
             out.put("preCleanMode", preCleanMode.toUpperCase(Locale.ROOT));
             out.put("batchSize", Integer.valueOf(batchSize));
@@ -3030,6 +4848,8 @@ public class McpToolService {
         out.put("projectId", String.valueOf(projectId));
         out.put("requestedCount", Integer.valueOf(items.size()));
         out.put("createdCount", Integer.valueOf(res.getCreatedCount()));
+        out.put("emptyFieldCount", Integer.valueOf(res.getEmptyFieldCount()));
+        out.put("noTargetCount", Integer.valueOf(res.getNoTargetCount()));
         out.put("skippedCount", Integer.valueOf(res.getSkippedCount()));
         out.put("failedCount", Integer.valueOf(res.getFailedCount()));
         out.put("createdJobCodes", res.getCreatedJobCodes());
@@ -3267,16 +5087,62 @@ public class McpToolService {
     }
 
     private Map<String, Object> runStrictValidationReport(MappingJobDsl dsl) {
+        return runStrictValidationReport(null, dsl);
+    }
+
+    private Map<String, Object> runStrictValidationReport(MigProject project, MappingJobDsl dsl) {
         Map<String, Object> rep = new LinkedHashMap<String, Object>();
         try {
-            MappingJobService.validateDslStrict(dsl, exprValidator);
+            if (project != null) {
+                Set<String> dictCodesUpper = null;
+                try {
+                    dictCodesUpper = dictService.listDictCodesUpper(project.getId());
+                } catch (Exception ignored) {
+                }
+                Map<String, TableMeta> targetMetas = loadTargetTableMetasLower(project, dsl);
+                MappingJobService.validateDslStrict(dsl, exprValidator, dictCodesUpper, targetMetas);
+            } else {
+                MappingJobService.validateDslStrict(dsl, exprValidator);
+            }
             rep.put("valid", Boolean.TRUE);
         } catch (Exception e) {
             rep.put("valid", Boolean.FALSE);
             rep.put("errorMessage", e.getMessage());
-            rep.put("hint", "请检查 source 模式/表名/ON条件、targets 字段映射及 Aviator 表达式语法（判空用 nil、字符串用单引号）");
+            rep.put("hint", "请检查 source 模式/表名/ON条件、targets 字段映射、字典编码、目标表列、postSqls 及 Aviator 表达式语法（判空用 nil、字符串用单引号）");
         }
         return rep;
+    }
+
+    private Map<String, TableMeta> loadTargetTableMetasLower(MigProject project, MappingJobDsl dsl) {
+        if (project == null || project.getTargetDsId() == null || dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            return null;
+        }
+        Map<String, Set<String>> tablesBySchema = new LinkedHashMap<String, Set<String>>();
+        for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+            if (t == null || isBlank(t.getTable())) continue;
+            String sc = !isBlank(t.getSchema()) ? t.getSchema().trim() : safeStr(project.getTargetSchema());
+            tablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(t.getTable().trim());
+        }
+        if (tablesBySchema.isEmpty()) {
+            return null;
+        }
+        Map<String, TableMeta> out = new HashMap<String, TableMeta>();
+        for (Map.Entry<String, Set<String>> en : tablesBySchema.entrySet()) {
+            try {
+                Map<String, TableMeta> batch = metadataService.inspectTablesBatch(
+                        project.getTargetDsId(), en.getKey().isEmpty() ? null : en.getKey(),
+                        new ArrayList<String>(en.getValue()), false);
+                if (batch != null) {
+                    for (Map.Entry<String, TableMeta> me : batch.entrySet()) {
+                        if (me.getKey() != null && me.getValue() != null) {
+                            out.put(me.getKey().trim().toLowerCase(Locale.ROOT), me.getValue());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return out.isEmpty() ? null : out;
     }
 
     @SuppressWarnings("unchecked")
@@ -3353,6 +5219,25 @@ public class McpToolService {
                 }
                 if (t.getRowExplode() != null && t.getRowExplode().isEnabled()) {
                     tm.put("rowExplode", t.getRowExplode());
+                }
+                if (t.getPostSqls() != null && !t.getPostSqls().isEmpty()) {
+                    List<Map<String, Object>> postSqlViews = new ArrayList<Map<String, Object>>(t.getPostSqls().size());
+                    for (MappingJobDsl.PostSqlSpec ps : t.getPostSqls()) {
+                        if (ps == null) continue;
+                        Map<String, Object> pm = new LinkedHashMap<String, Object>();
+                        pm.put("id", ps.getId());
+                        pm.put("name", ps.getName());
+                        pm.put("phase", MappingJobDsl.normalizePostSqlPhase(ps.getPhase()));
+                        pm.put("enabled", Boolean.valueOf(ps.isEnabled()));
+                        pm.put("sql", ps.getSql());
+                        pm.put("onError", !isBlank(ps.getOnError()) ? ps.getOnError().trim().toUpperCase(Locale.ROOT) : "FAIL_JOB");
+                        pm.put("runWhenZeroRows", Boolean.valueOf(ps.isRunWhenZeroRows()));
+                        pm.put("timeoutSec", Integer.valueOf(ps.getTimeoutSec() > 0 ? ps.getTimeoutSec() : 300));
+                        postSqlViews.add(pm);
+                    }
+                    if (!postSqlViews.isEmpty()) {
+                        tm.put("postSqls", postSqlViews);
+                    }
                 }
                 int effectiveFields = MappingJobDsl.effectiveFieldMappings(t).size();
                 int totalRawFields = t.getFieldMappings() != null ? t.getFieldMappings().size() : 0;
@@ -3551,6 +5436,16 @@ public class McpToolService {
                 if (t.getWriteStrategy() == null) t.setWriteStrategy(new MappingJobDsl.WriteStrategySpec());
                 if (isBlank(t.getRouteCondition())) t.setRouteCondition("true");
                 if (t.getFieldMappings() == null) t.setFieldMappings(new ArrayList<MappingJobDsl.FieldMappingSpec>());
+                if (t.getPostSqls() != null && !t.getPostSqls().isEmpty()) {
+                    List<MappingJobDsl.PostSqlSpec> normalizedPs = new ArrayList<MappingJobDsl.PostSqlSpec>(t.getPostSqls().size());
+                    int psIdx = 1;
+                    for (MappingJobDsl.PostSqlSpec ps : t.getPostSqls()) {
+                        if (ps == null) continue;
+                        normalizePostSqlSpec(ps, psIdx++);
+                        normalizedPs.add(ps);
+                    }
+                    t.setPostSqls(normalizedPs);
+                }
             }
         }
     }
@@ -3691,6 +5586,11 @@ public class McpToolService {
             }
             if (!Objects.equals(writeJsonQuietly(ta.getRowExplode()), writeJsonQuietly(tb.getRowExplode()))) {
                 metaDiff.put("rowExplode", McpSchemaBuilder.example("before", ta.getRowExplode(), "after", tb.getRowExplode()));
+            }
+            List<Map<String, Object>> psBefore = normalizePostSqlsForDiff(ta.getPostSqls());
+            List<Map<String, Object>> psAfter = normalizePostSqlsForDiff(tb.getPostSqls());
+            if (!Objects.equals(writeJsonQuietly(psBefore), writeJsonQuietly(psAfter))) {
+                metaDiff.put("postSqls", McpSchemaBuilder.example("before", psBefore, "after", psAfter));
             }
 
             Map<String, MappingJobDsl.FieldMappingSpec> fmA = indexFieldsByTargetCol(ta.getFieldMappings());
@@ -4093,6 +5993,20 @@ public class McpToolService {
     }
 
     private static String buildAuditResource(String toolName, Map<String, Object> args) {
+        if (args.get("batchConfig") instanceof Map) {
+            String pid = getString(args, "projectId");
+            return toolName + ":batchConfig" + (!pid.isEmpty() ? ("#project:" + pid) : "");
+        }
+        if (args.get("resolveFieldReviews") instanceof Map) {
+            String jid = getString(args, "jobId");
+            String jc = getString(args, "jobCode");
+            return toolName + ":resolveFieldReviews" + (!jid.isEmpty() ? ("#" + jid) : (!jc.isEmpty() ? (":" + jc) : ""));
+        }
+        if (args.get("enableIdMapping") instanceof Map) {
+            String jid = getString(args, "jobId");
+            String jc = getString(args, "jobCode");
+            return toolName + ":enableIdMapping" + (!jid.isEmpty() ? ("#" + jid) : (!jc.isEmpty() ? (":" + jc) : ""));
+        }
         String jobName = getString(args, "jobName");
         if (!jobName.isEmpty()) return toolName + ":" + jobName;
         String name = getString(args, "name");
@@ -4106,6 +6020,327 @@ public class McpToolService {
         String projectId = getString(args, "projectId");
         if (!projectId.isEmpty()) return toolName + "#project:" + projectId;
         return toolName;
+    }
+
+    private Map<String, Object> toTableSequenceSummary(TableSequenceConfig cfg) {
+        Map<String, Object> m = new LinkedHashMap<String, Object>();
+        if (cfg == null) {
+            m.put("enabled", Boolean.FALSE);
+            return m;
+        }
+        m.put("enabled", Boolean.valueOf(cfg.isEnabled()));
+        if (!isBlank(cfg.getSchema())) m.put("schema", cfg.getSchema());
+        if (!isBlank(cfg.getTableName())) m.put("tableName", cfg.getTableName());
+        if (!isBlank(cfg.getCodeColumn())) m.put("codeColumn", cfg.getCodeColumn());
+        if (!isBlank(cfg.getValueColumn())) m.put("valueColumn", cfg.getValueColumn());
+        if (!isBlank(cfg.getPrefixColumn())) m.put("prefixColumn", cfg.getPrefixColumn());
+        if (!isBlank(cfg.getLengthColumn())) m.put("lengthColumn", cfg.getLengthColumn());
+        m.put("valueMode", cfg.normalizedValueMode());
+        m.put("autoSync", Boolean.valueOf(cfg.isAutoSync()));
+        return m;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void upsertTargetPostSqls(MappingJobDsl.TargetTableSpec tgt, List<?> items) {
+        if (tgt.getPostSqls() == null) {
+            tgt.setPostSqls(new ArrayList<MappingJobDsl.PostSqlSpec>());
+        }
+        int seq = tgt.getPostSqls().size() + 1;
+        for (Object obj : items) {
+            if (obj == null) continue;
+            MappingJobDsl.PostSqlSpec ps;
+            if (obj instanceof Map) {
+                Map<String, Object> m = (Map<String, Object>) obj;
+                ps = new MappingJobDsl.PostSqlSpec();
+                String idVal = getString(m, "id");
+                if (!idVal.isEmpty()) ps.setId(idVal);
+                String nameVal = getString(m, "name");
+                if (!nameVal.isEmpty()) ps.setName(nameVal);
+                String phaseVal = getString(m, "phase");
+                ps.setPhase(MappingJobDsl.normalizePostSqlPhase(phaseVal));
+                ps.setEnabled(getBool(m, "enabled", true));
+                ps.setSql(m.get("sql") != null ? String.valueOf(m.get("sql")) : "");
+                String onErrorVal = getString(m, "onError");
+                ps.setOnError(!onErrorVal.isEmpty() ? onErrorVal.toUpperCase(Locale.ROOT) : "FAIL_JOB");
+                ps.setRunWhenZeroRows(getBool(m, "runWhenZeroRows", false));
+                int timeoutVal = getInt(m, "timeoutSec", 300);
+                ps.setTimeoutSec(timeoutVal > 0 ? timeoutVal : 300);
+            } else {
+                ps = objectMapper.convertValue(obj, MappingJobDsl.PostSqlSpec.class);
+            }
+            if (ps == null) continue;
+
+            String incomingId = !isBlank(ps.getId()) ? ps.getId().trim() : "";
+            String incomingName = !isBlank(ps.getName()) ? ps.getName().trim() : "";
+            int matchedIdx = -1;
+            for (int i = 0; i < tgt.getPostSqls().size(); i++) {
+                MappingJobDsl.PostSqlSpec ex = tgt.getPostSqls().get(i);
+                if (ex == null) continue;
+                if (!incomingId.isEmpty() && !isBlank(ex.getId()) && incomingId.equalsIgnoreCase(ex.getId().trim())) {
+                    matchedIdx = i;
+                    break;
+                }
+            }
+            if (matchedIdx < 0 && !incomingName.isEmpty()) {
+                for (int i = 0; i < tgt.getPostSqls().size(); i++) {
+                    MappingJobDsl.PostSqlSpec ex = tgt.getPostSqls().get(i);
+                    if (ex == null) continue;
+                    if (!isBlank(ex.getName()) && incomingName.equalsIgnoreCase(ex.getName().trim())) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (matchedIdx >= 0) {
+                MappingJobDsl.PostSqlSpec prev = tgt.getPostSqls().get(matchedIdx);
+                if (incomingId.isEmpty() && prev != null && !isBlank(prev.getId())) {
+                    ps.setId(prev.getId());
+                }
+                normalizePostSqlSpec(ps, seq++);
+                tgt.getPostSqls().set(matchedIdx, ps);
+            } else {
+                normalizePostSqlSpec(ps, seq++);
+                tgt.getPostSqls().add(ps);
+            }
+        }
+    }
+
+    private void removeTargetPostSqls(MappingJobDsl.TargetTableSpec tgt, List<String> keys) {
+        if (tgt == null || tgt.getPostSqls() == null || keys == null || keys.isEmpty()) {
+            return;
+        }
+        Set<String> remLower = new HashSet<String>();
+        for (String k : keys) {
+            if (k != null && !k.trim().isEmpty()) {
+                remLower.add(k.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        List<MappingJobDsl.PostSqlSpec> kept = new ArrayList<MappingJobDsl.PostSqlSpec>();
+        for (MappingJobDsl.PostSqlSpec ps : tgt.getPostSqls()) {
+            if (ps == null) continue;
+            String idLow = !isBlank(ps.getId()) ? ps.getId().trim().toLowerCase(Locale.ROOT) : "";
+            String nameLow = !isBlank(ps.getName()) ? ps.getName().trim().toLowerCase(Locale.ROOT) : "";
+            if ((!idLow.isEmpty() && remLower.contains(idLow)) || (!nameLow.isEmpty() && remLower.contains(nameLow))) {
+                continue;
+            }
+            kept.add(ps);
+        }
+        tgt.setPostSqls(kept);
+    }
+
+    private static void normalizePostSqlSpec(MappingJobDsl.PostSqlSpec ps, int fallbackIdx) {
+        if (ps == null) return;
+        if (isBlank(ps.getId())) {
+            ps.setId("ps_" + System.currentTimeMillis() + "_" + fallbackIdx);
+        } else {
+            ps.setId(ps.getId().trim());
+        }
+        ps.setPhase(MappingJobDsl.normalizePostSqlPhase(ps.getPhase()));
+        if (isBlank(ps.getOnError())) {
+            ps.setOnError("FAIL_JOB");
+        } else {
+            ps.setOnError(ps.getOnError().trim().toUpperCase(Locale.ROOT));
+        }
+        if (ps.getTimeoutSec() <= 0) {
+            ps.setTimeoutSec(300);
+        }
+    }
+
+    private static List<Map<String, Object>> normalizePostSqlsForDiff(List<MappingJobDsl.PostSqlSpec> list) {
+        if (list == null || list.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(list.size());
+        for (MappingJobDsl.PostSqlSpec ps : list) {
+            if (ps == null) continue;
+            Map<String, Object> m = new LinkedHashMap<String, Object>();
+            m.put("id", safeStr(ps.getId()));
+            m.put("name", safeStr(ps.getName()));
+            m.put("phase", MappingJobDsl.normalizePostSqlPhase(ps.getPhase()));
+            m.put("enabled", Boolean.valueOf(ps.isEnabled()));
+            m.put("sql", safeStr(ps.getSql()));
+            m.put("onError", !isBlank(ps.getOnError()) ? ps.getOnError().trim().toUpperCase(Locale.ROOT) : "FAIL_JOB");
+            m.put("runWhenZeroRows", Boolean.valueOf(ps.isRunWhenZeroRows()));
+            m.put("timeoutSec", Integer.valueOf(ps.getTimeoutSec() > 0 ? ps.getTimeoutSec() : 300));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private List<MigMappingJob> resolveMatchedProjectJobs(Long projectId, List<String> idStrs, List<String> codes) {
+        Set<Long> reqIds = new LinkedHashSet<Long>();
+        for (String s : idStrs) {
+            try {
+                reqIds.add(Long.valueOf(s.trim()));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        Set<String> reqCodesLower = new LinkedHashSet<String>();
+        for (String c : codes) {
+            if (c != null && !c.trim().isEmpty()) {
+                reqCodesLower.add(c.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        List<MigMappingJob> summaries = mappingJobService.listSummaryByProject(projectId);
+        List<MigMappingJob> matched = new ArrayList<MigMappingJob>();
+        for (MigMappingJob j : summaries) {
+            if (j == null) continue;
+            boolean hit = reqIds.contains(j.getId())
+                    || (j.getJobCode() != null && reqCodesLower.contains(j.getJobCode().trim().toLowerCase(Locale.ROOT)));
+            if (hit) {
+                matched.add(j);
+            }
+        }
+        return matched;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<MappingJobService.FieldReviewResolveItemReq> parseFieldReviewResolveItems(Map<String, Object> rrMap) {
+        List<MappingJobService.FieldReviewResolveItemReq> out = new ArrayList<MappingJobService.FieldReviewResolveItemReq>();
+        if (rrMap == null) return out;
+
+        if (rrMap.get("items") instanceof Collection) {
+            for (Object obj : (Collection<?>) rrMap.get("items")) {
+                if (!(obj instanceof Map)) continue;
+                Map<String, Object> im = (Map<String, Object>) obj;
+                MappingJobService.FieldReviewResolveItemReq req = new MappingJobService.FieldReviewResolveItemReq();
+                req.setTargetIdx(getNullableInt(im, "targetIdx"));
+                String tbl = getString(im, "targetTable");
+                if (!tbl.isEmpty()) req.setTargetTable(tbl);
+                req.setRowIdx(getNullableInt(im, "rowIdx"));
+                String col = getString(im, "targetCol");
+                if (!col.isEmpty()) req.setTargetCol(col);
+                String status = getString(im, "reviewStatus");
+                if (!status.isEmpty()) req.setReviewStatus(status.toUpperCase(Locale.ROOT));
+                if (im.containsKey("remark")) {
+                    req.setRemark(im.get("remark") != null ? String.valueOf(im.get("remark")) : "");
+                }
+                if (im.containsKey("keepExistingRemark") && im.get("keepExistingRemark") != null) {
+                    req.setKeepExistingRemark(Boolean.valueOf(getBool(im, "keepExistingRemark", false)));
+                }
+                out.add(req);
+            }
+            return out;
+        }
+
+        String targetTable = getString(rrMap, "targetTable");
+        Integer targetIdx = getNullableInt(rrMap, "targetIdx");
+        String reviewStatus = getString(rrMap, "reviewStatus");
+        boolean hasRemarkKey = rrMap.containsKey("remark");
+        String remarkVal = hasRemarkKey && rrMap.get("remark") != null ? String.valueOf(rrMap.get("remark")) : (hasRemarkKey ? "" : null);
+        Boolean keepExisting = (rrMap.containsKey("keepExistingRemark") && rrMap.get("keepExistingRemark") != null)
+                ? Boolean.valueOf(getBool(rrMap, "keepExistingRemark", false)) : null;
+
+        List<String> targetCols = new ArrayList<String>(getStringList(rrMap, "targetCols"));
+        String singleCol = getString(rrMap, "targetCol");
+        if (!singleCol.isEmpty() && !targetCols.contains(singleCol)) {
+            targetCols.add(singleCol);
+        }
+        for (String col : targetCols) {
+            MappingJobService.FieldReviewResolveItemReq req = new MappingJobService.FieldReviewResolveItemReq();
+            if (targetIdx != null) req.setTargetIdx(targetIdx);
+            if (!targetTable.isEmpty()) req.setTargetTable(targetTable);
+            req.setTargetCol(col);
+            if (!reviewStatus.isEmpty()) req.setReviewStatus(reviewStatus.toUpperCase(Locale.ROOT));
+            if (hasRemarkKey) req.setRemark(remarkVal);
+            if (keepExisting != null) req.setKeepExistingRemark(keepExisting);
+            out.add(req);
+        }
+        return out;
+    }
+
+    private Map<String, String> buildIdDomainProducerCodeMap(List<MigMappingJob> jobs) {
+        Map<String, String> map = new HashMap<String, String>();
+        if (jobs == null) return map;
+        for (MigMappingJob j : jobs) {
+            if (j == null || isBlank(j.getDslJson()) || isBlank(j.getJobCode())) continue;
+            MappingJobDsl d = parseDslQuietly(j.getDslJson());
+            if (d != null && d.getIdMappingOutput() != null && d.getIdMappingOutput().isEnabled()
+                    && !isBlank(d.getIdMappingOutput().getDomain())) {
+                map.put(d.getIdMappingOutput().getDomain().trim().toLowerCase(Locale.ROOT), j.getJobCode().trim());
+            }
+        }
+        return map;
+    }
+
+    private Map<String, Object> buildStructuredLintIssue(String msg, MappingJobDsl dsl, Map<String, String> idDomainProducerCode) {
+        boolean isTableSeqMsg = msg.contains("tableSeq");
+        boolean isTableSeqUnconfigured = isTableSeqMsg && (msg.contains("尚未启用") || msg.contains("未配置"));
+        boolean isTableSeqInvalidArg = isTableSeqMsg
+                && (msg.contains("参数") || msg.contains("补零宽度") || msg.contains("超出合法范围") || msg.contains("不能为空") || msg.contains("非法"));
+        boolean isTgtCycle = msg.contains("循环引用") || msg.contains("循环依赖");
+        boolean isTgtSelfRef = msg.contains("自引用");
+        boolean isTgtInvalidScope = msg.contains("$tgt")
+                && (msg.contains("仅可在") || msg.contains("禁止引用 $tgt"));
+        boolean isTgtMissingCol = msg.contains("$tgt")
+                && (msg.contains("未映射") || msg.contains("不存在"));
+        boolean isTgtDepErr = isTgtCycle || isTgtSelfRef || isTgtInvalidScope || isTgtMissingCol;
+        boolean isErr = msg.contains("不存在") || msg.contains("未定义") || msg.contains("语法错误") || msg.contains("缺失")
+                || isTableSeqUnconfigured || isTableSeqInvalidArg || isTgtDepErr;
+        String code = isTableSeqUnconfigured ? "TABLE_SEQ_UNCONFIGURED"
+                : isTableSeqInvalidArg ? "TABLE_SEQ_INVALID_ARG"
+                : isTgtCycle ? "TARGET_DERIVE_CYCLE"
+                : isTgtSelfRef ? "TARGET_DERIVE_SELF_REF"
+                : isTgtInvalidScope ? "TARGET_REF_INVALID_SCOPE"
+                : isTgtMissingCol ? "TARGET_DERIVE_MISSING_COL"
+                : msg.contains("idLookup") ? "ID_LOOKUP_DEP"
+                : msg.contains("dict") ? "DICT_MISSING"
+                : msg.contains("$ctx") ? "CTX_UNDECLARED"
+                : "SERVER_LINT";
+        Map<String, Object> item = new LinkedHashMap<String, Object>();
+        item.put("severity", isErr ? "ERROR" : "WARN");
+        item.put("code", code);
+        item.put("message", msg);
+        if (msg.contains("idLookup") && idDomainProducerCode != null && !idDomainProducerCode.isEmpty()) {
+            Matcher dm = LINT_ID_LOOKUP_DOMAIN_PATTERN.matcher(msg);
+            if (dm.find()) {
+                String producer = idDomainProducerCode.get(dm.group(1).trim().toLowerCase(Locale.ROOT));
+                boolean alreadyDepends = false;
+                if (producer != null && dsl != null && dsl.getDependsOn() != null) {
+                    for (String dep : dsl.getDependsOn()) {
+                        if (dep != null && dep.trim().equalsIgnoreCase(producer)) {
+                            alreadyDepends = true;
+                            break;
+                        }
+                    }
+                }
+                boolean isSelf = producer != null && dsl != null && dsl.getJobCode() != null
+                        && dsl.getJobCode().trim().equalsIgnoreCase(producer);
+                if (producer != null && !alreadyDepends && !isSelf) {
+                    item.put("missingDependsOnJobCode", producer);
+                    item.put("suggestion", "建议将上游任务「" + producer + "」加入前置依赖 dependsOn");
+                }
+            }
+        }
+        return item;
+    }
+
+    private static boolean dslReferencesAnySourceTable(MappingJobDsl dsl, Set<String> sourceTableLower) {
+        if (dsl == null || dsl.getSource() == null || sourceTableLower == null || sourceTableLower.isEmpty()) {
+            return false;
+        }
+        MappingJobDsl.SourceSpec src = dsl.getSource();
+        if (src.getBaseTable() != null && !isBlank(src.getBaseTable().getTable())
+                && sourceTableLower.contains(src.getBaseTable().getTable().trim().toLowerCase(Locale.ROOT))) {
+            return true;
+        }
+        if (src.getJoins() != null) {
+            for (MappingJobDsl.JoinSpec j : src.getJoins()) {
+                if (j != null && !isBlank(j.getTable())
+                        && sourceTableLower.contains(j.getTable().trim().toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+            }
+        }
+        if (src.getUnionSources() != null) {
+            for (MappingJobDsl.UnionSourceSpec u : src.getUnionSources()) {
+                if (u != null && !isBlank(u.getTable())
+                        && sourceTableLower.contains(u.getTable().trim().toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Long tryExtractLong(Map<String, Object> args, String key) {

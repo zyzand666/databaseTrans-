@@ -23,6 +23,7 @@ import {
   Cpu,
   KeyRound,
   Lock,
+  MessageSquare,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -31,9 +32,81 @@ import {
   Terminal,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { McpOverviewPayload, McpToolItem } from '../types/migrator';
-import { KpiCard, PageHeader, StatusPill } from '../components/ui/GeistUI';
+import type {
+  McpOverviewPayload,
+  McpResourceTemplateItem,
+  McpToolItem,
+} from '../types/migrator';
+import { KpiCard, PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
+
+type ClientTemplateTab = 'streamable-generic' | 'streamable-typed' | 'sse';
+
+interface ColleaguePromptExample {
+  key: string;
+  badge: string;
+  tone: PillTone;
+  title: string;
+  hint: string;
+  prompt: string;
+}
+
+const COLLEAGUE_PROMPT_EXAMPLES: ColleaguePromptExample[] = [
+  {
+    key: 'split-shared-pk',
+    badge: '1:N 拆表',
+    tone: 'blue',
+    title: '1 拆多表共享新主键与分流防跳号',
+    hint: '页面里一步步怎么配',
+    prompt:
+      '我要把一张老表 1 拆多表写入新库主表和扩展表，主表需要新发主键、扩展表复用同一个新主键，而且按条件分流时不能浪费序号跳号。请结合 db-migrator 的页面菜单、按钮名和输入框，一步步告诉我怎么配。',
+  },
+  {
+    key: 'tgt-derive',
+    badge: '同表联动 $tgt',
+    tone: 'violet',
+    title: '目标表 B 字段联动本表已算出的 A 字段',
+    hint: '$tgt 在哪点、怎么填',
+    prompt:
+      '新表里的 B 字段需要根据本目标表已经算出来的 A 字段的值分情况赋值（或查码表/查维表）。在 db-migrator 表映射编辑器里「联动本表字段 ($tgt)」在哪里点、有哪些推导模式、每项怎么填？请给出一步步页面操作指南。',
+  },
+  {
+    key: 'table-seq',
+    badge: '业务序列表',
+    tone: 'green',
+    title: '配置项目级业务序列表（前缀补零与回写）',
+    hint: 'tableSeq 发号与迁完自动回写',
+    prompt:
+      '新库有一张业务序列表，迁移时需要按编码取号、自动拼接表内前缀并按位数左补零，迁完后把最新序号自动回写到新库序列表。请告诉我在 db-migrator 页面里怎么配置项目级业务序列表，以及在字段映射中如何选用 tableSeq。',
+  },
+  {
+    key: 'clean-sql-explain',
+    badge: 'Pre / Post-SQL',
+    tone: 'amber',
+    title: '目标表迁前/迁后清洗 SQL 与 EXPLAIN 预检',
+    hint: '占位符、预检试跑与续跑护栏',
+    prompt:
+      '我想给目标表配置迁前清洗 SQL（Pre-SQL）和迁后清洗 SQL（Post-SQL），并先做语法安全检查与目标库 EXPLAIN 预检。请告诉我在 db-migrator 界面哪里配置、可用哪些占位符、怎么单独试跑，以及断点续跑时会不会重复执行。',
+  },
+  {
+    key: 'batch-lint-review',
+    badge: '批量体检 / 审阅',
+    tone: 'blue',
+    title: '全项目一键体检与待审阅字段清单排查',
+    hint: '跑批前全量扫描与跨表消标',
+    prompt:
+      '当前迁移批次有几十张表，我想在正式跑批前做一次全项目一键体检（查缺列、$tgt 环依赖、字典与表达式错误），并集中核对同事标记为「待确认 / AI 草稿」的字段清单。请告诉我页面入口在哪，也可以直接用 MCP 帮我只读排查当前项目。',
+  },
+  {
+    key: 'row-xray-dirty',
+    badge: 'X 光 / 脏数据',
+    tone: 'red',
+    title: '排查某条数据迁移失败或值不对',
+    hint: '单行 X 光追踪 & 脏数据定位',
+    prompt:
+      '有一条具体业务数据迁移失败或者落库后字段值不对，我想定位它是源数据问题、转换规则问题还是超长/非空落库报错。请告诉我在 db-migrator 里怎么用「单行 X 光追踪（Row X-Ray）」和「脏数据聚类修复台」排查，或帮我用 MCP 只读诊断一下。',
+  },
+];
 
 export default function McpHubPage() {
   const [data, setData] = useState<McpOverviewPayload | null>(null);
@@ -41,7 +114,7 @@ export default function McpHubPage() {
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [profileMode, setProfileMode] = useState<'default' | 'readonly'>('default');
-  const [transportTab, setTransportTab] = useState<'streamable' | 'sse'>('streamable');
+  const [transportTab, setTransportTab] = useState<ClientTemplateTab>('streamable-generic');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Online tool test drawer
@@ -83,29 +156,25 @@ export default function McpHubPage() {
     return `${baseOrigin}${data?.ssePath || '/mcp/sse'}${suffix}`;
   }, [baseOrigin, data?.ssePath, profileMode]);
 
+  const isStreamableTab = transportTab !== 'sse';
+
   const clientJsonSnippet = useMemo(() => {
     const tokenRequired = data?.policy?.tokenRequired;
-    if (transportTab === 'streamable') {
-      const serverObj: Record<string, unknown> = {
-        type: 'streamable-http',
-        url: streamableUrl,
-      };
-      if (tokenRequired) {
-        serverObj.headers = {
-          Authorization: 'Bearer <请替换为你的MCP访问口令>',
-        };
-      }
-      return JSON.stringify({ mcpServers: { 'db-migrator': serverObj } }, null, 2);
+    const serverObj: Record<string, unknown> = {};
+    if (transportTab === 'streamable-typed') {
+      serverObj.type = 'streamable-http';
+      serverObj.url = streamableUrl;
+    } else if (transportTab === 'streamable-generic') {
+      serverObj.url = streamableUrl;
+    } else {
+      serverObj.url = sseUrl;
     }
-    const sseObj: Record<string, unknown> = {
-      url: sseUrl,
-    };
     if (tokenRequired) {
-      sseObj.headers = {
+      serverObj.headers = {
         Authorization: 'Bearer <请替换为你的MCP访问口令>',
       };
     }
-    return JSON.stringify({ mcpServers: { 'db-migrator': sseObj } }, null, 2);
+    return JSON.stringify({ mcpServers: { 'db-migrator': serverObj } }, null, 2);
   }, [data?.policy?.tokenRequired, streamableUrl, sseUrl, transportTab]);
 
   const copyText = async (key: string, text: string, label: string) => {
@@ -217,7 +286,7 @@ export default function McpHubPage() {
     <Space direction="vertical" style={{ width: '100%' }} size={16}>
       <PageHeader
         title="AI / MCP 接入中心"
-        subtitle={`开放原生 Streamable HTTP 与 SSE 双协议 MCP Server，面向内网 128k 上下文大模型精简聚合 ${data?.toolCount ?? 11} 个高内聚工具，支持整库风险预检、DDL 只读预览、批量建任务、快照回滚与复杂联表/合表/拆表编排`}
+        subtitle={`开放原生 Streamable HTTP 与 SSE 双协议 MCP Server，面向内网 128k 上下文大模型精简聚合 ${data?.toolCount ?? 12} 个高内聚工具，提供界面操作问答导航、全栈只读诊断（极值体检 / 批量体检 / 隐式外键 / 单行 X 光 / 分桶核验）与 128k 深度压缩编排`}
         extra={
           <Space size={8}>
             <StatusPill
@@ -243,22 +312,22 @@ export default function McpHubPage() {
       <div className="geist-kpi-grid">
         <KpiCard
           label="高内聚聚合工具"
-          value={data?.toolCount ?? 0}
-          sub={`${data?.readToolCount ?? 0} 只读查询 · ${data?.writeToolCount ?? 0} 受控配置写`}
+          value={data?.toolCount ?? 12}
+          sub={`${data?.readToolCount ?? 7} 只读问答/诊断 · ${data?.writeToolCount ?? 5} 受控配置写`}
           dotTone="blue"
           valueTone="blue"
         />
         <KpiCard
           label="安全防线"
           value="0 删除 / 0 执行"
-          sub="严禁删除数据与触发真实迁移/DDL"
+          sub="严禁删除数据与触发真实迁移 / DDL / 写库"
           dotTone="green"
           valueTone="green"
         />
         <KpiCard
-          label="128k 上下文护栏"
+          label="128k 深度压缩护栏"
           value={`${Math.round((data?.maxResponseChars || 24000) / 1000)}K 字符`}
-          sub="单次返回自动精简 + 宽表 Patch + 智能补全"
+          sub="界面操作问答按需检索 + 宽表 Patch + 渐进精简"
           dotTone="neutral"
         />
         <KpiCard
@@ -385,11 +454,11 @@ export default function McpHubPage() {
                 }}
               >
                 <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-                  内网 128k 大模型专项优化
+                  界面操作问答导航 + 全栈诊断 + 128k 深度压缩
                 </div>
-                <div>• 工具数精简至 <strong>{data?.toolCount ?? 11} 个</strong>（启动上下文约 5~7K Tokens，仅占 128k 窗口 ~5%），减少模型选型幻觉</div>
-                <div>• 元数据探查支持 <span className="mono">side=&quot;both&quot;</span> 双端并行拉取，内置整库预检缓存、列值画像、DDL 预览与语义级体检</div>
-                <div>• 支持宽表按列过滤投影、批量 1:1 建任务、<span className="mono">patch</span> 局部增删列、乐观锁防覆盖、TRUNCATE 二次确认与快照回滚</div>
+                <div>• 工具数精简至 <strong>{data?.toolCount ?? 12} 个</strong>（含 <span className="mono">mig_query_ui_guide</span> 界面操作问答导航，低上下文占用减少模型选型幻觉）</div>
+                <div>• 全栈只读诊断：双端并行拉取元数据、极值雷区体检、全项目批量体检、隐式外键嗅探、清洗 SQL <span className="mono">EXPLAIN</span> 预检、单行 X 光与分桶指纹核验</div>
+                <div>• 128k 深度压缩：宽表列过滤投影、<span className="mono">patch</span> 局部增删列与清洗 SQL 更新、乐观锁防覆盖、草稿强存、TRUNCATE 二次确认与快照回滚</div>
               </div>
             </Space>
           </Card>
@@ -419,9 +488,10 @@ export default function McpHubPage() {
               <Segmented
                 size="small"
                 value={transportTab}
-                onChange={(v) => setTransportTab(v as 'streamable' | 'sse')}
+                onChange={(v) => setTransportTab(v as ClientTemplateTab)}
                 options={[
-                  { value: 'streamable', label: 'Streamable HTTP（推荐）' },
+                  { value: 'streamable-generic', label: '通用 Streamable HTTP (仅 URL)' },
+                  { value: 'streamable-typed', label: 'IDEA / 显式 type' },
                   { value: 'sse', label: 'Legacy SSE' },
                 ]}
               />
@@ -438,7 +508,7 @@ export default function McpHubPage() {
                 }}
               >
                 <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)', wordBreak: 'break-all' }}>
-                  {transportTab === 'streamable' ? `POST ${streamableUrl}` : `GET ${sseUrl}`}
+                  {isStreamableTab ? `POST ${streamableUrl}` : `GET ${sseUrl}`}
                 </span>
                 <Button
                   size="small"
@@ -446,7 +516,7 @@ export default function McpHubPage() {
                   onClick={() =>
                     void copyText(
                       'url',
-                      transportTab === 'streamable' ? streamableUrl : sseUrl,
+                      isStreamableTab ? streamableUrl : sseUrl,
                       '接入地址'
                     )
                   }
@@ -469,13 +539,93 @@ export default function McpHubPage() {
                 </Button>
               </div>
 
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                提示：若局域网内其他同事通过 IDEA 插件接入，请将地址中的 <span className="mono">127.0.0.1</span> 替换为本机局域网 IP。
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                提示：通用 MCP 客户端优先选用「通用 Streamable HTTP (仅 URL)」；IDEA 插件或显式校验传输类型的客户端选用「IDEA / 显式 type」；Dify / FastGPT 等旧客户端选用「Legacy SSE」。局域网同事接入请将 <span className="mono">127.0.0.1</span> 替换为本机局域网 IP。
               </div>
             </Space>
           </Card>
         </Col>
       </Row>
+
+      {/* High-Frequency Colleague Prompt Examples */}
+      <Card
+        size="small"
+        title={
+          <Space size={6}>
+            <MessageSquare size={14} strokeWidth={1.9} />
+            <span>同事高频提问范例（复制问内网 AI）</span>
+          </Space>
+        }
+        extra={<StatusPill tone="violet">直连 mig_query_ui_guide 精准答疑</StatusPill>}
+      >
+        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 12 }}>
+          接入上方 MCP 后，直接复制以下真实高频场景提问发给内网 AI，即可自动检索最新 Web 界面操作手册并结合当前项目给出精确到「菜单 → 按钮 → 弹窗 → 输入框」的落地指引：
+        </div>
+        <Row gutter={[12, 12]}>
+          {COLLEAGUE_PROMPT_EXAMPLES.map((item) => {
+            const isCopied = copiedKey === `prompt:${item.key}`;
+            return (
+              <Col xs={24} md={12} xl={8} key={item.key}>
+                <div
+                  className="form-section-group"
+                  style={{
+                    height: '100%',
+                    marginBottom: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        className="form-section-title"
+                        style={{ marginBottom: 4, color: 'var(--text-primary)' }}
+                      >
+                        <span>{item.title}</span>
+                      </div>
+                      <Space size={6} wrap>
+                        <StatusPill tone={item.tone}>{item.badge}</StatusPill>
+                        <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                          {item.hint}
+                        </span>
+                      </Space>
+                    </div>
+                    <Button
+                      size="small"
+                      icon={isCopied ? <Check size={12} /> : <Copy size={12} />}
+                      onClick={() => void copyText(`prompt:${item.key}`, item.prompt, '提问范例')}
+                    >
+                      {isCopied ? '已复制' : '复制'}
+                    </Button>
+                  </div>
+                  <div
+                    style={{
+                      flex: 1,
+                      background: 'var(--bg-surface)',
+                      border: '1px solid var(--border-muted)',
+                      borderRadius: 7,
+                      padding: '8px 10px',
+                      fontSize: 'var(--fs-xs)',
+                      color: 'var(--text-secondary)',
+                      lineHeight: 1.6,
+                    }}
+                  >
+                    {item.prompt}
+                  </div>
+                </div>
+              </Col>
+            );
+          })}
+        </Row>
+      </Card>
 
       {/* Catalog Tabs: Tools / Resources / Prompts / Recent MCP Audits */}
       <Card size="small" styles={{ body: { padding: '0 14px 14px' } }}>
@@ -560,70 +710,121 @@ export default function McpHubPage() {
               label: (
                 <Space size={6}>
                   <Sparkles size={13} strokeWidth={1.8} />
-                  <span>内置知识 Resources ({data?.resources?.length ?? 0}) &amp; Prompts ({data?.prompts?.length ?? 0})</span>
+                  <span>
+                    内置知识 Resources ({data?.resources?.length ?? 0}) · 模板 ({data?.resourceTemplates?.length ?? 0}) &amp; Prompts ({data?.prompts?.length ?? 0})
+                  </span>
                 </Space>
               ),
               children: (
-                <Row gutter={[14, 14]}>
-                  <Col xs={24} lg={12}>
+                <Space direction="vertical" style={{ width: '100%' }} size={16}>
+                  <Row gutter={[14, 14]}>
+                    <Col xs={24} lg={12}>
+                      <div style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
+                        MCP RESOURCES（模型按需读取规范、UI 操作指南与实时概览）
+                      </div>
+                      <Table
+                        size="small"
+                        rowKey="uri"
+                        pagination={false}
+                        dataSource={data?.resources || []}
+                        columns={[
+                          {
+                            title: 'URI',
+                            dataIndex: 'uri',
+                            width: 240,
+                            render: (u: string) => <span className="mono">{u}</span>,
+                          },
+                          {
+                            title: '说明',
+                            dataIndex: 'name',
+                            render: (n: string, r: { description: string }) => (
+                              <div>
+                                <div style={{ fontWeight: 550 }}>{n}</div>
+                                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>{r.description}</div>
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    </Col>
+                    <Col xs={24} lg={12}>
+                      <div style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
+                        MCP PROMPTS（一键引导专家编排与界面操作答疑流程）
+                      </div>
+                      <Table
+                        size="small"
+                        rowKey="name"
+                        pagination={false}
+                        dataSource={data?.prompts || []}
+                        columns={[
+                          {
+                            title: 'Prompt 名称',
+                            dataIndex: 'name',
+                            width: 190,
+                            render: (n: string) => <span className="mono">{n}</span>,
+                          },
+                          {
+                            title: '用途',
+                            dataIndex: 'title',
+                            render: (t: string, r: { description: string }) => (
+                              <div>
+                                <div style={{ fontWeight: 550 }}>{t}</div>
+                                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>{r.description}</div>
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    </Col>
+                  </Row>
+
+                  <div>
                     <div style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
-                      MCP RESOURCES（模型按需读取规范与模板）
+                      MCP RESOURCE TEMPLATES（按参数动态读取项目 / 任务 / 操作指南模板）
                     </div>
-                    <Table
+                    <Table<McpResourceTemplateItem>
                       size="small"
-                      rowKey="uri"
+                      rowKey="uriTemplate"
                       pagination={false}
-                      dataSource={data?.resources || []}
+                      scroll={{ x: 760 }}
+                      dataSource={data?.resourceTemplates || []}
                       columns={[
                         {
-                          title: 'URI',
-                          dataIndex: 'uri',
-                          width: 240,
-                          render: (u: string) => <span className="mono">{u}</span>,
+                          title: 'URI 模板',
+                          dataIndex: 'uriTemplate',
+                          width: 290,
+                          render: (u: string) => (
+                            <span className="mono" style={{ fontWeight: 550, color: 'var(--text-primary)' }}>
+                              {u}
+                            </span>
+                          ),
                         },
                         {
-                          title: '说明',
+                          title: '名称与说明',
                           dataIndex: 'name',
-                          render: (n: string, r: { description: string }) => (
+                          render: (n: string, r: McpResourceTemplateItem) => (
                             <div>
                               <div style={{ fontWeight: 550 }}>{n}</div>
-                              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>{r.description}</div>
+                              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                {r.description}
+                              </div>
                             </div>
+                          ),
+                        },
+                        {
+                          title: 'MIME 类型',
+                          dataIndex: 'mimeType',
+                          width: 160,
+                          render: (m?: string) => (
+                            <StatusPill tone="neutral" mono>
+                              {m || 'application/json'}
+                            </StatusPill>
                           ),
                         },
                       ]}
                     />
-                  </Col>
-                  <Col xs={24} lg={12}>
-                    <div style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 8 }}>
-                      MCP PROMPTS（一键引导专家编排流程）
-                    </div>
-                    <Table
-                      size="small"
-                      rowKey="name"
-                      pagination={false}
-                      dataSource={data?.prompts || []}
-                      columns={[
-                        {
-                          title: 'Prompt 名称',
-                          dataIndex: 'name',
-                          width: 190,
-                          render: (n: string) => <span className="mono">{n}</span>,
-                        },
-                        {
-                          title: '用途',
-                          dataIndex: 'title',
-                          render: (t: string, r: { description: string }) => (
-                            <div>
-                              <div style={{ fontWeight: 550 }}>{t}</div>
-                              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>{r.description}</div>
-                            </div>
-                          ),
-                        },
-                      ]}
-                    />
-                  </Col>
-                </Row>
+                  </div>
+                </Space>
               ),
             },
             {

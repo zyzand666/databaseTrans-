@@ -1390,6 +1390,13 @@ export interface McpResourceItem {
   mimeType: string;
 }
 
+export interface McpResourceTemplateItem {
+  uriTemplate: string;
+  name: string;
+  description: string;
+  mimeType?: string;
+}
+
 export interface McpPromptItem {
   name: string;
   title: string;
@@ -1413,6 +1420,7 @@ export interface McpOverviewPayload {
   safetyBoundaries: string[];
   tools: McpToolItem[];
   resources: McpResourceItem[];
+  resourceTemplates?: McpResourceTemplateItem[];
   prompts: McpPromptItem[];
   recentAudits: MigAuditLog[];
 }
