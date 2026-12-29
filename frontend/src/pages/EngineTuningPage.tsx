@@ -52,7 +52,7 @@ type BooleanConfigKey = {
 }[keyof NormalizedTuningConfig];
 
 const FALLBACK_8C32G_JVM_ARGS =
-  'java -Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m -XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs/heapdump.hprof -jar db-migrator-app.jar --server.port=8899';
+  'java -Xms16g -Xmx16g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -XX:G1HeapRegionSize=16m -XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 -XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs -jar db-migrator-app.jar --server.port=8899';
 
 const FALLBACK_WINDOWS_JVM_ARGS =
   'java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899';

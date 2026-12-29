@@ -99,7 +99,7 @@ public class ThreadPoolConfig {
     @Bean(name = "fullRowVerifyExecutor", destroyMethod = "shutdown")
     public ExecutorService fullRowVerifyExecutor() {
         ThreadPoolExecutor exec = new ThreadPoolExecutor(
-                4, 16,
+                16, 16,
                 60L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(256),
                 namedFactory("full-verify-"));

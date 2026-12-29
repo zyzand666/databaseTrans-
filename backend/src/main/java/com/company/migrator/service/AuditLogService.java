@@ -236,7 +236,22 @@ public class AuditLogService {
         if (operatorDirectoryService == null || !StringUtils.hasText(keyword)) {
             return Collections.emptyList();
         }
-        return operatorDirectoryService.findIpsByNameKeyword(keyword);
+        List<String> raw = operatorDirectoryService.findIpsByNameKeyword(keyword);
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> expanded = new LinkedHashSet<String>();
+        for (String ip : raw) {
+            if (!StringUtils.hasText(ip)) {
+                continue;
+            }
+            expanded.add(ip);
+            if ("127.0.0.1".equals(ip)) {
+                expanded.add("::1");
+                expanded.add("0:0:0:0:0:0:0:1");
+            }
+        }
+        return new ArrayList<String>(expanded);
     }
 
     private void appendInChunks(LambdaQueryWrapper<MigAuditLog> wrapper, List<String> ips) {

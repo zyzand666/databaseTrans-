@@ -4,13 +4,15 @@ export type FullVerifyStatus =
   | 'PENDING'
   | 'RUNNING'
   | 'PAUSED_FOR_MIGRATION'
+  | 'PASSED'
+  | 'DIFF'
   | 'SUCCESS'
   | 'PARTIAL_DIFF'
   | 'FAILED'
   | 'CANCELLED'
   | 'INTERRUPTED';
 
-export type FullVerifyTableStatus = FullVerifyStatus | 'PASS' | 'DIFF' | 'SKIPPED';
+export type FullVerifyTableStatus = FullVerifyStatus | 'PASS' | 'PASSED' | 'DIFF' | 'SKIPPED';
 
 export type YieldOnMigrationMode = 'PAUSE' | 'THROTTLE';
 
@@ -95,6 +97,7 @@ export interface FullVerifyRunSummary {
   tableFailed: number;
   totalSourceRows: number;
   totalTargetRows: number;
+  totalEstimatedRows?: number;
   checkedRows: number;
   diffRows: number;
   rowsPerSecond?: number;
@@ -262,5 +265,58 @@ export const fullRowVerifyApi = {
   exportCsvUrl: (batchId: string, runId: string, tableRunId?: string) => {
     const base = `/api/batches/${encodeURIComponent(batchId)}/full-verify/runs/${encodeURIComponent(runId)}/export-csv`;
     return tableRunId ? `${base}?tableRunId=${encodeURIComponent(tableRunId)}` : base;
+  },
+
+  exportCsv: async (
+    batchId: string,
+    runId: string,
+    tableRunId?: string,
+    fallbackFileName?: string
+  ): Promise<string> => {
+    const resp = await http.get(
+      `/batches/${encodeURIComponent(batchId)}/full-verify/runs/${encodeURIComponent(runId)}/export-csv`,
+      {
+        ...HEAVY_TIMEOUT,
+        params: tableRunId ? { tableRunId } : undefined,
+        responseType: 'blob',
+      }
+    );
+    const contentType = String(resp.headers?.['content-type'] || '').toLowerCase();
+    const blob = resp.data instanceof Blob ? resp.data : new Blob([resp.data]);
+    if (contentType.includes('application/json')) {
+      const text = await blob.text();
+      let msg = '导出差异 CSV 失败';
+      try {
+        const parsed = JSON.parse(text) as { message?: string; error?: string };
+        msg = parsed.message || parsed.error || msg;
+      } catch {
+        // ignore JSON parse errors
+      }
+      throw new Error(msg);
+    }
+    const disposition = String(resp.headers?.['content-disposition'] || '');
+    let fileName =
+      fallbackFileName ||
+      (tableRunId ? `full_verify_${runId}_${tableRunId}.csv` : `full_verify_${runId}.csv`);
+    const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+    if (utf8Match?.[1]) {
+      try {
+        fileName = decodeURIComponent(utf8Match[1].trim());
+      } catch {
+        fileName = utf8Match[1].trim();
+      }
+    } else if (plainMatch?.[1]) {
+      fileName = plainMatch[1].trim();
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return fileName;
   },
 };

@@ -7,6 +7,7 @@ import com.company.migrator.common.BizException;
 import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
@@ -95,6 +96,9 @@ import java.util.regex.Pattern;
 import javax.annotation.PostConstruct;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.ibatis.session.ExecutorType;
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.mapdb.DB;
 import org.mapdb.HTreeMap;
 import org.mapdb.Serializer;
@@ -146,7 +150,8 @@ public class FullRowVerifyService {
     private static final int MAX_ALLOWED_DIFF_PER_TABLE = 100000;
     private static final int CHECK_YIELD_EVERY_ROWS = 100;
     private static final long PROGRESS_FLUSH_INTERVAL_MS = 1500L;
-    private static final int QUERY_TIMEOUT_SECONDS = 3600;
+    private static final int QUERY_TIMEOUT_SECONDS = 14400;
+    private static final int QUANTILE_QUERY_TIMEOUT_SECONDS = 30;
     private static final int MAX_REPAIR_CHUNK = 500;
     private static final Pattern CTX_VAR_EXACT = Pattern.compile("^\\$ctx\\.([A-Za-z_\\u4e00-\\u9fa5][A-Za-z0-9_\\u4e00-\\u9fa5]*)$");
     private static final DateTimeFormatter CSV_DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -173,11 +178,20 @@ public class FullRowVerifyService {
     @Autowired(required = false)
     private AuditOperatorDirectoryService operatorDirectoryService;
 
+    @Autowired(required = false)
+    private SqlSessionFactory sqlSessionFactory;
+
+    @Autowired(required = false)
+    private MigratorProperties properties;
+
     /** 全局单实例互斥锁：全平台同一时刻仅允许 1 个精校任务运行 */
     private final AtomicReference<RunningFullVerifyHandle> activeRun = new AtomicReference<RunningFullVerifyHandle>(null);
 
     /** 自动暂停让路轮询间隔（默认 1500ms，测试可通过包级 setter 调小加速） */
     private volatile long pausePollIntervalMs = 1500L;
+
+    /** 触发轻量等频分位数采样切分的行数阈值（默认 50,000，测试可通过包级 setter 调整） */
+    private volatile long quantileShardThreshold = 50_000L;
 
     public FullRowVerifyService(
             MigExecBatchMapper batchMapper,
@@ -223,6 +237,10 @@ public class FullRowVerifyService {
         this.pausePollIntervalMs = Math.max(20L, pausePollIntervalMs);
     }
 
+    void setQuantileShardThreshold(long quantileShardThreshold) {
+        this.quantileShardThreshold = Math.max(10L, quantileShardThreshold);
+    }
+
     /**
      * 服务启动恢复：将异常中断遗留的 RUNNING / PAUSED_FOR_MIGRATION 精校任务修正为 INTERRUPTED。
      */
@@ -264,7 +282,7 @@ public class FullRowVerifyService {
 
     public ActiveFullVerifySummary getActiveSummary() {
         RunningFullVerifyHandle h = activeRun.get();
-        if (h == null) {
+        if (h == null || h.runId == null) {
             return null;
         }
         ActiveFullVerifySummary summary = new ActiveFullVerifySummary();
@@ -361,9 +379,17 @@ public class FullRowVerifyService {
         String clientIp = ClientIpUtil.getCurrentClientIp();
         LocalDateTime now = LocalDateTime.now();
 
-        // Compute connection pool quota (L3: 25% of HikariCP max pool size per datasource)
+        // Compute connection pool quota (L3: 25% of HikariCP max pool size per datasource,
+        // capped by SSH shard limit when SSH tunnel is active, and halved when source & target share one datasource)
         int poolMax = dsManager.getConfiguredDynamicMaxPoolSize();
         int poolQuotaShards = Math.max(2, Math.min(16, (int) Math.floor(poolMax * 0.25)));
+        boolean sshActive = dsManager.isSshTunnelEnabled(srcDs) || dsManager.isSshTunnelEnabled(tgtDs);
+        if (sshActive && properties != null && properties.getSshMaxConcurrentShards() > 0) {
+            poolQuotaShards = Math.max(1, Math.min(poolQuotaShards, properties.getSshMaxConcurrentShards()));
+        }
+        if (srcDs.getId() != null && srcDs.getId().equals(tgtDs.getId())) {
+            poolQuotaShards = Math.max(1, poolQuotaShards / 2);
+        }
         int effectiveMaxShards = Math.max(1, Math.min(cfg.getParallelTables() * cfg.getShardsPerTable(), poolQuotaShards));
 
         RunningFullVerifyHandle handle = new RunningFullVerifyHandle(
@@ -387,6 +413,7 @@ public class FullRowVerifyService {
             throw new BizException(ErrorCode.INVALID_PARAM, "当前已有全量精校任务正在启动，请稍后重试");
         }
 
+        boolean threadStarted = false;
         try {
             MigFullVerifyRun runEntity = new MigFullVerifyRun();
             runEntity.setProjectId(project.getId());
@@ -470,6 +497,7 @@ public class FullRowVerifyService {
             }, "full-verify-coord-" + runEntity.getId());
             coordThread.setDaemon(true);
             coordThread.start();
+            threadStarted = true;
 
             auditLogService.recordSuccess(
                     "VERIFY",
@@ -485,7 +513,9 @@ public class FullRowVerifyService {
 
             return getRunDetail(batchId, runEntity.getId());
         } catch (Throwable t) {
-            activeRun.compareAndSet(handle, null);
+            if (!threadStarted) {
+                activeRun.compareAndSet(handle, null);
+            }
             if (t instanceof BizException) {
                 throw (BizException) t;
             }
@@ -498,11 +528,11 @@ public class FullRowVerifyService {
 
     public List<FullVerifyRunSummary> listRuns(Long batchId) {
         requireBatch(batchId);
+        RunningFullVerifyHandle active = activeRun.get();
         List<MigFullVerifyRun> runs = runMapper.selectList(
                 new LambdaQueryWrapper<MigFullVerifyRun>()
                         .eq(MigFullVerifyRun::getBatchId, batchId)
                         .orderByDesc(MigFullVerifyRun::getId));
-        RunningFullVerifyHandle active = activeRun.get();
         List<FullVerifyRunSummary> out = new ArrayList<FullVerifyRunSummary>(runs.size());
         for (MigFullVerifyRun r : runs) {
             out.add(toRunSummary(r, active != null && r.getId().equals(active.runId) ? active : null));
@@ -512,6 +542,9 @@ public class FullRowVerifyService {
 
     public FullVerifyRunDetail getRunDetail(Long batchId, Long runId) {
         MigExecBatch batch = requireBatch(batchId);
+        // Read active handle BEFORE querying DB so we never read a stale DB row and then see activeRun == null
+        RunningFullVerifyHandle active = activeRun.get();
+        RunningFullVerifyHandle live = (active != null && runId.equals(active.runId)) ? active : null;
         MigFullVerifyRun run = requireRun(batchId, runId);
         MigProject project = projectService.getById(batch.getProjectId());
         List<MigFullVerifyTable> tables = tableMapper.selectList(
@@ -519,8 +552,6 @@ public class FullRowVerifyService {
                         .eq(MigFullVerifyTable::getRunId, runId)
                         .orderByAsc(MigFullVerifyTable::getId));
 
-        RunningFullVerifyHandle active = activeRun.get();
-        RunningFullVerifyHandle live = (active != null && runId.equals(active.runId)) ? active : null;
         return buildRunDetail(run, project != null ? project.getName() : null, tables, live);
     }
 
@@ -619,6 +650,7 @@ public class FullRowVerifyService {
                     new LambdaQueryWrapper<MigFullVerifyDiff>()
                             .eq(MigFullVerifyDiff::getRunId, runId)
                             .eq(MigFullVerifyDiff::getTableRunId, tableRunId)
+                            .in(MigFullVerifyDiff::getDiffType, Arrays.asList(DIFF_MISSING, DIFF_MISMATCH))
                             .ne(MigFullVerifyDiff::getFixStatus, "FIXED")
                             .orderByAsc(MigFullVerifyDiff::getId))
                     .getRecords();
@@ -680,7 +712,7 @@ public class FullRowVerifyService {
                                                      MigFullVerifyTable tableRun,
                                                      List<MigFullVerifyDiff> fixable,
                                                      FullVerifyRepairResult result) {
-        Map<String, List<MigFullVerifyDiff>> diffsByPkLower = new LinkedHashMap<String, List<MigFullVerifyDiff>>();
+        Map<String, List<MigFullVerifyDiff>> diffsByPk = new LinkedHashMap<String, List<MigFullVerifyDiff>>();
         List<String> pkList = new ArrayList<String>(fixable.size());
         for (MigFullVerifyDiff d : fixable) {
             if (isBlank(d.getPkValue())) {
@@ -689,12 +721,11 @@ public class FullRowVerifyService {
                 continue;
             }
             String pk = d.getPkValue().trim();
-            String key = pk.toLowerCase(Locale.ROOT);
-            if (!diffsByPkLower.containsKey(key)) {
-                diffsByPkLower.put(key, new ArrayList<MigFullVerifyDiff>());
+            if (!diffsByPk.containsKey(pk)) {
+                diffsByPk.put(pk, new ArrayList<MigFullVerifyDiff>());
                 pkList.add(pk);
             }
-            diffsByPkLower.get(key).add(d);
+            diffsByPk.get(pk).add(d);
         }
 
         int totalRepaired = 0;
@@ -709,12 +740,12 @@ public class FullRowVerifyService {
             breq.setPkValues(new ArrayList<String>(chunk));
             try {
                 BucketFingerprintVerifyService.BucketRepairResult bres =
-                        bucketVerifyService.repairDiffRows(batch.getId(), breq);
-                Set<String> failedPksLower = new HashSet<String>();
+                        bucketVerifyService.repairDiffRows(batch.getId(), breq, false);
+                Set<String> failedPks = new HashSet<String>();
                 if (bres.getNotFoundPks() != null) {
                     for (String nf : bres.getNotFoundPks()) {
                         if (nf != null) {
-                            failedPksLower.add(nf.trim().toLowerCase(Locale.ROOT));
+                            failedPks.add(nf.trim());
                             result.getErrors().add("PK=" + nf + ": 源库未找到该记录");
                         }
                     }
@@ -725,16 +756,15 @@ public class FullRowVerifyService {
                         if (fd != null && fd.startsWith("PK=")) {
                             int colon = fd.indexOf(':');
                             if (colon > 3) {
-                                failedPksLower.add(fd.substring(3, colon).trim().toLowerCase(Locale.ROOT));
+                                failedPks.add(fd.substring(3, colon).trim());
                             }
                         }
                     }
                 }
                 for (String pk : chunk) {
-                    String key = pk.toLowerCase(Locale.ROOT);
-                    List<MigFullVerifyDiff> group = diffsByPkLower.get(key);
+                    List<MigFullVerifyDiff> group = diffsByPk.get(pk);
                     if (group == null) continue;
-                    if (failedPksLower.contains(key)) {
+                    if (failedPks.contains(pk)) {
                         totalFailed += group.size();
                     } else {
                         for (MigFullVerifyDiff d : group) {
@@ -746,7 +776,7 @@ public class FullRowVerifyService {
             } catch (Exception ex) {
                 result.getErrors().add("批次修复失败: " + ex.getMessage());
                 for (String pk : chunk) {
-                    List<MigFullVerifyDiff> group = diffsByPkLower.get(pk.toLowerCase(Locale.ROOT));
+                    List<MigFullVerifyDiff> group = diffsByPk.get(pk);
                     totalFailed += (group != null ? group.size() : 1);
                 }
             }
@@ -775,21 +805,37 @@ public class FullRowVerifyService {
             result.getErrors().add("未找到表 " + tableRun.getTargetTable() + " 的任务快照");
             return;
         }
-        final CandidateContext cc = ccs.get(0);
+        CandidateContext matched = null;
+        for (CandidateContext item : ccs) {
+            if (tableRun.getJobRunId() != null && item.jobRun != null
+                    && tableRun.getJobRunId().equals(item.jobRun.getId())) {
+                matched = item;
+                break;
+            }
+        }
+        if (matched == null && !isBlank(tableRun.getJobCode())) {
+            for (CandidateContext item : ccs) {
+                if (item.jobRun != null && tableRun.getJobCode().equalsIgnoreCase(item.jobRun.getJobCode())) {
+                    matched = item;
+                    break;
+                }
+            }
+        }
+        final CandidateContext cc = matched != null ? matched : ccs.get(0);
         final Map<String, Map<String, String>> projectDicts = dictService.loadProjectDicts(project.getId());
         final List<Long> fixedIds = new ArrayList<Long>();
 
         batchOrchestrator.withProjectIdMapIfExists(project.getId(), new Function<IdMapStore, Void>() {
             @Override
             public Void apply(IdMapStore idMapStore) {
+                String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
                 try (Connection srcConn = dsManager.getConnection(srcDs);
-                     Connection tgtConn = dsManager.getConnection(tgtDs)) {
-                    String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
+                     Connection tgtConn = dsManager.getConnection(tgtDs);
+                     TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                     TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")) {
                     List<ColumnMeta> orderedWriteCols = buildOrderedWriteCols(cc.targetSpec, cc.tgtMeta);
                     Map<String, List<ColumnMeta>> targetColMetas = buildTargetColMetasMap(cc, tSchema, tgtDs.getId());
                     SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-                    TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
                     TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
                             seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, srcLookupCache);
 
@@ -861,7 +907,9 @@ public class FullRowVerifyService {
 
                         final Set<String> failedKeys = new HashSet<String>();
                         final List<TargetRow> conflicts = new ArrayList<TargetRow>();
+                        boolean upsertOpened = false;
                         try (TableWriteSession session = tgtDialect.bulkWriter().openSession(tgtConn, upsertSpec)) {
+                            upsertOpened = true;
                             session.writeBatch(targetRows, (tbl, row, stage, errType, errMsg) -> {
                                 if ("UNIQUE_CONFLICT".equalsIgnoreCase(errType)) {
                                     conflicts.add(row);
@@ -870,6 +918,30 @@ public class FullRowVerifyService {
                                     result.getErrors().add("PK=" + row.getSourcePk() + ": " + errMsg);
                                 }
                             });
+                        } catch (Exception upsertEx) {
+                            if (!upsertOpened) {
+                                log.warn("联合主键定向修复 UPSERT 打开失败，回退为 JDBC_BATCH + 冲突行 UPDATE: {}",
+                                        upsertEx.getMessage());
+                                TargetWriteSpec insertSpec = new TargetWriteSpec();
+                                insertSpec.setSchema(tSchema);
+                                insertSpec.setTable(cc.targetSpec.getTable());
+                                insertSpec.setTargetColumns(orderedWriteCols);
+                                insertSpec.setPkColumns(cc.tgtPkCols);
+                                insertSpec.setWriteMode("JDBC_BATCH");
+                                insertSpec.setBatchSize(200);
+                                try (TableWriteSession insertSession = tgtDialect.bulkWriter().openSession(tgtConn, insertSpec)) {
+                                    insertSession.writeBatch(targetRows, (tbl, row, stage, errType, errMsg) -> {
+                                        if ("UNIQUE_CONFLICT".equalsIgnoreCase(errType)) {
+                                            conflicts.add(row);
+                                        } else {
+                                            failedKeys.add(row.getSourcePk());
+                                            result.getErrors().add("PK=" + row.getSourcePk() + ": " + errMsg);
+                                        }
+                                    });
+                                }
+                            } else {
+                                throw upsertEx;
+                            }
                         }
                         if (!conflicts.isEmpty()) {
                             updateCompositePkConflictRows(tgtConn, tgtDialect, tSchema, cc.targetSpec.getTable(),
@@ -887,7 +959,7 @@ public class FullRowVerifyService {
                         }
                     }
                 } catch (Exception ex) {
-                    result.setFailedCount(result.getFailedCount() + fixable.size() - fixedIds.size());
+                    result.setFailedCount(Math.max(result.getFailedCount(), fixable.size() - fixedIds.size()));
                     result.getErrors().add("联合主键定向修复失败: " + ex.getMessage());
                 }
                 return null;
@@ -970,6 +1042,17 @@ public class FullRowVerifyService {
     }
 
     /**
+     * 导出 CSV 前参数校验：在返回 HTTP 200 流之前先校验 batchId / runId / tableRunId 合法性。
+     */
+    public void validateExportTarget(Long batchId, Long runId, Long tableRunId) {
+        requireBatch(batchId);
+        requireRun(batchId, runId);
+        if (tableRunId != null) {
+            requireTableRun(runId, tableRunId);
+        }
+    }
+
+    /**
      * 流式导出 UTF-8 BOM CSV 差异明细，支持整批导出或按 tableRunId 单表导出。
      */
     public void exportCsv(Long batchId, Long runId, Long tableRunId, OutputStream outputStream) throws IOException {
@@ -1005,19 +1088,19 @@ public class FullRowVerifyService {
             }
             for (MigFullVerifyDiff d : page) {
                 lastId = d.getId().longValue();
-                writer.write(csvEscape(d.getTargetTable()));
+                writer.write(csvCell(d.getTargetTable()));
                 writer.write(',');
-                writer.write(csvEscape(d.getPkValue()));
+                writer.write(csvCell(d.getPkValue()));
                 writer.write(',');
-                writer.write(csvEscape(d.getDiffType()));
+                writer.write(csvCell(d.getDiffType()));
                 writer.write(',');
                 writer.write(String.valueOf(d.getDiffColsCount() != null ? d.getDiffColsCount().intValue() : 0));
                 writer.write(',');
-                writer.write(csvEscape(d.getDiffFieldsJson()));
+                writer.write(csvCell(d.getDiffFieldsJson()));
                 writer.write(',');
-                writer.write(csvEscape(d.getFixStatus()));
+                writer.write(csvCell(d.getFixStatus()));
                 writer.write(',');
-                writer.write(csvEscape(d.getCreatedAt() != null ? d.getCreatedAt().format(CSV_DT_FMT) : ""));
+                writer.write(csvCell(d.getCreatedAt() != null ? d.getCreatedAt().format(CSV_DT_FMT) : ""));
                 writer.newLine();
                 exportedRows++;
             }
@@ -1164,12 +1247,31 @@ public class FullRowVerifyService {
             log.error("Full verify run#{} failed unexpectedly: {}", handle.runId, t.getMessage(), t);
             handle.status = STATUS_FAILED;
             handle.pauseReason = null;
+            LocalDateTime failTime = LocalDateTime.now();
+            String errMsg = truncate(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(), 2000);
             runEntity.setStatus(STATUS_FAILED);
             runEntity.setPauseReason(null);
-            runEntity.setErrorMsg(truncate(t.getMessage(), 2000));
-            runEntity.setEndTime(LocalDateTime.now());
+            runEntity.setErrorMsg(errMsg);
+            runEntity.setEndTime(failTime);
             try {
                 runMapper.updateById(runEntity);
+            } catch (Exception ignored) {
+            }
+            try {
+                for (TableRunRuntime tr : tableRuntimes) {
+                    if (STATUS_PENDING.equals(tr.status) || STATUS_RUNNING.equals(tr.status)
+                            || STATUS_PAUSED_FOR_MIGRATION.equals(tr.status)) {
+                        tr.status = STATUS_FAILED;
+                    }
+                }
+                tableMapper.update(null,
+                        new LambdaUpdateWrapper<MigFullVerifyTable>()
+                                .eq(MigFullVerifyTable::getRunId, handle.runId)
+                                .in(MigFullVerifyTable::getStatus,
+                                        Arrays.asList(STATUS_PENDING, STATUS_RUNNING, STATUS_PAUSED_FOR_MIGRATION))
+                                .set(MigFullVerifyTable::getStatus, STATUS_FAILED)
+                                .set(MigFullVerifyTable::getErrorMsg, errMsg)
+                                .set(MigFullVerifyTable::getEndTime, failTime));
             } catch (Exception ignored) {
             }
         } finally {
@@ -1308,7 +1410,10 @@ public class FullRowVerifyService {
     private void awaitMigrationClear(RunningFullVerifyHandle handle, TableRunRuntime tr) {
         while (!handle.cancelled.get() && batchOrchestrator.getActiveBatchCount() > 0) {
             synchronized (handle.pauseLock) {
-                if (!handle.pauseActive && batchOrchestrator.getActiveBatchCount() > 0 && !handle.cancelled.get()) {
+                if (handle.cancelled.get()) {
+                    break;
+                }
+                if (!handle.pauseActive && batchOrchestrator.getActiveBatchCount() > 0) {
                     handle.pauseActive = true;
                     handle.pauseStartedAtMs = System.currentTimeMillis();
                     handle.pauseCount.incrementAndGet();
@@ -1325,12 +1430,17 @@ public class FullRowVerifyService {
                                 .eq(MigFullVerifyTable::getId, tr.entity.getId())
                                 .set(MigFullVerifyTable::getStatus, STATUS_PAUSED_FOR_MIGRATION));
             }
-            try {
-                Thread.sleep(pausePollIntervalMs);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                if (handle.cancelled.get()) {
-                    throw new CancelledException();
+            synchronized (handle.pauseLock) {
+                if (handle.cancelled.get() || batchOrchestrator.getActiveBatchCount() <= 0) {
+                    break;
+                }
+                try {
+                    handle.pauseLock.wait(pausePollIntervalMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    if (handle.cancelled.get()) {
+                        throw new CancelledException();
+                    }
                 }
             }
         }
@@ -1479,7 +1589,7 @@ public class FullRowVerifyService {
         List<PkShardState> shards;
         while (true) {
             checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
+            handle.shardGate.acquire(handle.cancelled);
             try (Connection srcConn = dsManager.getConnection(srcDs);
                  Connection tgtConn = dsManager.getConnection(tgtDs)) {
                 srcBounds = querySinglePkBounds(srcConn, srcDialect,
@@ -1499,7 +1609,7 @@ public class FullRowVerifyService {
 
                 int desiredShards = (Math.max(srcBounds.count, tgtBounds.count) < 100L)
                         ? 1 : cfg.getShardsPerTable();
-                shards = buildSinglePkShards(srcConn, tgtConn, cc, srcBounds, tgtBounds, desiredShards);
+                shards = buildSinglePkShards(srcConn, tgtConn, srcDialect, tgtDialect, cc, srcBounds, tgtBounds, desiredShards, handle);
                 break;
             } catch (YieldForMigrationException yfe) {
                 // connections already closed; loop will pause and retry
@@ -1518,16 +1628,27 @@ public class FullRowVerifyService {
 
         final TableCompareMeta cmpMeta = buildTableCompareMeta(cc, tgtDialect, tr.skippedCols, compareOptions);
         final List<PkShardState> finalShards = shards;
+        final String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
 
         batchOrchestrator.withProjectIdMapIfExists(project.getId(), new Function<IdMapStore, Void>() {
             @Override
             public Void apply(final IdMapStore idMapStore) {
+                TargetLookupCache sharedTgtLookup = null;
+                TargetLookupCache sharedSrcLookup = null;
                 try {
+                    if (!cmpMeta.pureDirect) {
+                        sharedTgtLookup = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                        sharedSrcLookup = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
+                    }
+                    final TargetLookupCache finalTgtLookup = sharedTgtLookup;
+                    final TargetLookupCache finalSrcLookup = sharedSrcLookup;
+
                     if (finalShards.size() == 1 || cfg.getShardsPerTable() <= 1) {
                         for (PkShardState shard : finalShards) {
                             runSinglePkShardWithYieldResume(
                                     handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                                    cfg, compareOptions, projectDicts, idMapStore, tr, cmpMeta, shard);
+                                    cfg, compareOptions, projectDicts, idMapStore,
+                                    finalTgtLookup, finalSrcLookup, tr, cmpMeta, shard);
                             tr.shardDone.incrementAndGet();
                         }
                     } else {
@@ -1538,7 +1659,8 @@ public class FullRowVerifyService {
                                 public Void call() throws Exception {
                                     runSinglePkShardWithYieldResume(
                                             handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                                            cfg, compareOptions, projectDicts, idMapStore, tr, cmpMeta, shard);
+                                            cfg, compareOptions, projectDicts, idMapStore,
+                                            finalTgtLookup, finalSrcLookup, tr, cmpMeta, shard);
                                     tr.shardDone.incrementAndGet();
                                     return null;
                                 }
@@ -1570,6 +1692,9 @@ public class FullRowVerifyService {
                     throw re;
                 } catch (Exception ex) {
                     throw new RuntimeException(ex);
+                } finally {
+                    closeQuietly(sharedTgtLookup);
+                    closeQuietly(sharedSrcLookup);
                 }
             }
         });
@@ -1586,16 +1711,19 @@ public class FullRowVerifyService {
             FullRowVerifyComparator.CompareOptions compareOptions,
             Map<String, Map<String, String>> projectDicts,
             IdMapStore idMapStore,
+            TargetLookupCache sharedTgtLookup,
+            TargetLookupCache sharedSrcLookup,
             TableRunRuntime tr,
             TableCompareMeta cmpMeta,
             PkShardState shard) throws Exception {
         while (!shard.completed) {
             checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
+            handle.shardGate.acquire(handle.cancelled);
             try {
                 executeSinglePkShardPass(
                         handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                        cfg, compareOptions, projectDicts, idMapStore, tr, cmpMeta, shard);
+                        cfg, compareOptions, projectDicts, idMapStore,
+                        sharedTgtLookup, sharedSrcLookup, tr, cmpMeta, shard);
                 shard.completed = true;
             } catch (YieldForMigrationException yfe) {
                 // DB connections & statements are already closed inside executeSinglePkShardPass!
@@ -1617,6 +1745,8 @@ public class FullRowVerifyService {
             FullRowVerifyComparator.CompareOptions compareOptions,
             Map<String, Map<String, String>> projectDicts,
             IdMapStore idMapStore,
+            TargetLookupCache sharedTgtLookup,
+            TargetLookupCache sharedSrcLookup,
             TableRunRuntime tr,
             TableCompareMeta cmpMeta,
             PkShardState shard) throws Exception {
@@ -1626,6 +1756,8 @@ public class FullRowVerifyService {
         boolean pkNumeric = cc.pkNumericFlags[0];
         String qSrcPk = srcDialect.sqlQuoter().quoteIdentifier(srcPkAlias);
         String qTgtPk = tgtDialect.sqlQuoter().quoteIdentifier(tgtPkCol);
+        String srcPkExpr = formatPkColExpr(qSrcPk, pkNumeric, srcDialect);
+        String tgtPkExpr = formatPkColExpr(qTgtPk, pkNumeric, tgtDialect);
 
         // Effective lower bound: strictly after lastCheckedPk on resume!
         String effMin = shard.lastCheckedPk != null ? shard.lastCheckedPk : shard.minPk;
@@ -1634,13 +1766,14 @@ public class FullRowVerifyService {
         String opHi = shard.maxInclusive ? " <= ? " : " < ? ";
 
         String srcSql = "SELECT * FROM (" + cc.compiledSource.getSql() + "\n) v_src WHERE "
-                + qSrcPk + opLo + "AND " + qSrcPk + opHi + "ORDER BY " + qSrcPk + " ASC";
+                + srcPkExpr + opLo + "AND " + srcPkExpr + opHi + "ORDER BY " + srcPkExpr + " ASC";
         String tgtSql = "SELECT " + cmpMeta.targetSelectColsSql + " FROM " + cc.qualifiedTgt + " WHERE "
-                + qTgtPk + opLo + "AND " + qTgtPk + opHi + "ORDER BY " + qTgtPk + " ASC";
+                + tgtPkExpr + opLo + "AND " + tgtPkExpr + opHi + "ORDER BY " + tgtPkExpr + " ASC";
 
         List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
         boolean srcPrevAuto = true;
         boolean tgtPrevAuto = true;
+        boolean normalExit = false;
 
         try (Connection srcConn = dsManager.getConnection(srcDs);
              Connection tgtConn = dsManager.getConnection(tgtDs)) {
@@ -1668,6 +1801,8 @@ public class FullRowVerifyService {
                 RowSchema srcSchema = buildRowSchemaFromResultSet(cc.compiledSource, srcRs.getMetaData());
                 int srcPkIdx = resolvePkIndex(srcSchema, srcPkAlias);
                 int[] directSrcIndices = cmpMeta.pureDirect ? resolveDirectSourceIndices(srcSchema, cmpMeta) : null;
+                Object[] expectedBuf = cmpMeta.pureDirect ? new Object[cmpMeta.colCount] : null;
+                Object[] curTgtBuf = new Object[cmpMeta.colCount];
 
                 // Prepare TransformEngine only when table has non-direct columns (EXPR/DICT/TRANSFORM/CONST/defaultVal)
                 TransformEngine.PreparedTransformPlan plan = null;
@@ -1681,10 +1816,8 @@ public class FullRowVerifyService {
                     verifyDsl = buildReadOnlyVerifyDsl(cc.dsl, null, null);
                     plan = transformEngine.preparePlan(srcSchema, verifyDsl, targetColMetas, false);
                     SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-                    TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
                     tCtx = new TransformEngine.TransformContext(
-                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, srcLookupCache);
+                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, sharedTgtLookup, sharedSrcLookup);
                 }
 
                 boolean hasSrc = srcRs.next();
@@ -1692,7 +1825,7 @@ public class FullRowVerifyService {
                 RowData curSrcRow = hasSrc ? readRowData(srcRs, srcSchema) : null;
                 String curSrcPk = (curSrcRow != null && srcPkIdx >= 0)
                         ? FullRowVerifyComparator.formatPkValue(curSrcRow.get(srcPkIdx), pkNumeric) : null;
-                Object[] curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                Object[] curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                 String curTgtPk = (curTgtVals != null)
                         ? FullRowVerifyComparator.formatPkValue(curTgtVals[cmpMeta.pkColIndices[0]], pkNumeric) : null;
 
@@ -1718,7 +1851,7 @@ public class FullRowVerifyService {
                         String transformErr = null;
                         try {
                             expectedVals = computeExpectedTargetValues(
-                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices,
+                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices, expectedBuf,
                                     verifyDsl, targetColMetas, tgtDialect, tCtx, plan, targetKey);
                         } catch (Exception tex) {
                             expectedVals = null;
@@ -1755,7 +1888,7 @@ public class FullRowVerifyService {
                         curSrcPk = (curSrcRow != null && srcPkIdx >= 0)
                                 ? FullRowVerifyComparator.formatPkValue(curSrcRow.get(srcPkIdx), pkNumeric) : null;
                         hasTgt = tgtRs.next();
-                        curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                        curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                         curTgtPk = (curTgtVals != null)
                                 ? FullRowVerifyComparator.formatPkValue(curTgtVals[cmpMeta.pkColIndices[0]], pkNumeric) : null;
                     } else if (cmp < 0) {
@@ -1763,7 +1896,7 @@ public class FullRowVerifyService {
                         String transformErr = null;
                         try {
                             expectedVals = computeExpectedTargetValues(
-                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices,
+                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices, expectedBuf,
                                     verifyDsl, targetColMetas, tgtDialect, tCtx, plan, targetKey);
                         } catch (Exception tex) {
                             transformErr = tex.getMessage();
@@ -1798,20 +1931,21 @@ public class FullRowVerifyService {
                         handle.checkedRows.incrementAndGet();
 
                         hasTgt = tgtRs.next();
-                        curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                        curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                         curTgtPk = (curTgtVals != null)
                                 ? FullRowVerifyComparator.formatPkValue(curTgtVals[cmpMeta.pkColIndices[0]], pkNumeric) : null;
                     }
                 }
                 flushDiffBuffer(diffBuffer);
+                normalExit = true;
             } finally {
                 flushDiffBuffer(diffBuffer);
                 closeQuietly(srcRs);
                 closeQuietly(tgtRs);
                 unregisterAndClose(handle, srcPs);
                 unregisterAndClose(handle, tgtPs);
-                restoreAutoCommit(srcConn, srcPrevAuto);
-                restoreAutoCommit(tgtConn, tgtPrevAuto);
+                restoreAutoCommit(srcConn, srcPrevAuto, normalExit);
+                restoreAutoCommit(tgtConn, tgtPrevAuto, normalExit);
             }
         }
     }
@@ -1836,7 +1970,7 @@ public class FullRowVerifyService {
         // Count rows
         while (true) {
             checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
+            handle.shardGate.acquire(handle.cancelled);
             try (Connection srcConn = dsManager.getConnection(srcDs);
                  Connection tgtConn = dsManager.getConnection(tgtDs)) {
                 long srcCnt = queryTableCount(srcConn, "(" + cc.compiledSource.getSql() + "\n) v_src", handle);
@@ -1867,18 +2001,26 @@ public class FullRowVerifyService {
 
         final TableCompareMeta cmpMeta = buildTableCompareMeta(cc, tgtDialect, tr.skippedCols, compareOptions);
         final CompositeResumeState resumeState = new CompositeResumeState();
+        final String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
 
         batchOrchestrator.withProjectIdMapIfExists(project.getId(), new Function<IdMapStore, Void>() {
             @Override
             public Void apply(IdMapStore idMapStore) {
+                TargetLookupCache sharedTgtLookup = null;
+                TargetLookupCache sharedSrcLookup = null;
                 try {
+                    if (!cmpMeta.pureDirect) {
+                        sharedTgtLookup = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                        sharedSrcLookup = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
+                    }
                     while (!resumeState.completed) {
                         checkCancelOrYield(handle, tr);
-                        handle.shardGate.acquire();
+                        handle.shardGate.acquire(handle.cancelled);
                         try {
                             executeCompositePkPass(
                                     handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                                    cfg, compareOptions, projectDicts, idMapStore, tr, cmpMeta, resumeState);
+                                    cfg, compareOptions, projectDicts, idMapStore,
+                                    sharedTgtLookup, sharedSrcLookup, tr, cmpMeta, resumeState);
                             resumeState.completed = true;
                         } catch (YieldForMigrationException yfe) {
                             // DB connections released; pause on next loop
@@ -1892,6 +2034,9 @@ public class FullRowVerifyService {
                     throw re;
                 } catch (Exception ex) {
                     throw new RuntimeException(ex);
+                } finally {
+                    closeQuietly(sharedTgtLookup);
+                    closeQuietly(sharedSrcLookup);
                 }
             }
         });
@@ -1908,20 +2053,26 @@ public class FullRowVerifyService {
             FullRowVerifyComparator.CompareOptions compareOptions,
             Map<String, Map<String, String>> projectDicts,
             IdMapStore idMapStore,
+            TargetLookupCache sharedTgtLookup,
+            TargetLookupCache sharedSrcLookup,
             TableRunRuntime tr,
             TableCompareMeta cmpMeta,
             CompositeResumeState resumeState) throws Exception {
         CandidateContext cc = tr.context;
         int pkCount = cc.tgtPkCols.size();
-        List<String> qSrcPks = new ArrayList<String>(pkCount);
-        List<String> qTgtPks = new ArrayList<String>(pkCount);
+        List<String> srcPkExprs = new ArrayList<String>(pkCount);
+        List<String> tgtPkExprs = new ArrayList<String>(pkCount);
         StringBuilder srcOrder = new StringBuilder();
         StringBuilder tgtOrder = new StringBuilder();
         for (int i = 0; i < pkCount; i++) {
-            String qs = srcDialect.sqlQuoter().quoteIdentifier(cc.srcPkAliases.get(i));
-            String qt = tgtDialect.sqlQuoter().quoteIdentifier(cc.tgtPkCols.get(i));
-            qSrcPks.add(qs);
-            qTgtPks.add(qt);
+            String qs = formatPkColExpr(
+                    srcDialect.sqlQuoter().quoteIdentifier(cc.srcPkAliases.get(i)),
+                    cc.pkNumericFlags[i], srcDialect);
+            String qt = formatPkColExpr(
+                    tgtDialect.sqlQuoter().quoteIdentifier(cc.tgtPkCols.get(i)),
+                    cc.pkNumericFlags[i], tgtDialect);
+            srcPkExprs.add(qs);
+            tgtPkExprs.add(qt);
             if (i > 0) {
                 srcOrder.append(", ");
                 tgtOrder.append(", ");
@@ -1935,9 +2086,9 @@ public class FullRowVerifyService {
         String srcWhere = "";
         String tgtWhere = "";
         if (resumeState.lastCheckedPkTuple != null) {
-            srcWhere = " WHERE " + buildTupleGtPredicate(qSrcPks, resumeState.lastCheckedPkTuple,
+            srcWhere = " WHERE " + buildTupleGtPredicate(srcPkExprs, resumeState.lastCheckedPkTuple,
                     cc.pkNumericFlags, cc.srcPkColMetas, srcBind);
-            tgtWhere = " WHERE " + buildTupleGtPredicate(qTgtPks, resumeState.lastCheckedPkTuple,
+            tgtWhere = " WHERE " + buildTupleGtPredicate(tgtPkExprs, resumeState.lastCheckedPkTuple,
                     cc.pkNumericFlags, cc.tgtPkColMetas, tgtBind);
         }
 
@@ -1947,6 +2098,7 @@ public class FullRowVerifyService {
         List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
         boolean srcPrevAuto = true;
         boolean tgtPrevAuto = true;
+        boolean normalExit = false;
 
         try (Connection srcConn = dsManager.getConnection(srcDs);
              Connection tgtConn = dsManager.getConnection(tgtDs)) {
@@ -1978,6 +2130,8 @@ public class FullRowVerifyService {
                     srcPkIndices[i] = resolvePkIndex(srcSchema, cc.srcPkAliases.get(i));
                 }
                 int[] directSrcIndices = cmpMeta.pureDirect ? resolveDirectSourceIndices(srcSchema, cmpMeta) : null;
+                Object[] expectedBuf = cmpMeta.pureDirect ? new Object[cmpMeta.colCount] : null;
+                Object[] curTgtBuf = new Object[cmpMeta.colCount];
 
                 TransformEngine.PreparedTransformPlan plan = null;
                 TransformEngine.TransformContext tCtx = null;
@@ -1990,17 +2144,15 @@ public class FullRowVerifyService {
                     verifyDsl = buildReadOnlyVerifyDsl(cc.dsl, null, null);
                     plan = transformEngine.preparePlan(srcSchema, verifyDsl, targetColMetas, false);
                     SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-                    TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
                     tCtx = new TransformEngine.TransformContext(
-                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, srcLookupCache);
+                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, sharedTgtLookup, sharedSrcLookup);
                 }
 
                 boolean hasSrc = srcRs.next();
                 boolean hasTgt = tgtRs.next();
                 RowData curSrcRow = hasSrc ? readRowData(srcRs, srcSchema) : null;
                 String[] curSrcTuple = hasSrc ? extractSourcePkTuple(curSrcRow, srcPkIndices, cc.pkNumericFlags) : null;
-                Object[] curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                Object[] curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                 String[] curTgtTuple = hasTgt ? extractTargetPkTuple(curTgtVals, cmpMeta.pkColIndices, cc.pkNumericFlags) : null;
 
                 long loopRows = 0L;
@@ -2026,7 +2178,7 @@ public class FullRowVerifyService {
                         String transformErr = null;
                         try {
                             expectedVals = computeExpectedTargetValues(
-                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices,
+                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices, expectedBuf,
                                     verifyDsl, targetColMetas, tgtDialect, tCtx, plan, targetKey);
                         } catch (Exception tex) {
                             transformErr = tex.getMessage();
@@ -2060,7 +2212,7 @@ public class FullRowVerifyService {
                         curSrcRow = hasSrc ? readRowData(srcRs, srcSchema) : null;
                         curSrcTuple = hasSrc ? extractSourcePkTuple(curSrcRow, srcPkIndices, cc.pkNumericFlags) : null;
                         hasTgt = tgtRs.next();
-                        curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                        curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                         curTgtTuple = hasTgt ? extractTargetPkTuple(curTgtVals, cmpMeta.pkColIndices, cc.pkNumericFlags) : null;
                     } else if (cmp < 0) {
                         String pkLabel = FullRowVerifyComparator.formatCompositePk(curSrcTuple);
@@ -2068,7 +2220,7 @@ public class FullRowVerifyService {
                         String transformErr = null;
                         try {
                             expectedVals = computeExpectedTargetValues(
-                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices,
+                                    curSrcRow, srcSchema, cmpMeta, directSrcIndices, expectedBuf,
                                     verifyDsl, targetColMetas, tgtDialect, tCtx, plan, targetKey);
                         } catch (Exception tex) {
                             transformErr = tex.getMessage();
@@ -2103,19 +2255,20 @@ public class FullRowVerifyService {
                         handle.checkedRows.incrementAndGet();
 
                         hasTgt = tgtRs.next();
-                        curTgtVals = hasTgt ? readTargetRowValues(tgtRs, cmpMeta.colCount) : null;
+                        curTgtVals = hasTgt ? readTargetRowValuesInto(tgtRs, curTgtBuf) : null;
                         curTgtTuple = hasTgt ? extractTargetPkTuple(curTgtVals, cmpMeta.pkColIndices, cc.pkNumericFlags) : null;
                     }
                 }
                 flushDiffBuffer(diffBuffer);
+                normalExit = true;
             } finally {
                 flushDiffBuffer(diffBuffer);
                 closeQuietly(srcRs);
                 closeQuietly(tgtRs);
                 unregisterAndClose(handle, srcPs);
                 unregisterAndClose(handle, tgtPs);
-                restoreAutoCommit(srcConn, srcPrevAuto);
-                restoreAutoCommit(tgtConn, tgtPrevAuto);
+                restoreAutoCommit(srcConn, srcPrevAuto, normalExit);
+                restoreAutoCommit(tgtConn, tgtPrevAuto, normalExit);
             }
         }
     }
@@ -2207,7 +2360,7 @@ public class FullRowVerifyService {
         // Count target rows & source rows
         while (true) {
             checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
+            handle.shardGate.acquire(handle.cancelled);
             try (Connection srcConn = dsManager.getConnection(srcDs);
                  Connection tgtConn = dsManager.getConnection(tgtDs)) {
                 long srcCnt = queryTableCount(srcConn, "(" + cc.compiledSource.getSql() + "\n) v_src", handle);
@@ -2242,144 +2395,177 @@ public class FullRowVerifyService {
         Map<String, List<ColumnMeta>> targetColMetas = buildTargetColMetasMap(cc, tSchema, tgtDs.getId());
         String targetKey = cc.targetSpec.getTargetId() != null ? cc.targetSpec.getTargetId() : cc.targetSpec.getTable();
 
-        // Stream source rows in 500-row batches with full pause/resume support
-        while (!sourceDone) {
-            checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
-            List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
-            boolean srcPrevAuto = true;
-            try (Connection srcConn = dsManager.getConnection(srcDs);
-                 Connection tgtConn = dsManager.getConnection(tgtDs)) {
-                srcPrevAuto = prepareStreamingConnection(srcConn, srcDialect);
-                String srcSql;
-                if (srcOrderCol != null) {
-                    String qOrd = srcDialect.sqlQuoter().quoteIdentifier(srcOrderCol);
-                    srcSql = "SELECT * FROM (" + cc.compiledSource.getSql() + "\n) v_src"
-                            + (lastSrcPk != null ? (" WHERE " + qOrd + " > ?") : "")
-                            + " ORDER BY " + qOrd + " ASC";
-                } else {
-                    srcSql = cc.compiledSource.getSql();
-                }
-
-                PreparedStatement srcPs = null;
-                ResultSet srcRs = null;
-                try {
-                    srcPs = srcConn.prepareStatement(srcSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                    configureStreamingStatement(srcPs, srcDialect, handle);
-                    if (srcOrderCol != null && lastSrcPk != null) {
-                        bindJdbcParam(srcPs, 1, parsePkParam(lastSrcPk, srcOrderNum, srcOrderMeta));
-                    }
-                    srcRs = srcPs.executeQuery();
-                    RowSchema srcSchema = buildRowSchemaFromResultSet(cc.compiledSource, srcRs.getMetaData());
-                    int srcOrderIdx = srcOrderCol != null ? resolvePkIndex(srcSchema, srcOrderCol) : -1;
-                    int oldKeyDirectIdx = resolveOldKeyDirectIndex(srcSchema, idOut.getOldKeyExpr());
-
-                    TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(
-                            srcSchema, verifyDsl, targetColMetas, false);
-                    SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-                    TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
-                    TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, srcLookupCache);
-
-                    // If no source PK, skip already processed rows on resume
-                    long skipped = 0L;
-                    while (srcOrderCol == null && skipped < processedSrcRows && srcRs.next()) {
-                        skipped++;
+        try (TargetLookupCache sharedTgtLookup = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+             TargetLookupCache sharedSrcLookup = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")) {
+            // Stream source rows in 500-row batches with full pause/resume support
+            while (!sourceDone) {
+                checkCancelOrYield(handle, tr);
+                handle.shardGate.acquire(handle.cancelled);
+                List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
+                boolean srcPrevAuto = true;
+                boolean normalExit = false;
+                boolean resetUnorderedOnYield = false;
+                try (Connection srcConn = dsManager.getConnection(srcDs);
+                     Connection tgtConn = dsManager.getConnection(tgtDs)) {
+                    srcPrevAuto = prepareStreamingConnection(srcConn, srcDialect);
+                    String srcSql;
+                    if (srcOrderCol != null) {
+                        String qOrdExpr = formatPkColExpr(
+                                srcDialect.sqlQuoter().quoteIdentifier(srcOrderCol), srcOrderNum, srcDialect);
+                        srcSql = "SELECT * FROM (" + cc.compiledSource.getSql() + "\n) v_src"
+                                + (lastSrcPk != null ? (" WHERE " + qOrdExpr + " > ?") : "")
+                                + " ORDER BY " + qOrdExpr + " ASC";
+                    } else {
+                        srcSql = cc.compiledSource.getSql();
                     }
 
-                    List<IdMapPendingRow> batchPending = new ArrayList<IdMapPendingRow>(IDMAP_BATCH_SIZE);
-                    String batchLastSrcPk = lastSrcPk;
-                    while (srcRs.next()) {
-                        RowData rd = readRowData(srcRs, srcSchema);
-                        if (srcOrderIdx >= 0) {
-                            batchLastSrcPk = FullRowVerifyComparator.formatPkValue(rd.get(srcOrderIdx), srcOrderNum);
+                    PreparedStatement srcPs = null;
+                    ResultSet srcRs = null;
+                    try {
+                        srcPs = srcConn.prepareStatement(srcSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                        configureStreamingStatement(srcPs, srcDialect, handle);
+                        if (srcOrderCol != null && lastSrcPk != null) {
+                            bindJdbcParam(srcPs, 1, parsePkParam(lastSrcPk, srcOrderNum, srcOrderMeta));
                         }
-                        Object oldKeyVal = (oldKeyDirectIdx >= 0) ? rd.get(oldKeyDirectIdx) : null;
-                        TransformEngine.TransformResult tRes;
-                        try {
-                            tRes = transformEngine.transformRow(
-                                    rd, srcSchema, verifyDsl, targetColMetas, tgtDialect.typeMapper(), tCtx, plan);
-                        } catch (Exception tex) {
-                            String missKey = "src:" + (oldKeyVal != null ? String.valueOf(oldKeyVal) : String.valueOf(processedSrcRows));
-                            List<FullRowVerifyComparator.FieldDiff> errDiff = Collections.singletonList(
-                                    new FullRowVerifyComparator.FieldDiff("_TRANSFORM_ERROR", tex.getMessage(), null, "TRANSFORM"));
-                            recordDiffRow(handle, tr, cfg, missKey, DIFF_MISSING, errDiff, diffBuffer);
-                            tr.missingRows.incrementAndGet();
-                            handle.diffRows.incrementAndGet();
-                            tr.checkedRows.incrementAndGet();
-                            handle.checkedRows.incrementAndGet();
-                            processedSrcRows++;
-                            continue;
-                        }
-                        List<TargetRow> emitted = tRes.getRowsByTarget().get(targetKey);
-                        if (emitted == null || emitted.isEmpty()) {
-                            processedSrcRows++;
-                            continue;
-                        }
-                        TargetRow trow = emitted.get(0);
-                        Object[] expVals = trow.getValues();
-                        Object mappedTargetPk = null;
-                        if (oldKeyVal != null) {
-                            mappedTargetPk = idMapStore.getValue(domain, String.valueOf(oldKeyVal));
-                            if (mappedTargetPk == null && oldKeyVal instanceof BigDecimal) {
-                                mappedTargetPk = idMapStore.getValue(domain, FullRowVerifyComparator.fmtDecimal((BigDecimal) oldKeyVal));
-                            }
-                        }
-                        if (mappedTargetPk == null && cmpMeta.pkColIndices[0] >= 0 && cmpMeta.pkColIndices[0] < expVals.length) {
-                            mappedTargetPk = expVals[cmpMeta.pkColIndices[0]];
-                        }
-                        String tgtPkStr = FullRowVerifyComparator.formatPkValue(mappedTargetPk, tgtPkNumeric);
-                        if (tgtPkStr == null) {
-                            String missKey = "src:" + (oldKeyVal != null ? String.valueOf(oldKeyVal) : String.valueOf(processedSrcRows));
-                            recordDiffRow(handle, tr, cfg, missKey, DIFF_MISSING,
-                                    Collections.<FullRowVerifyComparator.FieldDiff>emptyList(), diffBuffer);
-                            tr.missingRows.incrementAndGet();
-                            handle.diffRows.incrementAndGet();
-                            tr.checkedRows.incrementAndGet();
-                            handle.checkedRows.incrementAndGet();
-                        } else {
-                            // Ensure expected PK cell equals mapped target PK
-                            if (cmpMeta.pkColIndices[0] >= 0 && cmpMeta.pkColIndices[0] < expVals.length) {
-                                expVals[cmpMeta.pkColIndices[0]] = mappedTargetPk;
-                            }
-                            batchPending.add(new IdMapPendingRow(tgtPkStr, expVals));
-                        }
-                        processedSrcRows++;
+                        srcRs = srcPs.executeQuery();
+                        RowSchema srcSchema = buildRowSchemaFromResultSet(cc.compiledSource, srcRs.getMetaData());
+                        int srcOrderIdx = srcOrderCol != null ? resolvePkIndex(srcSchema, srcOrderCol) : -1;
+                        int oldKeyDirectIdx = resolveOldKeyDirectIndex(srcSchema, idOut.getOldKeyExpr());
 
-                        if (batchPending.size() >= IDMAP_BATCH_SIZE) {
+                        TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(
+                                srcSchema, verifyDsl, targetColMetas, false);
+                        SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
+                        TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
+                                seqAlloc.newShardSequenceView(), projectDicts, idMapStore, sharedTgtLookup, sharedSrcLookup);
+
+                        List<IdMapPendingRow> batchPending = new ArrayList<IdMapPendingRow>(IDMAP_BATCH_SIZE);
+                        String batchLastSrcPk = lastSrcPk;
+                        long loopRows = 0L;
+                        while (srcRs.next()) {
+                            RowData rd = readRowData(srcRs, srcSchema);
+                            if (srcOrderIdx >= 0) {
+                                batchLastSrcPk = FullRowVerifyComparator.formatPkValue(rd.get(srcOrderIdx), srcOrderNum);
+                            }
+                            Object oldKeyVal = (oldKeyDirectIdx >= 0) ? rd.get(oldKeyDirectIdx) : null;
+                            TransformEngine.TransformResult tRes;
+                            try {
+                                tRes = transformEngine.transformRow(
+                                        rd, srcSchema, verifyDsl, targetColMetas, tgtDialect.typeMapper(), tCtx, plan);
+                            } catch (Exception tex) {
+                                String missKey = "src:" + (oldKeyVal != null ? String.valueOf(oldKeyVal) : String.valueOf(processedSrcRows));
+                                List<FullRowVerifyComparator.FieldDiff> errDiff = Collections.singletonList(
+                                        new FullRowVerifyComparator.FieldDiff("_TRANSFORM_ERROR", tex.getMessage(), null, "TRANSFORM"));
+                                recordDiffRow(handle, tr, cfg, missKey, DIFF_MISSING, errDiff, diffBuffer);
+                                tr.missingRows.incrementAndGet();
+                                handle.diffRows.incrementAndGet();
+                                tr.checkedRows.incrementAndGet();
+                                handle.checkedRows.incrementAndGet();
+                                processedSrcRows++;
+                                if (srcOrderCol != null && batchPending.isEmpty()) {
+                                    lastSrcPk = batchLastSrcPk;
+                                }
+                                if ((++loopRows % CHECK_YIELD_EVERY_ROWS) == 0L && batchPending.isEmpty()) {
+                                    flushDiffBuffer(diffBuffer);
+                                    flushTableProgressIfDue(handle, tr);
+                                    checkInCursorCancelOrYield(handle);
+                                }
+                                continue;
+                            }
+                            List<TargetRow> emitted = tRes.getRowsByTarget().get(targetKey);
+                            if (emitted == null || emitted.isEmpty()) {
+                                processedSrcRows++;
+                                if (srcOrderCol != null && batchPending.isEmpty()) {
+                                    lastSrcPk = batchLastSrcPk;
+                                }
+                                if ((++loopRows % CHECK_YIELD_EVERY_ROWS) == 0L && batchPending.isEmpty()) {
+                                    flushDiffBuffer(diffBuffer);
+                                    flushTableProgressIfDue(handle, tr);
+                                    checkInCursorCancelOrYield(handle);
+                                }
+                                continue;
+                            }
+                            TargetRow trow = emitted.get(0);
+                            Object[] expVals = trow.getValues();
+                            Object mappedTargetPk = null;
+                            if (oldKeyVal != null) {
+                                mappedTargetPk = idMapStore.getValue(domain, String.valueOf(oldKeyVal));
+                                if (mappedTargetPk == null && oldKeyVal instanceof BigDecimal) {
+                                    mappedTargetPk = idMapStore.getValue(domain, FullRowVerifyComparator.fmtDecimal((BigDecimal) oldKeyVal));
+                                }
+                            }
+                            if (mappedTargetPk == null && cmpMeta.pkColIndices[0] >= 0 && cmpMeta.pkColIndices[0] < expVals.length) {
+                                mappedTargetPk = expVals[cmpMeta.pkColIndices[0]];
+                            }
+                            String tgtPkStr = FullRowVerifyComparator.formatPkValue(mappedTargetPk, tgtPkNumeric);
+                            if (tgtPkStr == null) {
+                                String missKey = "src:" + (oldKeyVal != null ? String.valueOf(oldKeyVal) : String.valueOf(processedSrcRows));
+                                recordDiffRow(handle, tr, cfg, missKey, DIFF_MISSING,
+                                        Collections.<FullRowVerifyComparator.FieldDiff>emptyList(), diffBuffer);
+                                tr.missingRows.incrementAndGet();
+                                handle.diffRows.incrementAndGet();
+                                tr.checkedRows.incrementAndGet();
+                                handle.checkedRows.incrementAndGet();
+                                if (srcOrderCol != null && batchPending.isEmpty()) {
+                                    lastSrcPk = batchLastSrcPk;
+                                }
+                            } else {
+                                // Ensure expected PK cell equals mapped target PK
+                                if (cmpMeta.pkColIndices[0] >= 0 && cmpMeta.pkColIndices[0] < expVals.length) {
+                                    expVals[cmpMeta.pkColIndices[0]] = mappedTargetPk;
+                                }
+                                batchPending.add(new IdMapPendingRow(tgtPkStr, expVals));
+                            }
+                            processedSrcRows++;
+                            loopRows++;
+
+                            if (batchPending.size() >= IDMAP_BATCH_SIZE) {
+                                matchedTargetCount += compareIdMapBatchAgainstTarget(
+                                        tgtConn, tgtDialect, cc, tgtPkCol, tgtPkNumeric, tgtPkMeta,
+                                        cmpMeta, compareOptions, handle, tr, cfg,
+                                        batchPending, matchedTargetPks, trackMatchedInMemory, diffBuffer);
+                                batchPending.clear();
+                                lastSrcPk = batchLastSrcPk;
+                                flushDiffBuffer(diffBuffer);
+                                flushTableProgressIfDue(handle, tr);
+                                checkInCursorCancelOrYield(handle);
+                            }
+                        }
+
+                        if (!batchPending.isEmpty()) {
                             matchedTargetCount += compareIdMapBatchAgainstTarget(
                                     tgtConn, tgtDialect, cc, tgtPkCol, tgtPkNumeric, tgtPkMeta,
                                     cmpMeta, compareOptions, handle, tr, cfg,
                                     batchPending, matchedTargetPks, trackMatchedInMemory, diffBuffer);
                             batchPending.clear();
                             lastSrcPk = batchLastSrcPk;
-                            flushDiffBuffer(diffBuffer);
-                            flushTableProgressIfDue(handle, tr);
-                            checkInCursorCancelOrYield(handle);
                         }
+                        flushDiffBuffer(diffBuffer);
+                        sourceDone = true;
+                        normalExit = true;
+                    } catch (YieldForMigrationException yfe) {
+                        if (srcOrderCol == null) {
+                            resetUnorderedOnYield = true;
+                            diffBuffer.clear();
+                        }
+                        throw yfe;
+                    } finally {
+                        if (!resetUnorderedOnYield) {
+                            flushDiffBuffer(diffBuffer);
+                        }
+                        closeQuietly(srcRs);
+                        unregisterAndClose(handle, srcPs);
+                        restoreAutoCommit(srcConn, srcPrevAuto, normalExit);
                     }
-
-                    if (!batchPending.isEmpty()) {
-                        matchedTargetCount += compareIdMapBatchAgainstTarget(
-                                tgtConn, tgtDialect, cc, tgtPkCol, tgtPkNumeric, tgtPkMeta,
-                                cmpMeta, compareOptions, handle, tr, cfg,
-                                batchPending, matchedTargetPks, trackMatchedInMemory, diffBuffer);
-                        batchPending.clear();
-                        lastSrcPk = batchLastSrcPk;
+                } catch (YieldForMigrationException yfe) {
+                    if (srcOrderCol == null) {
+                        // Unordered source query MUST NOT blindly skip rows on resume: cleanly reset and rescan from 0
+                        resetUnorderedIdMapState(handle, tr, matchedTargetPks);
+                        matchedTargetCount = 0L;
+                        processedSrcRows = 0L;
                     }
-                    flushDiffBuffer(diffBuffer);
-                    sourceDone = true;
                 } finally {
-                    flushDiffBuffer(diffBuffer);
-                    closeQuietly(srcRs);
-                    unregisterAndClose(handle, srcPs);
-                    restoreAutoCommit(srcConn, srcPrevAuto);
+                    handle.shardGate.release();
                 }
-            } catch (YieldForMigrationException yfe) {
-                // connections closed; loop will pause and resume from lastSrcPk / processedSrcRows
-            } finally {
-                handle.shardGate.release();
             }
         }
 
@@ -2388,7 +2574,7 @@ public class FullRowVerifyService {
         if (targetTotal > matchedTargetCount) {
             long extraCount = targetTotal - matchedTargetCount;
             if (trackMatchedInMemory) {
-                detectExtraTargetPksInTarget(handle, tgtDs, tgtDialect, cc, tgtPkCol, tgtPkNumeric,
+                detectExtraTargetPksInTarget(handle, tgtDs, tgtDialect, cc, tgtPkCol, tgtPkNumeric, tgtPkMeta,
                         matchedTargetPks, tr, cfg);
             } else {
                 tr.extraRows.addAndGet(extraCount);
@@ -2401,6 +2587,30 @@ public class FullRowVerifyService {
             }
         }
         tr.shardDone.set(1);
+    }
+
+    private void resetUnorderedIdMapState(RunningFullVerifyHandle handle,
+                                          TableRunRuntime tr,
+                                          Set<String> matchedTargetPks) {
+        matchedTargetPks.clear();
+        long prevChecked = tr.checkedRows.getAndSet(0L);
+        if (prevChecked > 0L) {
+            handle.checkedRows.addAndGet(-prevChecked);
+        }
+        long prevDiff = tr.missingRows.getAndSet(0L) + tr.mismatchRows.getAndSet(0L) + tr.extraRows.getAndSet(0L);
+        if (prevDiff > 0L) {
+            handle.diffRows.addAndGet(-prevDiff);
+        }
+        int prevStored = tr.storedDiffCount.getAndSet(0);
+        if (prevStored > 0) {
+            try {
+                diffMapper.delete(new LambdaQueryWrapper<MigFullVerifyDiff>()
+                        .eq(MigFullVerifyDiff::getRunId, handle.runId)
+                        .eq(MigFullVerifyDiff::getTableRunId, tr.entity.getId()));
+            } catch (Exception ex) {
+                log.warn("Clean unordered IDMAP_LOOKUP diffs before restart failed: {}", ex.getMessage());
+            }
+        }
     }
 
     private long compareIdMapBatchAgainstTarget(
@@ -2485,44 +2695,66 @@ public class FullRowVerifyService {
             CandidateContext cc,
             String tgtPkCol,
             boolean tgtPkNumeric,
+            ColumnMeta tgtPkMeta,
             Set<String> matchedTargetPks,
             TableRunRuntime tr,
             FullVerifyConfig cfg) throws Exception {
         String qTgtPk = tgtDialect.sqlQuoter().quoteIdentifier(tgtPkCol);
-        String sql = "SELECT " + qTgtPk + " FROM " + cc.qualifiedTgt + " ORDER BY " + qTgtPk + " ASC";
-        List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
-        checkCancelOrYield(handle, tr);
-        handle.shardGate.acquire();
-        boolean prevAuto = true;
-        try (Connection tgtConn = dsManager.getConnection(tgtDs)) {
-            prevAuto = prepareStreamingConnection(tgtConn, tgtDialect);
-            PreparedStatement ps = null;
-            ResultSet rs = null;
-            try {
-                ps = tgtConn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                configureStreamingStatement(ps, tgtDialect, handle);
-                rs = ps.executeQuery();
-                while (rs.next()) {
-                    if (handle.cancelled.get()) {
-                        throw new CancelledException();
+        String tgtPkExpr = formatPkColExpr(qTgtPk, tgtPkNumeric, tgtDialect);
+        String lastCheckedPk = null;
+        boolean done = false;
+        while (!done) {
+            checkCancelOrYield(handle, tr);
+            handle.shardGate.acquire(handle.cancelled);
+            List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
+            boolean prevAuto = true;
+            boolean normalExit = false;
+            try (Connection tgtConn = dsManager.getConnection(tgtDs)) {
+                prevAuto = prepareStreamingConnection(tgtConn, tgtDialect);
+                String sql = "SELECT " + qTgtPk + " FROM " + cc.qualifiedTgt
+                        + (lastCheckedPk != null ? (" WHERE " + tgtPkExpr + " > ?") : "")
+                        + " ORDER BY " + tgtPkExpr + " ASC";
+                PreparedStatement ps = null;
+                ResultSet rs = null;
+                try {
+                    ps = tgtConn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                    configureStreamingStatement(ps, tgtDialect, handle);
+                    if (lastCheckedPk != null) {
+                        bindJdbcParam(ps, 1, parsePkParam(lastCheckedPk, tgtPkNumeric, tgtPkMeta));
                     }
-                    String pkStr = FullRowVerifyComparator.formatPkValue(readCellValue(rs, 1), tgtPkNumeric);
-                    if (pkStr != null && !matchedTargetPks.contains(pkStr)) {
-                        recordDiffRow(handle, tr, cfg, pkStr, DIFF_EXTRA,
-                                Collections.<FullRowVerifyComparator.FieldDiff>emptyList(), diffBuffer);
-                        tr.extraRows.incrementAndGet();
-                        handle.diffRows.incrementAndGet();
+                    rs = ps.executeQuery();
+                    long loopRows = 0L;
+                    while (rs.next()) {
+                        String pkStr = FullRowVerifyComparator.formatPkValue(readCellValue(rs, 1), tgtPkNumeric);
+                        if (pkStr != null) {
+                            if (!matchedTargetPks.contains(pkStr)) {
+                                recordDiffRow(handle, tr, cfg, pkStr, DIFF_EXTRA,
+                                        Collections.<FullRowVerifyComparator.FieldDiff>emptyList(), diffBuffer);
+                                tr.extraRows.incrementAndGet();
+                                handle.diffRows.incrementAndGet();
+                            }
+                            lastCheckedPk = pkStr;
+                        }
+                        if ((++loopRows % CHECK_YIELD_EVERY_ROWS) == 0L) {
+                            flushDiffBuffer(diffBuffer);
+                            flushTableProgressIfDue(handle, tr);
+                            checkInCursorCancelOrYield(handle);
+                        }
                     }
+                    flushDiffBuffer(diffBuffer);
+                    done = true;
+                    normalExit = true;
+                } finally {
+                    flushDiffBuffer(diffBuffer);
+                    closeQuietly(rs);
+                    unregisterAndClose(handle, ps);
+                    restoreAutoCommit(tgtConn, prevAuto, normalExit);
                 }
-                flushDiffBuffer(diffBuffer);
+            } catch (YieldForMigrationException yfe) {
+                // connections closed; loop pauses and resumes cleanly from lastCheckedPk
             } finally {
-                flushDiffBuffer(diffBuffer);
-                closeQuietly(rs);
-                unregisterAndClose(handle, ps);
-                restoreAutoCommit(tgtConn, prevAuto);
+                handle.shardGate.release();
             }
-        } finally {
-            handle.shardGate.release();
         }
     }
 
@@ -2545,6 +2777,7 @@ public class FullRowVerifyService {
         Path tmpDir = workDirManager.getTmpDir();
         Files.createDirectories(tmpDir);
         final Path dbPath = tmpDir.resolve("fullverify_" + handle.runId + "_" + tr.entity.getId() + ".db");
+        final String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
 
         tr.shardTotal.set(2); // Phase 1: source hash (+1), Phase 2: target hash (-1)
         tableMapper.update(null,
@@ -2556,18 +2789,24 @@ public class FullRowVerifyService {
             @Override
             public Void apply(IdMapStore idMapStore) {
                 DB mapDb = null;
+                TargetLookupCache sharedTgtLookup = null;
+                TargetLookupCache sharedSrcLookup = null;
                 try {
                     mapDb = Jdk8SafeMmapVolume.openDb(
                             dbPath.toFile(),
-                            Jdk8SafeMmapVolume.TEMP_LOOKUP_SLICE_SHIFT,
-                            2L * 1024L * 1024L,
-                            8L * 1024L * 1024L,
+                            Jdk8SafeMmapVolume.DEFAULT_SLICE_SHIFT,
+                            16L * 1024L * 1024L,
+                            32L * 1024L * 1024L,
                             16,
                             true,
                             true);
-                    HTreeMap<String, Long> freqMap = mapDb.hashMap("fv_freq", Serializer.STRING, Serializer.LONG).create();
-                    HTreeMap<String, String> sampleMap = mapDb.hashMap("fv_sample", Serializer.STRING, Serializer.STRING).create();
+                    HTreeMap<String, Long> freqMap = mapDb.hashMap("fv_freq", Serializer.STRING, Serializer.LONG)
+                            .valueInline()
+                            .create();
+                    HTreeMap<String, String> sampleMap = mapDb.hashMap("fv_sample", Serializer.STRING, Serializer.STRING)
+                            .create();
                     int sampleCap = Math.min(20000, Math.max(500, cfg.getMaxDiffPerTable() * 2));
+                    int[] sampleCount = new int[1];
 
                     // Substitute $ctx.<idVar> via IdMapStore if idMappingOutput is enabled and idMapStore exists
                     MappingJobDsl.IdMappingOutputSpec idOut = cc.dsl.getIdMappingOutput();
@@ -2584,18 +2823,47 @@ public class FullRowVerifyService {
                             : Collections.<String>emptyList();
                     TableCompareMeta cmpMeta = buildTableCompareMeta(cc, tgtDialect, effSkipped, compareOptions);
 
-                    // Phase 1: Stream source -> TransformEngine -> +1 in freqMap
-                    streamSourceIntoMultisetHash(
-                            handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
-                            verifyDsl, cmpMeta, compareOptions, projectDicts, idMapStore,
-                            tr, freqMap, sampleMap, sampleCap);
-                    tr.shardDone.set(1);
+                    if (!cmpMeta.pureDirect) {
+                        sharedTgtLookup = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                        sharedSrcLookup = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
+                    }
 
-                    // Phase 2: Stream target -> -1 in freqMap
-                    streamTargetAgainstMultisetHash(
-                            handle, tgtDs, tgtDialect, cc, cmpMeta, compareOptions,
-                            tr, freqMap, sampleMap, sampleCap);
-                    tr.shardDone.set(2);
+                    // Unordered phases MUST NOT blindly skip rows on YieldForMigrationException:
+                    // on pause, cleanly reset MapDB state & counters, wait for migration clear, and rescan cleanly.
+                    boolean phasesDone = false;
+                    while (!phasesDone) {
+                        checkCancelOrYield(handle, tr);
+                        freqMap.clear();
+                        sampleMap.clear();
+                        sampleCount[0] = 0;
+                        tr.sourceRows.set(0L);
+                        tr.targetRows.set(0L);
+                        long prevChecked = tr.checkedRows.getAndSet(0L);
+                        if (prevChecked > 0L) {
+                            handle.checkedRows.addAndGet(-prevChecked);
+                        }
+                        tr.shardDone.set(0);
+
+                        try {
+                            // Phase 1: Stream source -> +1 in freqMap
+                            streamSourceIntoMultisetHash(
+                                    handle, project, srcDs, tgtDs, srcDialect, tgtDialect,
+                                    verifyDsl, cmpMeta, compareOptions, projectDicts, idMapStore,
+                                    sharedTgtLookup, sharedSrcLookup,
+                                    tr, freqMap, sampleMap, sampleCount, sampleCap);
+                            tr.shardDone.set(1);
+
+                            // Phase 2: Stream target -> -1 in freqMap
+                            streamTargetAgainstMultisetHash(
+                                    handle, tgtDs, tgtDialect, cc, cmpMeta, compareOptions,
+                                    tr, freqMap, sampleMap, sampleCount, sampleCap);
+                            tr.shardDone.set(2);
+                            phasesDone = true;
+                        } catch (YieldForMigrationException yfe) {
+                            // All DB connections & shardGate are already released; pause before clean restart
+                            awaitMigrationClear(handle, tr);
+                        }
+                    }
 
                     // Phase 3: Reconcile remaining non-zero entries
                     List<MigFullVerifyDiff> diffBuffer = new ArrayList<MigFullVerifyDiff>(DIFF_FLUSH_BATCH_SIZE);
@@ -2641,6 +2909,8 @@ public class FullRowVerifyService {
                 } catch (Exception ex) {
                     throw new RuntimeException(ex);
                 } finally {
+                    closeQuietly(sharedTgtLookup);
+                    closeQuietly(sharedSrcLookup);
                     if (mapDb != null) {
                         try {
                             if (!mapDb.isClosed()) {
@@ -2667,44 +2937,68 @@ public class FullRowVerifyService {
             FullRowVerifyComparator.CompareOptions compareOptions,
             Map<String, Map<String, String>> projectDicts,
             IdMapStore idMapStore,
+            TargetLookupCache sharedTgtLookup,
+            TargetLookupCache sharedSrcLookup,
             TableRunRuntime tr,
             HTreeMap<String, Long> freqMap,
             HTreeMap<String, String> sampleMap,
+            int[] sampleCount,
             int sampleCap) throws Exception {
         CandidateContext cc = tr.context;
         String tSchema = resolveSchema(cc.targetSpec.getSchema(), project.getTargetSchema());
-        Map<String, List<ColumnMeta>> targetColMetas = buildTargetColMetasMap(cc, tSchema, tgtDs.getId());
         String targetKey = cc.targetSpec.getTargetId() != null ? cc.targetSpec.getTargetId() : cc.targetSpec.getTable();
 
-        long processedSrcRows = 0L;
-        boolean done = false;
-        while (!done) {
-            checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
-            boolean prevAuto = true;
-            try (Connection srcConn = dsManager.getConnection(srcDs)) {
-                prevAuto = prepareStreamingConnection(srcConn, srcDialect);
-                PreparedStatement ps = null;
-                ResultSet rs = null;
-                try {
-                    ps = srcConn.prepareStatement(cc.compiledSource.getSql(),
-                            ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                    configureStreamingStatement(ps, srcDialect, handle);
-                    rs = ps.executeQuery();
-                    RowSchema srcSchema = buildRowSchemaFromResultSet(cc.compiledSource, rs.getMetaData());
+        checkCancelOrYield(handle, tr);
+        handle.shardGate.acquire(handle.cancelled);
+        boolean prevAuto = true;
+        boolean normalExit = false;
+        try (Connection srcConn = dsManager.getConnection(srcDs)) {
+            prevAuto = prepareStreamingConnection(srcConn, srcDialect);
+            PreparedStatement ps = null;
+            ResultSet rs = null;
+            try {
+                ps = srcConn.prepareStatement(cc.compiledSource.getSql(),
+                        ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                configureStreamingStatement(ps, srcDialect, handle);
+                rs = ps.executeQuery();
+                RowSchema srcSchema = buildRowSchemaFromResultSet(cc.compiledSource, rs.getMetaData());
+                long loopCnt = 0L;
+
+                if (cmpMeta.pureDirect) {
+                    int[] directSrcIndices = resolveDirectSourceIndices(srcSchema, cmpMeta);
+                    int srcColCnt = srcSchema.size();
+                    Object[] srcVals = new Object[srcColCnt];
+                    Object[] expectedBuf = new Object[cmpMeta.colCount];
+                    while (rs.next()) {
+                        for (int c = 0; c < srcColCnt; c++) {
+                            srcVals[c] = readCellValue(rs, c + 1);
+                        }
+                        for (int i = 0; i < cmpMeta.colCount; i++) {
+                            int sIdx = directSrcIndices[i];
+                            expectedBuf[i] = (sIdx >= 0 && sIdx < srcColCnt) ? srcVals[sIdx] : null;
+                        }
+                        String hash = FullRowVerifyComparator.computeRowHash128(
+                                expectedBuf, cmpMeta.colNamesLowerUtf8, cmpMeta.skipFlags, compareOptions);
+                        Long prev = freqMap.get(hash);
+                        freqMap.put(hash, Long.valueOf(prev == null ? 1L : prev.longValue() + 1L));
+                        if (sampleCount[0] < sampleCap && !sampleMap.containsKey(hash)) {
+                            sampleMap.put(hash, buildRowSamplePreview(expectedBuf, cmpMeta, compareOptions));
+                            sampleCount[0]++;
+                        }
+                        tr.sourceRows.incrementAndGet();
+                        if ((++loopCnt % CHECK_YIELD_EVERY_ROWS) == 0L) {
+                            flushTableProgressIfDue(handle, tr);
+                            checkInCursorCancelOrYield(handle);
+                        }
+                    }
+                } else {
+                    Map<String, List<ColumnMeta>> targetColMetas = buildTargetColMetasMap(cc, tSchema, tgtDs.getId());
                     TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(
                             srcSchema, verifyDsl, targetColMetas, false);
                     SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-                    TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-                    TargetLookupCache srcLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
                     TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, srcLookupCache);
+                            seqAlloc.newShardSequenceView(), projectDicts, idMapStore, sharedTgtLookup, sharedSrcLookup);
 
-                    long skipIdx = 0L;
-                    while (skipIdx < processedSrcRows && rs.next()) {
-                        skipIdx++;
-                    }
-                    long loopCnt = 0L;
                     while (rs.next()) {
                         RowData rd = readRowData(rs, srcSchema);
                         TransformEngine.TransformResult tRes;
@@ -2715,7 +3009,10 @@ public class FullRowVerifyService {
                             // Dirty source rows isolated during migration fail transformRow and never land in targets
                             log.debug("MULTISET_HASH skipped dirty/untransformable source row on {}: {}",
                                     tr.entity.getTargetTable(), tex.getMessage());
-                            processedSrcRows++;
+                            if ((++loopCnt % CHECK_YIELD_EVERY_ROWS) == 0L) {
+                                flushTableProgressIfDue(handle, tr);
+                                checkInCursorCancelOrYield(handle);
+                            }
                             continue;
                         }
                         List<TargetRow> emitted = tRes.getRowsByTarget().get(targetKey);
@@ -2723,32 +3020,30 @@ public class FullRowVerifyService {
                             for (TargetRow trow : emitted) {
                                 Object[] vals = trow.getValues();
                                 String hash = FullRowVerifyComparator.computeRowHash128(
-                                        vals, cmpMeta.colNamesLower, cmpMeta.skipFlags, compareOptions);
+                                        vals, cmpMeta.colNamesLowerUtf8, cmpMeta.skipFlags, compareOptions);
                                 Long prev = freqMap.get(hash);
                                 freqMap.put(hash, Long.valueOf(prev == null ? 1L : prev.longValue() + 1L));
-                                if (sampleMap.size() < sampleCap && !sampleMap.containsKey(hash)) {
+                                if (sampleCount[0] < sampleCap && !sampleMap.containsKey(hash)) {
                                     sampleMap.put(hash, buildRowSamplePreview(vals, cmpMeta, compareOptions));
+                                    sampleCount[0]++;
                                 }
                                 tr.sourceRows.incrementAndGet();
                             }
                         }
-                        processedSrcRows++;
                         if ((++loopCnt % CHECK_YIELD_EVERY_ROWS) == 0L) {
                             flushTableProgressIfDue(handle, tr);
                             checkInCursorCancelOrYield(handle);
                         }
                     }
-                    done = true;
-                } finally {
-                    closeQuietly(rs);
-                    unregisterAndClose(handle, ps);
-                    restoreAutoCommit(srcConn, prevAuto);
                 }
-            } catch (YieldForMigrationException yfe) {
-                // connections closed; pause & resume
+                normalExit = true;
             } finally {
-                handle.shardGate.release();
+                closeQuietly(rs);
+                unregisterAndClose(handle, ps);
+                restoreAutoCommit(srcConn, prevAuto, normalExit);
             }
+        } finally {
+            handle.shardGate.release();
         }
     }
 
@@ -2762,64 +3057,59 @@ public class FullRowVerifyService {
             TableRunRuntime tr,
             HTreeMap<String, Long> freqMap,
             HTreeMap<String, String> sampleMap,
+            int[] sampleCount,
             int sampleCap) throws Exception {
         String tgtSql = "SELECT " + cmpMeta.targetSelectColsSql + " FROM " + cc.qualifiedTgt;
-        long processedTgtRows = 0L;
-        boolean done = false;
-        while (!done) {
-            checkCancelOrYield(handle, tr);
-            handle.shardGate.acquire();
-            boolean prevAuto = true;
-            try (Connection tgtConn = dsManager.getConnection(tgtDs)) {
-                prevAuto = prepareStreamingConnection(tgtConn, tgtDialect);
-                PreparedStatement ps = null;
-                ResultSet rs = null;
-                try {
-                    ps = tgtConn.prepareStatement(tgtSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                    configureStreamingStatement(ps, tgtDialect, handle);
-                    rs = ps.executeQuery();
+        checkCancelOrYield(handle, tr);
+        handle.shardGate.acquire(handle.cancelled);
+        boolean prevAuto = true;
+        boolean normalExit = false;
+        try (Connection tgtConn = dsManager.getConnection(tgtDs)) {
+            prevAuto = prepareStreamingConnection(tgtConn, tgtDialect);
+            PreparedStatement ps = null;
+            ResultSet rs = null;
+            try {
+                ps = tgtConn.prepareStatement(tgtSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                configureStreamingStatement(ps, tgtDialect, handle);
+                rs = ps.executeQuery();
 
-                    long skipIdx = 0L;
-                    while (skipIdx < processedTgtRows && rs.next()) {
-                        skipIdx++;
-                    }
-                    long loopCnt = 0L;
-                    while (rs.next()) {
-                        Object[] vals = readTargetRowValues(rs, cmpMeta.colCount);
-                        String hash = FullRowVerifyComparator.computeRowHash128(
-                                vals, cmpMeta.colNamesLower, cmpMeta.skipFlags, compareOptions);
-                        Long prev = freqMap.get(hash);
-                        if (prev == null) {
-                            freqMap.put(hash, Long.valueOf(-1L));
-                            if (sampleMap.size() < sampleCap && !sampleMap.containsKey(hash)) {
-                                sampleMap.put(hash, buildRowSamplePreview(vals, cmpMeta, compareOptions));
-                            }
-                        } else if (prev.longValue() == 1L) {
-                            freqMap.remove(hash);
-                            sampleMap.remove(hash);
-                        } else {
-                            freqMap.put(hash, Long.valueOf(prev.longValue() - 1L));
+                Object[] valsBuf = new Object[cmpMeta.colCount];
+                long loopCnt = 0L;
+                while (rs.next()) {
+                    readTargetRowValuesInto(rs, valsBuf);
+                    String hash = FullRowVerifyComparator.computeRowHash128(
+                            valsBuf, cmpMeta.colNamesLowerUtf8, cmpMeta.skipFlags, compareOptions);
+                    Long prev = freqMap.get(hash);
+                    if (prev == null) {
+                        freqMap.put(hash, Long.valueOf(-1L));
+                        if (sampleCount[0] < sampleCap && !sampleMap.containsKey(hash)) {
+                            sampleMap.put(hash, buildRowSamplePreview(valsBuf, cmpMeta, compareOptions));
+                            sampleCount[0]++;
                         }
-                        tr.targetRows.incrementAndGet();
-                        tr.checkedRows.incrementAndGet();
-                        handle.checkedRows.incrementAndGet();
-                        processedTgtRows++;
-                        if ((++loopCnt % CHECK_YIELD_EVERY_ROWS) == 0L) {
-                            flushTableProgressIfDue(handle, tr);
-                            checkInCursorCancelOrYield(handle);
+                    } else if (prev.longValue() == 1L) {
+                        freqMap.remove(hash);
+                        if (sampleMap.remove(hash) != null && sampleCount[0] > 0) {
+                            sampleCount[0]--;
                         }
+                    } else {
+                        freqMap.put(hash, Long.valueOf(prev.longValue() - 1L));
                     }
-                    done = true;
-                } finally {
-                    closeQuietly(rs);
-                    unregisterAndClose(handle, ps);
-                    restoreAutoCommit(tgtConn, prevAuto);
+                    tr.targetRows.incrementAndGet();
+                    tr.checkedRows.incrementAndGet();
+                    handle.checkedRows.incrementAndGet();
+                    if ((++loopCnt % CHECK_YIELD_EVERY_ROWS) == 0L) {
+                        flushTableProgressIfDue(handle, tr);
+                        checkInCursorCancelOrYield(handle);
+                    }
                 }
-            } catch (YieldForMigrationException yfe) {
-                // connections closed; pause & resume
+                normalExit = true;
             } finally {
-                handle.shardGate.release();
+                closeQuietly(rs);
+                unregisterAndClose(handle, ps);
+                restoreAutoCommit(tgtConn, prevAuto, normalExit);
             }
+        } finally {
+            handle.shardGate.release();
         }
     }
 
@@ -2890,9 +3180,11 @@ public class FullRowVerifyService {
                     }
 
                     if (compiledSource == null) {
+                        boolean enablePruning = properties == null || properties.isEnableColumnPruning();
                         compiledSource = SourceSqlBuilder.build(
-                                dsl.getSource(), project.getSourceSchema(), srcConn,
-                                srcDialect.metadataInspector(), srcDialect.sqlQuoter());
+                                dsl, project.getSourceSchema(), srcConn,
+                                srcDialect.metadataInspector(), srcDialect.sqlQuoter(),
+                                transformEngine, enablePruning);
                         srcAliasByLower = buildSrcAliasLookup(compiledSource);
                         srcMetaByLower = buildSrcMetaLookup(compiledSource);
                     }
@@ -3074,6 +3366,7 @@ public class FullRowVerifyService {
         meta.colCount = n;
         meta.colNames = new String[n];
         meta.colNamesLower = new String[n];
+        meta.colNamesLowerUtf8 = new byte[n][];
         meta.mappingModes = new String[n];
         meta.sourceCols = new String[n];
         meta.skipFlags = new boolean[n];
@@ -3098,6 +3391,7 @@ public class FullRowVerifyService {
             String mode = fm.getMode() != null ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
             meta.colNames[i] = col;
             meta.colNamesLower[i] = col.toLowerCase(Locale.ROOT);
+            meta.colNamesLowerUtf8[i] = meta.colNamesLower[i].getBytes(StandardCharsets.UTF_8);
             meta.mappingModes[i] = mode;
             meta.sourceCols[i] = fm.getSourceCol();
             meta.skipFlags[i] = opts.isIgnoreNonDeterministic() && skippedLower.contains(meta.colNamesLower[i]);
@@ -3135,6 +3429,7 @@ public class FullRowVerifyService {
             RowSchema srcSchema,
             TableCompareMeta cmpMeta,
             int[] directSrcIndices,
+            Object[] expectedBuf,
             MappingJobDsl verifyDsl,
             Map<String, List<ColumnMeta>> targetColMetas,
             DbDialect tgtDialect,
@@ -3142,7 +3437,7 @@ public class FullRowVerifyService {
             TransformEngine.PreparedTransformPlan plan,
             String targetKey) {
         if (cmpMeta.pureDirect && directSrcIndices != null) {
-            Object[] vals = new Object[cmpMeta.colCount];
+            Object[] vals = expectedBuf != null ? expectedBuf : new Object[cmpMeta.colCount];
             Object[] srcArr = srcRow.getValues();
             for (int i = 0; i < cmpMeta.colCount; i++) {
                 int sIdx = directSrcIndices[i];
@@ -3213,6 +3508,22 @@ public class FullRowVerifyService {
         if (buffer == null || buffer.isEmpty()) {
             return;
         }
+        SqlSessionFactory factory = this.sqlSessionFactory;
+        if (factory != null && buffer.size() > 1) {
+            try (SqlSession batchSession = factory.openSession(ExecutorType.BATCH, false)) {
+                MigFullVerifyDiffMapper batchMapper = batchSession.getMapper(MigFullVerifyDiffMapper.class);
+                for (MigFullVerifyDiff rec : buffer) {
+                    batchMapper.insert(rec);
+                }
+                batchSession.flushStatements();
+                batchSession.commit();
+                buffer.clear();
+                return;
+            } catch (Exception ex) {
+                log.warn("Batch insert full-verify diffs ({} rows) failed, falling back to row-by-row: {}",
+                        Integer.valueOf(buffer.size()), ex.getMessage());
+            }
+        }
         for (MigFullVerifyDiff rec : buffer) {
             try {
                 diffMapper.insert(rec);
@@ -3223,11 +3534,31 @@ public class FullRowVerifyService {
         buffer.clear();
     }
 
+    /**
+     * 为跨异构库非数值主键列附加严格二进制排序规则（对齐 Oracle/DM8 字节序与 Java String.compareTo）：
+     * - POSTGRESQL / OPENGAUSS: col COLLATE "C"
+     * - MYSQL: col COLLATE utf8mb4_bin
+     */
+    static String formatPkColExpr(String quotedCol, boolean numeric, DbDialect dialect) {
+        if (numeric || dialect == null || dialect.dbType() == null) {
+            return quotedCol;
+        }
+        String dt = dialect.dbType().trim().toUpperCase(Locale.ROOT);
+        if ("POSTGRESQL".equals(dt) || "OPENGAUSS".equals(dt)) {
+            return quotedCol + " COLLATE \"C\"";
+        }
+        if ("MYSQL".equals(dt)) {
+            return quotedCol + " COLLATE utf8mb4_bin";
+        }
+        return quotedCol;
+    }
+
     private BoundsInfo querySinglePkBounds(
             Connection conn, DbDialect dialect, String fromClause, String pkCol,
             boolean numeric, RunningFullVerifyHandle handle) throws SQLException {
         String qPk = dialect.sqlQuoter().quoteIdentifier(pkCol);
-        String sql = "SELECT MIN(" + qPk + "), MAX(" + qPk + "), COUNT(*) FROM " + fromClause;
+        String pkExpr = formatPkColExpr(qPk, numeric, dialect);
+        String sql = "SELECT MIN(" + pkExpr + "), MAX(" + pkExpr + "), COUNT(*) FROM " + fromClause;
         BoundsInfo b = new BoundsInfo();
         Statement st = null;
         ResultSet rs = null;
@@ -3265,21 +3596,57 @@ public class FullRowVerifyService {
     }
 
     private List<PkShardState> buildSinglePkShards(
-            Connection srcConn, Connection tgtConn, CandidateContext cc,
-            BoundsInfo srcBounds, BoundsInfo tgtBounds, int requestedShards) {
+            Connection srcConn, Connection tgtConn,
+            DbDialect srcDialect, DbDialect tgtDialect,
+            CandidateContext cc,
+            BoundsInfo srcBounds, BoundsInfo tgtBounds,
+            int requestedShards,
+            RunningFullVerifyHandle handle) {
         boolean numeric = cc.pkNumericFlags[0];
+        String loStr;
+        String hiStr;
         if (numeric) {
             BigInteger lo = minBigInt(toBigInteger(srcBounds.minPk), toBigInteger(tgtBounds.minPk));
             BigInteger hi = maxBigInt(toBigInteger(srcBounds.maxPk), toBigInteger(tgtBounds.maxPk));
             if (lo == null || hi == null) {
                 return Collections.emptyList();
             }
+            loStr = lo.toString();
+            hiStr = hi.toString();
+            if (requestedShards <= 1 || lo.compareTo(hi) >= 0) {
+                return Collections.singletonList(new PkShardState(0, loStr, hiStr, true, true));
+            }
+        } else {
+            loStr = minString(srcBounds.minPk, tgtBounds.minPk);
+            hiStr = maxString(srcBounds.maxPk, tgtBounds.maxPk);
+            if (loStr == null || hiStr == null) {
+                return Collections.emptyList();
+            }
+            if (requestedShards <= 1 || loStr.equals(hiStr)) {
+                return Collections.singletonList(new PkShardState(0, loStr, hiStr, true, true));
+            }
+        }
+
+        // For >50,000 rows and multi-shard requests, attempt lightweight equi-frequency quantile sampling
+        // (fixes skewed numeric PKs and enables parallel multi-shard streaming on string PKs).
+        long maxCount = Math.max(srcBounds.count, tgtBounds.count);
+        if (maxCount > quantileShardThreshold && requestedShards > 1) {
+            List<PkShardState> quantileShards = tryBuildQuantileShards(
+                    srcConn, tgtConn, srcDialect, tgtDialect, cc,
+                    srcBounds, tgtBounds, loStr, hiStr, numeric, requestedShards, handle);
+            if (quantileShards != null && !quantileShards.isEmpty()) {
+                return quantileShards;
+            }
+        }
+
+        if (numeric) {
+            BigInteger lo = new BigInteger(loStr);
+            BigInteger hi = new BigInteger(hiStr);
             BigInteger span = hi.subtract(lo).add(BigInteger.ONE);
-            int actual = (requestedShards <= 1 || span.compareTo(BigInteger.ONE) <= 0)
-                    ? 1
-                    : (span.compareTo(BigInteger.valueOf(requestedShards)) < 0 ? span.intValue() : requestedShards);
+            int actual = (span.compareTo(BigInteger.valueOf(requestedShards)) < 0)
+                    ? span.intValue() : requestedShards;
             if (actual <= 1) {
-                return Collections.singletonList(new PkShardState(0, lo.toString(), hi.toString(), true, true));
+                return Collections.singletonList(new PkShardState(0, loStr, hiStr, true, true));
             }
             BigInteger cnt = BigInteger.valueOf(actual);
             List<PkShardState> out = new ArrayList<PkShardState>(actual);
@@ -3292,37 +3659,198 @@ public class FullRowVerifyService {
             }
             return out;
         }
-
-        String lo = minString(srcBounds.minPk, tgtBounds.minPk);
-        String hi = maxString(srcBounds.maxPk, tgtBounds.maxPk);
-        if (lo == null || hi == null) {
-            return Collections.emptyList();
-        }
-        if (requestedShards <= 1 || lo.equals(hi)) {
-            return Collections.singletonList(new PkShardState(0, lo, hi, true, true));
-        }
-        return Collections.singletonList(new PkShardState(0, lo, hi, true, true));
+        return Collections.singletonList(new PkShardState(0, loStr, hiStr, true, true));
     }
 
-    private String buildTupleGtPredicate(
-            List<String> quotedCols,
+    private List<PkShardState> tryBuildQuantileShards(
+            Connection srcConn, Connection tgtConn,
+            DbDialect srcDialect, DbDialect tgtDialect,
+            CandidateContext cc,
+            BoundsInfo srcBounds, BoundsInfo tgtBounds,
+            String loStr, String hiStr,
+            boolean numeric, int requestedShards,
+            RunningFullVerifyHandle handle) {
+        try {
+            // Prefer sampling target table (physical indexed table) unless target has far fewer rows than source
+            boolean useTarget = tgtBounds.count > 0L && tgtBounds.count >= Math.max(1000L, srcBounds.count / 4L);
+            Connection sampleConn = useTarget ? tgtConn : srcConn;
+            DbDialect sampleDialect = useTarget ? tgtDialect : srcDialect;
+            String fromClause = useTarget ? cc.qualifiedTgt : ("(" + cc.compiledSource.getSql() + "\n) v_src");
+            String pkCol = useTarget ? cc.tgtPkCols.get(0) : cc.srcPkAliases.get(0);
+            long totalRows = useTarget ? tgtBounds.count : srcBounds.count;
+            if (totalRows < (long) requestedShards * 4L) {
+                return null;
+            }
+
+            String qPk = sampleDialect.sqlQuoter().quoteIdentifier(pkCol);
+            String pkExpr = formatPkColExpr(qPk, numeric, sampleDialect);
+            String dt = sampleDialect.dbType() != null ? sampleDialect.dbType().trim().toUpperCase(Locale.ROOT) : "";
+
+            List<String> splitPoints = null;
+            // 1. Fast block-level sampling on physical table for PG/openGauss (milliseconds even on 40M rows)
+            if (useTarget && ("POSTGRESQL".equals(dt) || "OPENGAUSS".equals(dt))) {
+                splitPoints = sampleQuantilesViaBlockSample(
+                        sampleConn, qPk, fromClause, totalRows, numeric, requestedShards, handle,
+                        "TABLESAMPLE SYSTEM");
+            } else if (useTarget && "ORACLE".equals(dt)) {
+                splitPoints = sampleQuantilesViaBlockSample(
+                        sampleConn, qPk, fromClause, totalRows, numeric, requestedShards, handle,
+                        "SAMPLE BLOCK");
+            }
+            // 2. Universal lightweight index-offset probe fallback (MySQL/H2/DM8/Oracle/PG/openGauss)
+            if (splitPoints == null || splitPoints.isEmpty()) {
+                splitPoints = sampleQuantilesViaOffsetProbes(
+                        sampleConn, dt, qPk, pkExpr, fromClause, totalRows, numeric, requestedShards, handle);
+            }
+            if (splitPoints == null || splitPoints.isEmpty()) {
+                return null;
+            }
+            return buildShardsFromSplitPoints(loStr, hiStr, splitPoints, numeric);
+        } catch (Exception ex) {
+            log.debug("Quantile shard sampling skipped for table {}: {}", cc.targetSpec.getTable(), ex.getMessage());
+            return null;
+        }
+    }
+
+    private List<String> sampleQuantilesViaBlockSample(
+            Connection conn, String qPk, String qualifiedTable, long totalRows,
+            boolean numeric, int requestedShards, RunningFullVerifyHandle handle, String sampleClause) {
+        double targetSamples = Math.min(4096.0, Math.max(512.0, requestedShards * 256.0));
+        double pct = Math.min(10.0, Math.max(0.01, (targetSamples * 100.0) / Math.max(1L, totalRows)));
+        String sql = "SELECT " + qPk + " FROM " + qualifiedTable + " " + sampleClause
+                + "(" + String.format(Locale.ROOT, "%.4f", Double.valueOf(pct)) + ")";
+        List<String> samples = new ArrayList<String>();
+        Statement st = null;
+        ResultSet rs = null;
+        try {
+            st = conn.createStatement();
+            try { st.setQueryTimeout(QUANTILE_QUERY_TIMEOUT_SECONDS); } catch (Exception ignored) {}
+            try { st.setMaxRows(8192); } catch (Exception ignored) {}
+            handle.registerStatement(st);
+            rs = st.executeQuery(sql);
+            while (rs.next()) {
+                String v = FullRowVerifyComparator.formatPkValue(rs.getObject(1), numeric);
+                if (v != null) {
+                    samples.add(v);
+                }
+            }
+        } catch (Exception ex) {
+            return null;
+        } finally {
+            closeQuietly(rs);
+            unregisterAndClose(handle, st);
+        }
+        if (samples.size() < requestedShards * 2) {
+            return null;
+        }
+        Collections.sort(samples, (a, b) -> FullRowVerifyComparator.compareSinglePk(a, b, numeric));
+        List<String> splits = new ArrayList<String>(requestedShards - 1);
+        int n = samples.size();
+        for (int i = 1; i < requestedShards; i++) {
+            int idx = (int) (((long) i * (long) n) / (long) requestedShards);
+            if (idx >= 0 && idx < n) {
+                splits.add(samples.get(idx));
+            }
+        }
+        return splits;
+    }
+
+    private List<String> sampleQuantilesViaOffsetProbes(
+            Connection conn, String dt, String qPk, String pkExpr, String fromClause,
+            long totalRows, boolean numeric, int requestedShards, RunningFullVerifyHandle handle) {
+        boolean useAnsiFetch = "ORACLE".equals(dt) || "DM8".equals(dt);
+        List<String> splits = new ArrayList<String>(requestedShards - 1);
+        for (int i = 1; i < requestedShards; i++) {
+            long offset = (totalRows * (long) i) / (long) requestedShards;
+            if (offset <= 0L || offset >= totalRows) {
+                continue;
+            }
+            String sql = useAnsiFetch
+                    ? ("SELECT " + qPk + " FROM " + fromClause + " ORDER BY " + pkExpr
+                            + " ASC OFFSET " + offset + " ROWS FETCH NEXT 1 ROWS ONLY")
+                    : ("SELECT " + qPk + " FROM " + fromClause + " ORDER BY " + pkExpr
+                            + " ASC LIMIT 1 OFFSET " + offset);
+            Statement st = null;
+            ResultSet rs = null;
+            try {
+                st = conn.createStatement();
+                try { st.setQueryTimeout(QUANTILE_QUERY_TIMEOUT_SECONDS); } catch (Exception ignored) {}
+                handle.registerStatement(st);
+                rs = st.executeQuery(sql);
+                if (rs.next()) {
+                    String v = FullRowVerifyComparator.formatPkValue(rs.getObject(1), numeric);
+                    if (v != null) {
+                        splits.add(v);
+                    }
+                }
+            } catch (Exception ex) {
+                return null;
+            } finally {
+                closeQuietly(rs);
+                unregisterAndClose(handle, st);
+            }
+        }
+        return splits;
+    }
+
+    static List<PkShardState> buildShardsFromSplitPoints(
+            String loStr, String hiStr, List<String> rawSplits, boolean numeric) {
+        List<String> valid = new ArrayList<String>(rawSplits.size());
+        for (String sp : rawSplits) {
+            if (sp != null
+                    && FullRowVerifyComparator.compareSinglePk(loStr, sp, numeric) < 0
+                    && FullRowVerifyComparator.compareSinglePk(sp, hiStr, numeric) < 0) {
+                valid.add(sp);
+            }
+        }
+        if (valid.isEmpty()) {
+            return null;
+        }
+        Collections.sort(valid, (a, b) -> FullRowVerifyComparator.compareSinglePk(a, b, numeric));
+        List<String> dedup = new ArrayList<String>(valid.size());
+        for (String sp : valid) {
+            if (dedup.isEmpty() || FullRowVerifyComparator.compareSinglePk(dedup.get(dedup.size() - 1), sp, numeric) < 0) {
+                dedup.add(sp);
+            }
+        }
+        if (dedup.isEmpty()) {
+            return null;
+        }
+        List<PkShardState> shards = new ArrayList<PkShardState>(dedup.size() + 1);
+        shards.add(new PkShardState(0, loStr, dedup.get(0), true, true));
+        for (int i = 0; i < dedup.size() - 1; i++) {
+            shards.add(new PkShardState(i + 1, dedup.get(i), dedup.get(i + 1), false, true));
+        }
+        shards.add(new PkShardState(dedup.size(), dedup.get(dedup.size() - 1), hiStr, false, true));
+        return shards;
+    }
+
+    static String buildTupleGtPredicate(
+            List<String> colExprs,
             String[] lastTuple,
             boolean[] numericFlags,
             List<ColumnMeta> colMetas,
             List<Object> bindOut) {
-        // (c0 > ?) OR (c0 = ? AND c1 > ?) OR (c0 = ? AND c1 = ? AND c2 > ?) ...
+        if (colExprs.size() == 1) {
+            bindOut.add(parsePkParam(lastTuple[0], numericFlags[0], colMetas.get(0)));
+            return "(" + colExprs.get(0) + " > ?)";
+        }
+        // Leading-column range prefix (c0 >= ?) lets DB optimizer use composite index range scan before OR filter:
+        // (c0 >= ? AND ((c0 > ?) OR (c0 = ? AND c1 > ?) OR (c0 = ? AND c1 = ? AND c2 > ?) ...))
         StringBuilder sb = new StringBuilder("(");
-        for (int i = 0; i < quotedCols.size(); i++) {
+        sb.append(colExprs.get(0)).append(" >= ? AND (");
+        bindOut.add(parsePkParam(lastTuple[0], numericFlags[0], colMetas.get(0)));
+        for (int i = 0; i < colExprs.size(); i++) {
             if (i > 0) sb.append(" OR ");
             sb.append("(");
             for (int j = 0; j < i; j++) {
-                sb.append(quotedCols.get(j)).append(" = ? AND ");
+                sb.append(colExprs.get(j)).append(" = ? AND ");
                 bindOut.add(parsePkParam(lastTuple[j], numericFlags[j], colMetas.get(j)));
             }
-            sb.append(quotedCols.get(i)).append(" > ?)");
+            sb.append(colExprs.get(i)).append(" > ?)");
             bindOut.add(parsePkParam(lastTuple[i], numericFlags[i], colMetas.get(i)));
         }
-        sb.append(")");
+        sb.append("))");
         return sb.toString();
     }
 
@@ -3379,9 +3907,22 @@ public class FullRowVerifyService {
         return prevAuto;
     }
 
-    private void restoreAutoCommit(Connection conn, boolean prevAuto) {
+    private void restoreAutoCommit(Connection conn, boolean prevAuto, boolean normalExit) {
         if (conn == null) return;
         try {
+            if (!conn.getAutoCommit()) {
+                if (!normalExit) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException ignored) {
+                    }
+                } else {
+                    try {
+                        conn.commit();
+                    } catch (SQLException ignored) {
+                    }
+                }
+            }
             if (conn.getAutoCommit() != prevAuto) {
                 conn.setAutoCommit(prevAuto);
             }
@@ -3698,9 +4239,7 @@ public class FullRowVerifyService {
     }
 
     private static String[] splitCompositePk(String pkValue, int expectedParts) {
-        if (pkValue == null) return null;
-        String[] parts = pkValue.split("\\|", -1);
-        return parts.length == expectedParts ? parts : null;
+        return FullRowVerifyComparator.parseCompositePk(pkValue, expectedParts);
     }
 
     private static RowData readRowData(ResultSet rs, RowSchema schema) throws Exception {
@@ -3713,16 +4252,26 @@ public class FullRowVerifyService {
     }
 
     private static Object[] readTargetRowValues(ResultSet rs, int colCount) throws Exception {
-        Object[] vals = new Object[colCount];
-        for (int i = 0; i < colCount; i++) {
-            vals[i] = readCellValue(rs, i + 1);
+        return readTargetRowValuesInto(rs, new Object[colCount]);
+    }
+
+    private static Object[] readTargetRowValuesInto(ResultSet rs, Object[] targetBuf) throws Exception {
+        for (int i = 0; i < targetBuf.length; i++) {
+            targetBuf[i] = readCellValue(rs, i + 1);
         }
-        return vals;
+        return targetBuf;
     }
 
     private static Object readCellValue(ResultSet rs, int colIndex) throws Exception {
         Object v = rs.getObject(colIndex);
-        if (v == null) return null;
+        if (v == null
+                || v instanceof String
+                || v instanceof Number
+                || v instanceof Timestamp
+                || v instanceof Date
+                || v instanceof Boolean) {
+            return v;
+        }
         if (v instanceof Clob) {
             Clob clob = (Clob) v;
             try {
@@ -4008,12 +4557,43 @@ public class FullRowVerifyService {
         return hr + "小时" + remMin + "分";
     }
 
-    private static String csvEscape(String s) {
+    /**
+     * CSV 单元格转义 + Excel 公式注入防护：对以 = / + / @ / \t / \r 及非纯数字 - 开头的单元格添加前导单引号 '。
+     */
+    static String csvCell(String s) {
         if (s == null) return "";
-        boolean needQuote = s.indexOf(',') >= 0 || s.indexOf('"') >= 0
-                || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0;
-        if (!needQuote) return s;
-        return "\"" + s.replace("\"", "\"\"") + "\"";
+        String safe = s;
+        if (!safe.isEmpty()) {
+            char first = safe.charAt(0);
+            boolean formulaRisk = (first == '=' || first == '+' || first == '@' || first == '\t' || first == '\r')
+                    || (first == '-' && !isPureNegativeNumeric(safe));
+            if (formulaRisk) {
+                safe = "'" + safe;
+            }
+        }
+        boolean needQuote = safe.indexOf(',') >= 0 || safe.indexOf('"') >= 0
+                || safe.indexOf('\n') >= 0 || safe.indexOf('\r') >= 0;
+        if (!needQuote) return safe;
+        return "\"" + safe.replace("\"", "\"\"") + "\"";
+    }
+
+    private static boolean isPureNegativeNumeric(String s) {
+        if (s == null || s.length() < 2 || s.charAt(0) != '-') {
+            return false;
+        }
+        boolean seenDigit = false;
+        boolean seenDot = false;
+        for (int i = 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                seenDigit = true;
+            } else if (c == '.' && !seenDot) {
+                seenDot = true;
+            } else {
+                return false;
+            }
+        }
+        return seenDigit;
     }
 
     private static String resolveSchema(String schema, String defaultSchema) {
@@ -4094,6 +4674,12 @@ public class FullRowVerifyService {
         }
     }
 
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable != null) {
+            try { closeable.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static void unregisterAndClose(RunningFullVerifyHandle handle, Statement st) {
         if (st != null) {
             handle.unregisterStatement(st);
@@ -4162,12 +4748,31 @@ public class FullRowVerifyService {
         }
 
         void acquire() throws InterruptedException {
+            acquire(null);
+        }
+
+        void acquire(AtomicBoolean cancelled) throws InterruptedException {
             lock.lock();
             try {
                 while (inUse >= limit) {
+                    if (cancelled != null && cancelled.get()) {
+                        throw new CancelledException();
+                    }
                     cond.await();
                 }
+                if (cancelled != null && cancelled.get()) {
+                    throw new CancelledException();
+                }
                 inUse++;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void wakeAll() {
+            lock.lock();
+            try {
+                cond.signalAll();
             } finally {
                 lock.unlock();
             }
@@ -4275,6 +4880,12 @@ public class FullRowVerifyService {
 
         void requestCancel() {
             cancelled.set(true);
+            synchronized (pauseLock) {
+                status = STATUS_CANCELLED;
+                pauseReason = null;
+                pauseLock.notifyAll();
+            }
+            shardGate.wakeAll();
             for (Statement st : activeStatements) {
                 try { st.cancel(); } catch (Throwable ignored) {}
             }
@@ -4332,6 +4943,7 @@ public class FullRowVerifyService {
         int colCount;
         String[] colNames;
         String[] colNamesLower;
+        byte[][] colNamesLowerUtf8;
         String[] mappingModes;
         String[] sourceCols;
         boolean[] skipFlags;

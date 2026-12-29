@@ -773,6 +773,10 @@ public class BucketFingerprintVerifyService {
     // =========================================================================
 
     public BucketRepairResult repairDiffRows(Long batchId, BucketRepairReq req) {
+        return repairDiffRows(batchId, req, true);
+    }
+
+    public BucketRepairResult repairDiffRows(Long batchId, BucketRepairReq req, boolean recordAudit) {
         long startNs = System.nanoTime();
         if (req == null || isBlank(req.getTargetTable()) || req.getPkValues() == null || req.getPkValues().isEmpty()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "targetTable 与 pkValues 不能为空");
@@ -802,21 +806,27 @@ public class BucketFingerprintVerifyService {
                                     candidate, uniquePks, projectDicts, idMapStore, startNs);
                         }
                     });
-            String auditDetail = String.format("分桶差异精准修复: 表=%s, 请求=%d, 源库命中=%d, 修复成功=%d, 失败=%d, 写入策略=%s, 耗时=%dms",
-                    result.getTargetTable(), result.getRequestedCount(), result.getSourceFoundCount(),
-                    result.getRepairedCount(), result.getFailedCount(), result.getWriteModeUsed(), result.getElapsedMs());
-            auditLogService.recordSuccess("VERIFY", "BUCKET_REPAIR",
-                    result.getTargetTable() + "@" + batch.getBatchNo(), project.getId(), auditDetail);
+            if (recordAudit) {
+                String auditDetail = String.format("分桶差异精准修复: 表=%s, 请求=%d, 源库命中=%d, 修复成功=%d, 失败=%d, 写入策略=%s, 耗时=%dms",
+                        result.getTargetTable(), result.getRequestedCount(), result.getSourceFoundCount(),
+                        result.getRepairedCount(), result.getFailedCount(), result.getWriteModeUsed(), result.getElapsedMs());
+                auditLogService.recordSuccess("VERIFY", "BUCKET_REPAIR",
+                        result.getTargetTable() + "@" + batch.getBatchNo(), project.getId(), auditDetail);
+            }
             return result;
         } catch (BizException be) {
-            auditLogService.recordFailure("VERIFY", "BUCKET_REPAIR",
-                    req.getTargetTable() + "@" + batch.getBatchNo(), project.getId(),
-                    "分桶差异精准修复失败, 请求主键数=" + uniquePks.size(), be.getMessage());
+            if (recordAudit) {
+                auditLogService.recordFailure("VERIFY", "BUCKET_REPAIR",
+                        req.getTargetTable() + "@" + batch.getBatchNo(), project.getId(),
+                        "分桶差异精准修复失败, 请求主键数=" + uniquePks.size(), be.getMessage());
+            }
             throw be;
         } catch (Exception ex) {
-            auditLogService.recordFailure("VERIFY", "BUCKET_REPAIR",
-                    req.getTargetTable() + "@" + batch.getBatchNo(), project.getId(),
-                    "分桶差异精准修复异常, 请求主键数=" + uniquePks.size(), ex.getMessage());
+            if (recordAudit) {
+                auditLogService.recordFailure("VERIFY", "BUCKET_REPAIR",
+                        req.getTargetTable() + "@" + batch.getBatchNo(), project.getId(),
+                        "分桶差异精准修复异常, 请求主键数=" + uniquePks.size(), ex.getMessage());
+            }
             throw new BizException(ErrorCode.ENGINE_ERR, "精准修复失败: " + ex.getMessage(), ex);
         }
     }
@@ -858,12 +868,14 @@ public class BucketFingerprintVerifyService {
             // 1. Point-query source rows by PK IN (...) in chunks
             SourceRowsBatch fetched = fetchSourceRowsByPks(srcConn, ctx, uniquePks);
             result.setSourceFoundCount(fetched.rows.size());
-            Set<String> foundPksLower = new HashSet<String>();
-            for (String pk : fetched.foundPkStrings) {
-                foundPksLower.add(pk.toLowerCase());
-            }
+            Set<String> foundPks = new HashSet<String>(fetched.foundPkStrings);
             for (String reqPk : uniquePks) {
-                if (!foundPksLower.contains(reqPk.toLowerCase())) {
+                boolean found = foundPks.contains(reqPk);
+                if (!found && ctx.pkIsNumeric) {
+                    String canon = formatPkValue(parsePkParam(reqPk, true, ctx.srcPkColMeta), true);
+                    found = canon != null && foundPks.contains(canon);
+                }
+                if (!found) {
                     result.getNotFoundPks().add(reqPk);
                 }
             }
@@ -880,30 +892,31 @@ public class BucketFingerprintVerifyService {
             TransformEngine.PreparedTransformPlan plan = transformEngine.preparePlan(
                     fetched.schema, ctx.dsl, targetColMetas, true);
             SequenceBlockAllocator seqAlloc = new SequenceBlockAllocator();
-            TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
-            TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow");
-            TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
-                    seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, sourceLookupCache);
-
             List<TargetRow> targetRows = new ArrayList<TargetRow>(fetched.rows.size());
-            for (RowData row : fetched.rows) {
-                try {
-                    TransformEngine.TransformResult tr = transformEngine.transformRow(
-                            row, fetched.schema, ctx.dsl, targetColMetas,
-                            tgtDialect.typeMapper(), tCtx, plan);
-                    List<TargetRow> emitted = tr.getRowsByTarget().get(targetKey);
-                    if (emitted != null && !emitted.isEmpty()) {
-                        for (TargetRow er : emitted) {
-                            if (er.getSourcePk() == null) {
-                                er.setSourcePk(row.getSourcePk());
+            try (TargetLookupCache lookupCache = new TargetLookupCache(dsManager, tgtDs, tgtDialect, tSchema, "targetSql/targetRow");
+                 TargetLookupCache sourceLookupCache = new TargetLookupCache(dsManager, srcDs, srcDialect, project.getSourceSchema(), "sourceSql/sourceRow")) {
+                TransformEngine.TransformContext tCtx = new TransformEngine.TransformContext(
+                        seqAlloc.newShardSequenceView(), projectDicts, idMapStore, lookupCache, sourceLookupCache);
+
+                for (RowData row : fetched.rows) {
+                    try {
+                        TransformEngine.TransformResult tr = transformEngine.transformRow(
+                                row, fetched.schema, ctx.dsl, targetColMetas,
+                                tgtDialect.typeMapper(), tCtx, plan);
+                        List<TargetRow> emitted = tr.getRowsByTarget().get(targetKey);
+                        if (emitted != null && !emitted.isEmpty()) {
+                            for (TargetRow er : emitted) {
+                                if (er.getSourcePk() == null) {
+                                    er.setSourcePk(row.getSourcePk());
+                                }
+                                targetRows.add(er);
                             }
-                            targetRows.add(er);
+                        } else {
+                            result.getFailedDetails().add("PK=" + row.getSourcePk() + ": 经转换/分流规则后未产出目标行");
                         }
-                    } else {
-                        result.getFailedDetails().add("PK=" + row.getSourcePk() + ": 经转换/分流规则后未产出目标行");
+                    } catch (Exception ex) {
+                        result.getFailedDetails().add("PK=" + row.getSourcePk() + ": 转换失败 - " + ex.getMessage());
                     }
-                } catch (Exception ex) {
-                    result.getFailedDetails().add("PK=" + row.getSourcePk() + ": 转换失败 - " + ex.getMessage());
                 }
             }
 

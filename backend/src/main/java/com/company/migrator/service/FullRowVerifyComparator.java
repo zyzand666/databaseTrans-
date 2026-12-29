@@ -33,6 +33,7 @@ import lombok.Data;
 public final class FullRowVerifyComparator {
 
     public static final BigDecimal DEFAULT_NUMERIC_TOLERANCE = new BigDecimal("0.0001");
+    private static final CompareOptions DEFAULT_OPTIONS = new CompareOptions();
     private static final DateTimeFormatter DT_SEC_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final DateTimeFormatter TIME_SEC_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
@@ -41,6 +42,19 @@ public final class FullRowVerifyComparator {
     private static final Pattern TS_STR_PATTERN = Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})[ T](\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?$");
     private static final Pattern LEADING_ZERO_INT_PATTERN = Pattern.compile("^[+-]?0\\d+$");
     private static final Pattern NUMERIC_STR_PATTERN = Pattern.compile("^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)$");
+    private static final Pattern NON_DET_EXPR_PATTERN = Pattern.compile(
+            "(?i)\\b(?:now|uuid|uuid32|uuid7|uuid7_32|guid|snowflake|seqnext|tableseq|rand|random)\\s*\\("
+                    + "|\\b(?:sysdate|systimestamp|current_timestamp|current_date)\\b");
+    private static final ThreadLocal<MessageDigest> SHA256_TL = new ThreadLocal<MessageDigest>() {
+        @Override
+        protected MessageDigest initialValue() {
+            try {
+                return MessageDigest.getInstance("SHA-256");
+            } catch (Exception ex) {
+                throw new IllegalStateException("SHA-256 unavailable", ex);
+            }
+        }
+    };
 
     private FullRowVerifyComparator() {
     }
@@ -82,26 +96,14 @@ public final class FullRowVerifyComparator {
     }
 
     /**
-     * 判断表达式是否包含非确定性函数（now/uuid/sysdate/seqNext/tableSeq/snowflake/rand 等）。
+     * 判断表达式是否包含非确定性函数（now/uuid/sysdate/current_timestamp/current_date/guid/seqNext/tableSeq/snowflake/rand 等）。
+     * 使用词边界正则避免误杀 to_timestamp(...) 等确定性时间转换函数。
      */
     public static boolean isNonDeterministicExpr(String expr) {
         if (expr == null || expr.trim().isEmpty()) {
             return false;
         }
-        String low = expr.toLowerCase(Locale.ROOT);
-        return low.contains("now(")
-                || low.contains("sysdate")
-                || low.contains("current_timestamp")
-                || low.contains("uuid(")
-                || low.contains("uuid32(")
-                || low.contains("uuid7(")
-                || low.contains("uuid7_32(")
-                || low.contains("snowflake(")
-                || low.contains("seqnext(")
-                || low.contains("tableseq(")
-                || low.contains("timestamp(")
-                || low.contains("rand(")
-                || low.contains("random(");
+        return NON_DET_EXPR_PATTERN.matcher(expr).find();
     }
 
     /**
@@ -162,7 +164,7 @@ public final class FullRowVerifyComparator {
             }
         }
 
-        // Propagate $tgt.COL dependencies
+        // Propagate $tgt.COL dependencies (only for EXPR mappings)
         boolean changed = true;
         int guard = 0;
         while (changed && guard++ < 16) {
@@ -173,7 +175,8 @@ public final class FullRowVerifyComparator {
                 if (nonDetColsLower.contains(low)) {
                     continue;
                 }
-                if (fm.getExpr() != null && referencesAnyTgtCol(fm.getExpr(), nonDetColsLower)) {
+                String mode = fm.getMode() != null ? fm.getMode().trim().toUpperCase(Locale.ROOT) : "DIRECT";
+                if ("EXPR".equals(mode) && fm.getExpr() != null && referencesAnyTgtCol(fm.getExpr(), nonDetColsLower)) {
                     nonDetColsLower.add(low);
                     changed = true;
                 }
@@ -256,7 +259,36 @@ public final class FullRowVerifyComparator {
         if (expected == actual) {
             return true;
         }
-        CompareOptions eff = opts != null ? opts : new CompareOptions();
+        // Zero-allocation same-type fast paths
+        if (expected instanceof String && actual instanceof String) {
+            if (expected.equals(actual)) {
+                return true;
+            }
+        } else if (expected instanceof Integer && actual instanceof Integer) {
+            if (((Integer) expected).intValue() == ((Integer) actual).intValue()) {
+                return true;
+            }
+        } else if (expected instanceof Long && actual instanceof Long) {
+            if (((Long) expected).longValue() == ((Long) actual).longValue()) {
+                return true;
+            }
+        } else if (expected instanceof Timestamp && actual instanceof Timestamp) {
+            Timestamp t1 = (Timestamp) expected;
+            Timestamp t2 = (Timestamp) actual;
+            if (t1.getTime() == t2.getTime() && t1.getNanos() == t2.getNanos()) {
+                return true;
+            }
+        } else if (expected instanceof BigDecimal && actual instanceof BigDecimal) {
+            if (((BigDecimal) expected).compareTo((BigDecimal) actual) == 0) {
+                return true;
+            }
+        } else if (expected instanceof Date && actual instanceof Date) {
+            if (((Date) expected).getTime() == ((Date) actual).getTime()) {
+                return true;
+            }
+        }
+
+        CompareOptions eff = opts != null ? opts : DEFAULT_OPTIONS;
         boolean expEmpty = isNullOrEmpty(expected);
         boolean actEmpty = isNullOrEmpty(actual);
         if (expEmpty && actEmpty) {
@@ -299,6 +331,10 @@ public final class FullRowVerifyComparator {
         if (es.equals(as)) {
             return true;
         }
+        // DM8/Oracle DATE (midnight zero-nanos Timestamp or String) <-> PG/openGauss DATE (YYYY-MM-DD) equivalence
+        if (isDateVsMidnightTimestampEqual(es, as)) {
+            return true;
+        }
         // Fallback numeric compare for numeric string representations (avoid treating leading-zero codes like "001" as numbers)
         if (isComparableNumericString(es) && isComparableNumericString(as)) {
             try {
@@ -307,6 +343,63 @@ public final class FullRowVerifyComparator {
             }
         }
         return false;
+    }
+
+    private static boolean isDateVsMidnightTimestampEqual(String a, String b) {
+        if (isIsoDateStr(a)) {
+            String dateOfB = extractMidnightDateIfZero(b);
+            return dateOfB != null && a.equals(dateOfB);
+        }
+        if (isIsoDateStr(b)) {
+            String dateOfA = extractMidnightDateIfZero(a);
+            return dateOfA != null && b.equals(dateOfA);
+        }
+        return false;
+    }
+
+    private static boolean isIsoDateStr(String s) {
+        return s != null && s.length() == 10
+                && s.charAt(4) == '-' && s.charAt(7) == '-'
+                && isAllDigits(s, 0, 4) && isAllDigits(s, 5, 7) && isAllDigits(s, 8, 10);
+    }
+
+    private static String extractMidnightDateIfZero(String s) {
+        if (s == null || s.length() < 19) {
+            return null;
+        }
+        if (s.charAt(4) != '-' || s.charAt(7) != '-'
+                || !isAllDigits(s, 0, 4) || !isAllDigits(s, 5, 7) || !isAllDigits(s, 8, 10)) {
+            return null;
+        }
+        char sep = s.charAt(10);
+        if (sep != ' ' && sep != 'T') {
+            return null;
+        }
+        if (!s.startsWith("00:00:00", 11)) {
+            return null;
+        }
+        if (s.length() == 19) {
+            return s.substring(0, 10);
+        }
+        if (s.charAt(19) == '.' && s.length() > 20) {
+            for (int i = 20; i < s.length(); i++) {
+                if (s.charAt(i) != '0') {
+                    return null;
+                }
+            }
+            return s.substring(0, 10);
+        }
+        return null;
+    }
+
+    private static boolean isAllDigits(String s, int from, int to) {
+        for (int i = from; i < to; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean decimalsEqual(BigDecimal a, BigDecimal b, BigDecimal tolerance) {
@@ -495,41 +588,73 @@ public final class FullRowVerifyComparator {
                                            String[] colNamesLower,
                                            boolean[] skipFlags,
                                            CompareOptions opts) {
-        CompareOptions eff = opts != null ? opts : new CompareOptions();
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            int len = colNamesLower.length;
-            for (int i = 0; i < len; i++) {
-                if (skipFlags != null && i < skipFlags.length && skipFlags[i]) {
-                    continue;
-                }
-                md.update(colNamesLower[i].getBytes(StandardCharsets.UTF_8));
-                md.update((byte) '=');
-                Object v = (values != null && i < values.length) ? values[i] : null;
-                String norm = normalizeForHash(v, eff);
-                if (norm != null) {
-                    md.update(norm.getBytes(StandardCharsets.UTF_8));
-                } else {
-                    md.update((byte) 0);
-                }
-                md.update((byte) 0x1F);
+        CompareOptions eff = opts != null ? opts : DEFAULT_OPTIONS;
+        MessageDigest md = SHA256_TL.get();
+        md.reset();
+        int len = colNamesLower.length;
+        for (int i = 0; i < len; i++) {
+            if (skipFlags != null && i < skipFlags.length && skipFlags[i]) {
+                continue;
             }
-            byte[] digest = md.digest();
-            char[] hex = new char[32];
-            for (int i = 0; i < 16; i++) {
-                int b = digest[i] & 0xFF;
-                hex[i * 2] = HEX_CHARS[b >>> 4];
-                hex[i * 2 + 1] = HEX_CHARS[b & 0x0F];
+            md.update(colNamesLower[i].getBytes(StandardCharsets.UTF_8));
+            md.update((byte) '=');
+            Object v = (values != null && i < values.length) ? values[i] : null;
+            String norm = normalizeForHash(v, eff);
+            if (norm != null) {
+                md.update(norm.getBytes(StandardCharsets.UTF_8));
+            } else {
+                md.update((byte) 0);
             }
-            return new String(hex);
-        } catch (Exception ex) {
-            throw new IllegalStateException("SHA-256 unavailable", ex);
+            md.update((byte) 0x1F);
         }
+        return digest128ToHex(md.digest());
+    }
+
+    /**
+     * 热路径重载：使用表级预编码的 UTF-8 列名字节数组与 ThreadLocal MessageDigest，零额外字节分配。
+     */
+    public static String computeRowHash128(Object[] values,
+                                           byte[][] colNamesLowerUtf8,
+                                           boolean[] skipFlags,
+                                           CompareOptions opts) {
+        CompareOptions eff = opts != null ? opts : DEFAULT_OPTIONS;
+        MessageDigest md = SHA256_TL.get();
+        md.reset();
+        int len = colNamesLowerUtf8.length;
+        for (int i = 0; i < len; i++) {
+            if (skipFlags != null && i < skipFlags.length && skipFlags[i]) {
+                continue;
+            }
+            md.update(colNamesLowerUtf8[i]);
+            md.update((byte) '=');
+            Object v = (values != null && i < values.length) ? values[i] : null;
+            String norm = normalizeForHash(v, eff);
+            if (norm != null) {
+                md.update(norm.getBytes(StandardCharsets.UTF_8));
+            } else {
+                md.update((byte) 0);
+            }
+            md.update((byte) 0x1F);
+        }
+        return digest128ToHex(md.digest());
+    }
+
+    private static String digest128ToHex(byte[] digest) {
+        char[] hex = new char[32];
+        for (int i = 0; i < 16; i++) {
+            int b = digest[i] & 0xFF;
+            hex[i * 2] = HEX_CHARS[b >>> 4];
+            hex[i * 2 + 1] = HEX_CHARS[b & 0x0F];
+        }
+        return new String(hex);
     }
 
     private static String normalizeForHash(Object v, CompareOptions opts) {
         if (isNullOrEmpty(v)) {
             return null;
+        }
+        if (v instanceof Boolean) {
+            return ((Boolean) v).booleanValue() ? "1" : "0";
         }
         BigDecimal bd = toBigDecimalIfNumeric(v);
         if (bd != null) {
@@ -538,6 +663,12 @@ public final class FullRowVerifyComparator {
         String norm = normalizeForCompare(v, opts);
         if (norm == null) {
             return null;
+        }
+        if (opts == null || opts.isIgnoreTimestampTrailingZeros()) {
+            String midnightDate = extractMidnightDateIfZero(norm);
+            if (midnightDate != null) {
+                return midnightDate;
+            }
         }
         if (isComparableNumericString(norm)) {
             try {
@@ -593,9 +724,57 @@ public final class FullRowVerifyComparator {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < parts.length; i++) {
             if (i > 0) sb.append('|');
-            sb.append(parts[i] != null ? parts[i] : "");
+            String p = parts[i];
+            if (p != null) {
+                for (int j = 0; j < p.length(); j++) {
+                    char c = p.charAt(j);
+                    if (c == '\\' || c == '|') {
+                        sb.append('\\');
+                    }
+                    sb.append(c);
+                }
+            }
         }
         return sb.toString();
+    }
+
+    /**
+     * 安全解析联合主键字符串：支持 \\| 与 \\\\ 转义，同时 100% 兼容老的未转义 | 分隔格式。
+     */
+    public static String[] parseCompositePk(String pkValue, int expectedParts) {
+        if (pkValue == null || expectedParts <= 0) {
+            return null;
+        }
+        if (expectedParts == 1) {
+            return new String[] { pkValue };
+        }
+        List<String> parts = new ArrayList<String>(expectedParts);
+        StringBuilder cur = new StringBuilder();
+        int len = pkValue.length();
+        for (int i = 0; i < len; i++) {
+            char c = pkValue.charAt(i);
+            if (c == '\\' && i + 1 < len) {
+                char next = pkValue.charAt(i + 1);
+                if (next == '|' || next == '\\') {
+                    cur.append(next);
+                    i++;
+                    continue;
+                }
+            }
+            if (c == '|') {
+                parts.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(c);
+            }
+        }
+        parts.add(cur.toString());
+        if (parts.size() == expectedParts) {
+            return parts.toArray(new String[expectedParts]);
+        }
+        // Fallback for legacy unescaped pipe-delimited records (e.g. if a trailing backslash preceded |)
+        String[] legacy = pkValue.split("\\|", -1);
+        return legacy.length == expectedParts ? legacy : null;
     }
 
     public static String formatPkValue(Object v, boolean numeric) {

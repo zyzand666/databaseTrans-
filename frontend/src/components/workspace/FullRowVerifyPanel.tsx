@@ -90,9 +90,27 @@ interface StartConfigFormValues {
 }
 
 const ACTIVE_STATUS_SET = new Set<string>(['PENDING', 'RUNNING', 'PAUSED_FOR_MIGRATION']);
+const UNREPAIRABLE_STRATEGIES = new Set<string>(['IDMAP_LOOKUP', 'MULTISET_HASH']);
+const UNREPAIRABLE_STRATEGY_TIP = '当前比对策略暂不支持自动回写修复，请导出差异 CSV 核查';
 
 export function isFullVerifyActiveStatus(status?: string | null): boolean {
   return Boolean(status && ACTIVE_STATUS_SET.has(status));
+}
+
+function isPassedStatus(status?: string | null): boolean {
+  return status === 'PASSED' || status === 'PASS' || status === 'SUCCESS';
+}
+
+function isDiffStatus(status?: string | null): boolean {
+  return status === 'DIFF' || status === 'PARTIAL_DIFF';
+}
+
+function isSelectedScopeMode(scopeMode?: string | null): boolean {
+  return scopeMode === 'SELECTED' || scopeMode === 'SELECTED_TABLES';
+}
+
+function getCandidateRowKey(c: FullVerifyCandidate): string {
+  return `${c.jobCode}::${c.targetTable}`;
 }
 
 function formatDuration(ms?: number | null): string {
@@ -135,7 +153,7 @@ function formatValueCell(val: string | null | undefined): string {
 }
 
 function calcPercent(checked?: number, total?: number, status?: string): number {
-  if (status === 'SUCCESS' || status === 'PARTIAL_DIFF' || status === 'PASS' || status === 'DIFF') return 100;
+  if (isPassedStatus(status) || isDiffStatus(status)) return 100;
   const c = checked ?? 0;
   const t = total ?? 0;
   if (t <= 0) return status === 'RUNNING' ? 5 : 0;
@@ -155,6 +173,7 @@ function getRunStatusMeta(status?: FullVerifyStatus | string): {
       return { label: '全量精校中', tone: 'blue', dot: true, pulse: true };
     case 'PAUSED_FOR_MIGRATION':
       return { label: '礼让迁移 · 已自动暂停', tone: 'amber', dot: true, pulse: true };
+    case 'PASSED':
     case 'PASS':
     case 'SUCCESS':
       return { label: '全部一致', tone: 'green', dot: true, pulse: false };
@@ -185,6 +204,7 @@ function getTableStatusMeta(status?: FullVerifyTableStatus | string): {
       return { label: '流式精校中', tone: 'blue', dot: true, pulse: true };
     case 'PAUSED_FOR_MIGRATION':
       return { label: '礼让暂停中', tone: 'amber', dot: true, pulse: true };
+    case 'PASSED':
     case 'PASS':
     case 'SUCCESS':
       return { label: '全部一致', tone: 'green', dot: true, pulse: false };
@@ -337,7 +357,7 @@ export default function FullRowVerifyPanel({
   const [candidates, setCandidates] = useState<FullVerifyCandidate[]>([]);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
   const [scopeMode, setScopeMode] = useState<'FULL' | 'SELECTED'>('FULL');
-  const [selectedCandidateTables, setSelectedCandidateTables] = useState<string[]>([]);
+  const [selectedCandidateKeys, setSelectedCandidateKeys] = useState<string[]>([]);
   const [candidateSearch, setCandidateSearch] = useState('');
   const [candidateSort, setCandidateSort] = useState<'ROWS_DESC' | 'NAME_ASC'>('ROWS_DESC');
   const [paramsExpanded, setParamsExpanded] = useState(true);
@@ -355,6 +375,7 @@ export default function FullRowVerifyPanel({
   const [diffPageSize, setDiffPageSize] = useState(20);
   const [selectedDiffIds, setSelectedDiffIds] = useState<string[]>([]);
   const [repairing, setRepairing] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
 
   const onActiveSummaryChangeRef = useRef(onActiveSummaryChange);
   onActiveSummaryChangeRef.current = onActiveSummaryChange;
@@ -363,6 +384,9 @@ export default function FullRowVerifyPanel({
   batchIdRef.current = batchId;
   const selectedRunIdRef = useRef(selectedRunId);
   selectedRunIdRef.current = selectedRunId;
+  const diffReqSeqRef = useRef(0);
+  const activeDrawerTableIdRef = useRef<string | null>(null);
+  const pollInFlightRef = useRef(false);
 
   const updateActiveRun = useCallback((next: ActiveFullVerifySummary | null) => {
     setActiveRun(next);
@@ -435,13 +459,19 @@ export default function FullRowVerifyPanel({
 
   // Initial load & batch switch
   useEffect(() => {
+    diffReqSeqRef.current += 1;
+    activeDrawerTableIdRef.current = null;
     setDiffDrawerTable(null);
     setDiffPage(null);
+    setLoadingDiffs(false);
     setSelectedDiffIds([]);
     setSelectedRunId(undefined);
     selectedRunIdRef.current = undefined;
     setRunDetail(null);
     setRuns([]);
+    setCandidates([]);
+    setSelectedCandidateKeys([]);
+    setLoadingCandidates(false);
 
     void fetchActive();
     if (batchId) {
@@ -463,18 +493,24 @@ export default function FullRowVerifyPanel({
     }
     wasActiveRef.current = true;
     const timer = window.setInterval(async () => {
-      const latestActive = await fetchActive();
-      const curBatch = batchIdRef.current;
-      const curRunId = selectedRunIdRef.current;
-      if (curBatch) {
-        if (curRunId) {
-          const det = await fetchRunDetail(curBatch, curRunId, true);
-          if (det && !isFullVerifyActiveStatus(det.status)) {
-            void fetchRunsForBatch(curBatch, curRunId, true);
+      if (pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      try {
+        const latestActive = await fetchActive();
+        const curBatch = batchIdRef.current;
+        const curRunId = selectedRunIdRef.current;
+        if (curBatch) {
+          if (curRunId) {
+            const det = await fetchRunDetail(curBatch, curRunId, true);
+            if (det && !isFullVerifyActiveStatus(det.status)) {
+              await fetchRunsForBatch(curBatch, curRunId, true);
+            }
+          } else if (latestActive && String(latestActive.batchId) === String(curBatch)) {
+            await fetchRunsForBatch(curBatch, latestActive.runId, true);
           }
-        } else if (latestActive && String(latestActive.batchId) === String(curBatch)) {
-          void fetchRunsForBatch(curBatch, latestActive.runId, true);
         }
+      } finally {
+        pollInFlightRef.current = false;
       }
     }, 2500);
 
@@ -483,9 +519,13 @@ export default function FullRowVerifyPanel({
 
   // Load candidates when Start Modal opens
   useEffect(() => {
-    if (!startModalOpen || !batchId) return;
+    if (!startModalOpen || !batchId) {
+      setLoadingCandidates(false);
+      return;
+    }
+    let cancelled = false;
     setScopeMode('FULL');
-    setSelectedCandidateTables([]);
+    setSelectedCandidateKeys([]);
     setCandidateSearch('');
     setCandidateSort('ROWS_DESC');
     setParamsExpanded(true);
@@ -499,19 +539,27 @@ export default function FullRowVerifyPanel({
       ignoreTimestampTrailingZeros: true,
     });
     void fetchActive();
+    setCandidates([]);
     setLoadingCandidates(true);
     fullRowVerifyApi
       .listCandidates(batchId)
       .then((list) => {
+        if (cancelled) return;
         setCandidates(Array.isArray(list) ? list : []);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setCandidates([]);
         message.error(e instanceof Error ? e.message : '加载可精校表清单失败');
       })
       .finally(() => {
-        setLoadingCandidates(false);
+        if (!cancelled) {
+          setLoadingCandidates(false);
+        }
       });
+    return () => {
+      cancelled = true;
+    };
   }, [startModalOpen, batchId, startForm, fetchActive]);
 
   const filteredCandidates = useMemo(() => {
@@ -538,11 +586,18 @@ export default function FullRowVerifyPanel({
   );
 
   const selectedCandidateRows = useMemo(() => {
-    const sel = new Set(selectedCandidateTables);
+    const sel = new Set(selectedCandidateKeys);
     return candidates
-      .filter((c) => sel.has(c.targetTable))
+      .filter((c) => sel.has(getCandidateRowKey(c)))
       .reduce((acc, c) => acc + (c.estimatedRows || 0), 0);
-  }, [candidates, selectedCandidateTables]);
+  }, [candidates, selectedCandidateKeys]);
+
+  const selectedTargetTables = useMemo(() => {
+    const sel = new Set(selectedCandidateKeys);
+    return Array.from(
+      new Set(candidates.filter((c) => sel.has(getCandidateRowKey(c))).map((c) => c.targetTable))
+    );
+  }, [candidates, selectedCandidateKeys]);
 
   const candidateStrategySummary = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -557,13 +612,13 @@ export default function FullRowVerifyPanel({
 
   const handleStartSubmit = async () => {
     if (!batchId) return;
-    if (scopeMode === 'SELECTED' && selectedCandidateTables.length === 0) {
+    if (scopeMode === 'SELECTED' && selectedTargetTables.length === 0) {
       message.warning('请至少勾选 1 张需要精校的目标表，或切换为「整批次全表精校」');
       return;
     }
     const vals = await startForm.validateFields();
     const req: StartFullVerifyReq = {
-      ...(scopeMode === 'SELECTED' ? { targetTables: selectedCandidateTables } : {}),
+      ...(scopeMode === 'SELECTED' ? { targetTables: selectedTargetTables } : {}),
       yieldOnMigration: vals.yieldOnMigration,
       parallelTables: vals.parallelTables,
       shardsPerTable: vals.shardsPerTable,
@@ -577,7 +632,7 @@ export default function FullRowVerifyPanel({
       const detail = await fullRowVerifyApi.startFullVerify(batchId, req);
       message.success(
         scopeMode === 'SELECTED'
-          ? `已启动所选 ${selectedCandidateTables.length} 张表的全量逐行精校任务`
+          ? `已启动所选 ${selectedTargetTables.length} 张表的全量逐行精校任务`
           : `已启动整批次全量逐行精校任务（共 ${detail.tableTotal} 张表）`
       );
       onCloseStartModal();
@@ -624,6 +679,8 @@ export default function FullRowVerifyPanel({
       const nextKeyword = opts && 'keyword' in opts ? opts.keyword ?? '' : diffKeyword;
       const nextPage = opts?.page ?? diffCurrentPage;
       const nextPageSize = opts?.pageSize ?? diffPageSize;
+      const reqSeq = ++diffReqSeqRef.current;
+      const targetTableId = String(table.id);
 
       setLoadingDiffs(true);
       try {
@@ -633,13 +690,26 @@ export default function FullRowVerifyPanel({
           page: nextPage,
           pageSize: nextPageSize,
         });
+        if (
+          reqSeq !== diffReqSeqRef.current ||
+          activeDrawerTableIdRef.current !== targetTableId
+        ) {
+          return;
+        }
         setDiffPage(res);
         setDiffCurrentPage(res.page || nextPage);
         setDiffPageSize(res.pageSize || nextPageSize);
       } catch (e: unknown) {
-        message.error(e instanceof Error ? e.message : '加载差异明细失败');
+        if (
+          reqSeq === diffReqSeqRef.current &&
+          activeDrawerTableIdRef.current === targetTableId
+        ) {
+          message.error(e instanceof Error ? e.message : '加载差异明细失败');
+        }
       } finally {
-        setLoadingDiffs(false);
+        if (reqSeq === diffReqSeqRef.current) {
+          setLoadingDiffs(false);
+        }
       }
     },
     [batchId, runDetail, diffTypeFilter, diffKeyword, diffCurrentPage, diffPageSize]
@@ -647,7 +717,9 @@ export default function FullRowVerifyPanel({
 
   const openDiffDrawer = useCallback(
     (table: FullVerifyTableDetail) => {
+      activeDrawerTableIdRef.current = String(table.id);
       setDiffDrawerTable(table);
+      setDiffPage(null);
       setDiffTypeFilter('');
       setDiffKeyword('');
       setDiffKeywordInput('');
@@ -699,8 +771,20 @@ export default function FullRowVerifyPanel({
     [batchId, runDetail, diffDrawerTable, loadTableDiffs, diffCurrentPage, diffPageSize, fetchRunDetail]
   );
 
-  const triggerDownload = (url: string) => {
-    window.open(url, '_blank', 'noopener,noreferrer');
+  const handleExportCsv = async (tableRunId?: string, targetTable?: string) => {
+    if (!batchId || !runDetail) return;
+    setExportingCsv(true);
+    try {
+      const fallback = targetTable
+        ? `full_verify_${targetTable}_${runDetail.id}.csv`
+        : `full_verify_${batchNo || batchId}_${runDetail.id}.csv`;
+      const fileName = await fullRowVerifyApi.exportCsv(batchId, runDetail.id, tableRunId, fallback);
+      message.success(`已导出差异文件：${fileName}`);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '导出差异 CSV 失败');
+    } finally {
+      setExportingCsv(false);
+    }
   };
 
   // Derived summaries for current runDetail
@@ -724,8 +808,7 @@ export default function FullRowVerifyPanel({
       if (onlyDiffTables) {
         const hasIssue =
           (t.missingRows || 0) + (t.extraRows || 0) + (t.mismatchRows || 0) > 0 ||
-          t.status === 'DIFF' ||
-          t.status === 'PARTIAL_DIFF' ||
+          isDiffStatus(t.status) ||
           t.status === 'FAILED';
         if (!hasIssue) return false;
       }
@@ -749,10 +832,13 @@ export default function FullRowVerifyPanel({
 
   const overallPercent = useMemo(() => {
     if (!runDetail) return 0;
+    if (isPassedStatus(runDetail.status) || isDiffStatus(runDetail.status)) return 100;
     const baseTotal =
       runDetail.totalSourceRows > 0
         ? runDetail.totalSourceRows
-        : (runDetail.tables || []).reduce((acc, t) => acc + (t.sourceRows || 0), 0);
+        : (runDetail.totalEstimatedRows ?? 0) > 0
+          ? (runDetail.totalEstimatedRows ?? 0)
+          : (runDetail.tables || []).reduce((acc, t) => acc + (t.sourceRows || 0), 0);
     if (baseTotal > 0) {
       return calcPercent(runDetail.checkedRows, baseTotal, runDetail.status);
     }
@@ -837,9 +923,9 @@ export default function FullRowVerifyPanel({
           const isPaused = row.status === 'PAUSED_FOR_MIGRATION';
           const strokeColor = isPaused
             ? '#f59e0b'
-            : row.status === 'PASS' || row.status === 'SUCCESS'
+            : isPassedStatus(row.status)
               ? '#10b981'
-              : row.status === 'FAILED' || row.status === 'DIFF' || row.status === 'PARTIAL_DIFF'
+              : row.status === 'FAILED' || isDiffStatus(row.status)
                 ? '#ef4444'
                 : '#4f46e5';
           return (
@@ -915,7 +1001,7 @@ export default function FullRowVerifyPanel({
                   明细达上限，已截断落库（总数精确）
                 </span>
               )}
-              {total === 0 && row.status === 'SUCCESS' && (
+              {total === 0 && isPassedStatus(row.status) && (
                 <span style={{ fontSize: 11, color: 'var(--status-green-text)' }}>
                   0 差异 · 全字段匹配
                 </span>
@@ -1167,9 +1253,19 @@ export default function FullRowVerifyPanel({
         align: 'right',
         render: (_: unknown, row: FullVerifyDiffItem) => {
           const canRepair = row.diffType !== 'EXTRA_IN_TARGET' && row.fixStatus !== 'FIXED';
+          const isUnrepairableStrategy = Boolean(
+            diffDrawerTable && UNREPAIRABLE_STRATEGIES.has(diffDrawerTable.strategy)
+          );
+          const canOpenXRay = Boolean(
+            onOpenRowXRay &&
+              diffDrawerTable &&
+              row.pkValue &&
+              diffDrawerTable.strategy !== 'MULTISET_HASH' &&
+              !/^hash:/i.test(row.pkValue)
+          );
           return (
             <Space size={4}>
-              {onOpenRowXRay && diffDrawerTable && row.pkValue && (
+              {canOpenXRay && onOpenRowXRay && diffDrawerTable && (
                 <Tooltip title="联动打开单条数据 X 光穿透追踪">
                   <Button
                     size="small"
@@ -1179,22 +1275,37 @@ export default function FullRowVerifyPanel({
                 </Tooltip>
               )}
               {canRepair ? (
-                <Popconfirm
-                  title={`确认安全修复主键 ${row.pkValue}？`}
-                  description="将从源库重新读取并经转换规则重算后补录/覆写目标库，绝不删除多余行。"
-                  okText="确认修复"
-                  cancelText="取消"
-                  onConfirm={() => void handleRepairDiffs({ diffIds: [row.id] })}
-                >
-                  <Button
-                    size="small"
-                    type="primary"
-                    loading={repairing}
-                    icon={<Wrench size={12} />}
+                isUnrepairableStrategy ? (
+                  <Tooltip title={UNREPAIRABLE_STRATEGY_TIP}>
+                    <span style={{ display: 'inline-flex' }}>
+                      <Button
+                        size="small"
+                        type="primary"
+                        disabled
+                        icon={<Wrench size={12} />}
+                      >
+                        修复
+                      </Button>
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Popconfirm
+                    title={`确认安全修复主键 ${row.pkValue}？`}
+                    description="将从源库重新读取并经转换规则重算后补录/覆写目标库，绝不删除多余行。"
+                    okText="确认修复"
+                    cancelText="取消"
+                    onConfirm={() => void handleRepairDiffs({ diffIds: [row.id] })}
                   >
-                    修复
-                  </Button>
-                </Popconfirm>
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={repairing}
+                      icon={<Wrench size={12} />}
+                    >
+                      修复
+                    </Button>
+                  </Popconfirm>
+                )
               ) : (
                 <span style={{ fontSize: 12, color: 'var(--text-subtle)' }}>
                   {row.fixStatus === 'FIXED' ? '已处理' : '受保护'}
@@ -1211,6 +1322,9 @@ export default function FullRowVerifyPanel({
   const drawerFixableCount = diffDrawerTable
     ? (diffDrawerTable.missingRows || 0) + (diffDrawerTable.mismatchRows || 0)
     : 0;
+  const isDrawerStrategyUnrepairable = Boolean(
+    diffDrawerTable && UNREPAIRABLE_STRATEGIES.has(diffDrawerTable.strategy)
+  );
 
   return (
     <>
@@ -1247,7 +1361,8 @@ export default function FullRowVerifyPanel({
             {runs.length > 0 && (
               <Select
                 size="small"
-                style={{ width: 290 }}
+                style={{ width: 340 }}
+                popupMatchSelectWidth={false}
                 value={selectedRunId}
                 loading={loadingRuns}
                 placeholder="切换历史精校记录"
@@ -1258,10 +1373,28 @@ export default function FullRowVerifyPanel({
                 }}
                 options={runs.map((r) => {
                   const st = getRunStatusMeta(r.status);
-                  const scopeText = r.scopeMode === 'SELECTED_TABLES' ? '选表' : '全表';
+                  const scopeText = isSelectedScopeMode(r.scopeMode) ? '勾选指定表' : '整批次全表';
                   return {
                     value: r.id,
-                    label: `${formatTimeShort(r.startTime || r.createdAt)} · ${scopeText} · ${st.label}${r.diffRows > 0 ? ` (${r.diffRows.toLocaleString()}异)` : ''}`,
+                    label: (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          maxWidth: '100%',
+                        }}
+                      >
+                        <span className="mono" style={{ fontSize: 12 }}>
+                          {formatTimeShort(r.startTime || r.createdAt)}
+                        </span>
+                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>· {scopeText}</span>
+                        <StatusPill tone={st.tone} dot={st.dot} pulse={st.pulse}>
+                          {st.label}
+                          {r.diffRows > 0 ? ` (${r.diffRows.toLocaleString()}异)` : ''}
+                        </StatusPill>
+                      </span>
+                    ),
                   };
                 })}
               />
@@ -1280,8 +1413,9 @@ export default function FullRowVerifyPanel({
             {batchId && runDetail && (
               <Button
                 size="small"
+                loading={exportingCsv}
                 icon={<Download size={12} strokeWidth={1.8} />}
-                onClick={() => triggerDownload(fullRowVerifyApi.exportCsvUrl(batchId, runDetail.id))}
+                onClick={() => void handleExportCsv()}
               >
                 导出差异 CSV
               </Button>
@@ -1569,7 +1703,7 @@ export default function FullRowVerifyPanel({
                         : '迁移礼让：自动暂停释放连接'}
                     </StatusPill>
                     <StatusPill tone="neutral" mono>
-                      {runDetail.scopeMode === 'SELECTED_TABLES' ? '指定表范围' : '整批次全表'}
+                      {isSelectedScopeMode(runDetail.scopeMode) ? '指定表精校' : '整批次全表'}
                     </StatusPill>
                   </Space>
                 </div>
@@ -1579,9 +1713,9 @@ export default function FullRowVerifyPanel({
                   strokeColor={
                     currentRunIsPausedForMigration
                       ? '#f59e0b'
-                      : runDetail.status === 'SUCCESS'
+                      : isPassedStatus(runDetail.status)
                         ? '#10b981'
-                        : runDetail.status === 'FAILED' || runDetail.status === 'PARTIAL_DIFF'
+                        : runDetail.status === 'FAILED' || isDiffStatus(runDetail.status)
                           ? '#ef4444'
                           : '#4f46e5'
                   }
@@ -1750,7 +1884,7 @@ export default function FullRowVerifyPanel({
                   style:
                     r.status === 'PAUSED_FOR_MIGRATION'
                       ? { backgroundColor: 'var(--status-amber-soft)' }
-                      : r.status === 'PARTIAL_DIFF' || r.status === 'FAILED'
+                      : isDiffStatus(r.status) || r.status === 'FAILED'
                         ? { backgroundColor: 'var(--status-red-soft)' }
                         : undefined,
                 })}
@@ -1790,7 +1924,7 @@ export default function FullRowVerifyPanel({
             <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
               {scopeMode === 'FULL'
                 ? `即将精校整批次全部 ${candidates.length} 张表（预估 ${totalCandidateRows.toLocaleString()} 行）`
-                : `已勾选 ${selectedCandidateTables.length} / ${candidates.length} 张表（预估 ${selectedCandidateRows.toLocaleString()} 行）`}
+                : `已勾选 ${selectedTargetTables.length} / ${candidates.length} 张表（预估 ${selectedCandidateRows.toLocaleString()} 行）`}
             </span>
             <Space size={8}>
               <Button onClick={onCloseStartModal}>取消</Button>
@@ -1801,14 +1935,14 @@ export default function FullRowVerifyPanel({
                   !batchId ||
                   globalActiveBlocked ||
                   candidates.length === 0 ||
-                  (scopeMode === 'SELECTED' && selectedCandidateTables.length === 0)
+                  (scopeMode === 'SELECTED' && selectedTargetTables.length === 0)
                 }
                 icon={<Play size={13} strokeWidth={2} />}
                 onClick={() => void handleStartSubmit()}
               >
                 {scopeMode === 'FULL'
                   ? `一键启动整批次全表精校 (${candidates.length} 表)`
-                  : `启动所选表精校 (${selectedCandidateTables.length} 表)`}
+                  : `启动所选表精校 (${selectedTargetTables.length} 表)`}
               </Button>
             </Space>
           </div>
@@ -1855,7 +1989,7 @@ export default function FullRowVerifyPanel({
                   { value: 'FULL', label: `整批次全表精校 (${candidates.length} 表)` },
                   {
                     value: 'SELECTED',
-                    label: `仅精校勾选的指定表${selectedCandidateTables.length > 0 ? ` (${selectedCandidateTables.length})` : ''}`,
+                    label: `仅精校勾选的指定表${selectedTargetTables.length > 0 ? ` (${selectedTargetTables.length})` : ''}`,
                   },
                 ]}
               />
@@ -1896,15 +2030,15 @@ export default function FullRowVerifyPanel({
                     <Button
                       size="small"
                       onClick={() =>
-                        setSelectedCandidateTables(filteredCandidates.map((c) => c.targetTable))
+                        setSelectedCandidateKeys(filteredCandidates.map(getCandidateRowKey))
                       }
                     >
                       全选当前
                     </Button>
                     <Button
                       size="small"
-                      disabled={selectedCandidateTables.length === 0}
-                      onClick={() => setSelectedCandidateTables([])}
+                      disabled={selectedCandidateKeys.length === 0}
+                      onClick={() => setSelectedCandidateKeys([])}
                     >
                       清空勾选
                     </Button>
@@ -1926,7 +2060,7 @@ export default function FullRowVerifyPanel({
 
             <Table
               size="small"
-              rowKey="targetTable"
+              rowKey={(r) => `${r.jobCode}::${r.targetTable}`}
               loading={loadingCandidates}
               columns={candidateColumns}
               dataSource={filteredCandidates}
@@ -1935,8 +2069,8 @@ export default function FullRowVerifyPanel({
               rowSelection={
                 scopeMode === 'SELECTED'
                   ? {
-                      selectedRowKeys: selectedCandidateTables,
-                      onChange: (keys) => setSelectedCandidateTables(keys.map(String)),
+                      selectedRowKeys: selectedCandidateKeys,
+                      onChange: (keys) => setSelectedCandidateKeys(keys.map(String)),
                     }
                   : undefined
               }
@@ -2033,7 +2167,7 @@ export default function FullRowVerifyPanel({
                     <Form.Item
                       name="shardsPerTable"
                       label="单表分片数"
-                      tooltip="单表按主键区间拆分的并行分片数，同时受数据源连接池 30% 配额保护"
+                      tooltip="单表按主键区间拆分的并行分片数，同时受数据源连接池 25% 配额保护"
                       rules={[{ required: true }]}
                     >
                       <InputNumber min={1} max={16} style={{ width: '100%' }} />
@@ -2085,7 +2219,11 @@ export default function FullRowVerifyPanel({
       <Drawer
         open={Boolean(diffDrawerTable)}
         onClose={() => {
+          diffReqSeqRef.current += 1;
+          activeDrawerTableIdRef.current = null;
           setDiffDrawerTable(null);
+          setDiffPage(null);
+          setLoadingDiffs(false);
           setSelectedDiffIds([]);
         }}
         width={1080}
@@ -2109,50 +2247,76 @@ export default function FullRowVerifyPanel({
             <Space size={8} wrap>
               <Button
                 size="small"
+                loading={exportingCsv}
                 icon={<Download size={12} strokeWidth={1.8} />}
-                onClick={() =>
-                  triggerDownload(
-                    fullRowVerifyApi.exportCsvUrl(batchId, runDetail.id, diffDrawerTable.id)
-                  )
-                }
+                onClick={() => void handleExportCsv(diffDrawerTable.id, diffDrawerTable.targetTable)}
               >
                 导出本表 CSV
               </Button>
-              {selectedDiffIds.length > 0 && (
+              {selectedDiffIds.length > 0 &&
+                (isDrawerStrategyUnrepairable ? (
+                  <Tooltip title={UNREPAIRABLE_STRATEGY_TIP}>
+                    <span style={{ display: 'inline-flex' }}>
+                      <Button
+                        size="small"
+                        type="primary"
+                        disabled
+                        icon={<Wrench size={12} />}
+                      >
+                        修复已勾选 ({selectedDiffIds.length})
+                      </Button>
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Popconfirm
+                    title={`确认安全修复已勾选的 ${selectedDiffIds.length} 条差异行？`}
+                    description="安全保护：仅补录目标缺失行与覆写字段值不等行，绝不自动删除目标库多余行。"
+                    okText="开始修复"
+                    cancelText="取消"
+                    onConfirm={() => void handleRepairDiffs({ diffIds: selectedDiffIds })}
+                  >
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={repairing}
+                      icon={<Wrench size={12} />}
+                    >
+                      修复已勾选 ({selectedDiffIds.length})
+                    </Button>
+                  </Popconfirm>
+                ))}
+              {isDrawerStrategyUnrepairable ? (
+                <Tooltip title={UNREPAIRABLE_STRATEGY_TIP}>
+                  <span style={{ display: 'inline-flex' }}>
+                    <Button
+                      size="small"
+                      type="primary"
+                      disabled
+                      icon={<Wrench size={12} />}
+                    >
+                      一键修复本表全部缺失/值不等行
+                    </Button>
+                  </span>
+                </Tooltip>
+              ) : (
                 <Popconfirm
-                  title={`确认安全修复已勾选的 ${selectedDiffIds.length} 条差异行？`}
-                  description="安全保护：仅补录目标缺失行与覆写字段值不等行，绝不自动删除目标库多余行。"
-                  okText="开始修复"
+                  title={`一键修复表 ${diffDrawerTable.targetTable} 全部缺失与值不等行？`}
+                  description="安全保护：仅补录「目标缺失」与覆写「字段值不等」行，绝不自动删除目标库多余行（EXTRA_IN_TARGET 将自动跳过）。"
+                  okText="确认一键修复"
                   cancelText="取消"
-                  onConfirm={() => void handleRepairDiffs({ diffIds: selectedDiffIds })}
+                  onConfirm={() => void handleRepairDiffs({ repairAllFixable: true })}
                 >
                   <Button
                     size="small"
                     type="primary"
+                    disabled={drawerFixableCount === 0}
                     loading={repairing}
                     icon={<Wrench size={12} />}
                   >
-                    修复已勾选 ({selectedDiffIds.length})
+                    一键修复本表全部缺失/值不等行
                   </Button>
                 </Popconfirm>
               )}
-              <Popconfirm
-                title={`一键修复表 ${diffDrawerTable.targetTable} 全部缺失与值不等行？`}
-                description="安全保护：仅补录「目标缺失」与覆写「字段值不等」行，绝不自动删除目标库多余行（EXTRA_IN_TARGET 将自动跳过）。"
-                okText="确认一键修复"
-                cancelText="取消"
-                onConfirm={() => void handleRepairDiffs({ repairAllFixable: true })}
-              >
-                <Button
-                  size="small"
-                  type="primary"
-                  disabled={drawerFixableCount === 0}
-                  loading={repairing}
-                  icon={<Wrench size={12} />}
-                >
-                  一键修复本表全部缺失/值不等行
-                </Button>
-              </Popconfirm>
             </Space>
           )
         }
@@ -2297,7 +2461,10 @@ export default function FullRowVerifyPanel({
                   selectedRowKeys: selectedDiffIds,
                   onChange: (keys) => setSelectedDiffIds(keys.map(String)),
                   getCheckboxProps: (row: FullVerifyDiffItem) => ({
-                    disabled: row.diffType === 'EXTRA_IN_TARGET' || row.fixStatus === 'FIXED',
+                    disabled:
+                      isDrawerStrategyUnrepairable ||
+                      row.diffType === 'EXTRA_IN_TARGET' ||
+                      row.fixStatus === 'FIXED',
                   }),
                 }}
                 pagination={{

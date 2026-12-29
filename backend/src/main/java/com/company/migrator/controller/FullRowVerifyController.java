@@ -91,6 +91,7 @@ public class FullRowVerifyController {
             @PathVariable final Long batchId,
             @PathVariable final Long runId,
             @RequestParam(required = false) final Long tableRunId) {
+        fullRowVerifyService.validateExportTarget(batchId, runId, tableRunId);
         StreamingResponseBody body = new StreamingResponseBody() {
             @Override
             public void writeTo(OutputStream outputStream) throws IOException {

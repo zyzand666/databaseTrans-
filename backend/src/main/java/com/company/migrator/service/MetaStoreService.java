@@ -35,9 +35,9 @@ import org.springframework.stereotype.Service;
 
 /**
  * 系统管控库（元数据存储库）管理服务：
- * - 查看当前管控库连接信息与 15 张 MIGZYZ_* 表的实时行数
+ * - 查看当前管控库连接信息与全部 MIGZYZ_* 受管表（V1 基线 + V2+ 增量建表）的实时行数
  * - 探测目标外部库（DM8 / openGauss / PostgreSQL / MySQL / Oracle / H2）连通性
- * - 一键在目标库初始化 15 张 MIGZYZ_* 表、无损迁移当前所有存量数据、落盘 meta-store.json 并在线热切换
+ * - 一键在目标库初始化全部 MIGZYZ_* 表、无损迁移当前所有存量数据、落盘 meta-store.json 并在线热切换
  */
 @Slf4j
 @Service
@@ -85,7 +85,7 @@ public class MetaStoreService {
         try (Connection conn = controlDs.getConnection()) {
             Map<String, Long> counts = MetaStoreSchemaInitializer.inspectTableCounts(
                     conn, cur.getDbType(), cur.getSchema());
-            for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.TABLES) {
+            for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.allManagedTables()) {
                 long cnt = counts.getOrDefault(td.tableName, 0L);
                 TableStatVo ts = new TableStatVo();
                 ts.setTableName(td.tableName.toUpperCase());
@@ -114,7 +114,7 @@ public class MetaStoreService {
         vo.setDbType(dt);
         vo.setSchema(cleanSchema);
         vo.setTablePrefix(MetaStoreSchemaInitializer.TABLE_PREFIX);
-        vo.setTableCount(MetaStoreSchemaInitializer.TABLES.size());
+        vo.setTableCount(MetaStoreSchemaInitializer.allManagedTables().size());
         String suffix = "OPENGAUSS".equals(dt) ? "opengauss" : dt.toLowerCase();
         vo.setFileName("migzyz_init_" + suffix + (cleanSchema != null ? ("_" + cleanSchema.toLowerCase()) : "") + ".sql");
         vo.setSql(sql);
@@ -164,29 +164,40 @@ public class MetaStoreService {
         try {
             newPool = cpConfig.buildHikariPool(target);
 
-            // 1. Initialize all 15 MIGZYZ_* tables on target DB
+            // 1. Initialize all managed MIGZYZ_* tables (V1 baseline + V2+ incremental CREATE_TABLE) on target DB
             try (Connection tgtConn = newPool.getConnection()) {
                 int createdTables = MetaStoreSchemaInitializer.ensureSchema(tgtConn, target.getDbType(), target.getSchema());
                 result.setCreatedTables(createdTables);
             }
 
-            // 2. Migrate all 15 MIGZYZ_* tables from current control-plane DB -> target DB
+            // 2. Migrate all managed MIGZYZ_* tables from current control-plane DB -> target DB
             if (migrateData && !sameStore) {
                 long totalMigrated = 0L;
                 try (Connection srcConn = controlDs.getConnection();
                      Connection tgtConn = newPool.getConnection()) {
-                    MetaStoreSchemaInitializer.applySchemaContext(tgtConn, target.getDbType(), target.getSchema());
-                    for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.TABLES) {
+                    String srcDbType = MetaStoreSchemaInitializer.normalizeDbType(cur.getDbType(), srcConn);
+                    String tgtDbType = MetaStoreSchemaInitializer.normalizeDbType(target.getDbType(), tgtConn);
+                    MetaStoreSchemaInitializer.applySchemaContext(tgtConn, tgtDbType, target.getSchema());
+                    for (MetaStoreSchemaInitializer.TableDef td : MetaStoreSchemaInitializer.allManagedTables()) {
                         String srcRef = MetaStoreSchemaInitializer.qualifyTable(
-                                MetaStoreSchemaInitializer.normalizeDbType(cur.getDbType(), srcConn),
-                                cur.getSchema(), td.tableName);
+                                srcDbType, cur.getSchema(), td.tableName);
                         String tgtRef = MetaStoreSchemaInitializer.qualifyTable(
-                                MetaStoreSchemaInitializer.normalizeDbType(target.getDbType(), tgtConn),
-                                target.getSchema(), td.tableName);
+                                tgtDbType, target.getSchema(), td.tableName);
+                        if (!MetaStoreSchemaInitializer.tableExists(srcConn, srcDbType, cur.getSchema(), td.tableName)) {
+                            log.warn("源管控库中未找到表 {}，跳过存量数据迁移（目标表已按最新结构初始化）", td.tableName.toUpperCase());
+                            TableMigrateDetail detail = new TableMigrateDetail();
+                            detail.setTableName(td.tableName.toUpperCase());
+                            detail.setLabel(td.label);
+                            detail.setSourceRows(0L);
+                            detail.setMigratedRows(0L);
+                            detail.setTargetRows(MetaStoreSchemaInitializer.countRows(tgtConn, tgtRef));
+                            result.getTableDetails().add(detail);
+                            continue;
+                        }
                         long srcRows = MetaStoreSchemaInitializer.countRows(srcConn, srcRef);
                         long copied = MetaStoreSchemaInitializer.copyTableData(
                                 srcConn, srcRef, tgtConn, tgtRef,
-                                MetaStoreSchemaInitializer.normalizeDbType(target.getDbType(), tgtConn),
+                                tgtDbType,
                                 overwriteTarget);
                         long tgtRowsAfter = MetaStoreSchemaInitializer.countRows(tgtConn, tgtRef);
                         if (srcRows != copied || (overwriteTarget && tgtRowsAfter != srcRows)) {

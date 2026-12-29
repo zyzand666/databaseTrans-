@@ -39,7 +39,7 @@ public class EngineTuningService {
             + "-XX:InitiatingHeapOccupancyPercent=45 -XX:ParallelGCThreads=8 -XX:ConcGCThreads=2 "
             + "-XX:+ParallelRefProcEnabled -XX:+AlwaysPreTouch -XX:+UseStringDeduplication "
             + "-XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=2g "
-            + "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs/heapdump.hprof "
+            + "-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=./data/logs "
             + "-jar db-migrator-app.jar --server.port=8899";
     private static final String RECOMMENDED_WINDOWS_JVM_ARGS =
             "java -Xms1g -Xmx4g -XX:+UseG1GC -XX:MaxGCPauseMillis=150 -jar db-migrator-app.jar --server.port=8899";

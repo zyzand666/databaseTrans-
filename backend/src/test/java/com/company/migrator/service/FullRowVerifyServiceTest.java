@@ -1,18 +1,28 @@
 package com.company.migrator.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.migrator.common.BizException;
 import com.company.migrator.config.MetaStoreSchemaInitializer;
+import com.company.migrator.controller.FullRowVerifyController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
+import com.company.migrator.entity.MigAuditLog;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigExecBatch;
+import com.company.migrator.entity.MigFullVerifyDiff;
 import com.company.migrator.entity.MigFullVerifyRun;
 import com.company.migrator.entity.MigFullVerifyTable;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigAuditLogMapper;
+import com.company.migrator.mapper.MigFullVerifyDiffMapper;
 import com.company.migrator.mapper.MigFullVerifyRunMapper;
 import com.company.migrator.mapper.MigFullVerifyTableMapper;
+import com.company.migrator.spi.DbDialect;
+import com.company.migrator.spi.DialectRegistry;
+import com.company.migrator.spi.model.CanonicalType;
+import com.company.migrator.spi.model.ColumnMeta;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
@@ -21,15 +31,20 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -38,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -91,10 +107,26 @@ public class FullRowVerifyServiceTest {
     private FullRowVerifyService fullRowVerifyService;
 
     @Autowired
+    private FullRowVerifyController fullRowVerifyController;
+
+    @Autowired
+    private DialectRegistry dialectRegistry;
+
+    @Autowired
     private MigFullVerifyRunMapper runMapper;
 
     @Autowired
     private MigFullVerifyTableMapper tableMapper;
+
+    @Autowired
+    private MigFullVerifyDiffMapper diffMapper;
+
+    @Autowired
+    private MigAuditLogMapper auditLogMapper;
+
+    @Autowired
+    @Qualifier("fullRowVerifyExecutor")
+    private ExecutorService fullRowVerifyExecutor;
 
     @Autowired
     private ObjectMapper objectMapper;
@@ -104,6 +136,7 @@ public class FullRowVerifyServiceTest {
         Mockito.reset(batchOrchestrator);
         RequestContextHolder.resetRequestAttributes();
         fullRowVerifyService.setPausePollIntervalMs(1500L);
+        fullRowVerifyService.setQuantileShardThreshold(50_000L);
     }
 
     @Test
@@ -553,6 +586,419 @@ public class FullRowVerifyServiceTest {
         Assertions.assertEquals(FullRowVerifyService.STATUS_INTERRUPTED, reloadedRun.getStatus());
         Assertions.assertNotNull(reloadedRun.getEndTime());
         Assertions.assertEquals(FullRowVerifyService.STATUS_INTERRUPTED, reloadedTbl.getStatus());
+    }
+
+    @Test
+    void testDm8DateVsOpenGaussMidnightTimestampAndBooleanHashAndNonDetExpr() {
+        FullRowVerifyComparator.CompareOptions opts = new FullRowVerifyComparator.CompareOptions();
+
+        // [P0-DATE] DM8/Oracle DATE (00:00:00.0 Timestamp / String / LocalDateTime) <-> openGauss/PG DATE (YYYY-MM-DD)
+        Timestamp midnightTs = Timestamp.valueOf("2025-05-01 00:00:00");
+        Date pgDate = Date.valueOf("2025-05-01");
+        Assertions.assertTrue(FullRowVerifyComparator.valuesEqual(midnightTs, pgDate, opts));
+        Assertions.assertTrue(FullRowVerifyComparator.valuesEqual(pgDate, midnightTs, opts));
+        Assertions.assertTrue(FullRowVerifyComparator.valuesEqual("2025-05-01 00:00:00", pgDate, opts));
+        Assertions.assertTrue(FullRowVerifyComparator.valuesEqual("2025-05-01 00:00:00.000000", "2025-05-01", opts));
+        Assertions.assertTrue(FullRowVerifyComparator.valuesEqual(LocalDateTime.of(2025, 5, 1, 0, 0, 0), LocalDate.of(2025, 5, 1), opts));
+
+        // Non-zero nanos or non-midnight time MUST NOT match DATE
+        Timestamp nonZeroNanos = Timestamp.valueOf("2025-05-01 00:00:00.001");
+        Timestamp daytimeTs = Timestamp.valueOf("2025-05-01 08:30:00");
+        Assertions.assertFalse(FullRowVerifyComparator.valuesEqual(nonZeroNanos, pgDate, opts));
+        Assertions.assertFalse(FullRowVerifyComparator.valuesEqual(daytimeTs, pgDate, opts));
+        Assertions.assertFalse(FullRowVerifyComparator.valuesEqual(midnightTs, Date.valueOf("2025-05-02"), opts));
+
+        // [P0-DATE] + [P1-PERF-HOTLOOP] normalizeForHash & computeRowHash128 align midnight Timestamp <-> DATE & Boolean <-> NUMBER(1)
+        String[] cols = new String[] { "biz_date", "is_active", "is_deleted", "amount" };
+        byte[][] colsUtf8 = new byte[cols.length][];
+        for (int i = 0; i < cols.length; i++) {
+            colsUtf8[i] = cols[i].getBytes(StandardCharsets.UTF_8);
+        }
+        boolean[] skip = new boolean[] { false, false, false, false };
+        Object[] dmRow = new Object[] { midnightTs, Integer.valueOf(1), new BigDecimal("0.00"), new BigDecimal("123.40") };
+        Object[] ogRow = new Object[] { pgDate, Boolean.TRUE, Boolean.FALSE, new BigDecimal("123.4") };
+        String hDm = FullRowVerifyComparator.computeRowHash128(dmRow, cols, skip, opts);
+        String hOg = FullRowVerifyComparator.computeRowHash128(ogRow, colsUtf8, skip, opts);
+        Assertions.assertEquals(hDm, hOg, "DM8 midnight Timestamp + NUMBER(1) must hash identically to openGauss DATE + Boolean");
+
+        // [P1-PERF-HOTLOOP] isNonDeterministicExpr word-boundary regex: to_timestamp must NOT be misclassified
+        Assertions.assertFalse(FullRowVerifyComparator.isNonDeterministicExpr("to_timestamp(t0.crt_time, 'yyyy-MM-dd HH:mm:ss')"));
+        Assertions.assertFalse(FullRowVerifyComparator.isNonDeterministicExpr("TO_TIMESTAMP('2025-01-01 00:00:00')"));
+        Assertions.assertFalse(FullRowVerifyComparator.isNonDeterministicExpr("brand(t0.code)"));
+        Assertions.assertFalse(FullRowVerifyComparator.isNonDeterministicExpr("t0.uuid_str"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("now()"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("SYSDATE"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("current_timestamp"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("current_date"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("uuid()"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("guid()"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("seqNext('SEQ_A')"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("snowflake()"));
+        Assertions.assertTrue(FullRowVerifyComparator.isNonDeterministicExpr("rand()"));
+
+        // [P1-PERF-HOTLOOP] $tgt propagation MUST only apply to EXPR mode mappings
+        MappingJobDsl dsl = new MappingJobDsl();
+        MappingJobDsl.TargetTableSpec ts = new MappingJobDsl.TargetTableSpec();
+        ts.setTable("t_demo");
+        MappingJobDsl.FieldMappingSpec fNonDet = new MappingJobDsl.FieldMappingSpec();
+        fNonDet.setTargetCol("migrated_at");
+        fNonDet.setMode("EXPR");
+        fNonDet.setExpr("now()");
+        MappingJobDsl.FieldMappingSpec fExprRef = new MappingJobDsl.FieldMappingSpec();
+        fExprRef.setTargetCol("derived_ts");
+        fExprRef.setMode("EXPR");
+        fExprRef.setExpr("str($tgt.migrated_at)");
+        MappingJobDsl.FieldMappingSpec fDirectStaleExpr = new MappingJobDsl.FieldMappingSpec();
+        fDirectStaleExpr.setTargetCol("plain_col");
+        fDirectStaleExpr.setMode("DIRECT");
+        fDirectStaleExpr.setSourceCol("t0.plain_col");
+        fDirectStaleExpr.setExpr("$tgt.migrated_at"); // stale UI expr on a DIRECT mapping
+        MappingJobDsl.FieldMappingSpec fToTs = new MappingJobDsl.FieldMappingSpec();
+        fToTs.setTargetCol("parsed_ts");
+        fToTs.setMode("EXPR");
+        fToTs.setExpr("to_timestamp(t0.raw_ts, 'yyyy-MM-dd HH:mm:ss')");
+        ts.setFieldMappings(Arrays.asList(fNonDet, fExprRef, fDirectStaleExpr, fToTs));
+        List<String> nonDetCols = FullRowVerifyComparator.detectNonDeterministicCols(dsl, ts, null);
+        Assertions.assertTrue(nonDetCols.contains("migrated_at"));
+        Assertions.assertTrue(nonDetCols.contains("derived_ts"));
+        Assertions.assertFalse(nonDetCols.contains("plain_col"), "DIRECT mapping with stale expr must not be skipped");
+        Assertions.assertFalse(nonDetCols.contains("parsed_ts"), "to_timestamp() expression must not be skipped");
+    }
+
+    @Test
+    void testCollationSqlTuplePrefixCompositePkEscapingCsvFormulaAndThreadPool() {
+        // [P0-COLLATION] PG/openGauss COLLATE "C", MySQL COLLATE utf8mb4_bin, numeric & DM8/Oracle unchanged
+        DbDialect pgDialect = dialectRegistry.get("POSTGRESQL");
+        DbDialect ogDialect = dialectRegistry.get("OPENGAUSS");
+        DbDialect mysqlDialect = dialectRegistry.get("MYSQL");
+        DbDialect dmDialect = dialectRegistry.get("DM8");
+
+        Assertions.assertEquals("\"code\" COLLATE \"C\"", FullRowVerifyService.formatPkColExpr("\"code\"", false, pgDialect));
+        Assertions.assertEquals("\"code\" COLLATE \"C\"", FullRowVerifyService.formatPkColExpr("\"code\"", false, ogDialect));
+        Assertions.assertEquals("`code` COLLATE utf8mb4_bin", FullRowVerifyService.formatPkColExpr("`code`", false, mysqlDialect));
+        Assertions.assertEquals("\"id\"", FullRowVerifyService.formatPkColExpr("\"id\"", true, pgDialect));
+        Assertions.assertEquals("\"CODE\"", FullRowVerifyService.formatPkColExpr("\"CODE\"", false, dmDialect));
+
+        // [P1-CACHE-BATCH-SHARD-CSV] buildTupleGtPredicate leading-column range prefix c0 >= ? AND (...)
+        ColumnMeta c0 = new ColumnMeta();
+        c0.setName("tenant_id");
+        c0.setCanonicalType(CanonicalType.BIGINT);
+        ColumnMeta c1 = new ColumnMeta();
+        c1.setName("item_code");
+        c1.setCanonicalType(CanonicalType.STRING);
+        List<Object> binds = new ArrayList<Object>();
+        String pred = FullRowVerifyService.buildTupleGtPredicate(
+                Arrays.asList("\"tenant_id\"", "\"item_code\" COLLATE \"C\""),
+                new String[] { "10", "A_01" },
+                new boolean[] { true, false },
+                Arrays.asList(c0, c1),
+                binds);
+        Assertions.assertTrue(pred.startsWith("(\"tenant_id\" >= ? AND ("), "Leading range prefix missing: " + pred);
+        Assertions.assertTrue(pred.contains("\"item_code\" COLLATE \"C\" > ?"), "Collation missing in tuple predicate: " + pred);
+        Assertions.assertEquals(4, binds.size());
+        Assertions.assertEquals(Long.valueOf(10L), binds.get(0));
+        Assertions.assertEquals("A_01", binds.get(3));
+
+        // [P1-REPAIR] Composite PK safe escaping for values containing '|' and '\' + legacy fallback
+        String[] tricky = new String[] { "T|1", "A\\|B\\C" };
+        String encoded = FullRowVerifyComparator.formatCompositePk(tricky);
+        Assertions.assertArrayEquals(tricky, FullRowVerifyComparator.parseCompositePk(encoded, 2));
+        Assertions.assertArrayEquals(new String[] { "1", "CODE_02" }, FullRowVerifyComparator.parseCompositePk("1|CODE_02", 2));
+
+        // [P1-CACHE-BATCH-SHARD-CSV] CSV Excel formula injection protection
+        Assertions.assertEquals("'=SUM(A1:A10)", FullRowVerifyService.csvCell("=SUM(A1:A10)"));
+        Assertions.assertEquals("'+1+1", FullRowVerifyService.csvCell("+1+1"));
+        Assertions.assertEquals("'@cmd|' /C calc'!A0", FullRowVerifyService.csvCell("@cmd|' /C calc'!A0"));
+        Assertions.assertEquals("'\t=1+1", FullRowVerifyService.csvCell("\t=1+1"));
+        Assertions.assertEquals("\"'\r=1+1\"", FullRowVerifyService.csvCell("\r=1+1"));
+        Assertions.assertEquals("'-2+3", FullRowVerifyService.csvCell("-2+3"));
+        Assertions.assertEquals("-123", FullRowVerifyService.csvCell("-123"));
+        Assertions.assertEquals("-123.45", FullRowVerifyService.csvCell("-123.45"));
+        Assertions.assertEquals("\"a,b\"", FullRowVerifyService.csvCell("a,b"));
+
+        // [P1-CACHE-BATCH-SHARD-CSV] Controller exportCsv validates batchId/runId/tableRunId BEFORE returning streaming ResponseEntity
+        Assertions.assertThrows(BizException.class, () -> fullRowVerifyController.exportCsv(99999999L, 88888888L, null));
+
+        // [P0-THREADPOOL] fullRowVerifyExecutor corePoolSize=16, maxPoolSize=16, allowCoreThreadTimeOut=true
+        Assertions.assertTrue(fullRowVerifyExecutor instanceof ThreadPoolExecutor);
+        ThreadPoolExecutor tpe = (ThreadPoolExecutor) fullRowVerifyExecutor;
+        Assertions.assertEquals(16, tpe.getCorePoolSize());
+        Assertions.assertEquals(16, tpe.getMaximumPoolSize());
+        Assertions.assertTrue(tpe.allowsCoreThreadTimeOut());
+
+        // [P1-CACHE-BATCH-SHARD-CSV] Quantile split points produce non-overlapping, gap-free shards for skewed numeric & string PKs
+        Assertions.assertEquals(4,
+                FullRowVerifyService.buildShardsFromSplitPoints("1", "100000000", Arrays.asList("100", "200", "300"), true).size());
+        Assertions.assertEquals(3,
+                FullRowVerifyService.buildShardsFromSplitPoints("A000", "Z999", Arrays.asList("M500", "G200", "M500"), false).size());
+    }
+
+    @Test
+    void testMultisetHash50kRowsThroughputAndYieldResumeSafety() throws Exception {
+        DemoSandboxService.DemoInitResult init = demoSandboxService.initDemoSandbox();
+        MigProject project = projectService.getById(init.getProjectId());
+        MigDatasource srcDs = datasourceService.getEntityRaw(project.getSourceDsId());
+        MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+
+        final int rowCount = 50_000;
+        try (Connection srcConn = dsManager.getConnection(srcDs);
+             Connection tgtConn = dsManager.getConnection(tgtDs);
+             Statement srcSt = srcConn.createStatement();
+             Statement tgtSt = tgtConn.createStatement()) {
+            srcSt.execute("DROP TABLE IF EXISTS LEGACY.PERF_NOPK_50K");
+            srcSt.execute("CREATE TABLE LEGACY.PERF_NOPK_50K (K VARCHAR(24), V1 VARCHAR(32), AMT DECIMAL(12,2))");
+            tgtSt.execute("DROP TABLE IF EXISTS modern.perf_nopk_50k");
+            tgtSt.execute("CREATE TABLE modern.perf_nopk_50k (k VARCHAR(24), v1 VARCHAR(32), amt DECIMAL(12,2))");
+
+            boolean sAuto = srcConn.getAutoCommit();
+            boolean tAuto = tgtConn.getAutoCommit();
+            srcConn.setAutoCommit(false);
+            tgtConn.setAutoCommit(false);
+            try (PreparedStatement sps = srcConn.prepareStatement("INSERT INTO LEGACY.PERF_NOPK_50K (K, V1, AMT) VALUES (?, ?, ?)");
+                 PreparedStatement tps = tgtConn.prepareStatement("INSERT INTO modern.perf_nopk_50k (k, v1, amt) VALUES (?, ?, ?)")) {
+                for (int i = 1; i <= rowCount; i++) {
+                    String k = "K" + i;
+                    String v = "VAL_" + (i % 1000);
+                    BigDecimal amt = BigDecimal.valueOf(i * 100L, 2);
+                    sps.setString(1, k);
+                    sps.setString(2, v);
+                    sps.setBigDecimal(3, amt);
+                    sps.addBatch();
+                    tps.setString(1, k);
+                    tps.setString(2, v);
+                    tps.setBigDecimal(3, amt);
+                    tps.addBatch();
+                    if ((i % 2000) == 0) {
+                        sps.executeBatch();
+                        tps.executeBatch();
+                    }
+                }
+                sps.executeBatch();
+                tps.executeBatch();
+                srcConn.commit();
+                tgtConn.commit();
+            } finally {
+                srcConn.setAutoCommit(sAuto);
+                tgtConn.setAutoCommit(tAuto);
+            }
+        }
+
+        MigMappingJob job50k = upsertSimpleDirectJob(project.getId(), "JOB_PERF_NOPK_50K", "5万行无主键吞吐测试",
+                "LEGACY", "PERF_NOPK_50K", Collections.<String>emptyList(),
+                "modern", "perf_nopk_50k",
+                new String[][] {
+                        { "k", "K" },
+                        { "v1", "V1" },
+                        { "amt", "AMT" }
+                });
+
+        try {
+            MigExecBatch batch = batchOrchestrator.startBatch(
+                    project.getId(), Collections.singletonList(job50k.getId()), false);
+            Assertions.assertEquals("SUCCESS", batch.getStatus());
+
+            // 1. [P0-MAPDB-515X] Throughput benchmark on 50,000 rows MUST exceed 20,000 rows/s
+            FullRowVerifyService.FullVerifyStartReq req = new FullRowVerifyService.FullVerifyStartReq();
+            req.setTargetTables(Collections.singletonList("perf_nopk_50k"));
+            long t0 = System.nanoTime();
+            FullRowVerifyService.FullVerifyRunDetail started = fullRowVerifyService.startFullVerify(batch.getId(), req);
+            FullRowVerifyService.FullVerifyRunDetail done = awaitRunFinished(batch.getId(), started.getId(), 30_000L);
+            long wallMs = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+
+            Assertions.assertEquals(FullRowVerifyService.STATUS_PASSED, done.getStatus());
+            Assertions.assertEquals((long) rowCount, done.getCheckedRows());
+            Assertions.assertEquals(0L, done.getDiffRows());
+            Assertions.assertEquals(0, countLeftoverFullVerifyMapDbFiles());
+            FullRowVerifyService.FullVerifyTableDetail tbl = done.getTables().get(0);
+            long tblMs = Math.max(1L, tbl.getElapsedMs());
+            double throughput = (rowCount * 1000.0) / Math.min(wallMs, tblMs);
+            Assertions.assertTrue(throughput > 20_000.0,
+                    String.format("Expected MULTISET_HASH throughput > 20,000 rows/s on 50k rows, actual=%.1f rows/s (tblMs=%d, wallMs=%d)",
+                            Double.valueOf(throughput), Long.valueOf(tblMs), Long.valueOf(wallMs)));
+
+            // 2. [P0-UNORDERED-RESUME] Trigger YieldForMigrationException mid-stream in MULTISET_HASH -> clean reset & zero false diffs
+            fullRowVerifyService.setPausePollIntervalMs(30L);
+            final AtomicBoolean migActive = new AtomicBoolean(false);
+            final AtomicInteger polls = new AtomicInteger(0);
+            Mockito.doAnswer(inv -> {
+                int c = polls.incrementAndGet();
+                if (c == 15) {
+                    migActive.set(true);
+                } else if (c >= 18) {
+                    migActive.set(false);
+                }
+                return Integer.valueOf(migActive.get() ? 1 : 0);
+            }).when(batchOrchestrator).getActiveBatchCount();
+            Mockito.doAnswer(inv -> migActive.get()
+                    ? Collections.singletonList("B_MULTISET_YIELD")
+                    : Collections.<String>emptyList()
+            ).when(batchOrchestrator).getActiveBatchNumbers();
+
+            FullRowVerifyService.FullVerifyRunDetail yieldStart = fullRowVerifyService.startFullVerify(batch.getId(), req);
+            FullRowVerifyService.FullVerifyRunDetail yieldDone = awaitRunFinished(batch.getId(), yieldStart.getId(), 30_000L);
+            Assertions.assertEquals(FullRowVerifyService.STATUS_PASSED, yieldDone.getStatus());
+            Assertions.assertTrue(yieldDone.getPauseCount() >= 1, "MULTISET_HASH must have paused at least once");
+            Assertions.assertEquals((long) rowCount, yieldDone.getTables().get(0).getSourceRows());
+            Assertions.assertEquals((long) rowCount, yieldDone.getTables().get(0).getTargetRows());
+            Assertions.assertEquals((long) rowCount, yieldDone.getCheckedRows());
+            Assertions.assertEquals(0L, yieldDone.getDiffRows(), "Clean reset on unordered yield must yield zero false diffs");
+        } finally {
+            mappingJobService.delete(job50k.getId());
+        }
+    }
+
+    @Test
+    void testCancelDuringPausedForMigrationWakesInMilliseconds() throws Exception {
+        DemoSandboxService.DemoInitResult init = demoSandboxService.initDemoSandbox();
+        MigExecBatch batch = batchOrchestrator.startBatch(init.getProjectId(), null, false);
+        Assertions.assertEquals("SUCCESS", batch.getStatus());
+
+        // Set a huge poll interval (15s) to PROVE pauseLock.wait/notifyAll wakes immediately instead of Thread.sleep!
+        fullRowVerifyService.setPausePollIntervalMs(15_000L);
+        final AtomicBoolean migActive = new AtomicBoolean(false);
+        final AtomicInteger polls = new AtomicInteger(0);
+        Mockito.doAnswer(inv -> {
+            if (polls.incrementAndGet() >= 2) {
+                migActive.set(true);
+            }
+            return Integer.valueOf(migActive.get() ? 1 : 0);
+        }).when(batchOrchestrator).getActiveBatchCount();
+        Mockito.doAnswer(inv -> migActive.get()
+                ? Collections.singletonList("B_LONG_MIG")
+                : Collections.<String>emptyList()
+        ).when(batchOrchestrator).getActiveBatchNumbers();
+
+        FullRowVerifyService.FullVerifyStartReq req = new FullRowVerifyService.FullVerifyStartReq();
+        req.setTargetTables(Collections.singletonList("biz_order"));
+        req.setShardsPerTable(1);
+        FullRowVerifyService.FullVerifyRunDetail started = fullRowVerifyService.startFullVerify(batch.getId(), req);
+
+        long waitDeadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < waitDeadline) {
+            FullRowVerifyService.ActiveFullVerifySummary active = fullRowVerifyService.getActiveSummary();
+            if (active != null && FullRowVerifyService.STATUS_PAUSED_FOR_MIGRATION.equals(active.getStatus())) {
+                break;
+            }
+            Thread.sleep(20L);
+        }
+        Assertions.assertNotNull(fullRowVerifyService.getActiveSummary());
+        Assertions.assertEquals(FullRowVerifyService.STATUS_PAUSED_FOR_MIGRATION,
+                fullRowVerifyService.getActiveSummary().getStatus());
+
+        // Cancel while paused -> MUST respond immediately with CANCELLED and release lock in < 300ms!
+        long cancelStartNs = System.nanoTime();
+        FullRowVerifyService.FullVerifyRunDetail cancelResp = fullRowVerifyService.cancelRun(batch.getId(), started.getId());
+        Assertions.assertEquals(FullRowVerifyService.STATUS_CANCELLED, cancelResp.getStatus(),
+                "cancelRun must immediately return STATUS_CANCELLED");
+
+        while (fullRowVerifyService.getActiveSummary() != null
+                && ((System.nanoTime() - cancelStartNs) / 1_000_000L) < 2000L) {
+            Thread.sleep(5L);
+        }
+        long cancelTotalMs = (System.nanoTime() - cancelStartNs) / 1_000_000L;
+        Assertions.assertNull(fullRowVerifyService.getActiveSummary(), "Global lock must be released promptly after cancel");
+        Assertions.assertTrue(cancelTotalMs < 300L,
+                "Cancel wakeup during PAUSED_FOR_MIGRATION must complete in < 300ms, actual=" + cancelTotalMs + "ms");
+        Assertions.assertEquals(FullRowVerifyService.STATUS_CANCELLED,
+                fullRowVerifyService.getRunDetail(batch.getId(), started.getId()).getStatus());
+    }
+
+    @Test
+    void testRepairAllFixableNotStarvedByOver2000ExtrasAndNoDuplicateAudit() throws Exception {
+        DemoSandboxService.DemoInitResult init = demoSandboxService.initDemoSandbox();
+        MigExecBatch batch = batchOrchestrator.startBatch(init.getProjectId(), null, false);
+        Assertions.assertEquals("SUCCESS", batch.getStatus());
+
+        MigProject project = projectService.getById(init.getProjectId());
+        MigDatasource tgtDs = datasourceService.getEntityRaw(project.getTargetDsId());
+        try (Connection tgtConn = dsManager.getConnection(tgtDs);
+             Statement st = tgtConn.createStatement()) {
+            Assertions.assertEquals(1, st.executeUpdate("DELETE FROM modern.biz_order WHERE id = 900010"));
+            Assertions.assertEquals(1, st.executeUpdate("UPDATE modern.biz_order SET channel = 'CORRUPT' WHERE id = 900020"));
+            if (!tgtConn.getAutoCommit()) tgtConn.commit();
+        }
+
+        // Run verify to create run/tableRun
+        FullRowVerifyService.FullVerifyStartReq req = new FullRowVerifyService.FullVerifyStartReq();
+        req.setTargetTables(Collections.singletonList("biz_order"));
+        FullRowVerifyService.FullVerifyRunDetail done = awaitRunFinished(
+                batch.getId(), fullRowVerifyService.startFullVerify(batch.getId(), req).getId(), 20_000L);
+        Long runId = done.getId();
+        Long tableRunId = done.getTables().get(0).getId();
+
+        // Wipe and re-seed diffs with 2,050 EXTRA_IN_TARGET rows FIRST (lower IDs), followed by the 2 real fixable diffs!
+        diffMapper.delete(new LambdaQueryWrapper<MigFullVerifyDiff>()
+                .eq(MigFullVerifyDiff::getRunId, runId)
+                .eq(MigFullVerifyDiff::getTableRunId, tableRunId));
+        LocalDateTime now = LocalDateTime.now();
+        for (int i = 1; i <= 2050; i++) {
+            MigFullVerifyDiff extra = new MigFullVerifyDiff();
+            extra.setRunId(runId);
+            extra.setTableRunId(tableRunId);
+            extra.setBatchId(batch.getId());
+            extra.setTargetTable("biz_order");
+            extra.setPkValue(String.valueOf(8000000 + i));
+            extra.setDiffType(FullRowVerifyService.DIFF_EXTRA);
+            extra.setDiffColsCount(0);
+            extra.setDiffFieldsJson("[]");
+            extra.setFixStatus("UNFIXED");
+            extra.setCreatedAt(now);
+            diffMapper.insert(extra);
+        }
+        MigFullVerifyDiff missing = new MigFullVerifyDiff();
+        missing.setRunId(runId);
+        missing.setTableRunId(tableRunId);
+        missing.setBatchId(batch.getId());
+        missing.setTargetTable("biz_order");
+        missing.setPkValue("900010");
+        missing.setDiffType(FullRowVerifyService.DIFF_MISSING);
+        missing.setDiffColsCount(0);
+        missing.setDiffFieldsJson("[]");
+        missing.setFixStatus("UNFIXED");
+        missing.setCreatedAt(now);
+        diffMapper.insert(missing);
+
+        MigFullVerifyDiff mismatch = new MigFullVerifyDiff();
+        mismatch.setRunId(runId);
+        mismatch.setTableRunId(tableRunId);
+        mismatch.setBatchId(batch.getId());
+        mismatch.setTargetTable("biz_order");
+        mismatch.setPkValue("900020");
+        mismatch.setDiffType(FullRowVerifyService.DIFF_MISMATCH);
+        mismatch.setDiffColsCount(1);
+        mismatch.setDiffFieldsJson("[]");
+        mismatch.setFixStatus("UNFIXED");
+        mismatch.setCreatedAt(now);
+        diffMapper.insert(mismatch);
+
+        long bucketAuditBefore = auditLogMapper.selectCount(
+                new LambdaQueryWrapper<MigAuditLog>().eq(MigAuditLog::getAction, "BUCKET_REPAIR"));
+        long fullAuditBefore = auditLogMapper.selectCount(
+                new LambdaQueryWrapper<MigAuditLog>().eq(MigAuditLog::getAction, "FULL_VERIFY_REPAIR"));
+
+        FullRowVerifyService.FullVerifyRepairReq repairAllReq = new FullRowVerifyService.FullVerifyRepairReq();
+        repairAllReq.setRepairAllFixable(Boolean.TRUE);
+        FullRowVerifyService.FullVerifyRepairResult res =
+                fullRowVerifyService.repairDiffs(batch.getId(), runId, tableRunId, repairAllReq);
+
+        Assertions.assertEquals(2, res.getRepairedCount(),
+                "repairAllFixable=true MUST NOT be starved by >2000 EXTRA_IN_TARGET rows");
+        Assertions.assertEquals(0, res.getFailedCount());
+
+        long bucketAuditAfter = auditLogMapper.selectCount(
+                new LambdaQueryWrapper<MigAuditLog>().eq(MigAuditLog::getAction, "BUCKET_REPAIR"));
+        long fullAuditAfter = auditLogMapper.selectCount(
+                new LambdaQueryWrapper<MigAuditLog>().eq(MigAuditLog::getAction, "FULL_VERIFY_REPAIR"));
+        Assertions.assertEquals(bucketAuditBefore, bucketAuditAfter,
+                "Full-verify single-PK repair MUST NOT emit a duplicate BUCKET_REPAIR audit record");
+        Assertions.assertEquals(fullAuditBefore + 1L, fullAuditAfter,
+                "Full-verify single-PK repair must emit exactly one FULL_VERIFY_REPAIR audit record");
+
+        // Confirm target table passes 100% after repair
+        FullRowVerifyService.FullVerifyRunDetail verified = awaitRunFinished(
+                batch.getId(), fullRowVerifyService.startFullVerify(batch.getId(), req).getId(), 20_000L);
+        Assertions.assertEquals(FullRowVerifyService.STATUS_PASSED, verified.getStatus());
+        Assertions.assertEquals(0L, verified.getDiffRows());
     }
 
     // =========================================================================

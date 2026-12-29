@@ -262,7 +262,10 @@ function formatTimeRangeParams(range: RangePickerValue): { startTime?: string; e
 }
 
 function csvCell(v: unknown): string {
-  const s = v == null ? '' : String(v);
+  let s = v == null ? '' : String(v);
+  if (/^[=+@\t\r]/.test(s) || (s.startsWith('-') && !/^-\d+(\.\d+)?$/.test(s))) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -336,17 +339,7 @@ export default function AuditLogsPage() {
     loadLogs(page, pageSize, appliedFilters, appliedTimeRange);
   };
 
-  const handleSaveOperator = async () => {
-    const ip = editIp.trim();
-    const name = editName.trim();
-    if (!name) {
-      message.warning('请输入姓名');
-      return;
-    }
-    if (!ip) {
-      message.warning('请输入终端 IP');
-      return;
-    }
+  const doSaveOperator = async (ip: string, name: string) => {
     setDirSaving(true);
     try {
       let view = await api.upsertAuditOperator({ ip, name });
@@ -363,6 +356,43 @@ export default function AuditLogsPage() {
     } finally {
       setDirSaving(false);
     }
+  };
+
+  const handleSaveOperator = async () => {
+    const ip = editIp.trim();
+    const name = editName.trim();
+    if (!name) {
+      message.warning('请输入姓名');
+      return;
+    }
+    if (!ip) {
+      message.warning('请输入终端 IP');
+      return;
+    }
+    const conflictEntry = (dirData?.entries || []).find((entry) => entry.ip === ip);
+    if (editingOriginalIp && editingOriginalIp !== ip && conflictEntry) {
+      Modal.confirm({
+        title: '目标终端 IP 已绑定其他同事',
+        content: `终端 IP「${ip}」当前已映射到「${conflictEntry.name}」。继续保存将把该 IP 覆盖为「${name}」，并移除原 IP「${editingOriginalIp}」的映射，是否确认覆盖？`,
+        okText: '确认覆盖',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => doSaveOperator(ip, name),
+      });
+      return;
+    }
+    if (!editingOriginalIp && conflictEntry && conflictEntry.name !== name) {
+      Modal.confirm({
+        title: '该终端 IP 已存在映射',
+        content: `终端 IP「${ip}」当前已映射到「${conflictEntry.name}」，继续保存将覆盖为「${name}」，是否确认覆盖？`,
+        okText: '确认覆盖',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => doSaveOperator(ip, name),
+      });
+      return;
+    }
+    await doSaveOperator(ip, name);
   };
 
   const handleDeleteOperator = async (entry: AuditOperatorEntry) => {
@@ -1099,6 +1129,7 @@ export default function AuditLogsPage() {
         open={dirModalOpen}
         onCancel={() => setDirModalOpen(false)}
         width={680}
+        style={{ top: 48 }}
         destroyOnClose
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1179,7 +1210,7 @@ export default function AuditLogsPage() {
                   </div>
 
                   <Row gutter={12} align="middle">
-                    <Col span={14}>
+                    <Col span={11}>
                       <Input
                         allowClear
                         prefix={<Search size={13} style={{ color: 'var(--text-subtle)' }} />}
@@ -1188,8 +1219,16 @@ export default function AuditLogsPage() {
                         onChange={(e) => setDirSearch(e.target.value)}
                       />
                     </Col>
-                    <Col span={10} style={{ textAlign: 'right', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                      未匹配到姓名的终端 IP 在审计日志中自动留空
+                    <Col
+                      span={13}
+                      style={{
+                        textAlign: 'right',
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-muted)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      未匹配到姓名的 IP 在审计日志中自动留空
                     </Col>
                   </Row>
 
@@ -1199,7 +1238,7 @@ export default function AuditLogsPage() {
                     loading={dirLoading}
                     dataSource={filteredDirectoryEntries}
                     pagination={{
-                      pageSize: 8,
+                      pageSize: 6,
                       size: 'small',
                       showTotal: (t) => `共 ${t} 条`,
                     }}
