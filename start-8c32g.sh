@@ -40,7 +40,13 @@ DEFAULT_JVM_OPTS=(
     -XX:MaxMetaspaceSize=512m
     -XX:MaxDirectMemorySize=2g
     -XX:+HeapDumpOnOutOfMemoryError
-    -XX:HeapDumpPath="$LOG_DIR/heapdump.hprof"
+    -XX:HeapDumpPath="$LOG_DIR"
+    -XX:+PrintGCDetails
+    -XX:+PrintGCDateStamps
+    -Xloggc:"$LOG_DIR/gc.log"
+    -XX:+UseGCLogFileRotation
+    -XX:NumberOfGCLogFiles=5
+    -XX:GCLogFileSize=20M
 )
 
 JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/java}"
@@ -48,29 +54,76 @@ if [ -z "${JAVA_BIN:-}" ] || [ ! -x "$JAVA_BIN" ]; then
     JAVA_BIN="$(command -v java || true)"
 fi
 
+stop_pid() {
+    local target_pid="$1"
+    if [ -z "$target_pid" ] || ! kill -0 "$target_pid" 2>/dev/null; then
+        return 1
+    fi
+    echo "[INFO] 正在优雅停止 db-migrator-app (PID=$target_pid)..."
+    kill "$target_pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+        if ! kill -0 "$target_pid" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    if kill -0 "$target_pid" 2>/dev/null; then
+        echo "[WARN] 优雅停止超时，强制终止 PID=$target_pid"
+        kill -9 "$target_pid" 2>/dev/null || true
+        for _ in $(seq 1 5); do
+            if ! kill -0 "$target_pid" 2>/dev/null; then
+                return 0
+            fi
+            sleep 1
+        done
+    fi
+    ! kill -0 "$target_pid" 2>/dev/null
+}
+
+find_pids_by_jar() {
+    ps -eo pid=,args= 2>/dev/null | awk -v jar="$JAR" -v self="$$" '
+        $1 != self {
+            pid = $1
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", $0)
+            if (index($0, "java") > 0) {
+                needle = "-jar " jar
+                pos = index($0, needle)
+                if (pos > 0) {
+                    after = substr($0, pos + length(needle), 1)
+                    if (after == "" || after == " " || after == "\t") {
+                        print pid
+                    }
+                }
+            }
+        }
+    ' || true
+}
+
 do_stop() {
     local stopped=0
     if [ -f "$PID_FILE" ]; then
         local pid
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            echo "[INFO] 正在优雅停止 db-migrator-app (PID=$pid)..."
-            kill "$pid" 2>/dev/null || true
-            for _ in $(seq 1 20); do
-                if ! kill -0 "$pid" 2>/dev/null; then
-                    stopped=1
-                    break
-                fi
-                sleep 1
-            done
-            if [ "$stopped" -eq 0 ] && kill -0 "$pid" 2>/dev/null; then
-                echo "[WARN] 优雅停止超时，强制终止 PID=$pid"
-                kill -9 "$pid" 2>/dev/null || true
+            if stop_pid "$pid"; then
+                stopped=1
             fi
         fi
         rm -f "$PID_FILE"
     fi
-    pkill -f 'db-migrator-app\.jar' 2>/dev/null || true
+
+    # 仅在 PID 文件缺失、过期或停机失败时，按精确 JAR 路径做兜底检查
+    if [ "$stopped" -eq 0 ]; then
+        local fallback_pids
+        fallback_pids="$(find_pids_by_jar)"
+        if [ -n "$fallback_pids" ]; then
+            echo "[WARN] 未通过 PID 文件完成停机，按精确路径兜底检查进程: $JAR"
+            local fpid
+            for fpid in $fallback_pids; do
+                stop_pid "$fpid" || true
+            done
+        fi
+    fi
     echo "[OK] 服务已停止。"
 }
 
@@ -116,7 +169,7 @@ do_start() {
         --server.port="${PORT}" \
         --migrator.work-dir="${WORK_DIR}" \
         --migrator.drivers-dir="${DRIVERS_DIR}" \
-        </dev/null >"$OUT_LOG" 2>"$ERR_LOG" &
+        </dev/null >>"$OUT_LOG" 2>>"$ERR_LOG" &
 
     local pid=$!
     disown "$pid" 2>/dev/null || true

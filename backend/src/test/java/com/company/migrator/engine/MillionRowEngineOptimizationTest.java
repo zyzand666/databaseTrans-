@@ -308,10 +308,7 @@ public class MillionRowEngineOptimizationTest {
         File dbFile = legacyDir.resolve("idmap.db").toFile();
 
         // Construct a legacy MapDB file directly using ONLY old idmap_* and idmap_str_* maps (NO __idmap_meta_kinds)
-        DB rawDb = DBMaker.fileDB(dbFile)
-                .fileMmapEnableIfSupported()
-                .fileMmapPreclearDisable()
-                .make();
+        DB rawDb = DBMaker.fileDB(dbFile).make();
         try {
             HTreeMap<String, Long> oldLong = rawDb
                     .hashMap("idmap_OLD_LONG", Serializer.STRING, Serializer.LONG)

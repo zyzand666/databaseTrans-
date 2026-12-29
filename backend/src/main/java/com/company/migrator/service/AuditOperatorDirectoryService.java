@@ -13,9 +13,11 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.PostConstruct;
@@ -117,16 +119,21 @@ public class AuditOperatorDirectoryService {
             return Collections.emptyList();
         }
         String needle = keyword.trim().toLowerCase(Locale.ROOT);
-        List<String> matched = new ArrayList<String>();
+        Set<String> matched = new LinkedHashSet<String>();
         synchronized (lock) {
             for (Map.Entry<String, String> entry : activeMap.entrySet()) {
                 String name = entry.getValue();
                 if (name != null && name.toLowerCase(Locale.ROOT).contains(needle)) {
-                    matched.add(entry.getKey());
+                    String ip = entry.getKey();
+                    matched.add(ip);
+                    if ("127.0.0.1".equals(ip)) {
+                        matched.add("::1");
+                        matched.add("0:0:0:0:0:0:0:1");
+                    }
                 }
             }
         }
-        return matched;
+        return new ArrayList<String>(matched);
     }
 
     public DirectoryView getDirectoryView() {
@@ -179,36 +186,40 @@ public class AuditOperatorDirectoryService {
         int added = 0;
         int updated = 0;
         synchronized (lock) {
+            Map<String, String> staged = replaceAll
+                    ? new LinkedHashMap<String, String>()
+                    : new LinkedHashMap<String, String>(activeMap);
             if (replaceAll) {
                 if (parsed.entries.size() > MAX_ENTRIES) {
                     throw new BizException(ErrorCode.INVALID_PARAM, "人员 IP 映射条目不能超过 " + MAX_ENTRIES + " 条");
                 }
-                activeMap.clear();
                 for (Map.Entry<String, String> e : parsed.entries.entrySet()) {
-                    activeMap.put(e.getKey(), e.getValue());
+                    staged.put(e.getKey(), e.getValue());
                     added++;
                 }
             } else {
                 for (Map.Entry<String, String> e : parsed.entries.entrySet()) {
                     String ip = e.getKey();
                     String name = e.getValue();
-                    if (activeMap.containsKey(ip)) {
-                        if (!name.equals(activeMap.get(ip))) {
-                            activeMap.put(ip, name);
+                    if (staged.containsKey(ip)) {
+                        if (!name.equals(staged.get(ip))) {
+                            staged.put(ip, name);
                             updated++;
                         }
                     } else {
-                        if (activeMap.size() >= MAX_ENTRIES) {
+                        if (staged.size() >= MAX_ENTRIES) {
                             throw new BizException(ErrorCode.INVALID_PARAM,
                                     "人员 IP 映射条目不能超过 " + MAX_ENTRIES + " 条");
                         }
-                        activeMap.put(ip, name);
+                        staged.put(ip, name);
                         added++;
                     }
                 }
             }
+            persistEntriesLocked(staged);
+            activeMap.clear();
+            activeMap.putAll(staged);
             customized = true;
-            persistLocked();
 
             ImportResult res = new ImportResult();
             res.setParsedCount(parsed.entries.size());
@@ -256,7 +267,13 @@ public class AuditOperatorDirectoryService {
             String wholeIp = tryExtractWholeIp(line);
             if (wholeIp != null) {
                 if (pendingName != null) {
-                    result.entries.put(wholeIp, cleanName(pendingName));
+                    String cleanedName = cleanName(pendingName);
+                    if (StringUtils.hasText(cleanedName)) {
+                        result.entries.put(wholeIp, cleanedName);
+                    } else {
+                        result.skippedLines.add(pendingName);
+                        result.skippedLines.add(line);
+                    }
                     pendingName = null;
                 } else {
                     result.skippedLines.add(line);
@@ -346,8 +363,12 @@ public class AuditOperatorDirectoryService {
     }
 
     private void persistLocked() {
-        List<OperatorEntry> list = new ArrayList<OperatorEntry>(activeMap.size());
-        for (Map.Entry<String, String> entry : activeMap.entrySet()) {
+        persistEntriesLocked(activeMap);
+    }
+
+    private void persistEntriesLocked(Map<String, String> entries) {
+        List<OperatorEntry> list = new ArrayList<OperatorEntry>(entries.size());
+        for (Map.Entry<String, String> entry : entries.entrySet()) {
             list.add(new OperatorEntry(entry.getKey(), entry.getValue()));
         }
         try {

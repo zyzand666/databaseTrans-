@@ -16,8 +16,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -499,6 +501,55 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_tbl_type", "(table_run_id, diff_type, id)")
     ));
 
+    private static final List<TableDef> ALL_MANAGED_TABLES = buildAllManagedTables();
+    private static final List<String> ALL_MANAGED_TABLE_NAMES = buildAllManagedTableNames(ALL_MANAGED_TABLES);
+
+    private static List<TableDef> buildAllManagedTables() {
+        List<TableDef> all = new ArrayList<TableDef>(TABLES.size() + 4);
+        Set<String> seen = new LinkedHashSet<String>();
+        for (TableDef td : TABLES) {
+            if (td != null && td.tableName != null) {
+                String key = td.tableName.trim().toLowerCase();
+                if (seen.add(key)) {
+                    all.add(td);
+                }
+            }
+        }
+        for (IncrementalChange ch : INCREMENTAL_MIGRATIONS) {
+            if (ch != null && ch.kind == MigrationKind.CREATE_TABLE && ch.tableName != null) {
+                String normalized = ch.tableName.trim().toLowerCase();
+                if (!normalized.isEmpty() && seen.add(normalized)) {
+                    String label = (ch.objectName != null && !ch.objectName.trim().isEmpty())
+                            ? ch.objectName.trim() : normalized;
+                    all.add(new TableDef(null, normalized, label, ch.definitionTemplate));
+                }
+            }
+        }
+        return Collections.unmodifiableList(all);
+    }
+
+    private static List<String> buildAllManagedTableNames(List<TableDef> managedTables) {
+        List<String> names = new ArrayList<String>(managedTables.size());
+        for (TableDef td : managedTables) {
+            names.add(td.tableName);
+        }
+        return Collections.unmodifiableList(names);
+    }
+
+    /**
+     * 返回系统全部受管管控表定义（V1 冻结基线表 + INCREMENTAL_MIGRATIONS 中所有 CREATE_TABLE 增量新表）。
+     */
+    public static List<TableDef> allManagedTables() {
+        return ALL_MANAGED_TABLES;
+    }
+
+    /**
+     * 返回系统全部受管管控表名清单（小写，含 V1 基线表及 V2+ 增量建表）。
+     */
+    public static List<String> allManagedTableNames() {
+        return ALL_MANAGED_TABLE_NAMES;
+    }
+
     private MetaStoreSchemaInitializer() {
     }
 
@@ -573,11 +624,20 @@ public final class MetaStoreSchemaInitializer {
                     }
                     log.info("Applied incremental control-plane migration [{}] {} on {}", ch.version, ch.description, dt);
                 } catch (SQLException ex) {
-                    // Already-applied index/column/modify notes are ignored idempotently; DBA scripts cover restricted accounts
-                    log.debug("Incremental migration [{}] note on {}: {}", ch.version, ch.tableName, ex.getMessage());
+                    if (ch.kind == MigrationKind.CREATE_TABLE) {
+                        log.warn("增量自动建表 [{}] {} ({}) 失败（若内网账号无建表权限，请在「系统存储库配置」页导出全量建表 SQL PART 2 交由 DBA 执行）: {}",
+                                ch.version, ch.tableName, dt, ex.getMessage());
+                    } else {
+                        // Already-applied index/column/modify notes are ignored idempotently; DBA scripts cover restricted accounts
+                        log.debug("Incremental migration [{}] note on {}: {}", ch.version, ch.tableName, ex.getMessage());
+                    }
                 }
             } catch (Exception ex) {
-                log.debug("Incremental migration [{}] check skipped on {}: {}", ch.version, ch.tableName, ex.getMessage());
+                if (ch.kind == MigrationKind.CREATE_TABLE) {
+                    log.warn("增量建表检查 [{}] {} ({}) 异常: {}", ch.version, ch.tableName, dt, ex.getMessage());
+                } else {
+                    log.debug("Incremental migration [{}] check skipped on {}: {}", ch.version, ch.tableName, ex.getMessage());
+                }
             }
         }
         return incrementalCreatedTables;
@@ -858,10 +918,11 @@ public final class MetaStoreSchemaInitializer {
         Map<String, Long> counts = new LinkedHashMap<String, Long>();
         String dt = normalizeDbType(dbType, conn);
         String cleanSchema = sanitizeSchema(schema);
-        // Fast path: 1 single UNION ALL query for all 15 tables instead of 30 sequential round-trips
+        List<TableDef> managedTables = allManagedTables();
+        // Fast path: 1 single UNION ALL query for all managed tables (V1 baseline + V2+ incremental CREATE_TABLE)
         StringBuilder unionSql = new StringBuilder();
-        for (int i = 0; i < TABLES.size(); i++) {
-            TableDef td = TABLES.get(i);
+        for (int i = 0; i < managedTables.size(); i++) {
+            TableDef td = managedTables.get(i);
             String ref = qualifyTable(dt, cleanSchema, td.tableName);
             if (i > 0) {
                 unionSql.append(" UNION ALL ");
@@ -873,14 +934,14 @@ public final class MetaStoreSchemaInitializer {
             while (rs.next()) {
                 counts.put(rs.getString(1).toLowerCase(), rs.getLong(2));
             }
-            if (counts.size() == TABLES.size()) {
+            if (counts.size() == managedTables.size()) {
                 return counts;
             }
         } catch (SQLException ignored) {
             counts.clear();
         }
         // Fallback when one or more tables do not exist yet
-        for (TableDef td : TABLES) {
+        for (TableDef td : managedTables) {
             String ref = qualifyTable(dt, cleanSchema, td.tableName);
             try {
                 counts.put(td.tableName, countRows(conn, ref));
