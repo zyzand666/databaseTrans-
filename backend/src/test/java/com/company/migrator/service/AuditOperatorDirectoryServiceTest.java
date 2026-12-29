@@ -29,10 +29,11 @@ class AuditOperatorDirectoryServiceTest {
         svc.loadDirectory();
 
         AuditOperatorDirectoryService.DirectoryView view = svc.getDirectoryView();
-        assertEquals(25, view.getBuiltInCount());
-        assertEquals(25, view.getTotalCount());
+        assertEquals(26, view.getBuiltInCount());
+        assertEquals(26, view.getTotalCount());
         assertFalse(view.isCustomized());
         assertEquals("苏鑫哲", svc.resolveName("99.6.147.81"));
+        assertEquals("张溢政", svc.resolveName("99.6.147.56"));
         assertEquals("翁秀庭", svc.resolveName("::ffff:99.6.147.6"));
         assertNull(svc.resolveName("99.6.147.250"));
 
@@ -44,7 +45,7 @@ class AuditOperatorDirectoryServiceTest {
         svc.upsert("99.6.147.200", "测试同事");
         assertEquals("测试同事", svc.resolveName("99.6.147.200"));
         assertTrue(svc.getDirectoryView().isCustomized());
-        assertEquals(26, svc.getDirectoryView().getTotalCount());
+        assertEquals(27, svc.getDirectoryView().getTotalCount());
 
         // Reload from persisted file
         AuditOperatorDirectoryService reloaded = new AuditOperatorDirectoryService(wdm, new ObjectMapper());
@@ -55,7 +56,7 @@ class AuditOperatorDirectoryServiceTest {
         // Reset restores built-in defaults
         AuditOperatorDirectoryService.DirectoryView resetView = reloaded.resetToDefaults();
         assertFalse(resetView.isCustomized());
-        assertEquals(25, resetView.getTotalCount());
+        assertEquals(26, resetView.getTotalCount());
         assertNull(reloaded.resolveName("99.6.147.200"));
     }
 
