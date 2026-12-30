@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🎤 演讲者提词遥控台 · DB Migrator 聚焦演示</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-soft: #162032;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --brand: #6366f1;
+      --brand-light: #818cf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .topbar {
+      height: 58px;
+      padding: 0 22px;
+      background: #0b1120;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 14.5px;
+    }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+    }
+    .conn-pill.disconnected {
+      background: rgba(251, 113, 133, 0.14);
+      color: var(--rose);
+      border-color: rgba(251, 113, 133, 0.3);
+    }
+
+    .timer-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+    }
+    .timer-readout { font-size: 20px; font-weight: 800; min-width: 88px; text-align: center; }
+    .clock-readout { font-size: 13px; color: var(--muted); padding-left: 10px; border-left: 1px solid var(--border); }
+
+    .btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 650;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { border-color: var(--brand-light); background: #273549; }
+    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .btn.primary:hover { background: #4f46e5; }
+    .btn.emerald { background: rgba(16, 185, 129, 0.2); border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+    .btn.emerald:hover { background: #059669; color: #fff; }
+
+    .main-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1.52fr 1fr;
+      gap: 16px;
+      padding: 16px 22px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .notes-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .slide-meta { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+    .num-badge {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 900;
+      padding: 3px 10px;
+      border-radius: 7px;
+      background: rgba(99, 102, 241, 0.22);
+      color: #a5b4fc;
+      border: 1px solid rgba(129, 140, 248, 0.4);
+    }
+    .step-pill {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 7px;
+      background: rgba(52, 211, 153, 0.16);
+      color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+    }
+    .slide-title-head { font-size: 15px; font-weight: 800; color: #f8fafc; }
+
+    .notes-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      font-size: 20px;
+      line-height: 1.75;
+      color: #f1f5f9;
+      white-space: pre-wrap;
+      word-break: break-word;
+      padding-right: 6px;
+    }
+
+    .notes-editor {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      resize: none;
+      border-radius: 10px;
+      border: 1.5px solid var(--brand-light);
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: var(--font-sans);
+      font-size: 19px;
+      line-height: 1.7;
+      padding: 12px 14px;
+      outline: none;
+    }
+
+    .remote-box {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      flex-shrink: 0;
+    }
+    .remote-title { font-size: 12px; font-weight: 800; color: var(--muted); }
+    .remote-actions { display: flex; flex-wrap: wrap; gap: 8px; max-height: 130px; overflow-y: auto; }
+    .remote-btn {
+      padding: 8px 13px;
+      border-radius: 9px;
+      border: 1px solid rgba(129, 140, 248, 0.45);
+      background: rgba(99, 102, 241, 0.16);
+      color: #e0e7ff;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .remote-btn:hover { background: var(--brand); color: #fff; }
+    .remote-btn.is-active { background: #059669; border-color: #10b981; color: #fff; }
+
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-height: 0;
+    }
+
+    .next-preview {
+      background: var(--panel-soft);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      flex-shrink: 0;
+    }
+    .next-label { font-size: 11.5px; font-weight: 800; color: var(--emerald); margin-bottom: 5px; }
+    .next-title { font-size: 15px; font-weight: 800; margin-bottom: 5px; }
+    .next-note { font-size: 12.5px; color: var(--muted); line-height: 1.5; max-height: 62px; overflow: hidden; }
+
+    .toc-card {
+      flex: 1;
+      min-height: 0;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .toc-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .toc-item {
+      text-align: left;
+      padding: 8px 11px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: rgba(15, 23, 42, 0.45);
+      color: #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 650;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: all 0.14s ease;
+    }
+    .toc-item:hover { background: #273549; color: #fff; }
+    .toc-item.active {
+      background: rgba(99, 102, 241, 0.24);
+      border-color: rgba(129, 140, 248, 0.5);
+      color: #ffffff;
+    }
+    .toc-num { font-family: var(--font-mono); color: #a5b4fc; font-weight: 800; }
+
+    .nav-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .nav-big {
+      height: 46px;
+      border-radius: 11px;
+      font-size: 14.5px;
+      font-weight: 800;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-title">
+      <span>🎤 DB Migrator 聚焦演示 · 演讲者提词遥控台</span>
+      <span class="conn-pill disconnected" id="connPill">等待主屏连接…</span>
+    </div>
+    <div class="timer-bar">
+      <span class="timer-readout" id="timerDisplay">00:00</span>
+      <button class="btn" id="timerToggleBtn" type="button">▶ 开始计时</button>
+      <button class="btn" id="timerResetBtn" type="button">↺ 重置</button>
+      <span class="clock-readout" id="clockDisplay">--:--:--</span>
+    </div>
+  </header>
+
+  <main class="main-grid">
+    <section class="card">
+      <div class="notes-header">
+        <div class="slide-meta">
+          <span class="num-badge" id="curNum">01 / 15</span>
+          <span class="step-pill" id="curStepPill" style="display:none;">镜头 1 / 4</span>
+          <span class="slide-title-head" id="curTitle">等待同步主屏幕…</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button class="btn" id="fontDownBtn" type="button">A-</button>
+          <button class="btn" id="fontUpBtn" type="button">A+</button>
+          <button class="btn" id="editNoteBtn" type="button">✎ 编辑提词</button>
+          <button class="btn" id="resetNoteBtn" type="button" style="display:none;">恢复原稿</button>
+        </div>
+      </div>
+
+      <div class="notes-body" id="notesBody">请保持主演示页面 index.html 打开（或直接从主屏按 P 键打开本窗口），连接成功后将实时同步当前页、聚焦镜头与一键遥控按钮。</div>
+      <textarea class="notes-editor" id="notesEditor"></textarea>
+
+      <div class="remote-box">
+        <div class="remote-title">🎯 本页镜头 &amp; 真系统一键遥控（点击即时联动会议室大屏）</div>
+        <div class="remote-actions" id="remoteActions"></div>
+      </div>
+    </section>
+
+    <aside class="right-col">
+      <div class="next-preview">
+        <div class="next-label">⏭ 下一页预告</div>
+        <div class="next-title" id="nextTitle">—</div>
+        <div class="next-note" id="nextNote">—</div>
+      </div>
+
+      <div class="toc-card">
+        <div style="font-size:12.5px;font-weight:800;color:var(--muted);">📑 15 页快速跳转</div>
+        <div class="toc-list" id="tocList"></div>
+      </div>
+
+      <div class="nav-bar">
+        <button class="btn nav-big" id="prevStepBtn" type="button">← 上一镜头 / 上一页</button>
+        <button class="btn primary nav-big" id="nextStepBtn" type="button">下一镜头 / 下一页 →</button>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    (function () {
+      let slidesData = [];
+      let current = 0;
+      let currentStep = 0;
+      let currentLive = false;
+      let fontSize = 20;
+      let editing = false;
+      let msgSeq = 0;
+      const seenIds = new Set();
+
+      const connPill = document.getElementById('connPill');
+      const curNum = document.getElementById('curNum');
+      const curStepPill = document.getElementById('curStepPill');
+      const curTitle = document.getElementById('curTitle');
+      const notesBody = document.getElementById('notesBody');
+      const notesEditor = document.getElementById('notesEditor');
+      const editNoteBtn = document.getElementById('editNoteBtn');
+      const resetNoteBtn = document.getElementById('resetNoteBtn');
+      const remoteActions = document.getElementById('remoteActions');
+      const nextTitle = document.getElementById('nextTitle');
+      const nextNote = document.getElementById('nextNote');
+      const tocList = document.getElementById('tocList');
+
+      let syncChannel = null;
+      try { syncChannel = new BroadcastChannel('db-migrator-demo-sync'); } catch (_) {}
+
+      function isDup(data) {
+        if (!data || !data.msgId) return false;
+        if (seenIds.has(data.msgId)) return true;
+        seenIds.add(data.msgId);
+        if (seenIds.size > 240) seenIds.delete(seenIds.values().next().value);
+        return false;
+      }
+
+      function sendToMain(payload) {
+        const msg = Object.assign({ source: 'db-migrator-demo-presenter', msgId: `p-${Date.now()}-${++msgSeq}` }, payload);
+        try { if (window.opener && !window.opener.closed) window.opener.postMessage(msg, '*'); } catch (_) {}
+        try { if (syncChannel) syncChannel.postMessage(msg); } catch (_) {}
+      }
+
+      function render() {
+        if (!slidesData.length) return;
+        const s = slidesData[current];
+        const total = slidesData.length;
+        curNum.textContent = `${String(current + 1).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
+        curTitle.textContent = s.title || '';
+
+        if (s.stepCount > 0) {
+          curStepPill.style.display = 'inline-block';
+          curStepPill.textContent = currentLive
+            ? '🟢 真系统 8899 实操中'
+            : `🎯 镜头 ${currentStep + 1} / ${s.stepCount}`;
+        } else {
+          curStepPill.style.display = 'none';
+        }
+
+        notesBody.textContent = s.note || '（本页暂无提词）';
+        if (editing) notesEditor.value = s.note || '';
+
+        // 渲染遥控按钮
+        remoteActions.innerHTML = '';
+        if (s.actions && s.actions.length) {
+          s.actions.forEach(([cmd, label]) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'remote-btn';
+            if (cmd === `__CAM_STEP__:${currentStep}` && !currentLive) btn.classList.add('is-active');
+            if (cmd === '__TOGGLE_LIVE__' && currentLive) btn.classList.add('is-active');
+            btn.textContent = label;
+            btn.addEventListener('click', () => sendToMain({ type: 'CMD_TRIGGER', selector: cmd }));
+            remoteActions.appendChild(btn);
+          });
+        } else {
+          remoteActions.innerHTML = '<span style="font-size:12.5px;color:var(--muted);">本页无需额外页内遥控，直接翻页即可。</span>';
+        }
+
+        // 下一页预告
+        const nxt = slidesData[current + 1];
+        if (nxt) {
+          nextTitle.textContent = `#${String(current + 2).padStart(2, '0')} · ${nxt.title}`;
+          nextNote.textContent = (nxt.note || '').replace(/\n+/g, ' ').slice(0, 120);
+        } else {
+          nextTitle.textContent = '已是最后一页（Q&A 自由演示）';
+          nextNote.textContent = '可直接点击大屏上的 6 个真系统发射台按钮现场答疑。';
+        }
+
+        // 目录高亮
+        Array.from(tocList.children).forEach((el, idx) => {
+          el.classList.toggle('active', idx === current);
+          if (idx === current) el.scrollIntoView({ block: 'nearest' });
+        });
+      }
+
+      function buildToc() {
+        tocList.innerHTML = '';
+        slidesData.forEach((s, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'toc-item' + (idx === current ? ' active' : '');
+          btn.innerHTML = `<span class="toc-num">${String(idx + 1).padStart(2, '0')}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${s.title}</span>`;
+          btn.addEventListener('click', () => sendToMain({ type: 'CMD_GOTO', index: idx }));
+          tocList.appendChild(btn);
+        });
+      }
+
+      function handleMainMsg(data) {
+        if (!data || data.source !== 'db-migrator-demo-main') return;
+        if (isDup(data)) return;
+
+        connPill.classList.remove('disconnected');
+        connPill.textContent = '● 已与主屏实时同步';
+
+        if (data.type === 'INIT_STATE' && Array.isArray(data.slides)) {
+          slidesData = data.slides;
+          current = data.current || 0;
+          currentStep = data.stepIndex || 0;
+          currentLive = Boolean(data.isLive);
+          buildToc();
+          render();
+        } else if (data.type === 'SLIDE_CHANGE') {
+          current = data.current || 0;
+          currentStep = data.stepIndex || 0;
+          currentLive = Boolean(data.isLive);
+          render();
+        } else if (data.type === 'STEP_CHANGE') {
+          currentStep = data.stepIndex || 0;
+          currentLive = Boolean(data.isLive);
+          render();
+        }
+      }
+
+      window.addEventListener('message', (e) => handleMainMsg(e.data));
+      if (syncChannel) syncChannel.onmessage = (e) => handleMainMsg(e.data);
+
+      document.getElementById('prevStepBtn').addEventListener('click', () => sendToMain({ type: 'CMD_PREV_STEP' }));
+      document.getElementById('nextStepBtn').addEventListener('click', () => sendToMain({ type: 'CMD_NEXT_STEP' }));
+
+      document.getElementById('fontUpBtn').addEventListener('click', () => {
+        fontSize = Math.min(34, fontSize + 2);
+        notesBody.style.fontSize = `${fontSize}px`;
+      });
+      document.getElementById('fontDownBtn').addEventListener('click', () => {
+        fontSize = Math.max(14, fontSize - 2);
+        notesBody.style.fontSize = `${fontSize}px`;
+      });
+
+      editNoteBtn.addEventListener('click', () => {
+        const s = slidesData[current];
+        if (!s) return;
+        if (!editing) {
+          editing = true;
+          notesBody.style.display = 'none';
+          notesEditor.style.display = 'block';
+          notesEditor.value = s.note || '';
+          editNoteBtn.textContent = '💾 保存提词';
+          resetNoteBtn.style.display = 'inline-block';
+          notesEditor.focus();
+        } else {
+          editing = false;
+          s.note = notesEditor.value;
+          notesBody.style.display = 'block';
+          notesEditor.style.display = 'none';
+          editNoteBtn.textContent = '✎ 编辑提词';
+          resetNoteBtn.style.display = 'none';
+          sendToMain({ type: 'CMD_SAVE_NOTE', slideId: s.id, note: s.note });
+          render();
+        }
+      });
+
+      resetNoteBtn.addEventListener('click', () => {
+        const s = slidesData[current];
+        if (!s) return;
+        editing = false;
+        notesBody.style.display = 'block';
+        notesEditor.style.display = 'none';
+        editNoteBtn.textContent = '✎ 编辑提词';
+        resetNoteBtn.style.display = 'none';
+        sendToMain({ type: 'CMD_RESET_NOTE', slideId: s.id });
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (editing) return;
+        if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+          e.preventDefault();
+          sendToMain({ type: 'CMD_NEXT_STEP' });
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          sendToMain({ type: 'CMD_PREV_STEP' });
+        } else if (e.key.toLowerCase() === 'l') {
+          sendToMain({ type: 'CMD_TRIGGER', selector: '__TOGGLE_LIVE__' });
+        }
+      });
+
+      // 演讲计时器与实时时钟
+      let elapsed = 0;
+      let timerHandle = null;
+      const timerDisplay = document.getElementById('timerDisplay');
+      const timerToggleBtn = document.getElementById('timerToggleBtn');
+      function updateTimerUi() {
+        const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+        const s = String(elapsed % 60).padStart(2, '0');
+        timerDisplay.textContent = `${m}:${s}`;
+      }
+      timerToggleBtn.addEventListener('click', () => {
+        if (timerHandle) {
+          clearInterval(timerHandle);
+          timerHandle = null;
+          timerToggleBtn.textContent = '▶ 继续';
+        } else {
+          timerHandle = setInterval(() => { elapsed++; updateTimerUi(); }, 1000);
+          timerToggleBtn.textContent = '⏸ 暂停';
+        }
+      });
+      document.getElementById('timerResetBtn').addEventListener('click', () => {
+        if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
+        elapsed = 0;
+        updateTimerUi();
+        timerToggleBtn.textContent = '▶ 开始计时';
+      });
+      setInterval(() => {
+        const now = new Date();
+        document.getElementById('clockDisplay').textContent = now.toTimeString().slice(0, 8);
+      }, 1000);
+
+      // 主动握手主屏
+      sendToMain({ type: 'PRESENTER_READY' });
+      setTimeout(() => { if (!slidesData.length) sendToMain({ type: 'PRESENTER_READY' }); }, 600);
+    })();
+  </script>
+</body>
+</html>
