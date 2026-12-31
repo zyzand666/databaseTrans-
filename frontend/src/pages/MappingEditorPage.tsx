@@ -11320,20 +11320,11 @@ export default function MappingEditorPage() {
                       {/* Auto-match transparency banner with 1-click Undo */}
                       {autoMatchNotice && (
                         <div
+                          className="fm-editor-banner"
                           style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            flexWrap: 'wrap',
-                            flexShrink: 0,
-                            margin: '6px 10px 0',
-                            padding: '6px 12px',
-                            borderRadius: 8,
                             background: 'var(--accent-blue-soft)',
                             border: '1px solid var(--accent-blue-border)',
                             color: 'var(--accent-blue-text)',
-                            fontSize: 'var(--fs-xs)',
                           }}
                         >
                           <span>
@@ -11375,20 +11366,11 @@ export default function MappingEditorPage() {
                           targetSchemaDriftInfo.droppedSourceCols.length > 0 ||
                           targetSchemaDriftInfo.overCapItems.length > 0) && (
                           <div
+                            className="fm-editor-banner"
                             style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 8,
-                              flexWrap: 'wrap',
-                              flexShrink: 0,
-                              margin: '6px 10px 0',
-                              padding: '6px 12px',
-                              borderRadius: 8,
                               background: 'var(--status-amber-soft)',
                               border: '1px solid var(--status-amber-border)',
                               color: 'var(--status-amber-text)',
-                              fontSize: 'var(--fs-xs)',
                             }}
                           >
                             <span>
@@ -11455,20 +11437,11 @@ export default function MappingEditorPage() {
                       {/* Recent Dirty Data Feedback Loop Banner */}
                       {mappingViewMode === 'table' && recentDirty && recentDirty.totalDirtyRows > 0 && (
                         <div
+                          className="fm-editor-banner"
                           style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            flexWrap: 'wrap',
-                            flexShrink: 0,
-                            margin: '6px 10px 0',
-                            padding: '6px 12px',
-                            borderRadius: 8,
                             background: dirtySampleMode ? 'var(--status-red-soft)' : 'var(--status-amber-soft)',
                             border: `1px solid ${dirtySampleMode ? 'var(--status-red-border)' : 'var(--status-amber-border)'}`,
                             color: dirtySampleMode ? 'var(--status-red-text)' : 'var(--status-amber-text)',
-                            fontSize: 'var(--fs-xs)',
                           }}
                         >
                           <Space size={8} wrap>
@@ -11858,7 +11831,7 @@ export default function MappingEditorPage() {
                       {!currentTarget.table?.trim() && (
                         <div
                           style={{
-                            margin: '10px 12px 2px',
+                            margin: '10px 12px',
                             padding: '14px 18px',
                             borderRadius: 10,
                             background: 'var(--bg-surface)',

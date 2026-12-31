@@ -6027,13 +6027,37 @@ button.shard-cell {
   cursor: not-allowed;
 }
 
+.fm-editor-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  margin: 8px 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.fm-editor-banner + .fm-editor-banner {
+  margin-top: 0;
+}
+
+.fm-editor-banner + .fm-vgrid-root,
+.fm-batch-bar + .fm-vgrid-root {
+  border-top: 1px solid var(--border-muted);
+}
+
 .fm-batch-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 8px;
-  margin: 6px 10px;
+  margin: 8px 10px;
   padding: 5px 10px;
   border-radius: var(--radius-md);
   background: var(--accent-blue-soft);
