@@ -182,6 +182,7 @@ public class OpenGaussDialect implements DbDialect {
                 tsCol.setCanonicalType(CanonicalType.TIMESTAMP);
                 tsCol.setLength(targetCol.getLength());
                 tsCol.setCharLength(targetCol.getCharLength());
+                tsCol.setCharUsed(targetCol.getCharUsed());
                 tsCol.setPrecision(targetCol.getPrecision());
                 tsCol.setScale(targetCol.getScale());
                 tsCol.setNullable(targetCol.isNullable());
@@ -189,6 +190,38 @@ public class OpenGaussDialect implements DbDialect {
             }
             return super.convertForTarget(value, targetCol, options);
         }
+
+        @Override
+        protected boolean usesByteLength(ColumnMeta targetCol) {
+            if (targetCol == null) {
+                return false;
+            }
+            String nt = targetCol.getNativeType() != null ? targetCol.getNativeType().toUpperCase(Locale.ROOT) : "";
+            if (!nt.contains("CHAR") || nt.contains("CLOB") || nt.contains("TEXT")
+                    || nt.startsWith("NCHAR") || nt.startsWith("NVARCHAR")) {
+                return false;
+            }
+            // openGauss A-compatible (Oracle-compatible) databases enforce UTF-8 byte length on VARCHAR/VARCHAR2/CHAR/BPCHAR
+            // unless explicitly declared with CHAR semantics (charUsed = "C").
+            return "B".equalsIgnoreCase(targetCol.getCharUsed());
+        }
+    }
+
+    public static String resolveOpenGaussCharUsed(String formattedType, String typeName, String dbCompatibility) {
+        String ft = formattedType != null ? formattedType.trim().toLowerCase(Locale.ROOT) : "";
+        String tn = typeName != null ? typeName.trim().toLowerCase(Locale.ROOT) : "";
+        boolean isCharSized = tn.contains("char") || ft.contains("character");
+        if (!isCharSized || tn.contains("clob") || tn.equals("text")) {
+            return null;
+        }
+        if (tn.startsWith("nvarchar") || tn.startsWith("nchar") || ft.contains(" char)")) {
+            return "C";
+        }
+        if (ft.contains(" byte)")) {
+            return "B";
+        }
+        String compat = dbCompatibility != null ? dbCompatibility.trim().toUpperCase(Locale.ROOT) : "";
+        return "A".equals(compat) ? "B" : "C";
     }
 
     private static class OpenGaussMetadataInspector extends GenericMetadataInspector {
@@ -291,20 +324,54 @@ public class OpenGaussDialect implements DbDialect {
 
             Map<String, ColumnMeta> byName = new HashMap<String, ColumnMeta>();
             for (ColumnMeta c : meta.getColumns()) {
-                byName.put(c.getName().toLowerCase(), c);
+                byName.put(c.getName().toLowerCase(Locale.ROOT), c);
             }
-            String colSql = "SELECT a.attname, col_description(c.oid, a.attnum) "
+            String effectiveTable = (meta.getTableName() != null && !meta.getTableName().trim().isEmpty())
+                    ? meta.getTableName().trim() : table;
+            enrichColumnsFromPgCatalog(conn, targetSchema, effectiveTable, byName);
+            return meta;
+        }
+
+        private void enrichColumnsFromPgCatalog(Connection conn,
+                                                String targetSchema,
+                                                String tableName,
+                                                Map<String, ColumnMeta> byName) {
+            if (byName.isEmpty()) {
+                return;
+            }
+            String enrichedSql = "SELECT a.attname, col_description(c.oid, a.attnum), "
+                    + "format_type(a.atttypid, a.atttypmod), t.typname, d.datcompatibility "
+                    + "FROM pg_class c "
+                    + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    + "JOIN pg_attribute a ON a.attrelid = c.oid "
+                    + "JOIN pg_type t ON t.oid = a.atttypid "
+                    + "LEFT JOIN pg_database d ON d.datname = current_database() "
+                    + "WHERE n.nspname = ? AND c.relname = ? AND a.attnum > 0 AND NOT a.attisdropped";
+            try {
+                int matched = runEnrichedColumnQuery(conn, enrichedSql, targetSchema, tableName, byName);
+                if (matched == 0 && tableName != null) {
+                    String lowerTable = tableName.toLowerCase(Locale.ROOT);
+                    if (!lowerTable.equals(tableName)) {
+                        runEnrichedColumnQuery(conn, enrichedSql, targetSchema, lowerTable, byName);
+                    }
+                }
+                return;
+            } catch (SQLException ignored) {
+                // Fall back to lightweight comment-only query if pg_database/format_type is restricted
+            }
+
+            String fallbackSql = "SELECT a.attname, col_description(c.oid, a.attnum) "
                     + "FROM pg_class c "
                     + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     + "JOIN pg_attribute a ON a.attrelid = c.oid "
                     + "WHERE n.nspname = ? AND c.relname = ? AND a.attnum > 0 AND NOT a.attisdropped";
-            try (PreparedStatement ps = conn.prepareStatement(colSql)) {
+            try (PreparedStatement ps = conn.prepareStatement(fallbackSql)) {
                 ps.setString(1, targetSchema);
-                ps.setString(2, table);
+                ps.setString(2, tableName);
                 ps.setFetchSize(500);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        ColumnMeta col = byName.get(rs.getString(1).toLowerCase());
+                        ColumnMeta col = byName.get(rs.getString(1).toLowerCase(Locale.ROOT));
                         String cc = trimComment(rs.getString(2));
                         if (col != null && cc != null) {
                             col.setComment(cc);
@@ -313,7 +380,41 @@ public class OpenGaussDialect implements DbDialect {
                 }
             } catch (SQLException ignored) {
             }
-            return meta;
+        }
+
+        private int runEnrichedColumnQuery(Connection conn,
+                                           String sql,
+                                           String targetSchema,
+                                           String tableName,
+                                           Map<String, ColumnMeta> byName) throws SQLException {
+            int matched = 0;
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, targetSchema);
+                ps.setString(2, tableName);
+                ps.setFetchSize(500);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String attName = rs.getString(1);
+                        if (attName == null) {
+                            continue;
+                        }
+                        ColumnMeta col = byName.get(attName.toLowerCase(Locale.ROOT));
+                        if (col == null) {
+                            continue;
+                        }
+                        matched++;
+                        String cc = trimComment(rs.getString(2));
+                        if (cc != null) {
+                            col.setComment(cc);
+                        }
+                        String charUsed = OpenGaussDialect.resolveOpenGaussCharUsed(rs.getString(3), rs.getString(4), rs.getString(5));
+                        if (charUsed != null) {
+                            col.setCharUsed(charUsed);
+                        }
+                    }
+                }
+            }
+            return matched;
         }
 
         @Override

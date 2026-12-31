@@ -480,6 +480,49 @@ public class TypeMapperAndTransformTest {
         Assertions.assertNull(evalOne(engine, "jsonGet(NULL_VAL, 'user.name')", rows));
     }
 
+    @Test
+    void testOpenGaussByteLengthSemanticsTruncateAndError() {
+        com.company.migrator.spi.impl.opengauss.OpenGaussDialect dialect =
+                new com.company.migrator.spi.impl.opengauss.OpenGaussDialect();
+        String longChinese = "超长异常驾驶员姓名_故意超目标列24字符上限用于脏数据演练_108";
+
+        // 1. openGauss A-compatible database (charUsed = 'B'): varchar(24) enforces 24 UTF-8 bytes (= 8 Chinese chars)
+        ColumnMeta byteCol = new ColumnMeta();
+        byteCol.setName("driver_name");
+        byteCol.setNativeType("varchar");
+        byteCol.setCanonicalType(CanonicalType.STRING);
+        byteCol.setLength(24);
+        byteCol.setCharLength(24);
+        byteCol.setCharUsed("B");
+
+        ConvertOptions truncOpt = new ConvertOptions();
+        truncOpt.setOnExceedLen("TRUNCATE");
+        Object truncated = dialect.typeMapper().convertForTarget(longChinese, byteCol, truncOpt);
+        Assertions.assertEquals("超长异常驾驶员姓", truncated);
+        Assertions.assertTrue(
+                String.valueOf(truncated).getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 24);
+
+        ConvertOptions errOpt = new ConvertOptions();
+        errOpt.setOnExceedLen("ERROR");
+        com.company.migrator.spi.impl.generic.GenericTypeMapper.DataConvertException ex =
+                Assertions.assertThrows(
+                        com.company.migrator.spi.impl.generic.GenericTypeMapper.DataConvertException.class,
+                        () -> dialect.typeMapper().convertForTarget("超长异常驾驶员姓名", byteCol, errOpt));
+        Assertions.assertTrue(ex.getMessage().contains("24 BYTE"), "Unexpected error: " + ex.getMessage());
+
+        // 2. openGauss PG-compatible / CHAR semantic column (charUsed = 'C'): varchar(24) enforces 24 characters
+        ColumnMeta charCol = new ColumnMeta();
+        charCol.setName("driver_name");
+        charCol.setNativeType("varchar");
+        charCol.setCanonicalType(CanonicalType.STRING);
+        charCol.setLength(24);
+        charCol.setCharLength(24);
+        charCol.setCharUsed("C");
+
+        Object charTruncated = dialect.typeMapper().convertForTarget(longChinese, charCol, truncOpt);
+        Assertions.assertEquals(24, String.valueOf(charTruncated).length());
+    }
+
     private static String evalOne(TransformEngine engine, String expr, List<Map<String, Object>> rows) {
         List<TransformEngine.ExprEvalItem> res = engine.evalExpressionSandbox(expr, "expr", rows, null);
         Assertions.assertEquals(1, res.size(), "Expected 1 eval item for: " + expr);

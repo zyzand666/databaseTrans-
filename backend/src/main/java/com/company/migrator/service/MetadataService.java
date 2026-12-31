@@ -9,6 +9,7 @@ import com.company.migrator.mapper.MigProjectMapper;
 import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
 import com.company.migrator.spi.impl.mysql.MySqlDialect;
+import com.company.migrator.spi.impl.opengauss.OpenGaussDialect;
 import com.company.migrator.spi.model.CanonicalType;
 import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
@@ -1001,6 +1002,7 @@ public class MetadataService {
             String targetSchema = (schema != null && !schema.trim().isEmpty())
                     ? schema.trim()
                     : (conn.getSchema() != null ? conn.getSchema().trim() : "public");
+            String openGaussCompat = isPurePostgreSql ? null : probeOpenGaussCompatibility(conn);
 
             List<String> schemaCandidates = collectCaseVariants(Collections.singletonList(targetSchema));
             String schemaPlaceholders = buildPlaceholders(schemaCandidates.size());
@@ -1084,14 +1086,14 @@ public class MetadataService {
                         + "ORDER BY c.relname, a.attnum";
 
                 try {
-                    readPgColumnBatch(conn, dialect, isPurePostgreSql, targetSchema, schemaCandidates, tableCandidates, colSqlWithDesc, pkMap, wantedUpper, outByUpper);
+                    readPgColumnBatch(conn, dialect, isPurePostgreSql, openGaussCompat, targetSchema, schemaCandidates, tableCandidates, colSqlWithDesc, pkMap, wantedUpper, outByUpper);
                 } catch (SQLException descErr) {
                     if (isConnectionLevelFailure(descErr)) {
                         throw descErr;
                     }
                     rollbackQuietlyIfNeeded(conn);
                     log.debug("PG/openGauss pg_description join restricted ({}), falling back to comment-free catalog query", descErr.getMessage());
-                    readPgColumnBatch(conn, dialect, isPurePostgreSql, targetSchema, schemaCandidates, tableCandidates, colSqlNoDesc, pkMap, wantedUpper, outByUpper);
+                    readPgColumnBatch(conn, dialect, isPurePostgreSql, openGaussCompat, targetSchema, schemaCandidates, tableCandidates, colSqlNoDesc, pkMap, wantedUpper, outByUpper);
                 }
             }
             return BatchInspectOutcome.SUCCESS;
@@ -1178,7 +1180,31 @@ public class MetadataService {
         }
     }
 
-    private void readPgColumnBatch(Connection conn, DbDialect dialect, boolean isPurePostgreSql, String targetSchema,
+    private static String probeOpenGaussCompatibility(Connection conn) {
+        if (conn == null) {
+            return null;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT datcompatibility FROM pg_database WHERE datname = current_database()");
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return trimNullable(rs.getString(1));
+            }
+        } catch (SQLException ignored) {
+            rollbackQuietlyIfNeeded(conn);
+        }
+        try (PreparedStatement ps = conn.prepareStatement("SHOW sql_compatibility");
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                return trimNullable(rs.getString(1));
+            }
+        } catch (SQLException ignored) {
+            rollbackQuietlyIfNeeded(conn);
+        }
+        return null;
+    }
+
+    private void readPgColumnBatch(Connection conn, DbDialect dialect, boolean isPurePostgreSql, String openGaussCompat, String targetSchema,
                                    List<String> schemaCandidates, List<String> tableCandidates,
                                    String sql, Map<String, List<String>> pkMap,
                                    Set<String> wantedUpper,
@@ -1210,6 +1236,12 @@ public class MetadataService {
                     String fullType = rs.getString(3);
                     String typName = rs.getString(4);
                     applyPgTypeMetadata(col, fullType, typName);
+                    if (!isPurePostgreSql && col.getCharUsed() == null) {
+                        String resolvedCharUsed = OpenGaussDialect.resolveOpenGaussCharUsed(fullType, typName, openGaussCompat);
+                        if (resolvedCharUsed != null) {
+                            col.setCharUsed(resolvedCharUsed);
+                        }
+                    }
                     col.setNullable(!rs.getBoolean(5));
                     col.setComment(trimNullable(rs.getString(6)));
                     col.setDefaultValue(trimNullable(rs.getString(8)));
