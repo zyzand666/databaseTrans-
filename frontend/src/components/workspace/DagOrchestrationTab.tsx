@@ -3373,7 +3373,7 @@ export default function DagOrchestrationTab({
           size="small"
           rowKey="id"
           loading={loading}
-          scroll={{ x: 1260 }}
+          scroll={{ x: 1380 }}
           pagination={{
             current: effectivePage,
             pageSize,
@@ -3632,7 +3632,7 @@ export default function DagOrchestrationTab({
             {
               title: '最近执行',
               key: 'lastRun',
-              width: 128,
+              width: 190,
               render: (_: unknown, r: MigMappingJob) => {
                 if (!r.lastRunStatus) {
                   return <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>未执行</span>;
@@ -3658,20 +3658,32 @@ export default function DagOrchestrationTab({
                         : st === 'PARTIAL_FAIL'
                           ? '部分失败'
                           : st;
+                const fullText = `${label}${
+                  typeof r.lastWriteRows === 'number'
+                    ? ` · ${r.lastWriteRows.toLocaleString()}行`
+                    : ''
+                }`;
                 return (
-                  <StatusPill tone={tone} dot pulse={st === 'RUNNING'} mono>
-                    {label}
-                    {typeof r.lastWriteRows === 'number'
-                      ? ` · ${r.lastWriteRows.toLocaleString()}行`
-                      : ''}
-                  </StatusPill>
+                  <Tooltip title={fullText}>
+                    <span style={{ display: 'inline-flex', maxWidth: '100%' }}>
+                      <StatusPill
+                        tone={tone}
+                        dot
+                        pulse={st === 'RUNNING'}
+                        mono
+                        style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      >
+                        {fullText}
+                      </StatusPill>
+                    </span>
+                  </Tooltip>
                 );
               },
             },
             {
               title: '波次',
               key: 'wave',
-              width: 84,
+              width: 92,
               render: (_: unknown, r: MigMappingJob) => {
                 const w = waveMap.get(r.jobCode) || 1;
                 return (
@@ -3704,7 +3716,7 @@ export default function DagOrchestrationTab({
             {
               title: '创建时间',
               dataIndex: 'createdAt',
-              width: 132,
+              width: 148,
               render: (v?: string) => {
                 const full = v ? v.replace('T', ' ').slice(0, 19) : '-';
                 return (
