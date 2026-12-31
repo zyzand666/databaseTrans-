@@ -175,7 +175,7 @@ public class McpFullUpgradeAndDriftGuardTest {
     void testAntiDrift_12ColleagueChineseScenarioKeywordsHitRelevantActionableGuides() {
         Map<String, Set<String>> keywordExpectedTopics = new LinkedHashMap<String, Set<String>>();
         keywordExpectedTopics.put("1拆多表", new LinkedHashSet<String>(Arrays.asList("smart_picker", "mapping_editor")));
-        keywordExpectedTopics.put("联动本表", new LinkedHashSet<String>(Collections.singletonList("smart_picker")));
+        keywordExpectedTopics.put("联动新表", new LinkedHashSet<String>(Collections.singletonList("smart_picker")));
         keywordExpectedTopics.put("业务序列表", new LinkedHashSet<String>(Collections.singletonList("table_seq")));
         keywordExpectedTopics.put("迁前清洗", new LinkedHashSet<String>(Collections.singletonList("post_sql")));
         keywordExpectedTopics.put("查新库", new LinkedHashSet<String>(Collections.singletonList("smart_picker")));
@@ -876,7 +876,7 @@ public class McpFullUpgradeAndDriftGuardTest {
         queryExpectations.put("怎么把逗号拆成多行", "editor_row_explode_and_route");
         queryExpectations.put("怎么备份配置", "ops_metastore_switch_ddl_backup");
         queryExpectations.put("怎么回滚改坏的任务", "editor_dryrun_and_snapshots");
-        queryExpectations.put("目标表字段B要根据本表刚算出来的字段A做多条件分支", "picker_target_derive");
+        queryExpectations.put("新表字段B要根据新表刚算出来的字段A做多条件分支", "picker_target_derive");
         queryExpectations.put("单行X光 百万行分桶二分定位", "step04_verify_bucket_xray");
 
         for (Map.Entry<String, String> e : queryExpectations.entrySet()) {

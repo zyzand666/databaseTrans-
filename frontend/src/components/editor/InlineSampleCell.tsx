@@ -772,7 +772,7 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
 
   if (skippedByRoute) {
     return (
-      <Tooltip title="当前抽样记录未满足本目标表的条件写入表达式（routeCondition），正式迁移时将跳过写入此表">
+      <Tooltip title="当前抽样记录未满足当前新表的条件写入表达式（routeCondition），正式迁移时将跳过写入此表">
         <div key={`skip_${sampleVersion}`} className="fm-sample-cell fm-sample-pulse">
           <StatusPill tone="amber" style={{ padding: '0 6px', fontSize: 'var(--fs-xs)' }}>
             条件跳过

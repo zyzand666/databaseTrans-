@@ -77,7 +77,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     title: '关联主表 ID',
     badge: '主外键专用',
     tone: 'blue',
-    what: '按本表的老外键，自动换成主表迁移后的新主键。',
+    what: '按老表的外键，自动换成主表迁移后的新主键。',
     when: '主表（如客户、合同）迁入新库换了新 ID，子表（如订单、明细）里存的还是老外键时使用。',
     example: '老订单 CUST_ID="C001" → 自动换成客户新主键 900000001',
     tips: [
@@ -94,7 +94,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     example: '按老表部门编码，去新库部门表查出新部门名称。',
     tips: [
       '只换主表新主键请用「关联主表 ID」，速度更快。',
-      '如果被查的新表也是本项目迁入的，记得勾选「自动先跑它再跑本表」。',
+      '如果被查的新表也是本项目迁入的，记得勾选「自动先跑它再跑当前任务」。',
       '百万行自动加速：静态新库表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
     ],
   },
@@ -111,12 +111,12 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     ],
   },
   TAB_TARGET_DERIVE: {
-    title: '联动本表字段',
-    badge: '同表推导',
+    title: '联动新表字段',
+    badge: '新表联动',
     tone: 'violet',
-    what: '读取本目标表里另一列已转换好的最终值（$tgt.A），通过分支规则、字典翻译、直接复用或公式推导出当前列的值。',
-    when: '本表列 A 经过字典翻译、查新库或清洗才得到新值，而列 B 需要按列 A 的不同新值呈现不同结果时使用。',
-    example: '先算出本表 CUST_TYPE（01/02）→ 本列按 CUST_TYPE="01" 输出"个人"、"02" 输出"企业"，其余输出"其他"',
+    what: '读取新表里另一列已转换好的最终值（$tgt.A），通过分支规则、字典翻译、直接复用或公式推导出当前列的值。',
+    when: '新表列 A 经过字典翻译、查新库或清洗才得到新值，而列 B 需要按列 A 的不同新值呈现不同结果时使用。',
+    example: '先算出新表 CUST_TYPE（01/02）→ 当前列按 CUST_TYPE="01" 输出"个人"、"02" 输出"企业"，其余输出"其他"',
     tips: [
       '引擎自动按字段依赖拓扑排序计算，不受表格上下行顺序影响，支持 A → B → C 链式推导。',
       '分支规则 / 字典翻译 / 直接复用均走编译期零 Aviator 快路径，百万行迁移几乎无额外开销。',
@@ -127,7 +127,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     title: '分支规则配置',
     badge: '可视化条件',
     tone: 'violet',
-    what: '自上而下依次判断本表列 A 的取值，命中首条规则即输出对应结果，全部未命中则走「其他情况（兜底默认）」。',
+    what: '自上而下依次判断新表列 A 的取值，命中首条规则即输出对应结果，全部未命中则走「其他情况（兜底默认）」。',
     when: '需要按 A 的枚举值、多值命中 (IN)、数值比较 (> / >= / < / <=)、包含/前后缀或判空输出不同结果时使用。',
     example: '全部为单值「等于」时自动编译为高性能 decode($tgt.A, ...)；混合区间/包含/IN 时编译为短路三元链。',
     tips: [
@@ -140,10 +140,10 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     badge: '百万行快路径',
     tone: 'green',
     what: '同表联动按依赖拓扑顺序逐列求值，读取的始终是上游目标列经过清洗与类型转换后的最终值。',
-    when: '在百万级大表场景下做链式推导或反查条件引用本表列（$tgt.A）时了解性能与限制。',
+    when: '在百万级大表场景下做链式推导或反查条件引用新表字段（$tgt.A）时了解性能与限制。',
     tips: [
       '直接复用、字典翻译、decode 及分支规则链均为纯 Java 编译快路径（无 Aviator 反射与 per-row Map 分配）。',
-      '「查新库/查老库」条件选用「本表字段」时，不走老库 SQL 下推，但仍自动启用 5 万条 LRU 缓存与维表全量预热。',
+      '「查新库/查老库」条件选用「新表字段」时，不走老库 SQL 下推，但仍自动启用 5 万条 LRU 缓存与维表全量预热。',
       '$tgt. 仅允许用于目标表字段映射公式，禁止在公共临时变量（$ctx）或条件写入（routeCondition）中引用。',
     ],
   },
@@ -154,7 +154,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     what: '每迁移一行，自动生成一个新的主键 ID 或业务编号。',
     when: '新表要重新编主键，或按新规则生成带前缀补零的业务单号时使用。',
     example: '如 ORD-000001、连续自增数字、雪花 ID、有序 UUIDv7 / UUID',
-    tips: ['后面还有子表要关联本表时，务必勾选「让其他子表能关联这个新主键」。'],
+    tips: ['后面还有子表要关联当前新表主键时，务必勾选「让其他子表能关联这个新主键」。'],
   },
   TAB_CONST_EXPR: {
     title: '固定值 / 手写公式',
@@ -187,11 +187,11 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
   PARENT_SELECT_JOB: {
     title: '1. 关联哪张主表',
     what: '选择主表对应的迁移任务。',
-    when: '要把本表外键换成哪张主表的新主键，就选哪张主表（支持搜任务名、编码或表名）。',
+    when: '要把老表外键换成哪张主表的新主键，就选哪张主表（支持搜任务名、编码或表名）。',
   },
   PARENT_LOCAL_COL: {
-    title: '2. 本表对应的老外键列',
-    what: '选本表中存放「主表老主键」的那一列。',
+    title: '2. 老表对应的外键列',
+    what: '选老表中存放「主表老主键」的那一列。',
     when: '系统会拿这一列的老值，去换取主表的新主键。',
     example: '订单表选 CUST_ID，去换客户主表的新主键。',
   },
@@ -206,15 +206,15 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     when: '老库字段末尾可能带空格导致匹配不上时勾选。',
   },
   PARENT_AUTO_DEP: {
-    title: '自动先跑主表，再跑本表',
-    what: '自动把主表设为本表的前置步骤。',
-    when: '建议保持勾选，确保先迁完主表、再迁本表，避免查不到新主键。',
+    title: '自动先跑主表，再跑当前任务',
+    what: '自动把主表设为当前任务的前置步骤。',
+    when: '建议保持勾选，确保先迁完主表、再迁当前任务，避免查不到新主键。',
   },
   LOOKUP_REUSE: {
     title: '复用已有同表查询',
     badge: '更快',
     tone: 'green',
-    what: '本表已有其他列在按相同条件查这张表，点一下即可共享那次查询结果，不重复查库。',
+    what: '当前新表已有其他列在按相同条件查这张表，点一下即可共享那次查询结果，不重复查库。',
     when: '多个目标字段都要从同一张表取值时使用。',
   },
   LOOKUP_MODE_SWITCH: {
@@ -232,7 +232,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
   LOOKUP_CONDITIONS: {
     title: '匹配条件',
     what: '按什么条件去查记录，多条条件需要同时满足（AND）。',
-    when: '右侧选「老表字段」按每行源数据动态查；选「本表字段」按本表已算出的目标列（$tgt.A）动态查；选「固定值」表示固定过滤条件（如状态 = 1）。',
+    when: '右侧选「老表字段」按每行老表数据动态查；选「新表字段」按新表已算出的字段（$tgt.A）动态查；选「固定值」表示固定过滤条件（如状态 = 1）。',
   },
   LOOKUP_ORDER: {
     title: '多条时按哪列排序',
@@ -262,13 +262,13 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     title: '查整行多列 vs 只查单个值',
     badge: '选型',
     tone: 'green',
-    what: '「查整行多列」一次查回多个列，方便本表其他字段复用；「只查单个值」只取查出的唯一结果。',
+    what: '「查整行多列」一次查回多个列，方便新表其他字段复用；「只查单个值」只取查出的唯一结果。',
     when: '其他字段也要用这条 SQL 的其他列选「查整行多列」；只查单个统计值（如 MAX/COUNT）选「只查单个值」。',
   },
   LOOKUP_AUTO_DEP: {
-    title: '自动先跑被查表，再跑本表',
-    what: '自动安排先迁入被查的那张新表，再跑本表。',
-    when: '建议保持勾选，避免本表先跑时新表还没数据导致查空。',
+    title: '自动先跑被查表，再跑当前任务',
+    what: '自动安排先迁入被查的那张新表，再跑当前任务。',
+    when: '建议保持勾选，避免当前任务先跑时被查新表还没数据导致查空。',
   },
   GEN_TABLE_SEQ: {
     title: '业务序列表',
@@ -510,10 +510,10 @@ const SELECTION_GUIDE_ROWS: SelectionGuideRow[] = [
   },
   {
     key: 'target_derive',
-    need: '按本目标表里另一列已算出的新值（$tgt.A）做分支规则、二次字典或联动推导',
-    example: '如：新表 CUST_TYPE 算出 01/02 后，本列按 01→个人、02→企业 自动推导',
+    need: '按新表里另一列已算出的值（$tgt.A）做分支规则、二次字典或联动推导',
+    example: '如：新表 CUST_TYPE 算出 01/02 后，当前列按 01→个人、02→企业 自动推导',
     tab: 'TARGET_DERIVE',
-    tabLabel: '联动本表字段',
+    tabLabel: '联动新表字段',
     tone: 'violet',
     highlight: '拓扑排序 · 百万行零开销快路径',
   },
@@ -574,7 +574,7 @@ export function PickerSelectionGuideTrigger({ activeTab, onPickTab }: PickerSele
             <Sparkles size={14} strokeWidth={2} color="var(--brand-primary)" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
               <b>快速选型：</b>
-              照搬选「<b>老表字段</b>」；外键换主表新 ID 选「<b>关联主表ID</b>」；查新/老库其他表选「<b>查新库/查老库表</b>」；按本表已算列推导选「<b>联动本表字段</b>」；重新发号选「<b>自动生成ID</b>」；固定默认值或复杂计算选「<b>固定值 / 公式</b>」。
+              照搬选「<b>老表字段</b>」；外键换主表新 ID 选「<b>关联主表ID</b>」；查新/老库其他表选「<b>查新库/查老库表</b>」；按新表已算列推导选「<b>联动新表字段</b>」；重新发号选「<b>自动生成ID</b>」；固定默认值或复杂计算选「<b>固定值 / 公式</b>」。
             </div>
           </div>
 

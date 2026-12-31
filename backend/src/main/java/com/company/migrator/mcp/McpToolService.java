@@ -549,7 +549,7 @@ public class McpToolService {
                                 .stringProp("expr", "evalExpr 待试算的 Aviator 公式或路由条件", false)
                                 .enumProp("exprMode", "evalExpr 模式：expr（默认）/ route / context", McpSchemaBuilder.list("expr", "route", "context"), false)
                                 .objectArrayProp("rows", "evalExpr 样例输入行数组（最多 20 行，省略则用单行空对象试算无参函数）", false)
-                                .objectArrayProp("targetRows", "evalExpr 与 rows 对齐的本表已算出目标列样例值数组（最多 20 行，用于试算含 $tgt.<COL> 的公式）", false)
+                                .objectArrayProp("targetRows", "evalExpr 与 rows 对齐的新表已算出字段样例值数组（最多 20 行，用于试算含 $tgt.<COL> 的公式）", false)
                                 .objectArrayProp("contextVars", "evalExpr 可选前置公共变量 [{name, expr}]", false)
                                 .stringProp("sourceAlias", "autoMatch 源列前缀别名（如 t0）", false)
                                 .stringArrayProp("sourceTables", "previewDdl / chaosScan 源表列表（previewDdl 单次≤15张，也兼容 tables）", false)
@@ -590,7 +590,7 @@ public class McpToolService {
                                         "dag_and_batch", "monitor", "dirty_and_verify", "excel_and_review",
                                         "tuning_and_ops", "troubleshooting"
                                 ), false)
-                                .stringProp("keyword", "业务场景或控件关键词（如“1拆多表”、“联动本表”、“业务序列表”、“迁前清洗”、“分桶核验”、“X光”、“审阅标旗”等）", false)
+                                .stringProp("keyword", "业务场景或控件关键词（如“1拆多表”、“联动新表”、“业务序列表”、“迁前清洗”、“分桶核验”、“X光”、“审阅标旗”等）", false)
                                 .intProp("limit", "最多返回指南条数（默认 6，最大 15）", false)
                                 .build(),
                         McpSchemaBuilder.example("topic", "mapping_editor", "keyword", "1拆多表", "limit", Integer.valueOf(6))

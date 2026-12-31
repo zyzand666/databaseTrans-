@@ -604,7 +604,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'error',
           'TARGET_REF_INVALID_SCOPE',
           label,
-          `变量「$ctx.${name || idx + 1}」禁止引用本表目标列「$tgt.${cvTgtRefs[0]}」`,
+          `变量「$ctx.${name || idx + 1}」禁止引用新表字段「$tgt.${cvTgtRefs[0]}」`,
           `$tgt. 仅可在目标表字段映射公式中引用同表目标字段，公共临时变量在目标字段计算前求值，不能引用 $tgt.。`,
           { area: 'source_advanced', field: 'contextVars', index: idx }
         );
@@ -656,7 +656,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
             'error',
             'TARGET_REF_INVALID_SCOPE',
             '新旧主键对照',
-            `「${fieldTitle}」禁止引用本表目标列「$tgt.${idTgtRefs[0]}」`,
+            `「${fieldTitle}」禁止引用新表字段「$tgt.${idTgtRefs[0]}」`,
             `$tgt. 仅可在目标表字段映射公式中引用同表目标字段，新旧主键对照不支持引用 $tgt.。`,
             { area: 'source_advanced', field: 'idMappingOutput' }
           );
@@ -761,7 +761,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'error',
           'TARGET_REF_INVALID_SCOPE',
           tScope,
-          `条件写入禁止引用本表目标列「$tgt.${rcTgtRefs[0]}」`,
+          `条件写入禁止引用新表字段「$tgt.${rcTgtRefs[0]}」`,
           `条件写入（routeCondition）在目标字段计算之前执行，不能引用 $tgt. 目标列，请改用老表字段或 $ctx 变量。`,
           { area: 'target', targetIdx: tIdx, field: 'routeCondition' }
         );
@@ -1105,7 +1105,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
                   'TARGET_DERIVE_SELF_REF',
                   rowScope,
                   `目标列「${tcRaw}」禁止引用自身「$tgt.${refCol}」`,
-                  `字段公式中引用了自身 $tgt.${refCol}，会导致自循环依赖，请改选本表其他目标列或老表字段。`,
+                  `字段公式中引用了自身 $tgt.${refCol}，会导致自循环依赖，请改选新表其他字段或老表字段。`,
                   { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
                 );
               } else if (!rowsByTargetCol.has(refLow)) {
@@ -1113,8 +1113,8 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
                   rowSeverity,
                   'TARGET_DERIVE_MISSING_COL',
                   rowScope,
-                  `${rowLabel}引用了未映射的本表目标列「$tgt.${refCol}」`,
-                  `本表当前字段映射中不存在目标列「${refCol}」，请先为该列配置映射或修改 $tgt. 引用。`,
+                  `${rowLabel}引用了未映射的新表字段「$tgt.${refCol}」`,
+                  `当前新表字段映射中不存在列「${refCol}」，请先为该列配置映射或修改 $tgt. 引用。`,
                   { area: 'field_mapping', targetIdx: tIdx, rowIdx: rIdx, colField: 'source' }
                 );
               } else if (tcLower && !validDeps.includes(refLow)) {
@@ -1587,7 +1587,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
           'error',
           'TARGET_DERIVE_CYCLE',
           `${tScope} · 第 ${entry.rowIdx + 1} 行`,
-          `目标列「${entry.targetCol}」存在本表循环依赖（${pathText}）`,
+          `新表字段「${entry.targetCol}」存在循环依赖（${pathText}）`,
           `同表目标字段联动构成闭环：${pathText}，运行时无法确定计算先后顺序，请断开环中任意一列的 $tgt. 引用。`,
           { area: 'field_mapping', targetIdx: tIdx, rowIdx: entry.rowIdx, colField: 'source' }
         );

@@ -6090,7 +6090,7 @@ export default function MappingEditorPage() {
       const notes: string[] = [];
       if (outcome.addedDependsOn) {
         const depJob = allJobs.find((j) => j.jobCode.toLowerCase() === outcome.addedDependsOn!.toLowerCase());
-        notes.push(`已自动设置先跑「${depJob?.jobName || outcome.addedDependsOn}」再跑本表`);
+        notes.push(`已自动设置先跑「${depJob?.jobName || outcome.addedDependsOn}」再跑当前任务`);
       }
       if (outcome.autoSyncedPkStrategy) {
         notes.push('已自动同步主键策略为公式生成');

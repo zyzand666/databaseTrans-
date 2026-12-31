@@ -89,7 +89,7 @@ interface FunctionDoc {
 // Shared immutable CompletionSection objects (CodeMirror groups by reference/name and sorts by rank ascending)
 const EXPR_SECTIONS: Record<FunctionGroup | 'ctx' | 'tgt' | 'column' | 'keyword', CompletionSection> = {
   ctx: { name: '公共临时变量 ($ctx)', rank: 1 },
-  tgt: { name: '本表目标字段 ($tgt)', rank: 1.5 },
+  tgt: { name: '新表字段 ($tgt)', rank: 1.5 },
   platform: { name: '平台核心函数', rank: 2 },
   branch: { name: '分支与判空', rank: 3 },
   string: { name: '字符串处理', rank: 4 },
@@ -104,7 +104,7 @@ const EXPR_SECTIONS: Record<FunctionGroup | 'ctx' | 'tgt' | 'column' | 'keyword'
 const COND_SECTIONS: Record<FunctionGroup | 'ctx' | 'tgt' | 'column' | 'keyword', CompletionSection> = {
   column: { name: '源表字段', rank: 1 },
   ctx: { name: '公共临时变量 ($ctx)', rank: 2 },
-  tgt: { name: '本表目标字段 ($tgt)', rank: 2.5 },
+  tgt: { name: '新表字段 ($tgt)', rank: 2.5 },
   branch: { name: '分支与判空', rank: 3 },
   platform: { name: '平台核心函数', rank: 4 },
   string: { name: '字符串处理', rank: 5 },
@@ -350,7 +350,7 @@ export const AVIATOR_FUNCTIONS: FunctionDoc[] = [
     signature: "inList(字段, '值1', '值2', ...)",
     template: "inList([[源字段]], '值1', '值2')",
     detail: '多值命中判断 (等价 SQL IN)',
-    desc: '空安全判断字段值是否命中候选列表中的任意一项（兼容数字与字符串比对，等价于 SQL IN (...)）；常用于分支条件与本表目标字段联动。',
+    desc: '空安全判断字段值是否命中候选列表中的任意一项（兼容数字与字符串比对，等价于 SQL IN (...)）；常用于分支条件与新表字段联动。',
     example: "inList($tgt.CUST_TYPE, '01', '02', '03')",
     group: 'branch',
     featured: true,
@@ -3113,11 +3113,11 @@ export function createAviatorCompletionSource(
             score: sc + (col.primaryKey ? 15 : 0) + 20,
             comp: buildTargetColumnCompletion(
               col,
-              '本表目标字段 ($tgt)',
+              '新表字段 ($tgt)',
               undefined,
               0,
               colName,
-              `读取本表已映射目标列 $tgt.${colName} 的最终转换值`,
+              `读取新表已映射字段 $tgt.${colName} 的最终转换值`,
               'target'
             ),
           });
@@ -3218,14 +3218,14 @@ export function createAviatorCompletionSource(
         options.push({
           label: '$tgt',
           type: 'namespace',
-          detail: '本表目标字段（输入 . 选择）',
+          detail: '新表字段（输入 . 选择）',
           section: sections.tgt,
           boost: 200,
           apply: applyTemplate('$tgt.|', true),
           info: buildInfoNode(
-            '$tgt.<目标列>',
-            '本表目标字段',
-            '引用当前目标表内另一列已计算好的最终值（按依赖拓扑顺序自动求值，禁止循环依赖）。'
+            '$tgt.<新表字段>',
+            '新表字段',
+            '引用当前新表内另一列已计算好的最终值（按依赖拓扑顺序自动求值，禁止循环依赖）。'
           ),
         });
         const tgtCap = Math.min(data.targetColumns.length, 12);
@@ -3236,11 +3236,11 @@ export function createAviatorCompletionSource(
           options.push(
             buildTargetColumnCompletion(
               col,
-              '本表目标字段',
+              '新表字段',
               sections.tgt,
               190 - i,
               full,
-              `读取本表目标列 ${col.name.trim()} 的最终转换值`,
+              `读取新表字段 ${col.name.trim()} 的最终转换值`,
               'target'
             )
           );
@@ -3383,20 +3383,20 @@ export function createAviatorCompletionSource(
 
     // 3c-2. Same-table target columns ($tgt and $tgt.<COL>) in expr mode
     if (!isCond && data.targetColumns && data.targetColumns.length > 0) {
-      const tgtRootSc = scorePreLowered(qLower, '$tgt', '', '本表目标字段 联动');
+      const tgtRootSc = scorePreLowered(qLower, '$tgt', '', '新表字段 联动');
       if (tgtRootSc !== null) {
         scored.push({
           score: tgtRootSc + 40,
           comp: {
             label: '$tgt',
             type: 'namespace',
-            detail: '本表目标字段（输入 . 选择）',
+            detail: '新表字段（输入 . 选择）',
             section: sections.tgt,
             apply: applyTemplate('$tgt.|', true),
             info: buildInfoNode(
-              '$tgt.<目标列>',
-              '本表目标字段',
-              '引用当前目标表内另一列已计算好的最终值（自动按拓扑顺序求值）。'
+              '$tgt.<新表字段>',
+              '新表字段',
+              '引用当前新表内另一列已计算好的最终值（自动按拓扑顺序求值）。'
             ),
           },
         });
@@ -3412,11 +3412,11 @@ export function createAviatorCompletionSource(
             score: sc + (col.primaryKey ? 5 : 0) + (qLower.startsWith('$tgt') ? 68 : 44),
             comp: buildTargetColumnCompletion(
               col,
-              '本表目标字段',
+              '新表字段',
               sections.tgt,
               0,
               full,
-              `读取本表目标列 ${colName} 的最终转换值`,
+              `读取新表字段 ${colName} 的最终转换值`,
               'target'
             ),
           });
@@ -3563,7 +3563,7 @@ export function formatUnknownVariablesWarning(unknown: string[]): string {
     parts.push(`未声明的公共临时变量：${fmt(unknownCtx)}`);
   }
   if (unknownTgt.length > 0) {
-    parts.push(`本表未映射或不可用的目标列：${fmt(unknownTgt)}`);
+    parts.push(`新表未映射或不可用的字段：${fmt(unknownTgt)}`);
   }
   if (unknownFields.length > 0) {
     parts.push(`未在当前源表找到字段或别名：${fmt(unknownFields)}`);

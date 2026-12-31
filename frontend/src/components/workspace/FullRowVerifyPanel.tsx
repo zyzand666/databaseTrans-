@@ -2251,7 +2251,7 @@ export default function FullRowVerifyPanel({
                 icon={<Download size={12} strokeWidth={1.8} />}
                 onClick={() => void handleExportCsv(diffDrawerTable.id, diffDrawerTable.targetTable)}
               >
-                导出本表 CSV
+                导出当前表 CSV
               </Button>
               {selectedDiffIds.length > 0 &&
                 (isDrawerStrategyUnrepairable ? (
@@ -2294,7 +2294,7 @@ export default function FullRowVerifyPanel({
                       disabled
                       icon={<Wrench size={12} />}
                     >
-                      一键修复本表全部缺失/值不等行
+                      一键修复当前表全部缺失/值不等行
                     </Button>
                   </span>
                 </Tooltip>
@@ -2313,7 +2313,7 @@ export default function FullRowVerifyPanel({
                     loading={repairing}
                     icon={<Wrench size={12} />}
                   >
-                    一键修复本表全部缺失/值不等行
+                    一键修复当前表全部缺失/值不等行
                   </Button>
                 </Popconfirm>
               )}
@@ -2331,7 +2331,7 @@ export default function FullRowVerifyPanel({
               message="安全修复保护：仅补录缺失与覆写值不等行，绝不自动删除目标库多余行"
               description={
                 <span style={{ fontSize: 'var(--fs-xs)' }}>
-                  本表共检出：
+                  当前表共检出：
                   <strong className="mono" style={{ color: 'var(--status-red-text)', margin: '0 4px' }}>
                     目标缺失 {(diffDrawerTable.missingRows || 0).toLocaleString()} 行
                   </strong>

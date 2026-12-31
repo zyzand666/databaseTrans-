@@ -1661,7 +1661,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
             {contextData.targetColumns && contextData.targetColumns.length > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxHeight: 72, overflowY: 'auto' }}>
                 <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
-                  本表目标字段 ($tgt)：
+                  新表字段 ($tgt)：
                 </span>
                 {contextData.targetColumns
                   .filter((tc) => tc.name?.trim())

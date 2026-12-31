@@ -259,7 +259,7 @@ export interface DetachFieldModeOutcome {
 
 /**
  * Returns true when a decoded SourceIntent renders as a rich visual pill
- * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 联动本表 / 共享公式) rather than a plain field/const/raw formula.
+ * (查新库 / 查老库 / 关联主表 / 共用主键 / 生成ID / 联动新表 / 共享公式) rather than a plain field/const/raw formula.
  */
 export function isRichSourceIntent(intent: SourceIntent): boolean {
   return (
@@ -2913,7 +2913,7 @@ function summarizeDerivableFieldSource(
     return `生成ID: ${summarizeGenExpr(dec.genType, dec.seqCode, dec.seqTargetTable)}`;
   }
   if (dec.kind === 'TARGET_DERIVE') {
-    return `联动本表: ${dec.targetCol}`;
+    return `联动新表: ${dec.targetCol}`;
   }
   if (dec.kind === 'RAW_EXPR' && dec.expr?.trim()) {
     return `公式: ${summarizeFormulaExpr(dec.expr)}`;

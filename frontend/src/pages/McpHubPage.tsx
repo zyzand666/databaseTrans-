@@ -63,12 +63,12 @@ const COLLEAGUE_PROMPT_EXAMPLES: ColleaguePromptExample[] = [
   },
   {
     key: 'tgt-derive',
-    badge: '同表联动 $tgt',
+    badge: '新表联动 $tgt',
     tone: 'violet',
-    title: '目标表 B 字段联动本表已算出的 A 字段',
+    title: '新表 B 字段联动新表已算出的 A 字段',
     hint: '$tgt 在哪点、怎么填',
     prompt:
-      '新表里的 B 字段需要根据本目标表已经算出来的 A 字段的值分情况赋值（或查码表/查维表）。在 db-migrator 表映射编辑器里「联动本表字段 ($tgt)」在哪里点、有哪些推导模式、每项怎么填？请给出一步步页面操作指南。',
+      '新表里的 B 字段需要根据新表已经算出来的 A 字段的值分情况赋值（或查码表/查维表）。在 db-migrator 表映射编辑器里「联动新表字段 ($tgt)」在哪里点、有哪些推导模式、每项怎么填？请给出一步步页面操作指南。',
   },
   {
     key: 'table-seq',

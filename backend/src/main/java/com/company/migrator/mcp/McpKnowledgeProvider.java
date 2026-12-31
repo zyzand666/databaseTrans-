@@ -217,10 +217,10 @@ public class McpKnowledgeProvider {
                 "placeholderRow", "允许 targetCol 留空的「待评估占位行」：可正常保存与挂接 sourceCol/remark/reviewStatus 供团队评审，正式执行与 Dry-Run 自动跳过"
         ));
         m.put("sameTableTargetDerive", McpSchemaBuilder.example(
-                "syntax", "在目标表字段 EXPR 中通过 $tgt.<TARGET_COL> 读取本表另一列已转换好的最终值（如 decode($tgt.CUST_TYPE, '01', '个人', '02', '企业', '其他')）",
+                "syntax", "在新表字段 EXPR 中通过 $tgt.<TARGET_COL> 读取新表另一列已转换好的最终值（如 decode($tgt.CUST_TYPE, '01', '个人', '02', '企业', '其他')）",
                 "scopeRestriction", "仅允许用于目标表字段映射公式（以及 targetRow/targetSql/sourceRow/sourceSql 查库参数绑定）；严禁在 contextVars ($ctx)、routeCondition 或 idMappingOutput 中引用 $tgt",
                 "dagAndFastPath", "引擎自动按字段依赖做 DAG 拓扑排序（不受表格上下行顺序限制，自动检测并拦截循环依赖）；直接复用、字典翻译、decode 与分支规则链走纯 Java 零 Aviator 编译快路径",
-                "sandboxTip", "使用 mig_design_and_dryrun(action=\"evalExpr\", targetRows=[...]) 可直接传入本表已算出列样例值做单条试算"
+                "sandboxTip", "使用 mig_design_and_dryrun(action=\"evalExpr\", targetRows=[...]) 可直接传入新表已算出列样例值做单条试算"
         ));
         m.put("postSqls", McpSchemaBuilder.example(
                 "schema", "每个 TargetTableSpec 支持 postSqls 数组，每项含 {id?, name, phase:'PRE'|'POST', enabled:true, sql, onError:'FAIL_JOB'|'WARN_CONTINUE', runWhenZeroRows:false, timeoutSec:300}",
@@ -282,7 +282,7 @@ public class McpKnowledgeProvider {
                 "seqNext('TARGET_TABLE') -> 从目标表序列号段分配自增 Long ID（拆表共享时请放 contextVars！）",
                 "tableSeq('SEQ_CODE'[, padWidth]) -> 从项目配置的新库业务序列表按编码取号递增（若序列表配置了前缀列与编码位数列，单参 tableSeq('SEQ_CODE') 自动拼前缀并左补零；可选第 2 参 0..64 可覆盖补零位数），迁移完成后自动将最新数字序号回写到新库序列表",
                 "$ctx.变量名 -> 访问 contextVars 中按顺序算好的公共临时变量（适合 1:N 共享 ID 或复用整行查库结果）",
-                "$tgt.<TARGET_COL> -> 访问本目标表另一列已转换好的最终值（自动 DAG 拓扑排序，仅限目标表字段映射公式）"
+                "$tgt.<TARGET_COL> -> 访问新表另一列已转换好的最终值（自动 DAG 拓扑排序，仅限新表字段映射公式）"
         ));
         fn.put("lookupAndJson", Arrays.asList(
                 "dict('DICT_CODE', val [, defaultVal]) -> 字典码表翻译（自动兼容去尾空格匹配）",

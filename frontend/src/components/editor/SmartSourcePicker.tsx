@@ -152,7 +152,7 @@ const TAB_ITEMS: Array<{ id: PickerTab; label: string; desc: string; icon: React
   { id: 'PARENT_PK', label: '关联主表ID', desc: '取主表新主键', icon: <KeyRound size={14} strokeWidth={1.9} /> },
   { id: 'TARGET_LOOKUP', label: '查新库表', desc: '从新库查值', icon: <Search size={14} strokeWidth={1.9} /> },
   { id: 'SOURCE_LOOKUP', label: '查老库表', desc: '从老库查值', icon: <Database size={14} strokeWidth={1.9} /> },
-  { id: 'TARGET_DERIVE', label: '联动本表字段', desc: '按本表已算列推导', icon: <GitBranch size={14} strokeWidth={1.9} /> },
+  { id: 'TARGET_DERIVE', label: '联动新表字段', desc: '按新表已算列推导', icon: <GitBranch size={14} strokeWidth={1.9} /> },
   { id: 'ID_GEN', label: '自动生成ID', desc: '序列表 / 自增', icon: <Hash size={14} strokeWidth={1.9} /> },
   { id: 'CONST_EXPR', label: '固定值 / 公式', desc: '常量与自定义', icon: <Code2 size={14} strokeWidth={1.9} /> },
 ];
@@ -194,7 +194,7 @@ const DERIVE_OUTPUT_KIND_OPTIONS: Array<{ value: DeriveOutputKind; label: string
   { value: 'NULL', label: '置空' },
   { value: 'SELF_TGT', label: '沿用A原值' },
   { value: 'SOURCE_COL', label: '老表字段' },
-  { value: 'TARGET_COL', label: '本表字段' },
+  { value: 'TARGET_COL', label: '新表字段' },
   { value: 'EXPR', label: '公式' },
 ];
 
@@ -1631,12 +1631,12 @@ export default function SmartSourcePicker({
         deriveTargetCol.trim() ||
         (deriveMode === 'EXPR' ? extractTargetColRefs(deriveRawExpr)[0] || '' : '');
       if (!resolvedCol) {
-        message.warning('请先选择要依赖的本表目标字段');
+        message.warning('请先选择要依赖的新表字段');
         return;
       }
       const depField = derivableTargetFieldMap.get(resolvedCol.toLowerCase());
       if (depField?.wouldCycle) {
-        message.warning(depField.cycleReason || `依赖本表字段 ${resolvedCol} 会造成循环依赖`);
+        message.warning(depField.cycleReason || `依赖新表字段 ${resolvedCol} 会造成循环依赖`);
         return;
       }
 
@@ -1819,7 +1819,7 @@ export default function SmartSourcePicker({
         return;
       }
       if (!parentLocalCol.trim()) {
-        message.warning('请选择本表对应的老外键列');
+        message.warning('请选择老表对应的外键列');
         return;
       }
       onApply(
@@ -1912,7 +1912,7 @@ export default function SmartSourcePicker({
         if (c.valType === 'TARGET_COL') {
           const dep = derivableTargetFieldMap.get(c.val.trim().toLowerCase());
           if (dep?.wouldCycle) {
-            message.warning(dep.cycleReason || `匹配条件引用本表字段 ${c.val} 会造成循环依赖`);
+            message.warning(dep.cycleReason || `匹配条件引用新表字段 ${c.val} 会造成循环依赖`);
             return;
           }
         }
@@ -2191,7 +2191,7 @@ export default function SmartSourcePicker({
           <div className="ssp-reuse-banner">
             <div className="ssp-reuse-banner-title">
               <Zap size={13} strokeWidth={2.1} />
-              <span>本表已查过这些表，点一下直接复用（只查一次库）：</span>
+              <span>当前新表已查过这些表，点一下直接复用（只查一次库）：</span>
               <PickerHelpIcon helpKey="LOOKUP_REUSE" size={12} placement="bottomLeft" />
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
@@ -2376,7 +2376,7 @@ export default function SmartSourcePicker({
                       value={cond.valType}
                       options={[
                         { value: 'SOURCE_COL', label: '老表字段' },
-                        { value: 'TARGET_COL', label: '本表字段' },
+                        { value: 'TARGET_COL', label: '新表字段' },
                         { value: 'CONST', label: '固定值' },
                       ]}
                       onChange={(v) =>
@@ -2426,7 +2426,7 @@ export default function SmartSourcePicker({
                         size="small"
                         showSearch
                         style={{ flex: 1, minWidth: 130 }}
-                        placeholder="选本表已算目标列（$tgt.）"
+                        placeholder="选新表已算字段（$tgt.）"
                         value={cond.val || undefined}
                         filterOption={filterDualOption}
                         optionRender={renderDerivableTargetOption}
@@ -2492,7 +2492,7 @@ export default function SmartSourcePicker({
                 <div className="ssp-derive-lkp-hint">
                   <GitBranch size={13} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>
-                    条件引用本表目标列时按目标行计算结果查询（自动走 5 万条 LRU 缓存与小表全量预热，不走老库 SQL 下推）
+                    条件引用新表字段时按新表当前行计算结果查询（自动走 5 万条 LRU 缓存与小表全量预热，不走老库 SQL 下推）
                   </span>
                 </div>
               )}
@@ -2657,7 +2657,7 @@ export default function SmartSourcePicker({
                         checked={draft.autoDep}
                         onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
                       >
-                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
+                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑当前任务</span>
                       </Checkbox>
                       <PickerHelpIcon helpKey="LOOKUP_AUTO_DEP" size={12} placement="topRight" />
                     </span>
@@ -2899,7 +2899,7 @@ export default function SmartSourcePicker({
                         checked={draft.autoDep}
                         onChange={(e) => setDraft((prev) => ({ ...prev, autoDep: e.target.checked }))}
                       >
-                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑本表</span>
+                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 550 }}>自动先跑它再跑当前任务</span>
                       </Checkbox>
                       <PickerHelpIcon helpKey="LOOKUP_AUTO_DEP" size={12} placement="topRight" />
                     </span>
@@ -2944,7 +2944,7 @@ export default function SmartSourcePicker({
         ) : spec.kind === 'SELF_TGT' ? (
           <span
             className="readonly-field-box ssp-derive-readonly-chip mono"
-            title={deriveTargetCol ? `沿用 $tgt.${deriveTargetCol} 原值` : '沿用所选本表列原值'}
+            title={deriveTargetCol ? `沿用 $tgt.${deriveTargetCol} 原值` : '沿用所选新表字段原值'}
           >
             同 $tgt.{deriveTargetCol || 'A'}
           </span>
@@ -2968,7 +2968,7 @@ export default function SmartSourcePicker({
             size="small"
             showSearch
             style={{ flex: 1, minWidth: 112 }}
-            placeholder="选本表字段"
+            placeholder="选新表字段"
             value={spec.value || undefined}
             filterOption={filterDualOption}
             optionRender={renderDerivableTargetOption}
@@ -3071,7 +3071,7 @@ export default function SmartSourcePicker({
         <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
             <div className="form-section-title" style={{ marginBottom: 0 }}>
-              步骤 1 · 选择依赖的本表目标字段
+              步骤 1 · 选择依赖的新表字段
             </div>
             <PickerHelpIcon helpKey="TARGET_DERIVE_PERF" size={12} label="性能与执行顺序" placement="bottomRight" />
           </div>
@@ -3093,7 +3093,7 @@ export default function SmartSourcePicker({
               showSearch
               allowClear
               style={{ width: '100%' }}
-              placeholder="搜索本表已映射目标列（列名 / 注释 / 来源方式）"
+              placeholder="搜索新表已映射字段（列名 / 注释 / 来源方式）"
               value={deriveTargetCol || undefined}
               filterOption={filterDualOption}
               optionRender={renderDerivableTargetOption}
@@ -3404,7 +3404,7 @@ export default function SmartSourcePicker({
                         }));
                         onOpenQuickDict(
                           `${baseLabel.slice(0, 16)}码表`,
-                          `基于本表目标列 ${deriveTargetCol || ''} 联动翻译创建的字典`,
+                          `基于新表字段 ${deriveTargetCol || ''} 联动翻译创建的字典`,
                           seedItems,
                           (created) => {
                             if (created.dictCode) {
@@ -3486,7 +3486,7 @@ export default function SmartSourcePicker({
         {deriveMode === 'EXPR' && (
           <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
             <div className="ssp-field-label">
-              <span>自定义联动公式（输入 $tgt. 自动补全本表列，支持沙盒试算）</span>
+              <span>自定义联动公式（输入 $tgt. 自动补全新表字段，支持沙盒试算）</span>
             </div>
             <Suspense fallback={<Input.TextArea rows={3} disabled placeholder="加载公式编辑器..." />}>
               <ExpressionEditor
@@ -4056,7 +4056,7 @@ export default function SmartSourcePicker({
               <Row gutter={12}>
                 <Col span={14}>
                   <div className="ssp-field-label">
-                    <span>2. 本表对应的老外键列 *</span>
+                    <span>2. 老表对应的外键列 *</span>
                     <PickerHelpIcon helpKey="PARENT_LOCAL_COL" size={12} placement="topLeft" />
                   </div>
                   <Select
@@ -4101,7 +4101,7 @@ export default function SmartSourcePicker({
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                     <Checkbox checked={parentAutoDep} onChange={(e) => setParentAutoDep(e.target.checked)}>
                       <span style={{ fontSize: 'var(--fs-xs)' }}>
-                        自动先跑主表「{selectedParentProvider.jobName}」，再跑本表
+                        自动先跑主表「{selectedParentProvider.jobName}」，再跑当前任务
                       </span>
                     </Checkbox>
                     <PickerHelpIcon helpKey="PARENT_AUTO_DEP" size={12} placement="topRight" />
