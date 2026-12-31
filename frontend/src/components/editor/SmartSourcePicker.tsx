@@ -3936,9 +3936,9 @@ export default function SmartSourcePicker({
 
                   {excludedExplodeTables.length > 0 && (
                     <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                      注：已开启「行炸裂」的拆表（
+                      注：已开启「一拆多行」的拆表（
                       {excludedExplodeTables.map((x) => `表${x.targetIdx + 1} ${x.table}`).join('、')}
-                      ）每行产出多条记录，不能作为单值共享源头（但可引用非炸裂主表的主键）。
+                      ）每行产出多条记录，不能作为单值共享源头（但可引用常规主表的主键）。
                     </div>
                   )}
                 </div>
@@ -4374,7 +4374,7 @@ export default function SmartSourcePicker({
                 </div>
                 <div style={{ fontSize: 'var(--fs-xs)', color: isCurrentTargetRowExplode ? 'var(--status-amber-text)' : 'var(--text-muted)', paddingLeft: 24, marginTop: 3 }}>
                   {isCurrentTargetRowExplode
-                    ? '当前目标表已开启「行炸裂（一列拆多行）」，每条源记录会产出多行数据，主键必须每行独立生成，禁止提升为行级共享变量（避免多行主键重复冲突）。'
+                    ? '当前新表已开启「一拆多行」，每条源记录会产出多行数据，主键必须每行独立生成，禁止提升为行级共享变量（避免多行主键重复冲突）。'
                     : '勾选后，子表可以直接按老主键找到这里生成的新主键。'}
                 </div>
                 {!isCurrentTargetRowExplode && genExpose && (

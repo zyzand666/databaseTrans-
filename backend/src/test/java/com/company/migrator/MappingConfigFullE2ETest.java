@@ -91,7 +91,7 @@ import org.springframework.test.context.DynamicPropertySource;
  * - Scenario 2: Sharded (PK_RANGE / AUTO, 4 parallel shards) + Source JOIN + sourceWhere + LEFT JOIN Pushdown
  *   with colliding column names (ID, STATUS, NAME) across base, join, and lookup tables.
  * - Scenario 3: 1:N Multi-Target Split (拆表路由) with shared $ctx variables (_pk_*, _lkp_*, _src_*) across chunks.
- * - Scenario 4: Row Explode (行炸裂) with UUIDv7 PK + target/source lookups + strict validation + DryRun + Batch.
+ * - Scenario 4: Row Explode (一拆多行) with UUIDv7 PK + target/source lookups + strict validation + DryRun + Batch.
  * - Scenario 5: Windows Low-Pool / Same-DS / L2 Off-Heap Spill / Crash-Orphan Cleanup & IdMapStore cross-slice reopen.
  * - Scenario 6: DryRunExecutor diagnostics + RowXRayService + BucketFingerprintVerifyService + EngineTuningService round-trip.
  */
@@ -863,7 +863,7 @@ public class MappingConfigFullE2ETest {
     }
 
     // =========================================================================
-    // Scenario 4 — Row Explode (行炸裂) with UUIDv7 PK + Target & Source Lookups
+    // Scenario 4 — Row Explode (一拆多行) with UUIDv7 PK + Target & Source Lookups
     // =========================================================================
 
     @Test

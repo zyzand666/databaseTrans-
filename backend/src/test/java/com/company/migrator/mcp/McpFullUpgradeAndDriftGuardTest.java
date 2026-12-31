@@ -180,7 +180,7 @@ public class McpFullUpgradeAndDriftGuardTest {
         keywordExpectedTopics.put("迁前清洗", new LinkedHashSet<String>(Collections.singletonList("post_sql")));
         keywordExpectedTopics.put("查新库", new LinkedHashSet<String>(Collections.singletonList("smart_picker")));
         keywordExpectedTopics.put("查老库", new LinkedHashSet<String>(Collections.singletonList("smart_picker")));
-        keywordExpectedTopics.put("行炸裂", new LinkedHashSet<String>(Collections.singletonList("mapping_editor")));
+        keywordExpectedTopics.put("一拆多行", new LinkedHashSet<String>(Collections.singletonList("mapping_editor")));
         keywordExpectedTopics.put("极值体检", new LinkedHashSet<String>(Collections.singletonList("prepare_and_ddl")));
         keywordExpectedTopics.put("隐式外键", new LinkedHashSet<String>(Collections.singletonList("dag_and_batch")));
         keywordExpectedTopics.put("分桶核验", new LinkedHashSet<String>(Collections.singletonList("dirty_and_verify")));

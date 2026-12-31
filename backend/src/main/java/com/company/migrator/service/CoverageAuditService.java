@@ -642,7 +642,7 @@ public class CoverageAuditService {
                             for (String colKey : exHits) {
                                 addUsage(usagesByCol, colKey, job, jobEnabled, tgtTable,
                                         tgt.getRowExplode().getItemAlias(), "EXPLODE",
-                                        "列转行炸裂 (" + tgt.getRowExplode().getMode() + ")");
+                                        "列转多行 (" + tgt.getRowExplode().getMode() + ")");
                             }
                         }
                     }

@@ -64,9 +64,9 @@ public class McpKnowledgeProvider {
     public List<Map<String, Object>> listResources() {
         List<Map<String, Object>> list = new ArrayList<Map<String, Object>>();
         list.add(res("mig://guide/ui-playbook", "DB Migrator Web UI 操作手册目录索引", "覆盖全站菜单、四步工作台、SmartSourcePicker 7 大零代码模式、Pre/Post-SQL、业务序列表、核验排错的权威页面操作指引目录"));
-        list.add(res("mig://guide/dsl-schema", "MappingJobDsl 完整结构规范", "源表/联表/UNION/变量/目标表/字段映射/$tgt联动/Pre-Post-SQL/行炸裂/审阅标旗与写入策略字段定义"));
+        list.add(res("mig://guide/dsl-schema", "MappingJobDsl 完整结构规范", "源表/联表/UNION/变量/目标表/字段映射/$tgt联动/Pre-Post-SQL/一拆多行/审阅标旗与写入策略字段定义"));
         list.add(res("mig://guide/functions-and-transforms", "Aviator 57 个内置函数与 20+ 种数据清洗规则手册", "覆盖 ID 生成（含 tableSeq 与有序 UUIDv7）、空值分支（含 inList/isTruthy）、字符串、数值金额、日期时间、字典/维表/ID/跨库 SQL 反查与 JSON 提取"));
-        list.add(res("mig://guide/patterns", "复杂迁移编排范式模板集", "1:N 共享 $ctx.newId 拆表、$tgt 同表联动、tableSeq 分流防跳号、Pre/Post-SQL 双阶段清洗、跨库反查复用、N:1 JOIN/UNION 合表、跨任务 idLookup 外键还原、行炸裂、增量同步与 CUSTOM_SQL 分组轧差/树形递归范例"));
+        list.add(res("mig://guide/patterns", "复杂迁移编排范式模板集", "1:N 共享 $ctx.newId 拆表、$tgt 同表联动、tableSeq 分流防跳号、Pre/Post-SQL 双阶段清洗、跨库反查复用、N:1 JOIN/UNION 合表、跨任务 idLookup 外键还原、一拆多行、增量同步与 CUSTOM_SQL 分组轧差/树形递归范例"));
         list.add(res("mig://live/overview", "当前平台实时概览与数据源清单（脱敏）", "实时系统状态、项目数、任务数与可用数据源 ID/类型/默认 Schema"));
         return list;
     }

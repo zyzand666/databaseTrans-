@@ -90,7 +90,7 @@ public class DemoSandboxService {
                 req.setTargetDsId(tgtDs.getId());
                 req.setTargetSchema("modern");
                 req.setStatus("READY");
-                req.setRemark("内建本地 H2 演练沙箱：演示 JOIN 合表 + 1:N 纵拆 + 标签列转行炸裂 + 跨表新旧ID映射 + 脏数据精准隔离修复");
+                req.setRemark("内建本地 H2 演练沙箱：演示 JOIN 合表 + 1:N 纵拆 + 标签列转多行 + 跨表新旧ID映射 + 脏数据精准隔离修复");
                 project = projectService.create(req);
             } else {
                 existing.setSourceDsId(srcDs.getId());

@@ -104,7 +104,7 @@ const SHEET_GUIDE_CARDS = [
     name: '高级规则与变量',
     badge: '1:N / M:N 选填',
     tone: 'amber' as PillTone,
-    desc: '配置上下文共享变量 (CTX_VAR)、目标表条件分流与行炸裂 (TARGET_RULE) 及跨任务 ID 映射输出 (ID_MAP_OUT)。',
+    desc: '配置上下文共享变量 (CTX_VAR)、目标表条件分流与一拆多行 (TARGET_RULE) 及跨任务 ID 映射输出 (ID_MAP_OUT)。',
   },
   {
     index: 'Sheet 5',

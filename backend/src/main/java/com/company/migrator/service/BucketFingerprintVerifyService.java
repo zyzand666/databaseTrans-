@@ -342,7 +342,7 @@ public class BucketFingerprintVerifyService {
 
         // Guard conditions for 1:1 bucketable primary-key correspondence
         if (ts.getRowExplode() != null && ts.getRowExplode().isEnabled()) {
-            return markSkipped(res, "目标表启用了列转行炸裂，源与目标非 1:1 主键对应", tStart);
+            return markSkipped(res, "目标表启用了一拆多行（列转多行），源与目标非 1:1 主键对应", tStart);
         }
         String rc = ts.getRouteCondition();
         if (rc != null && !rc.trim().isEmpty() && !"true".equalsIgnoreCase(rc.trim())) {

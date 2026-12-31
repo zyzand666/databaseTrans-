@@ -1474,7 +1474,7 @@ public class ExcelMappingServiceTest {
         byte[] p2ValidationBytes = buildCustomWorkbook(
                 new String[][]{
                         {"TR_BAD", "非法清洗器任务", "SINGLE", "SRC_CUST", "t0", "", "", "TGT_CUST", "AUTO", "NONE", "", ""},
-                        {"TR_GOOD", "小写清洗器与PK和炸裂对齐", "JOIN", "SRC_CUST", "t0", "", "", "TGT_CUST_TAG", "AUTO", "NONE", "", ""},
+                        {"TR_GOOD", "小写清洗器与PK和拆行对齐", "JOIN", "SRC_CUST", "t0", "", "", "TGT_CUST_TAG", "AUTO", "NONE", "", ""},
                         {"UNION_NO_COL", "缺UNION_COL任务", "UNION", "", "t0", "", "", "TGT_LOG", "AUTO", "NONE", "", ""},
                         {"BAD_SINGLE_ALIAS", "非法单表别名", "SINGLE", "SRC_CUST", "1bad;drop", "", "", "TGT_CUST", "AUTO", "NONE", "", ""}
                 },

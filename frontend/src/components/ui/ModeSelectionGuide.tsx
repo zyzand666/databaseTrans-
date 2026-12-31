@@ -37,7 +37,7 @@ export const MODE_GUIDE_ROWS: ModeGuideRow[] = [
   },
   {
     key: '1toN',
-    scenario: '一个老表拆成多个新表（纵拆 / 条件分流 / 列转行炸裂）',
+    scenario: '一个老表拆成多个新表（纵拆 / 条件分流 / 列转多行）',
     example: '如：一张大票据表 → 票面主表 + 出票人表',
     sourceMode: 'SINGLE',
     sourceModeLabel: '单表',

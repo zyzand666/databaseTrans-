@@ -58,7 +58,7 @@ const USAGE_BADGE: Record<string, { label: string; tone: PillTone }> = {
   DICT: { label: '字典转换', tone: 'blue' },
   EXPR: { label: '表达式', tone: 'violet' },
   CTX: { label: '公共变量', tone: 'violet' },
-  EXPLODE: { label: '列转行炸裂', tone: 'violet' },
+  EXPLODE: { label: '列转多行', tone: 'violet' },
   ID_MAP: { label: 'ID映射', tone: 'blue' },
   CONDITION: { label: '仅条件引用', tone: 'amber' },
 };

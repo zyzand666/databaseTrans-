@@ -306,7 +306,7 @@ public class ExcelMappingService {
         sJobs.writeRow(jr++, new String[]{
                 "SAMPLE_1TON_SPLIT", "示例3-合同一拆二与标签拆行", "SINGLE", "OLD_CONTRACT", "t0",
                 "", "", "NEW_CONTRACT_MAIN, NEW_CONTRACT_TAG", "AUTO", "NONE",
-                "", "1:N 一表拆两表 + seqNext 主键共享 + 条件路由 + 行炸裂拆行 + 新旧主键对照沉淀"
+                "", "1:N 一表拆两表 + seqNext 主键共享 + 条件路由 + 一拆多行 + 新旧主键对照沉淀"
         });
         sRules.writeRow(rr++, new String[]{
                 "SAMPLE_1TON_SPLIT", "CTX_VAR", "newId",

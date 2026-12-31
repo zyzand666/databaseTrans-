@@ -105,7 +105,7 @@ const REF_KIND_META: Record<string, { label: string; tone: PillTone; stroke: str
   DICT: { label: '字典翻译', tone: 'blue', stroke: 'var(--accent-blue)' },
   EXPR: { label: '公式计算', tone: 'violet', stroke: 'var(--status-violet)' },
   CTX_VAR: { label: '$ctx 变量', tone: 'violet', stroke: 'var(--status-violet)' },
-  EXPLODE: { label: '行炸裂', tone: 'violet', stroke: 'var(--status-violet)' },
+  EXPLODE: { label: '一拆多行', tone: 'violet', stroke: 'var(--status-violet)' },
   ID_LOOKUP: { label: 'ID 对照', tone: 'blue', stroke: 'var(--accent-blue)' },
   TARGET_LOOKUP: { label: '目标反查', tone: 'blue', stroke: 'var(--accent-blue)' },
   CONST: { label: '常量', tone: 'amber', stroke: 'var(--status-amber)' },

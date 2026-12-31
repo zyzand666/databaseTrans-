@@ -64,7 +64,7 @@ public class McpUiPlaybookProvider {
         labels.put("datasources", "数据库连接管理、SSH 隧道与元数据缓存");
         labels.put("dicts", "代码字典映射与导入导出");
         labels.put("prepare_and_ddl", "批次创建/克隆与 Step 01 准备、体检、DDL 迁移");
-        labels.put("mapping_editor", "映射编辑器：源模式、行炸裂、试跑、魔术填充与快照");
+        labels.put("mapping_editor", "映射编辑器：源模式、一拆多行、试跑、魔术填充与快照");
         labels.put("smart_picker", "SmartSourcePicker 7 大零代码取值模式详解");
         labels.put("post_sql", "目标表迁前清洗 Pre-SQL 与迁后清洗 Post-SQL");
         labels.put("table_seq", "业务序列表（tableSeq）配置与自动回写");
@@ -866,24 +866,24 @@ public class McpUiPlaybookProvider {
         list.add(new PlaybookGuide(
                 "editor_row_explode_and_route",
                 "mapping_editor",
-                "行炸裂（一列拆多行 / 宽表多列转多行）与条件写入分流（routeCondition）",
+                "一拆多行（一列拆多行 / 宽表多列转多行）与条件写入分流（routeCondition）",
                 "需要将逗号分隔标签列（如 A,B,C）拆成多行写入明细表、把宽表多列（如 PHONE_1/2/3）纵向转多行，或 1:N 拆表时按条件决定哪些行写入哪张目标表时使用。",
                 "映射编辑器 → 选中对应目标表 Tab → 展开策略栏「进阶规则」（条件写入 / 一列拆多行）",
-                Arrays.asList("行炸裂", "rowExplode", "逗号拆分", "SPLIT_STR", "多列转多行", "Unpivot", "COLUMNS", "条件写入", "分流", "routeCondition", "$explodeIdx", "$explodeCol"),
+                Arrays.asList("一拆多行", "列转多行", "rowExplode", "逗号拆分", "SPLIT_STR", "多列转多行", "Unpivot", "COLUMNS", "条件写入", "分流", "routeCondition", "$explodeIdx", "$explodeCol"),
                 Arrays.asList(
                         step("配置「条件写入 (routeCondition)」实现分流",
                                 "在目标表策略栏展开「进阶规则」→ 填写「条件写入」Aviator 布尔表达式（默认 true 表示全量写入）",
                                 "示例：t0.ORDER_TYPE == '01' && isNotBlank(t0.EXT_NO)；判空务必用 nil 而非 SQL 的 IS NOT NULL"),
-                        step("开启「行炸裂 (一列拆多行)」并选择拆分模式",
-                                "在目标表「进阶规则」开启「行炸裂」开关 → 选择「分隔符拆分 (SPLIT_STR)」或「多列转多行 (Unpivot)」",
+                        step("开启「一拆多行」并选择拆分模式",
+                                "在目标表「进阶规则」开启「一拆多行」开关 → 选择「分隔符拆分 (SPLIT_STR)」或「多列转多行 (Unpivot)」",
                                 "SPLIT_STR：选 1 个源列（如 t0.TAGS）并填分隔符（如 ,）；多列转多行 (Unpivot)：多选多个宽表列（如 t0.TEL1, t0.TEL2, t0.TEL3）；建议勾选「跳过空值」"),
-                        step("在目标列公式中引用炸裂出来的元素与内置变量",
+                        step("在目标列公式中引用拆分出的元素与内置变量",
                                 "填写「元素变量名 (itemAlias，默认 item)」，然后在明细字段映射公式中使用该变量名",
                                 "可直接引用 item（当前拆分值）、$explodeIdx（0 开始的拆分序号）、$explodeCol（COLUMNS 模式下的源列名）")
                 ),
                 Arrays.asList(
-                        "开启行炸裂的目标表，1 条源记录会变成多条明细行，因此其自身主键必须每行独立生成（如 snowflake() / uuid7_32() / seqNext()），不能直接填主表主键，而应把主表新主键填入外键列（如 MAIN_ID）。",
-                        "已开启行炸裂的拆表，其自身主键不可被其他目标表反向共享复用。"
+                        "开启一拆多行的目标表，1 条源记录会变成多条明细行，因此其自身主键必须每行独立生成（如 snowflake() / uuid7_32() / seqNext()），不能直接填主表主键，而应把主表新主键填入外键列（如 MAIN_ID）。",
+                        "已开启一拆多行的拆表，其自身主键不可被其他目标表反向共享复用。"
                 ),
                 Arrays.asList("mig_create_mapping_job", "mig_update_mapping_job", "mig_design_and_dryrun")
         ));
@@ -971,10 +971,10 @@ public class McpUiPlaybookProvider {
         list.add(new PlaybookGuide(
                 "picker_split_shared_pk",
                 "smart_picker",
-                "SmartSourcePicker 模式 3：1 拆多表跨目标表共用主键 / 公式（行炸裂防护与分流防跳号）",
+                "SmartSourcePicker 模式 3：1 拆多表跨目标表共用主键 / 公式（拆行防冲突与分流防跳号）",
                 "1 张老表拆成多张新表（如合同主表 + 付款计划表 + 发票明细表），表 2/表 3 需要直接共用表 1（或表 2）刚生成的新主键、单号或手写公式结果时使用。",
                 "映射编辑器（多目标表 1:N/M:N 任务）→ 切到第 2/3 张目标表 Tab → 点外键/主键行的「取值来源」→「关联主表ID」页签顶部「本任务 1 拆多表快捷共用」区",
-                Arrays.asList("1拆多表", "一表拆多表", "共用主键", "跨目标表", "拆表共用", "行炸裂防护", "分流防跳号", "$ctx", "公共变量"),
+                Arrays.asList("1拆多表", "一表拆多表", "共用主键", "跨目标表", "拆表共用", "一拆多行防护", "分流防跳号", "$ctx", "公共变量"),
                 Arrays.asList(
                         step("先在表 1（或上游拆表）配好新主键或公式",
                                 "在第 1 张目标表的主键列用「自动生成ID」（如业务序列表/雪花ID/有序UUIDv7/纯数字自增）或「固定值/公式」配好生成规则",
@@ -982,8 +982,8 @@ public class McpUiPlaybookProvider {
                         step("在表 2/表 3 零代码一键共用表 1 的新主键或公式",
                                 "切到表 2（NEW_CONTRACT_EXT）的外键列（如 CONTRACT_ID）→ 打开「取值来源」→ 切到「关联主表ID」页签 → 在顶部「本任务 1 拆多表快捷共用（点一下直接复用）」直接点击「表1.ID」",
                                 "系统自动将表 1 的生成规则提升到公共临时变量 $ctx，表 1 与表 2 自动同时引用同一个 $ctx 变量，保证主子表 ID 100% 一致；支持表1→表2→表3 多级传递"),
-                        step("理解行炸裂防护与分流防跳号守卫",
-                                "若表 2 开启了「行炸裂」，表 2 的外键列可以引用表 1 的新主键，但表 2 自身主键禁止反向共享给其他表（界面会自动拦截提示）",
+                        step("理解一拆多行防护与分流防跳号守卫",
+                                "若表 2 开启了「一拆多行」，表 2 的外键列可以引用表 1 的新主键，但表 2 自身主键禁止反向共享给其他表（界面会自动拦截提示）",
                                 "若源拆表配置了「条件写入 (routeCondition)」且使用业务序列表/自增发号，系统会自动包一层分流防跳号守卫 ifElse(条件, tableSeq('CODE'), nil)，不满足条件的源行绝不消耗序号")
                 ),
                 Arrays.asList(
