@@ -43,6 +43,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import lombok.Data;
@@ -60,6 +61,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Slf4j
 @Service
 public class ProjectService {
+    private static final int IN_CLAUSE_CHUNK_SIZE = 500;
     private static final List<String> STATUS_GROUP_ACTIVE = Collections.unmodifiableList(
             Arrays.asList("RUNNING", "ACTIVE", "READY", "DRAFT"));
     private static final List<String> STATUS_GROUP_DONE = Collections.unmodifiableList(
@@ -240,10 +242,12 @@ public class ProjectService {
         return req;
     }
 
+    @Transactional
     public MigProject update(Long id, MigProject req) {
         return update(id, req, true);
     }
 
+    @Transactional
     public MigProject update(Long id, MigProject req, boolean verifyDatasources) {
         if (req == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "迁移批次参数不能为空");
@@ -473,25 +477,34 @@ public class ProjectService {
         if (targetModuleId != null) {
             ensureModuleExists(targetModuleId);
         }
-        List<MigProject> existingList = projectMapper.selectBatchIds(orderedUniqueIds);
-        Set<Long> validIds = new HashSet<Long>();
-        if (existingList != null) {
-            for (MigProject p : existingList) {
-                if (p != null && p.getId() != null) {
-                    validIds.add(p.getId());
+        List<Long> idList = new ArrayList<Long>(orderedUniqueIds);
+        Map<Long, MigProject> existingById = new HashMap<Long, MigProject>(idList.size() * 2);
+        for (int i = 0; i < idList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+            List<Long> chunk = idList.subList(i, Math.min(idList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+            List<MigProject> part = projectMapper.selectBatchIds(chunk);
+            if (part != null) {
+                for (MigProject p : part) {
+                    if (p != null && p.getId() != null) {
+                        existingById.put(p.getId(), p);
+                    }
                 }
             }
         }
-        if (validIds.isEmpty()) {
+        List<Long> idsToMove = new ArrayList<Long>();
+        for (Long pid : orderedUniqueIds) {
+            MigProject existing = existingById.get(pid);
+            if (existing == null || Objects.equals(existing.getModuleId(), targetModuleId)) {
+                continue;
+            }
+            idsToMove.add(pid);
+        }
+        if (idsToMove.isEmpty()) {
             return 0;
         }
         int nextOrder = nextSortOrderInModule(targetModuleId);
         LocalDateTime now = LocalDateTime.now();
         int moved = 0;
-        for (Long pid : orderedUniqueIds) {
-            if (!validIds.contains(pid)) {
-                continue;
-            }
+        for (Long pid : idsToMove) {
             projectMapper.update(null, new LambdaUpdateWrapper<MigProject>()
                     .eq(MigProject::getId, pid)
                     .set(MigProject::getModuleId, targetModuleId)
@@ -499,7 +512,9 @@ public class ProjectService {
                     .set(MigProject::getUpdatedAt, now));
             moved++;
         }
-        invalidateSystemCountsCache();
+        if (moved > 0) {
+            invalidateSystemCountsCache();
+        }
         return moved;
     }
 
@@ -526,6 +541,8 @@ public class ProjectService {
                     .set(MigProject::getUpdatedAt, now);
             if (moduleId != null) {
                 uw.eq(MigProject::getModuleId, moduleId);
+            } else {
+                uw.isNull(MigProject::getModuleId);
             }
             projectMapper.update(null, uw);
         }
@@ -1227,7 +1244,9 @@ public class ProjectService {
                 true);
 
         Long targetModuleId = null;
-        if (req.getModuleId() != null) {
+        if (Boolean.TRUE.equals(req.getClearModule())) {
+            targetModuleId = null;
+        } else if (req.getModuleId() != null) {
             ensureModuleExists(req.getModuleId());
             targetModuleId = req.getModuleId();
         } else if (srcProject.getModuleId() != null
@@ -1492,6 +1511,7 @@ public class ProjectService {
         private String projectCode;
         private String projectName;
         private Long moduleId;
+        private Boolean clearModule;
         private Long sourceDsId;
         private Long targetDsId;
         private String sourceSchema;

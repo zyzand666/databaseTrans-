@@ -5,6 +5,8 @@ import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.config.MetaStoreSchemaInitializer;
 import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.controller.OverviewController;
+import com.company.migrator.controller.SystemController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -19,6 +21,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
+import org.springframework.beans.factory.ObjectProvider;
 
 class MetaBackupServiceTest {
 
@@ -217,6 +220,104 @@ class MetaBackupServiceTest {
                 Assertions.assertThrows(Exception.class, () -> svc.updateConfig(badCfg));
             } finally {
                 svc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testSelectiveRestoreRemapsModuleCodeConflictRestoresModuleDefaultDsAndInvalidatesCaches() throws Exception {
+        AuditLogService auditLog = Mockito.mock(AuditLogService.class);
+        OverviewController overviewMock = Mockito.mock(OverviewController.class);
+        SystemController systemMock = Mockito.mock(SystemController.class);
+        ObjectProvider<OverviewController> overviewProvider = Mockito.mock(ObjectProvider.class);
+        ObjectProvider<SystemController> systemProvider = Mockito.mock(ObjectProvider.class);
+        Mockito.when(overviewProvider.getIfAvailable()).thenReturn(overviewMock);
+        Mockito.when(systemProvider.getIfAvailable()).thenReturn(systemMock);
+
+        try (HikariDataSource pool = createMemoryH2Pool("backup_module_conflict")) {
+            try (Connection conn = pool.getConnection(); Statement st = conn.createStatement()) {
+                seedCoreRows(conn);
+                // Seed a dedicated module default datasource (id=3) not used directly by project 10
+                st.execute("INSERT INTO migzyz_datasource (id, name, role, db_type, jdbc_url, username, password_enc, deleted) "
+                        + "VALUES (3, '模块默认源库', 'SOURCE', 'ORACLE', 'jdbc:oracle:thin:@//127.0.0.1:1521/mod', 'ms', 'enc3', 0)");
+                st.execute("INSERT INTO migzyz_business_module (id, module_code, name, color_tone, sort_order, default_source_ds_id, default_source_schema, deleted) "
+                        + "VALUES (50, 'MOD_CORE', '核心业务模块', 'indigo', 1, 3, 'MOD_SCH', 0)");
+                st.execute("UPDATE migzyz_project SET module_id = 50 WHERE id = 10");
+            }
+
+            MetaStoreConfig cfg = new MetaStoreConfig();
+            cfg.setStorageType("EMBEDDED_H2");
+            cfg.setDbType("H2");
+            cfg.setJdbcUrl(pool.getJdbcUrl());
+            HotSwappableControlDataSource controlDs = new HotSwappableControlDataSource(pool, cfg);
+            MigratorProperties props = new MigratorProperties();
+            props.setWorkDir(tempDir.toAbsolutePath().toString());
+            props.setDriversDir(tempDir.resolve("drivers").toAbsolutePath().toString());
+            WorkDirManager workDirManager = new WorkDirManager(props);
+            workDirManager.initDirectories();
+
+            MetaBackupService svc = new MetaBackupService(
+                    controlDs, workDirManager, null, new ObjectMapper(), auditLog,
+                    null, overviewProvider, systemProvider);
+            MetaBackupService.BackupConfig bCfg = new MetaBackupService.BackupConfig();
+            bCfg.setEnabled(false);
+            bCfg.setMaxRetainCount(5);
+            bCfg.setIntervalMinutes(30);
+            bCfg.setBackupOnChange(false);
+            svc.updateConfig(bCfg);
+
+            try {
+                MetaBackupService.BackupTriggerResult snap = svc.createBackup("MANUAL", "含模块基线", true);
+
+                // Simulate: module 50 and datasource 3 were deleted, then a new module id=888 was created with SAME module_code='MOD_CORE'
+                // and a brand new active project id=20 was assigned to module 888!
+                try (Connection conn = pool.getConnection(); Statement st = conn.createStatement()) {
+                    st.execute("DELETE FROM migzyz_project WHERE id = 10");
+                    st.execute("DELETE FROM migzyz_business_module WHERE id = 50");
+                    st.execute("DELETE FROM migzyz_datasource WHERE id = 3");
+                    st.execute("INSERT INTO migzyz_business_module (id, module_code, name, color_tone, sort_order, deleted) "
+                            + "VALUES (888, 'MOD_CORE', '重建的核心模块', 'blue', 2, 0)");
+                    st.execute("INSERT INTO migzyz_project (id, project_code, name, module_id, source_ds_id, source_schema, target_ds_id, target_schema, status, deleted) "
+                            + "VALUES (20, 'PRJ_NEW', '新建项目20', 888, 1, 'OLD_SCH', 2, 'NEW_SCH', 'ACTIVE', 0)");
+                }
+
+                // Selective restore of project 10 must:
+                // (1) remap project 20's module_id from 888 -> 50 (never orphaned!),
+                // (2) restore module 50 and its default datasource id=3,
+                // (3) invalidate OverviewController & SystemController caches
+                MetaBackupService.RestoreReq req = new MetaBackupService.RestoreReq();
+                req.setMode("SELECTIVE");
+                req.setProjectIds(Collections.singletonList(10L));
+                req.setIncludeDatasources(true);
+
+                MetaBackupService.RestoreResult rr = svc.restoreBackup(snap.getBackupId(), req);
+                Assertions.assertEquals(1L, rr.getTableCounts().get("MIGZYZ_BUSINESS_MODULE").longValue());
+                Assertions.assertEquals(3L, rr.getTableCounts().get("MIGZYZ_DATASOURCE").longValue(),
+                        "Should restore project source/target DS (1, 2) AND module default DS (3)");
+
+                // Verify module 888 was replaced by module 50 and project 20 was remapped to 50 (NOT orphaned!)
+                Assertions.assertEquals(1L, queryCount(pool, "migzyz_business_module"));
+                Assertions.assertEquals(Long.valueOf(50L), queryProjectModuleId(pool, 10L));
+                Assertions.assertEquals(Long.valueOf(50L), queryProjectModuleId(pool, 20L));
+                Assertions.assertEquals(3L, queryCount(pool, "migzyz_datasource"));
+
+                Mockito.verify(overviewMock, Mockito.times(1)).invalidateCache();
+                Mockito.verify(systemMock, Mockito.times(1)).invalidateCountsCache();
+            } finally {
+                svc.shutdown();
+            }
+        }
+    }
+
+    private Long queryProjectModuleId(HikariDataSource pool, long projectId) throws Exception {
+        try (Connection c = pool.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT module_id FROM migzyz_project WHERE id = ?")) {
+            ps.setLong(1, projectId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                long v = rs.getLong(1);
+                return rs.wasNull() ? null : Long.valueOf(v);
             }
         }
     }

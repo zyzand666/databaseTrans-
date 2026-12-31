@@ -41,6 +41,7 @@ type RangePickerValue = React.ComponentProps<typeof DatePicker.RangePicker>['val
 
 const MODULE_OPTIONS = [
   { value: 'DATASOURCE', label: '数据源 (DATASOURCE)' },
+  { value: 'MODULE', label: '业务模块 (MODULE)' },
   { value: 'PROJECT', label: '迁移批次 (PROJECT)' },
   { value: 'JOB', label: '映射任务 (JOB)' },
   { value: 'BATCH', label: '执行记录 (BATCH)' },
@@ -59,6 +60,7 @@ const MODULE_OPTIONS = [
 
 const MODULE_TONE: Record<string, PillTone> = {
   DATASOURCE: 'neutral',
+  MODULE: 'blue',
   PROJECT: 'blue',
   JOB: 'violet',
   BATCH: 'green',
@@ -77,6 +79,7 @@ const MODULE_TONE: Record<string, PillTone> = {
 
 const MODULE_LABEL: Record<string, string> = {
   DATASOURCE: '数据源',
+  MODULE: '业务模块',
   PROJECT: '迁移批次',
   JOB: '映射任务',
   BATCH: '执行记录',
@@ -102,9 +105,11 @@ interface ActionMeta {
 
 const ACTION_CATALOG: ActionMeta[] = [
   // 通用与生命周期
-  { code: 'CREATE', label: '新建', tone: 'green', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT'] },
-  { code: 'UPDATE', label: '更新', tone: 'blue', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT'] },
-  { code: 'DELETE', label: '删除', tone: 'red', modules: ['DATASOURCE', 'PROJECT', 'JOB', 'DICT', 'META_BACKUP'] },
+  { code: 'CREATE', label: '新建', tone: 'green', modules: ['DATASOURCE', 'MODULE', 'PROJECT', 'JOB', 'DICT'] },
+  { code: 'UPDATE', label: '更新', tone: 'blue', modules: ['DATASOURCE', 'MODULE', 'PROJECT', 'JOB', 'DICT'] },
+  { code: 'DELETE', label: '删除', tone: 'red', modules: ['DATASOURCE', 'MODULE', 'PROJECT', 'JOB', 'DICT', 'META_BACKUP'] },
+  { code: 'MOVE_MODULE', label: '调整所属模块', tone: 'blue', modules: ['PROJECT'] },
+  { code: 'REORDER', label: '调整顺序', tone: 'neutral', modules: ['MODULE', 'PROJECT'] },
   { code: 'CLONE', label: '克隆', tone: 'violet', modules: ['PROJECT', 'JOB'] },
   { code: 'RESTORE', label: '回收站恢复', tone: 'green', modules: ['PROJECT', 'JOB'] },
   { code: 'PURGE', label: '永久删除', tone: 'red', modules: ['PROJECT'] },

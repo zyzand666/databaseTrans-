@@ -1,14 +1,18 @@
 package com.company.migrator.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.migrator.common.AesGcmCryptoUtil;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.controller.SystemController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.datasource.SshTunnelConfig;
+import com.company.migrator.entity.MigBusinessModule;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigBusinessModuleMapper;
 import com.company.migrator.mapper.MigDatasourceMapper;
 import com.company.migrator.mapper.MigProjectMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -22,6 +26,7 @@ import java.util.regex.Pattern;
 import lombok.Data;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -36,21 +41,27 @@ public class DatasourceService {
 
     private final MigDatasourceMapper mapper;
     private final MigProjectMapper projectMapper;
+    private final MigBusinessModuleMapper businessModuleMapper;
     private final DynamicDataSourceManager dsManager;
     private final AesGcmCryptoUtil cryptoUtil;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<SystemController> systemControllerProvider;
+    private final ObjectProvider<OverviewController> overviewControllerProvider;
 
     public DatasourceService(MigDatasourceMapper mapper, MigProjectMapper projectMapper,
+                             MigBusinessModuleMapper businessModuleMapper,
                              DynamicDataSourceManager dsManager, AesGcmCryptoUtil cryptoUtil,
                              ObjectMapper objectMapper,
-                             ObjectProvider<SystemController> systemControllerProvider) {
+                             ObjectProvider<SystemController> systemControllerProvider,
+                             ObjectProvider<OverviewController> overviewControllerProvider) {
         this.mapper = mapper;
         this.projectMapper = projectMapper;
+        this.businessModuleMapper = businessModuleMapper;
         this.dsManager = dsManager;
         this.cryptoUtil = cryptoUtil;
         this.objectMapper = objectMapper;
         this.systemControllerProvider = systemControllerProvider;
+        this.overviewControllerProvider = overviewControllerProvider;
     }
 
     public List<MigDatasource> listAll() {
@@ -107,6 +118,7 @@ public class DatasourceService {
         return existing;
     }
 
+    @Transactional
     public void delete(Long id) {
         Long refCount = projectMapper.selectCount(
                 new LambdaQueryWrapper<MigProject>()
@@ -116,9 +128,26 @@ public class DatasourceService {
         if (refCount != null && refCount > 0) {
             throw new BizException(ErrorCode.INVALID_PARAM, "该数据源正被迁移项目引用，无法删除");
         }
+        int clearedModules = 0;
+        if (businessModuleMapper != null) {
+            LocalDateTime now = LocalDateTime.now();
+            clearedModules += businessModuleMapper.update(null, new LambdaUpdateWrapper<MigBusinessModule>()
+                    .eq(MigBusinessModule::getDefaultSourceDsId, id)
+                    .set(MigBusinessModule::getDefaultSourceDsId, null)
+                    .set(MigBusinessModule::getDefaultSourceSchema, null)
+                    .set(MigBusinessModule::getUpdatedAt, now));
+            clearedModules += businessModuleMapper.update(null, new LambdaUpdateWrapper<MigBusinessModule>()
+                    .eq(MigBusinessModule::getDefaultTargetDsId, id)
+                    .set(MigBusinessModule::getDefaultTargetDsId, null)
+                    .set(MigBusinessModule::getDefaultTargetSchema, null)
+                    .set(MigBusinessModule::getUpdatedAt, now));
+        }
         mapper.deleteById(id);
         dsManager.evict(id);
         invalidateSystemCountsCache();
+        if (clearedModules > 0) {
+            invalidateOverviewCache();
+        }
     }
 
     public DynamicDataSourceManager.TestConnectionResult test(DatasourceUpsertReq req) {
@@ -172,6 +201,17 @@ public class DatasourceService {
                         "无法将数据源用途改为「目标库(TARGET)」：当前正被以下项目作为来源库引用："
                                 + formatProjectRefs(sourceRefs));
             }
+            if (businessModuleMapper != null) {
+                List<MigBusinessModule> modSrcRefs = businessModuleMapper.selectList(
+                        new LambdaQueryWrapper<MigBusinessModule>()
+                                .select(MigBusinessModule::getId, MigBusinessModule::getName, MigBusinessModule::getModuleCode)
+                                .eq(MigBusinessModule::getDefaultSourceDsId, datasourceId));
+                if (modSrcRefs != null && !modSrcRefs.isEmpty()) {
+                    throw new BizException(ErrorCode.INVALID_PARAM,
+                            "无法将数据源用途改为「目标库(TARGET)」：当前正被以下业务模块设为默认来源库："
+                                    + formatModuleRefs(modSrcRefs));
+                }
+            }
         } else if ("SOURCE".equals(newRole)) {
             List<MigProject> targetRefs = projectMapper.selectList(
                     new LambdaQueryWrapper<MigProject>()
@@ -182,7 +222,37 @@ public class DatasourceService {
                         "无法将数据源用途改为「来源库(SOURCE)」：当前正被以下项目作为目标库引用："
                                 + formatProjectRefs(targetRefs));
             }
+            if (businessModuleMapper != null) {
+                List<MigBusinessModule> modTgtRefs = businessModuleMapper.selectList(
+                        new LambdaQueryWrapper<MigBusinessModule>()
+                                .select(MigBusinessModule::getId, MigBusinessModule::getName, MigBusinessModule::getModuleCode)
+                                .eq(MigBusinessModule::getDefaultTargetDsId, datasourceId));
+                if (modTgtRefs != null && !modTgtRefs.isEmpty()) {
+                    throw new BizException(ErrorCode.INVALID_PARAM,
+                            "无法将数据源用途改为「来源库(SOURCE)」：当前正被以下业务模块设为默认目标库："
+                                    + formatModuleRefs(modTgtRefs));
+                }
+            }
         }
+    }
+
+    private static String formatModuleRefs(List<MigBusinessModule> modules) {
+        StringBuilder sb = new StringBuilder();
+        int limit = Math.min(modules.size(), 5);
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            MigBusinessModule m = modules.get(i);
+            String label = (m.getName() != null && !m.getName().trim().isEmpty())
+                    ? m.getName().trim()
+                    : (m.getModuleCode() != null ? m.getModuleCode() : ("ID=" + m.getId()));
+            sb.append("「").append(label).append("」");
+        }
+        if (modules.size() > limit) {
+            sb.append(" 等共 ").append(modules.size()).append(" 个业务模块");
+        }
+        return sb.toString();
     }
 
     private static String formatProjectRefs(List<MigProject> projects) {
@@ -218,6 +288,25 @@ public class DatasourceService {
                 @Override
                 public void afterCommit() {
                     sc.invalidateCountsCache();
+                }
+            });
+        }
+    }
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
                 }
             });
         }

@@ -344,7 +344,7 @@ export default function OverviewMonitorPage() {
     }
   }, [moduleFilter, moduleMetaById]);
 
-  const statusCounts = useMemo(() => {
+  const globalStatusCounts = useMemo(() => {
     let running = 0;
     let success = 0;
     let warning = 0;
@@ -358,13 +358,31 @@ export default function OverviewMonitorPage() {
     return { running, success, warning, notStarted };
   }, [allItems]);
 
-  const warningBatchCount = Math.max(statusCounts.warning, summary?.warningBatches ?? 0);
+  const warningBatchCount = Math.max(globalStatusCounts.warning, summary?.warningBatches ?? 0);
+
+  const moduleScopedItems = useMemo(() => {
+    if (moduleFilter === 'ALL') return allItems;
+    if (moduleFilter === UNGROUPED_KEY) return allItems.filter((item) => !item.moduleId);
+    return allItems.filter((item) => item.moduleId === moduleFilter);
+  }, [allItems, moduleFilter]);
+
+  const statusCounts = useMemo(() => {
+    let running = 0;
+    let success = 0;
+    let warning = 0;
+    let notStarted = 0;
+    for (const item of moduleScopedItems) {
+      if (isRunningStatus(item.status)) running += 1;
+      if (item.status === 'SUCCESS') success += 1;
+      if (isWarningItem(item)) warning += 1;
+      if (item.status === 'NOT_STARTED' || item.status === 'CANCELLED') notStarted += 1;
+    }
+    return { running, success, warning, notStarted };
+  }, [moduleScopedItems]);
 
   const filteredItems = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
-    return allItems.filter((item) => {
-      if (moduleFilter === UNGROUPED_KEY && item.moduleId) return false;
-      if (moduleFilter !== 'ALL' && moduleFilter !== UNGROUPED_KEY && item.moduleId !== moduleFilter) return false;
+    return moduleScopedItems.filter((item) => {
       if (statusFilter === 'RUNNING' && !isRunningStatus(item.status)) return false;
       if (statusFilter === 'SUCCESS' && item.status !== 'SUCCESS') return false;
       if (statusFilter === 'WARNING' && !isWarningItem(item)) return false;
@@ -384,7 +402,7 @@ export default function OverviewMonitorPage() {
         (item.moduleOwner || mod?.owner || '').toLowerCase().includes(kw)
       );
     });
-  }, [allItems, moduleFilter, statusFilter, keyword, moduleMetaById]);
+  }, [moduleScopedItems, statusFilter, keyword, moduleMetaById]);
 
   const moduleGroups = useMemo<ModuleGroupBucket[]>(() => {
     const buckets = new Map<string, BatchProgressItem[]>();
@@ -410,16 +428,28 @@ export default function OverviewMonitorPage() {
       const completedBatches = sorted.filter((b) => b.status === 'SUCCESS').length;
       const runningBatches = sorted.filter((b) => isRunningStatus(b.status)).length;
       const warningBatches = sorted.filter((b) => isWarningItem(b)).length;
-      const totalJobs = sorted.reduce((acc, b) => acc + (b.runTotalJobs || b.enabledJobs || 0), 0);
-      const finishedJobs = sorted.reduce((acc, b) => acc + (b.runFinishedJobs || 0), 0);
+      let totalJobs = 0;
+      let finishedJobsSum = 0;
+      for (const b of sorted) {
+        const batchTotal = b.enabledJobs > 0 ? b.enabledJobs : (b.runTotalJobs || 0);
+        totalJobs += batchTotal;
+        if (b.latestRunId || b.status !== 'NOT_STARTED') {
+          const batchDone =
+            b.status === 'SUCCESS'
+              ? Math.min(batchTotal, b.runTotalJobs || batchTotal)
+              : Math.min(b.runFinishedJobs || 0, batchTotal);
+          finishedJobsSum += batchDone;
+        }
+      }
+      const finishedJobs = totalJobs > 0 ? Math.min(finishedJobsSum, totalJobs) : finishedJobsSum;
       const writeRows = sorted.reduce((acc, b) => acc + (b.writeRows || 0), 0);
       const readRows = sorted.reduce((acc, b) => acc + (b.readRows || 0), 0);
       const pendingDirtyRows = sorted.reduce((acc, b) => acc + (b.pendingDirtyRows || 0), 0);
       const progressPct =
         totalJobs > 0
           ? Math.min(100, Math.round((finishedJobs / totalJobs) * 100))
-          : sorted.length > 0 && completedBatches === sorted.length
-            ? 100
+          : sorted.length > 0
+            ? Math.min(100, Math.round((completedBatches / sorted.length) * 100))
             : 0;
       const groupSortOrder =
         key === UNGROUPED_KEY
@@ -903,7 +933,7 @@ export default function OverviewMonitorPage() {
               sub={
                 moduleProgressStats.totalModules > 0 ? (
                   <Tooltip
-                    title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
+                    title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}`}
                   >
                     <span style={kpiSubEllipsisStyle}>
                       共 {moduleProgressStats.totalModules} 个业务模块 · {moduleProgressStats.completedModules} 个已全完成
@@ -911,16 +941,16 @@ export default function OverviewMonitorPage() {
                   </Tooltip>
                 ) : (
                   <Tooltip
-                    title={`执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
+                    title={`执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}`}
                   >
                     <span style={kpiSubEllipsisStyle}>
-                      执行中 {statusCounts.running} · 异常 {statusCounts.warning} · 未开始 {statusCounts.notStarted}
+                      执行中 {globalStatusCounts.running} · 异常 {globalStatusCounts.warning} · 未开始 {globalStatusCounts.notStarted}
                     </span>
                   </Tooltip>
                 )
               }
               valueTone={
-                statusCounts.running > 0
+                globalStatusCounts.running > 0
                   ? 'blue'
                   : warningBatchCount > 0
                     ? 'amber'
@@ -1021,7 +1051,7 @@ export default function OverviewMonitorPage() {
                 </span>
                 {summary?.hasRunning ? (
                   <StatusPill tone="blue" dot pulse>
-                    {statusCounts.running} 个批次正在迁移
+                    {globalStatusCounts.running} 个批次正在迁移
                   </StatusPill>
                 ) : warningBatchCount > 0 ? (
                   <StatusPill tone="amber" dot>
@@ -1134,7 +1164,7 @@ export default function OverviewMonitorPage() {
                   value={statusFilter}
                   onChange={(v) => setStatusFilter(v as typeof statusFilter)}
                   options={[
-                    { label: `全部 (${allItems.length})`, value: 'ALL' },
+                    { label: `全部 (${moduleScopedItems.length})`, value: 'ALL' },
                     { label: `执行中 (${statusCounts.running})`, value: 'RUNNING' },
                     { label: `已完成 (${statusCounts.success})`, value: 'SUCCESS' },
                     { label: `有异常 (${statusCounts.warning})`, value: 'WARNING' },
@@ -1187,7 +1217,7 @@ export default function OverviewMonitorPage() {
                 {moduleGroups.map((g) => {
                   const isExpanded = !collapsedGroups.has(g.key);
                   const colorMeta = g.mod ? getModuleColorMeta(g.mod.colorTone) : null;
-                  const accentHex = colorMeta ? colorMeta.hex : '#64748b';
+                  const accentHex = colorMeta ? colorMeta.hex : 'var(--text-subtle)';
                   const manageUrl = g.mod
                     ? `/projects?moduleId=${encodeURIComponent(g.mod.id)}`
                     : '/projects?moduleId=UNGROUPED';
@@ -1203,6 +1233,7 @@ export default function OverviewMonitorPage() {
                         aria-expanded={isExpanded}
                         onClick={() => toggleGroupExpand(g.key)}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
                             toggleGroupExpand(g.key);

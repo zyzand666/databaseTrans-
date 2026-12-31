@@ -123,6 +123,7 @@ export interface MigBusinessModule {
   runningBatchCount?: number;
   warningBatchCount?: number;
   totalJobs?: number;
+  enabledJobs?: number;
   completedJobs?: number;
   progressPct?: number;
   defaultSourceDsName?: string;
@@ -1146,6 +1147,7 @@ export interface MetaBackupConfig {
 
 export interface MetaBackupSummary {
   datasourceCount: number;
+  businessModuleCount?: number;
   projectCount: number;
   dictGroupCount: number;
   dictItemCount: number;
@@ -1743,6 +1745,7 @@ export interface CloneProjectRequest {
   projectCode: string;
   projectName: string;
   moduleId?: string | null;
+  clearModule?: boolean;
   sourceDsId?: string;
   targetDsId?: string;
   sourceSchema?: string;

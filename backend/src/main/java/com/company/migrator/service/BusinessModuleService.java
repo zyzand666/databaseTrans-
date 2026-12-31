@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.UUID;
 import lombok.Data;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -333,6 +334,7 @@ public class BusinessModuleService {
                 vo.setRunningBatchCount(runningBatchCount);
                 vo.setWarningBatchCount(warningBatchCount);
                 vo.setTotalJobs(totalJobsSum);
+                vo.setEnabledJobs(totalEnabledJobsSum);
                 vo.setCompletedJobs(cappedCompletedJobs);
                 vo.setProgressPct(progressPct);
             }
@@ -362,6 +364,11 @@ public class BusinessModuleService {
         }
         validateDefaultDatasource(req.getDefaultSourceDsId(), true);
         validateDefaultDatasource(req.getDefaultTargetDsId(), false);
+        String owner = validateMaxLength(req.getOwner(), 128, "负责人");
+        String defaultSourceSchema = validateMaxLength(req.getDefaultSourceSchema(), 128, "默认源 Schema");
+        String defaultTargetSchema = validateMaxLength(req.getDefaultTargetSchema(), 128, "默认目标 Schema");
+        String remark = validateMaxLength(req.getRemark(), 512, "备注说明");
+        String createdBy = validateMaxLength(req.getCreatedBy(), 64, "创建人");
 
         int sortOrder = (req.getSortOrder() != null && req.getSortOrder().intValue() > 0)
                 ? req.getSortOrder().intValue()
@@ -371,19 +378,23 @@ public class BusinessModuleService {
         MigBusinessModule entity = new MigBusinessModule();
         entity.setModuleCode(code);
         entity.setName(name);
-        entity.setOwner(trimToNull(req.getOwner()));
+        entity.setOwner(owner);
         entity.setColorTone(normalizeColorTone(req.getColorTone()));
         entity.setSortOrder(sortOrder);
         entity.setDefaultSourceDsId(req.getDefaultSourceDsId());
-        entity.setDefaultSourceSchema(trimToNull(req.getDefaultSourceSchema()));
+        entity.setDefaultSourceSchema(defaultSourceSchema);
         entity.setDefaultTargetDsId(req.getDefaultTargetDsId());
-        entity.setDefaultTargetSchema(trimToNull(req.getDefaultTargetSchema()));
-        entity.setRemark(trimToNull(req.getRemark()));
-        entity.setCreatedBy(trimToNull(req.getCreatedBy()) != null ? trimToNull(req.getCreatedBy()) : "admin");
+        entity.setDefaultTargetSchema(defaultTargetSchema);
+        entity.setRemark(remark);
+        entity.setCreatedBy(createdBy != null ? createdBy : "admin");
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
         entity.setDeleted(0);
-        moduleMapper.insert(entity);
+        try {
+            moduleMapper.insert(entity);
+        } catch (DuplicateKeyException ex) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "业务模块编码已存在，请更换其他编码", ex);
+        }
 
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/CREATE · " + entity.getModuleCode());
@@ -407,6 +418,13 @@ public class BusinessModuleService {
         if (req.getDefaultTargetDsId() != null) {
             validateDefaultDatasource(req.getDefaultTargetDsId(), false);
         }
+        String owner = validateMaxLength(req.getOwner(), 128, "负责人");
+        String defaultSourceSchema = validateMaxLength(req.getDefaultSourceSchema(), 128, "默认源 Schema");
+        String defaultTargetSchema = validateMaxLength(req.getDefaultTargetSchema(), 128, "默认目标 Schema");
+        String remark = validateMaxLength(req.getRemark(), 512, "备注说明");
+        if (req.getCreatedBy() != null) {
+            validateMaxLength(req.getCreatedBy(), 64, "创建人");
+        }
 
         String colorTone = (req.getColorTone() != null && !req.getColorTone().trim().isEmpty())
                 ? normalizeColorTone(req.getColorTone())
@@ -417,19 +435,23 @@ public class BusinessModuleService {
         LocalDateTime now = LocalDateTime.now();
 
         // Use LambdaUpdateWrapper so nullable default datasource / schema / owner / remark can be explicitly cleared
-        moduleMapper.update(null, new LambdaUpdateWrapper<MigBusinessModule>()
-                .eq(MigBusinessModule::getId, id)
-                .set(MigBusinessModule::getModuleCode, code)
-                .set(MigBusinessModule::getName, name)
-                .set(MigBusinessModule::getOwner, trimToNull(req.getOwner()))
-                .set(MigBusinessModule::getColorTone, colorTone)
-                .set(MigBusinessModule::getSortOrder, sortOrder)
-                .set(MigBusinessModule::getDefaultSourceDsId, req.getDefaultSourceDsId())
-                .set(MigBusinessModule::getDefaultSourceSchema, trimToNull(req.getDefaultSourceSchema()))
-                .set(MigBusinessModule::getDefaultTargetDsId, req.getDefaultTargetDsId())
-                .set(MigBusinessModule::getDefaultTargetSchema, trimToNull(req.getDefaultTargetSchema()))
-                .set(MigBusinessModule::getRemark, trimToNull(req.getRemark()))
-                .set(MigBusinessModule::getUpdatedAt, now));
+        try {
+            moduleMapper.update(null, new LambdaUpdateWrapper<MigBusinessModule>()
+                    .eq(MigBusinessModule::getId, id)
+                    .set(MigBusinessModule::getModuleCode, code)
+                    .set(MigBusinessModule::getName, name)
+                    .set(MigBusinessModule::getOwner, owner)
+                    .set(MigBusinessModule::getColorTone, colorTone)
+                    .set(MigBusinessModule::getSortOrder, sortOrder)
+                    .set(MigBusinessModule::getDefaultSourceDsId, req.getDefaultSourceDsId())
+                    .set(MigBusinessModule::getDefaultSourceSchema, defaultSourceSchema)
+                    .set(MigBusinessModule::getDefaultTargetDsId, req.getDefaultTargetDsId())
+                    .set(MigBusinessModule::getDefaultTargetSchema, defaultTargetSchema)
+                    .set(MigBusinessModule::getRemark, remark)
+                    .set(MigBusinessModule::getUpdatedAt, now));
+        } catch (DuplicateKeyException ex) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "业务模块编码已存在，请更换其他编码", ex);
+        }
 
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/UPDATE · " + code);
@@ -577,6 +599,15 @@ public class BusinessModuleService {
         return t.length() > 24 ? t.substring(0, 24) : t;
     }
 
+    private static String validateMaxLength(String value, int maxLen, String fieldLabel) {
+        String trimmed = trimToNull(value);
+        if (trimmed != null && trimmed.length() > maxLen) {
+            throw new BizException(ErrorCode.INVALID_PARAM,
+                    fieldLabel + "长度不能超过 " + maxLen + " 个字符");
+        }
+        return trimmed;
+    }
+
     private static String trimToNull(String val) {
         if (val == null) {
             return null;
@@ -714,6 +745,7 @@ public class BusinessModuleService {
         private int runningBatchCount;
         private int warningBatchCount;
         private int totalJobs;
+        private int enabledJobs;
         private int completedJobs;
         private int progressPct;
         private String defaultSourceDsName;

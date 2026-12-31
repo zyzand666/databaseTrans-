@@ -395,6 +395,8 @@
   font-weight: 600;
   color: var(--text-primary);
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .module-context-code {
@@ -607,7 +609,7 @@
 
 .overview-module-header {
   padding: 13px 16px;
-  background: #fbfcfe;
+  background: var(--bg-group);
   border-left: 4px solid var(--brand-primary);
   display: flex;
   flex-wrap: wrap;
@@ -652,6 +654,8 @@
   font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .overview-module-code {
@@ -718,16 +722,18 @@
    Workspace Page: Sibling Batches Quick Switch Strip & Module Chips
    ========================================================================== */
 .workspace-siblings-strip {
-  background: #fafbfe;
+  background: var(--bg-group);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
-  padding: 9px 14px;
+  padding: 8px 14px;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 14px;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .workspace-siblings-label {
@@ -736,6 +742,7 @@
   color: var(--text-subtle);
   margin-right: 2px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .workspace-sibling-btn {
@@ -752,6 +759,7 @@
   cursor: pointer;
   transition: all 0.14s ease;
   max-width: 240px;
+  flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

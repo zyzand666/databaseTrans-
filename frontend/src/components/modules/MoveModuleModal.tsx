@@ -34,15 +34,30 @@ export default function MoveModuleModal({
 }: MoveModuleModalProps) {
   const [form] = Form.useForm<{ targetModuleValue: string }>();
   const [submitting, setSubmitting] = useState(false);
+  const [cachedProjects, setCachedProjects] = useState<MigProject[]>(projects);
+
+  useEffect(() => {
+    if (projects.length > 0) {
+      setCachedProjects(projects);
+    }
+  }, [projects]);
+
+  const effectiveProjects = open && projects.length > 0 ? projects : cachedProjects;
+  const targetModuleValue = Form.useWatch('targetModuleValue', form);
 
   const moduleMap = useMemo(() => new Map(modules.map((m) => [m.id, m])), [modules]);
 
   const commonCurrentValue = useMemo(() => {
-    if (projects.length === 0) return undefined;
-    const first = projects[0].moduleId || UNGROUPED_SENTINEL;
-    const allSame = projects.every((p) => (p.moduleId || UNGROUPED_SENTINEL) === first);
+    if (effectiveProjects.length === 0) return undefined;
+    const first = effectiveProjects[0].moduleId || UNGROUPED_SENTINEL;
+    const allSame = effectiveProjects.every((p) => (p.moduleId || UNGROUPED_SENTINEL) === first);
     return allSame ? first : undefined;
-  }, [projects]);
+  }, [effectiveProjects]);
+
+  const isUnchanged =
+    effectiveProjects.length > 0 &&
+    commonCurrentValue !== undefined &&
+    targetModuleValue === commonCurrentValue;
 
   useEffect(() => {
     if (!open) return;
@@ -74,18 +89,17 @@ export default function MoveModuleModal({
 
   const handleSubmit = async () => {
     try {
-      const { targetModuleValue } = await form.validateFields();
-      if (projects.length === 0) {
-        onCancel();
+      const { targetModuleValue: selectedValue } = await form.validateFields();
+      if (effectiveProjects.length === 0 || isUnchanged) {
         return;
       }
-      const targetModuleId = targetModuleValue === UNGROUPED_SENTINEL ? null : targetModuleValue;
+      const targetModuleId = selectedValue === UNGROUPED_SENTINEL ? null : selectedValue;
       setSubmitting(true);
       const res = await api.batchMoveProjectsModule(
-        projects.map((p) => p.id),
+        effectiveProjects.map((p) => p.id),
         targetModuleId
       );
-      const movedCount = res?.movedCount ?? projects.length;
+      const movedCount = res?.movedCount ?? effectiveProjects.length;
       if (targetModuleId) {
         const modName = moduleMap.get(targetModuleId)?.name || '目标模块';
         message.success(`已将 ${movedCount} 个迁移批次移入「${modName}」`);
@@ -189,10 +203,10 @@ export default function MoveModuleModal({
     );
   };
 
-  const isBatch = projects.length > 1;
+  const isBatch = effectiveProjects.length > 1;
   const maxVisibleProjects = 8;
-  const visibleProjects = projects.slice(0, maxVisibleProjects);
-  const hiddenCount = Math.max(0, projects.length - visibleProjects.length);
+  const visibleProjects = effectiveProjects.slice(0, maxVisibleProjects);
+  const hiddenCount = Math.max(0, effectiveProjects.length - visibleProjects.length);
 
   return (
     <Modal
@@ -217,12 +231,13 @@ export default function MoveModuleModal({
         </div>
       }
       open={open}
+      centered
       width={540}
       destroyOnHidden
       okText="确认调整"
       cancelText="取消"
       confirmLoading={submitting}
-      okButtonProps={{ disabled: projects.length === 0 }}
+      okButtonProps={{ disabled: effectiveProjects.length === 0 || isUnchanged }}
       onOk={() => void handleSubmit()}
       onCancel={() => {
         if (!submitting) onCancel();
@@ -231,7 +246,7 @@ export default function MoveModuleModal({
       <Form form={form} layout="vertical" style={{ marginTop: 12 }}>
         <div className="form-section-group">
           <div className="form-section-title">
-            待调整迁移批次（共 <span className="mono">{projects.length}</span> 个）
+            待调整迁移批次（共 <span className="mono">{effectiveProjects.length}</span> 个）
           </div>
           <div
             style={{
@@ -295,6 +310,7 @@ export default function MoveModuleModal({
                   </div>
                   {curMod && curColor ? (
                     <span
+                      title={curMod.name}
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
@@ -306,6 +322,7 @@ export default function MoveModuleModal({
                         border: `1px solid ${curColor.border}`,
                         color: curColor.text,
                         flexShrink: 0,
+                        maxWidth: 160,
                       }}
                     >
                       <span
@@ -314,9 +331,19 @@ export default function MoveModuleModal({
                           height: 6,
                           borderRadius: '999px',
                           background: curColor.hex,
+                          flexShrink: 0,
                         }}
                       />
-                      {curMod.name}
+                      <span
+                        style={{
+                          maxWidth: 140,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {curMod.name}
+                      </span>
                     </span>
                   ) : (
                     <StatusPill tone="neutral" style={{ flexShrink: 0 }}>
@@ -347,7 +374,15 @@ export default function MoveModuleModal({
             label="移入至"
             rules={[{ required: true, message: '请选择目标业务模块或选择未分组' }]}
             style={{ marginBottom: 0 }}
-            extra="移入新模块后，批次将自动顺延追加至该模块末尾，原有映射任务与执行历史不受影响。"
+            extra={
+              isUnchanged ? (
+                <span style={{ color: 'var(--status-amber-text)' }}>
+                  所选批次当前已处于该分组，请选择其他目标业务模块或设为未分组。
+                </span>
+              ) : (
+                '移入新模块后，批次将自动顺延追加至该模块末尾，原有映射任务与执行历史不受影响。'
+              )
+            }
           >
             <Select
               showSearch

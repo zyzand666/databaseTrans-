@@ -345,7 +345,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                   border: `1px solid ${businessModuleColor.border}`,
                   background: businessModuleColor.soft,
                   color: businessModuleColor.text,
-                  fontSize: 11.5,
+                  fontSize: 'var(--fs-2xs)',
                   fontWeight: 550,
                   maxWidth: 116,
                   flexShrink: 0,

@@ -138,6 +138,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [modules, setModules] = useState<MigBusinessModule[]>([]);
   const [modulesLoading, setModulesLoading] = useState(false);
   const [modulesLoaded, setModulesLoaded] = useState(false);
+  const [modulesFetchOk, setModulesFetchOk] = useState(false);
   const [ungroupedCount, setUngroupedCount] = useState(0);
   const [siderCollapsed, setSiderCollapsed] = useState<boolean>(() => {
     try {
@@ -148,6 +149,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   });
   const [moduleModalOpen, setModuleModalOpen] = useState(false);
   const [editingModule, setEditingModule] = useState<MigBusinessModule | null>(null);
+  const [moveModalOpen, setMoveModalOpen] = useState(false);
   const [moveModalProjects, setMoveModalProjects] = useState<MigProject[]>([]);
   const [reorderingModule, setReorderingModule] = useState(false);
   const [reorderingBatch, setReorderingBatch] = useState(false);
@@ -203,8 +205,18 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<MigProject | null>(null);
   const [inheritedTemplateModName, setInheritedTemplateModName] = useState<string | null>(null);
+  const [skippedTemplateDsIssues, setSkippedTemplateDsIssues] = useState<string[]>([]);
   const lastSuggestedCodeRef = useRef<string>('');
+  const lastSuggestedOrderRef = useRef<number | undefined>(undefined);
+  const lastInheritedDsRef = useRef<{
+    sourceDsId?: string;
+    sourceSchema?: string;
+    targetDsId?: string;
+    targetSchema?: string;
+  }>({});
   const nextOrderReqSeqRef = useRef(0);
+  const projectsAbortRef = useRef<AbortController | null>(null);
+  const projectsReqSeqRef = useRef(0);
 
   // Inline rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -275,7 +287,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   // Reset stale moduleId in URL if that module no longer exists after modules finish loading
   useEffect(() => {
-    if (!modulesLoaded) return;
+    if (!modulesLoaded || !modulesFetchOk) return;
     if (
       selectedModuleFilter !== 'ALL' &&
       selectedModuleFilter !== 'UNGROUPED' &&
@@ -285,7 +297,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       nextParams.delete('moduleId');
       setSearchParams(nextParams, { replace: true });
     }
-  }, [modulesLoaded, selectedModuleFilter, moduleMap, searchParams, setSearchParams]);
+  }, [modulesLoaded, modulesFetchOk, selectedModuleFilter, moduleMap, searchParams, setSearchParams]);
 
   const toggleSiderCollapsed = () => {
     setSiderCollapsed((prev) => {
@@ -308,6 +320,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       ]);
       setModules(list);
       setUngroupedCount(ungroupedRes.total);
+      setModulesFetchOk(true);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '加载业务模块失败');
     } finally {
@@ -323,6 +336,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     nextStatusGroup = statusFilter,
     nextModuleFilter = selectedModuleFilter
   ) => {
+    projectsAbortRef.current?.abort();
+    const controller = new AbortController();
+    projectsAbortRef.current = controller;
+    const reqSeq = ++projectsReqSeqRef.current;
+
     setLoading(true);
     try {
       const isUngrouped = nextModuleFilter === 'UNGROUPED';
@@ -330,20 +348,46 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         nextModuleFilter !== 'ALL' && nextModuleFilter !== 'UNGROUPED'
           ? nextModuleFilter
           : undefined;
-      const res = await api.pageProjects({
-        keyword: nextKw.trim() || undefined,
-        statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
-        moduleId: modId,
-        ungrouped: isUngrouped ? true : undefined,
-        page: nextPage,
-        pageSize: nextSize,
-      });
+      const res = await api.pageProjects(
+        {
+          keyword: nextKw.trim() || undefined,
+          statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
+          moduleId: modId,
+          ungrouped: isUngrouped ? true : undefined,
+          page: nextPage,
+          pageSize: nextSize,
+        },
+        controller.signal
+      );
+      if (reqSeq !== projectsReqSeqRef.current || controller.signal.aborted) return;
+      if (res.records.length === 0 && nextPage > 1 && res.total > 0) {
+        const clampedPage = Math.max(1, Math.ceil(res.total / nextSize));
+        setProjectTotal(res.total);
+        if (clampedPage !== page) {
+          setPage(clampedPage);
+        } else {
+          void loadProjectsPage(clampedPage, nextSize, nextKw, nextStatusGroup, nextModuleFilter);
+        }
+        return;
+      }
       setProjects(res.records);
       setProjectTotal(res.total);
     } catch (e: unknown) {
+      const errObj = e as { name?: string; code?: string } | null;
+      if (
+        controller.signal.aborted ||
+        reqSeq !== projectsReqSeqRef.current ||
+        errObj?.name === 'AbortError' ||
+        errObj?.name === 'CanceledError' ||
+        errObj?.code === 'ERR_CANCELED'
+      ) {
+        return;
+      }
       message.error(e instanceof Error ? e.message : '加载迁移批次失败');
     } finally {
-      setLoading(false);
+      if (reqSeq === projectsReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -403,6 +447,9 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   useEffect(() => {
     void loadMeta(false);
     void loadModules(false);
+    return () => {
+      projectsAbortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -738,8 +785,18 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           list.find((s) => s.toLowerCase() === trimmedDef.toLowerCase()) ||
           trimmedDef;
         form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', matched);
+        if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
+          lastInheritedDsRef.current.sourceSchema = matched;
+        } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
+          lastInheritedDsRef.current.targetSchema = matched;
+        }
       } else if (list.length > 0) {
         form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', list[0]);
+        if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
+          lastInheritedDsRef.current.sourceSchema = list[0];
+        } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
+          lastInheritedDsRef.current.targetSchema = list[0];
+        }
       }
     } catch {
       if (reqSeq !== seqRef.current) return;
@@ -747,6 +804,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         const ds = dsMap.get(dsId);
         if (ds?.defaultSchema) {
           form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', ds.defaultSchema);
+          if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
+            lastInheritedDsRef.current.sourceSchema = ds.defaultSchema;
+          } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
+            lastInheritedDsRef.current.targetSchema = ds.defaultSchema;
+          }
         }
       }
     } finally {
@@ -761,29 +823,73 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     const reqSeq = ++nextOrderReqSeqRef.current;
     const mod = modId ? moduleMap.get(modId) : undefined;
 
-    const estimatedNextOrder = mod ? (mod.batchCount ?? 0) + 1 : 1;
-    form.setFieldValue('sortOrder', estimatedNextOrder);
-
-    const currentCode = String(form.getFieldValue('projectCode') || '').trim();
-    if (mod?.moduleCode) {
-      if (!currentCode || currentCode === lastSuggestedCodeRef.current) {
-        const suggested = `${mod.moduleCode}_B${estimatedNextOrder}`;
-        lastSuggestedCodeRef.current = suggested;
-        form.setFieldValue('projectCode', suggested);
+    const resetInheritedSide = (side: 'source' | 'target') => {
+      const prev = lastInheritedDsRef.current;
+      if (side === 'source') {
+        if (prev.sourceDsId && form.getFieldValue('sourceDsId') === prev.sourceDsId) {
+          srcSchemaSeqRef.current += 1;
+          setSrcSchemas([]);
+          setSrcSchemaLoading(false);
+          form.setFieldValue('sourceDsId', undefined);
+          if (
+            prev.sourceSchema === undefined ||
+            form.getFieldValue('sourceSchema') === prev.sourceSchema
+          ) {
+            form.setFieldValue('sourceSchema', undefined);
+          }
+        }
+        prev.sourceDsId = undefined;
+        prev.sourceSchema = undefined;
+      } else {
+        if (prev.targetDsId && form.getFieldValue('targetDsId') === prev.targetDsId) {
+          tgtSchemaSeqRef.current += 1;
+          setTgtSchemas([]);
+          setTgtSchemaLoading(false);
+          form.setFieldValue('targetDsId', undefined);
+          if (
+            prev.targetSchema === undefined ||
+            form.getFieldValue('targetSchema') === prev.targetSchema
+          ) {
+            form.setFieldValue('targetSchema', undefined);
+          }
+        }
+        prev.targetDsId = undefined;
+        prev.targetSchema = undefined;
       }
-    } else if (currentCode && currentCode === lastSuggestedCodeRef.current) {
-      lastSuggestedCodeRef.current = '';
-      form.setFieldValue('projectCode', undefined);
-    }
+    };
+
+    const curOrder = form.getFieldValue('sortOrder') as number | null | undefined;
+    const currentCode = String(form.getFieldValue('projectCode') || '').trim();
 
     if (mod) {
+      const estimatedNextOrder = (mod.batchCount ?? 0) + 1;
+      if (curOrder === undefined || curOrder === null || curOrder === lastSuggestedOrderRef.current) {
+        lastSuggestedOrderRef.current = estimatedNextOrder;
+        form.setFieldValue('sortOrder', estimatedNextOrder);
+      }
+
+      if (mod.moduleCode) {
+        if (!currentCode || currentCode === lastSuggestedCodeRef.current) {
+          const suggested = `${mod.moduleCode}_B${estimatedNextOrder}`;
+          lastSuggestedCodeRef.current = suggested;
+          form.setFieldValue('projectCode', suggested);
+        }
+      } else if (currentCode && currentCode === lastSuggestedCodeRef.current) {
+        lastSuggestedCodeRef.current = '';
+        form.setFieldValue('projectCode', undefined);
+      }
+
       void api
         .pageProjects({ moduleId: mod.id, page: 1, pageSize: 100 })
         .then((res) => {
           if (reqSeq !== nextOrderReqSeqRef.current) return;
           const maxOrder = res.records.reduce((max, item) => Math.max(max, item.sortOrder ?? 0), 0);
           const exactNext = Math.max(maxOrder + 1, 1);
-          form.setFieldValue('sortOrder', exactNext);
+          const latestOrder = form.getFieldValue('sortOrder') as number | null | undefined;
+          if (latestOrder === undefined || latestOrder === null || latestOrder === lastSuggestedOrderRef.current) {
+            lastSuggestedOrderRef.current = exactNext;
+            form.setFieldValue('sortOrder', exactNext);
+          }
           const curCode = String(form.getFieldValue('projectCode') || '').trim();
           if (mod.moduleCode && (!curCode || curCode === lastSuggestedCodeRef.current)) {
             const suggested = `${mod.moduleCode}_B${exactNext}`;
@@ -794,32 +900,75 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         .catch(() => {
           // Keep estimated order on transient error
         });
+    } else {
+      if (curOrder !== undefined && curOrder !== null && curOrder === lastSuggestedOrderRef.current) {
+        lastSuggestedOrderRef.current = undefined;
+        form.setFieldValue('sortOrder', undefined);
+      }
+      if (currentCode && currentCode === lastSuggestedCodeRef.current) {
+        lastSuggestedCodeRef.current = '';
+        form.setFieldValue('projectCode', undefined);
+      }
     }
 
-    const hasTemplate = Boolean(mod && (mod.defaultSourceDsId || mod.defaultTargetDsId));
-    if (mod && hasTemplate) {
-      if (mod.defaultSourceDsId) {
+    const skippedIssues: string[] = [];
+    let anyApplied = false;
+
+    if (mod?.defaultSourceDsId) {
+      if (checkDsCompat(mod.defaultSourceDsId, 'source').status === 'ok') {
         form.setFieldValue('sourceDsId', mod.defaultSourceDsId);
-        if (mod.defaultSourceSchema) {
-          form.setFieldValue('sourceSchema', mod.defaultSourceSchema);
-        } else {
-          form.setFieldValue('sourceSchema', undefined);
-        }
+        const nextSrcSchema = mod.defaultSourceSchema || undefined;
+        form.setFieldValue('sourceSchema', nextSrcSchema);
+        lastInheritedDsRef.current.sourceDsId = mod.defaultSourceDsId;
+        lastInheritedDsRef.current.sourceSchema = nextSrcSchema;
+        anyApplied = true;
         void loadSchemasFor(mod.defaultSourceDsId, 'source', Boolean(mod.defaultSourceSchema), true);
+      } else {
+        srcSchemaSeqRef.current += 1;
+        setSrcSchemas([]);
+        setSrcSchemaLoading(false);
+        form.setFieldValue('sourceDsId', undefined);
+        form.setFieldValue('sourceSchema', undefined);
+        lastInheritedDsRef.current.sourceDsId = undefined;
+        lastInheritedDsRef.current.sourceSchema = undefined;
+        skippedIssues.push(describeDsCompatIssue(mod.defaultSourceDsId, 'source') || '默认来源库不可用');
       }
-      if (mod.defaultTargetDsId) {
-        form.setFieldValue('targetDsId', mod.defaultTargetDsId);
-        if (mod.defaultTargetSchema) {
-          form.setFieldValue('targetSchema', mod.defaultTargetSchema);
-        } else {
-          form.setFieldValue('targetSchema', undefined);
-        }
-        void loadSchemasFor(mod.defaultTargetDsId, 'target', Boolean(mod.defaultTargetSchema), true);
-      }
-      setInheritedTemplateModName(mod.name);
     } else {
-      setInheritedTemplateModName(null);
+      resetInheritedSide('source');
     }
+
+    if (mod?.defaultTargetDsId) {
+      if (checkDsCompat(mod.defaultTargetDsId, 'target').status === 'ok') {
+        form.setFieldValue('targetDsId', mod.defaultTargetDsId);
+        const nextTgtSchema = mod.defaultTargetSchema || undefined;
+        form.setFieldValue('targetSchema', nextTgtSchema);
+        lastInheritedDsRef.current.targetDsId = mod.defaultTargetDsId;
+        lastInheritedDsRef.current.targetSchema = nextTgtSchema;
+        anyApplied = true;
+        void loadSchemasFor(mod.defaultTargetDsId, 'target', Boolean(mod.defaultTargetSchema), true);
+      } else {
+        tgtSchemaSeqRef.current += 1;
+        setTgtSchemas([]);
+        setTgtSchemaLoading(false);
+        form.setFieldValue('targetDsId', undefined);
+        form.setFieldValue('targetSchema', undefined);
+        lastInheritedDsRef.current.targetDsId = undefined;
+        lastInheritedDsRef.current.targetSchema = undefined;
+        skippedIssues.push(describeDsCompatIssue(mod.defaultTargetDsId, 'target') || '默认目标库不可用');
+      }
+    } else {
+      resetInheritedSide('target');
+    }
+
+    setInheritedTemplateModName(mod && anyApplied ? mod.name : null);
+    setSkippedTemplateDsIssues(skippedIssues);
+  };
+
+  const closeProjectModal = () => {
+    nextOrderReqSeqRef.current += 1;
+    srcSchemaSeqRef.current += 1;
+    tgtSchemaSeqRef.current += 1;
+    setModalOpen(false);
   };
 
   const openCreate = () => {
@@ -828,8 +977,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     tgtSchemaSeqRef.current += 1;
     nextOrderReqSeqRef.current += 1;
     lastSuggestedCodeRef.current = '';
+    lastSuggestedOrderRef.current = undefined;
+    lastInheritedDsRef.current = {};
     setEditing(null);
     setInheritedTemplateModName(null);
+    setSkippedTemplateDsIssues([]);
     setSrcSchemas([]);
     setTgtSchemas([]);
     setSrcSchemaLoading(false);
@@ -838,8 +990,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     if (activeModule) {
       form.setFieldValue('moduleId', activeModule.id);
       applyModuleDefaultsForCreate(activeModule.id);
-    } else {
-      form.setFieldValue('sortOrder', 1);
     }
     setModalOpen(true);
   };
@@ -850,8 +1000,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     tgtSchemaSeqRef.current += 1;
     nextOrderReqSeqRef.current += 1;
     lastSuggestedCodeRef.current = '';
+    lastSuggestedOrderRef.current = undefined;
+    lastInheritedDsRef.current = {};
     setEditing(p);
     setInheritedTemplateModName(null);
+    setSkippedTemplateDsIssues([]);
     setSrcSchemas([]);
     setTgtSchemas([]);
     setSrcSchemaLoading(false);
@@ -873,6 +1026,14 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const handleCreateModalModuleChange = (val?: string) => {
     if (!editing) {
       applyModuleDefaultsForCreate(val ?? null);
+      return;
+    }
+    const nextModId = val || null;
+    const origModId = editing.moduleId || null;
+    if (nextModId !== origModId) {
+      form.setFieldValue('sortOrder', undefined);
+    } else if (editing.sortOrder && editing.sortOrder > 0) {
+      form.setFieldValue('sortOrder', editing.sortOrder);
     }
   };
 
@@ -1006,15 +1167,16 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     try {
       await api.deleteModule(mod.id);
       message.success(`已删除业务模块「${mod.name}」，其下属批次已归入未分组`);
-      const nextFilter = selectedModuleFilter === mod.id ? 'ALL' : selectedModuleFilter;
       if (selectedModuleFilter === mod.id) {
         selectModuleFilter('ALL');
+        await Promise.all([loadModules(true), refreshSystemInfoOnly()]);
+      } else {
+        await Promise.all([
+          loadModules(true),
+          loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter),
+          refreshSystemInfoOnly(),
+        ]);
       }
-      await Promise.all([
-        loadModules(true),
-        loadProjectsPage(1, pageSize, keyword, statusFilter, nextFilter),
-        refreshSystemInfoOnly(),
-      ]);
     } catch (err: unknown) {
       message.error(err instanceof Error ? err.message : '删除业务模块失败');
     }
@@ -1175,6 +1337,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         projectCode: vals.projectCode.trim(),
         projectName: vals.projectName.trim(),
         moduleId: vals.moduleId || null,
+        clearModule: Boolean(cloneSource.moduleId && !vals.moduleId),
         sourceDsId: vals.sourceDsId || undefined,
         targetDsId: vals.targetDsId || undefined,
         sourceSchema: vals.sourceSchema?.trim() || undefined,
@@ -1284,7 +1447,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         key: 'move',
         label: '调整所属业务模块',
         icon: <FolderInput size={13} strokeWidth={1.8} />,
-        onClick: () => setMoveModalProjects([r]),
+        onClick: () => {
+          setMoveModalProjects([r]);
+          setMoveModalOpen(true);
+        },
       },
       {
         key: 'clone',
@@ -1319,6 +1485,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   const handleViewModeChange = (next: 'table' | 'cards') => {
     setViewMode(next);
+    setSelectedRowKeys([]);
+    setSelectedProjects([]);
     try {
       window.localStorage.setItem('dbm.projects.viewMode', next);
     } catch {
@@ -1671,15 +1839,18 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     {
       title: '操作',
       key: 'actions',
-      width: 190,
+      width: 196,
       fixed: 'right',
       align: 'right',
       render: (_: unknown, r: MigProject) => (
-        <Space size={6}>
+        <Space size={6} wrap={false}>
           <Button
             type="primary"
             size="small"
-            onClick={() => navigate(`/projects/${r.id}/workspace`)}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate(`/projects/${r.id}/workspace`);
+            }}
           >
             进入工作台
           </Button>
@@ -1688,7 +1859,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               size="small"
               aria-label={`调整 ${r.name} 所属业务模块`}
               icon={<FolderInput size={13} strokeWidth={1.9} />}
-              onClick={() => setMoveModalProjects([r])}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMoveModalProjects([r]);
+                setMoveModalOpen(true);
+              }}
             />
           </Tooltip>
           <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
@@ -1697,6 +1872,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               aria-label="更多批次操作"
               loading={exportingId === r.id || importLoadingId === r.id}
               icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
+              onClick={(e) => e.stopPropagation()}
             />
           </Dropdown>
         </Space>
@@ -1718,6 +1894,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     : selectedModuleFilter === 'UNGROUPED'
       ? '未分组迁移批次'
       : '全部迁移批次';
+
+  const groupedCount = Math.max(0, allBatchesCount - ungroupedCount);
 
   return (
     <div>
@@ -1760,7 +1938,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           value={(sysInfo?.projectCount ?? allBatchesCount).toLocaleString()}
           sub={
             modules.length > 0
-              ? `已归入 ${modules.length} 个业务模块 · 支持模板导出与跨环境复用`
+              ? `已建 ${modules.length} 个业务模块 · ${groupedCount} 批已归组${ungroupedCount > 0 ? `，${ungroupedCount} 批未分组` : ''}`
               : '支持模板导出与跨环境复用'
           }
           icon={<FolderKanban size={15} strokeWidth={1.75} />}
@@ -1959,7 +2137,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       className={`mod-item${selectedModuleFilter === 'ALL' ? ' is-active' : ''}`}
                       onClick={() => selectModuleFilter('ALL')}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') selectModuleFilter('ALL');
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectModuleFilter('ALL');
+                        }
                       }}
                     >
                       <div className="mod-item-row">
@@ -1978,7 +2160,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       className={`mod-item is-muted${selectedModuleFilter === 'UNGROUPED' ? ' is-active' : ''}`}
                       onClick={() => selectModuleFilter('UNGROUPED')}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') selectModuleFilter('UNGROUPED');
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectModuleFilter('UNGROUPED');
+                        }
                       }}
                     >
                       <div className="mod-item-row">
@@ -2024,7 +2210,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                             className={`mod-item${isActive ? ' is-active' : ''}`}
                             onClick={() => selectModuleFilter(m.id)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') selectModuleFilter(m.id);
+                              if (e.target !== e.currentTarget) return;
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                selectModuleFilter(m.id);
+                              }
                             }}
                           >
                             <div className="mod-item-row">
@@ -2052,7 +2242,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
                             <div className="mod-item-sub">
                               <span
-                                className="mod-item-sub-text"
+                                className={`mod-item-sub-text${!m.owner ? ' mono' : ''}`}
                                 title={m.owner || m.moduleCode}
                               >
                                 {m.owner || m.moduleCode}
@@ -2148,7 +2338,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   <StatusPill tone="neutral" mono>
                     {projectTotal.toLocaleString()}
                   </StatusPill>
-                  {isSingleModule && !keyword.trim() && statusFilter === 'ALL' && (
+                  {isSingleModule && viewMode === 'table' && !keyword.trim() && statusFilter === 'ALL' && (
                     <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', fontWeight: 400 }}>
                       按模块内批次顺序展示，可直接上下调序
                     </span>
@@ -2226,7 +2416,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       size="small"
                       type="primary"
                       icon={<FolderInput size={13} strokeWidth={1.9} />}
-                      onClick={() => setMoveModalProjects(selectedProjects)}
+                      onClick={() => {
+                        setMoveModalProjects(selectedProjects);
+                        setMoveModalOpen(true);
+                      }}
                     >
                       批量调整所属模块
                     </Button>
@@ -2433,7 +2626,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                                   size="small"
                                   aria-label="调整所属业务模块"
                                   icon={<FolderInput size={13} strokeWidth={1.9} />}
-                                  onClick={() => setMoveModalProjects([r])}
+                                  onClick={() => {
+                                    setMoveModalProjects([r]);
+                                    setMoveModalOpen(true);
+                                  }}
                                 />
                               </Tooltip>
                               <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
@@ -2498,10 +2694,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         centered
         destroyOnHidden
         styles={{ body: { maxHeight: 'calc(100vh - 210px)', overflowY: 'auto', paddingRight: 4 } }}
-        onCancel={() => setModalOpen(false)}
+        onCancel={closeProjectModal}
         footer={
           <Space>
-            <Button onClick={() => setModalOpen(false)}>取消</Button>
+            <Button onClick={closeProjectModal}>取消</Button>
             {editing ? (
               <Button type="primary" loading={saving} onClick={() => handleSave(false)}>
                 保存修改
@@ -2539,7 +2735,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   name="moduleId"
                   label="所属业务模块"
                   tooltip="可将批次归入对应业务模块；新建时若模块配置了默认源/目标库模板将自动继承"
-                  style={{ marginBottom: inheritedTemplateModName && !editing ? 12 : 0 }}
+                  style={{
+                    marginBottom:
+                      !editing && (inheritedTemplateModName || skippedTemplateDsIssues.length > 0) ? 12 : 0,
+                  }}
                 >
                   <Select
                     allowClear
@@ -2559,7 +2758,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   name="sortOrder"
                   label="模块内批次序号"
                   tooltip="编排同一业务模块下的执行先后顺序（如第 1 批、第 2 批）"
-                  style={{ marginBottom: inheritedTemplateModName && !editing ? 12 : 0 }}
+                  style={{
+                    marginBottom:
+                      !editing && (inheritedTemplateModName || skippedTemplateDsIssues.length > 0) ? 12 : 0,
+                  }}
                 >
                   <InputNumber
                     min={1}
@@ -2574,12 +2776,25 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             </Row>
 
             {!editing && inheritedTemplateModName && (
-              <div className="batch-inherit-banner" style={{ marginBottom: 0 }}>
+              <div
+                className="batch-inherit-banner"
+                style={{ marginBottom: skippedTemplateDsIssues.length > 0 ? 8 : 0 }}
+              >
                 <Info size={14} strokeWidth={2} style={{ marginTop: 2, flexShrink: 0 }} />
                 <span>
                   已自动继承「<strong>{inheritedTemplateModName}</strong>」的默认源/目标库模板（可按需手动修改）
                 </span>
               </div>
+            )}
+
+            {!editing && skippedTemplateDsIssues.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                icon={<AlertTriangle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
+                style={{ marginBottom: 0, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+                message={`模块默认模板中的${skippedTemplateDsIssues.join('；')}，已跳过自动预填，请手动选择合规数据源。`}
+              />
             )}
           </div>
 
@@ -3123,12 +3338,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
       {/* Move Batch(es) to Business Module Modal */}
       <MoveModuleModal
-        open={moveModalProjects.length > 0}
+        open={moveModalOpen}
         projects={moveModalProjects}
         modules={modules}
-        onCancel={() => setMoveModalProjects([])}
+        onCancel={() => setMoveModalOpen(false)}
         onMoved={() => {
-          setMoveModalProjects([]);
+          setMoveModalOpen(false);
           setSelectedRowKeys([]);
           setSelectedProjects([]);
           void refreshProjectsAndStats();

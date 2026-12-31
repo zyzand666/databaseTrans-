@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AutoComplete, Col, Form, Input, Modal, Row, Select, Spin, Tooltip, message } from 'antd';
-import { ArrowRight, Check, Layers } from 'lucide-react';
+import { Alert, AutoComplete, Col, Form, Input, Modal, Row, Select, Spin, Tooltip, message } from 'antd';
+import { AlertTriangle, ArrowRight, Check, Layers } from 'lucide-react';
 import { api } from '../../api/client';
 import type { MigBusinessModule, MigDatasource, ModuleColorTone } from '../../types/migrator';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
@@ -188,6 +188,7 @@ export default function BusinessModuleModal({
           dbType: existing.dbType,
           role,
           roleMismatch: true,
+          disabled: true,
         });
       } else {
         opts.unshift({
@@ -198,6 +199,7 @@ export default function BusinessModuleModal({
           dbType: '',
           role: 'BOTH',
           deleted: true,
+          disabled: true,
         });
       }
     }
@@ -266,7 +268,13 @@ export default function BusinessModuleModal({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      srcSchemaSeqRef.current += 1;
+      tgtSchemaSeqRef.current += 1;
+      setSrcSchemaLoading(false);
+      setTgtSchemaLoading(false);
+      return;
+    }
     srcSchemaSeqRef.current += 1;
     tgtSchemaSeqRef.current += 1;
     setSrcSchemas([]);
@@ -423,6 +431,26 @@ export default function BusinessModuleModal({
 
   const activeColor = getModuleColorMeta(watchedColorTone);
 
+  const checkDsCompatIssue = (dsId: string | null | undefined, side: 'source' | 'target'): string | null => {
+    if (!dsId) return null;
+    const ds = dsMap.get(dsId);
+    const sideLabel = side === 'source' ? '默认源数据源' : '默认目标数据源';
+    if (!ds) {
+      return `${sideLabel}（#${dsId}）已被删除`;
+    }
+    const role = normalizeDsRole(ds.role);
+    const ok = side === 'source' ? role === 'SOURCE' || role === 'BOTH' : role === 'TARGET' || role === 'BOTH';
+    if (!ok) {
+      return `${sideLabel}「${ds.name}」用途已变更为「${DS_ROLE_META[role].label}」`;
+    }
+    return null;
+  };
+
+  const dsCompatIssues = [
+    checkDsCompatIssue(watchedSourceDsId, 'source'),
+    checkDsCompatIssue(watchedTargetDsId, 'target'),
+  ].filter((x): x is string => Boolean(x));
+
   return (
     <Modal
       title={
@@ -521,6 +549,16 @@ export default function BusinessModuleModal({
             配置后，在此模块下新建迁移批次时将自动预填默认数据源与 Schema，减少重复选择。
           </div>
 
+          {dsCompatIssues.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              icon={<AlertTriangle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
+              style={{ marginBottom: 12, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+              message={`当前配置的${dsCompatIssues.join('；')}。请在保存前清空或重新选择合规的数据源。`}
+            />
+          )}
+
           <Row gutter={16}>
             <Col span={12}>
               <Form.Item
@@ -559,7 +597,7 @@ export default function BusinessModuleModal({
                   notFoundContent={srcSchemaLoading ? <Spin size="small" /> : undefined}
                   onOpenChange={(isOpen) => {
                     const dsId = form.getFieldValue('defaultSourceDsId');
-                    if (isOpen && dsId && srcSchemas.length === 0 && !srcSchemaLoading) {
+                    if (isOpen && dsId && dsMap.has(dsId) && srcSchemas.length === 0 && !srcSchemaLoading) {
                       void loadSchemasFor(dsId, 'source', true, false);
                     }
                   }}
@@ -614,7 +652,7 @@ export default function BusinessModuleModal({
                   notFoundContent={tgtSchemaLoading ? <Spin size="small" /> : undefined}
                   onOpenChange={(isOpen) => {
                     const dsId = form.getFieldValue('defaultTargetDsId');
-                    if (isOpen && dsId && tgtSchemas.length === 0 && !tgtSchemaLoading) {
+                    if (isOpen && dsId && dsMap.has(dsId) && tgtSchemas.length === 0 && !tgtSchemaLoading) {
                       void loadSchemasFor(dsId, 'target', true, false);
                     }
                   }}

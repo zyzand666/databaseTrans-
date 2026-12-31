@@ -108,6 +108,13 @@ export const http = axios.create({
 http.interceptors.response.use(
   (response) => response,
   async (error) => {
+    if (
+      axios.isCancel(error) ||
+      (axios.isAxiosError(error) &&
+        (error.code === 'ERR_CANCELED' || error.name === 'CanceledError' || error.name === 'AbortError'))
+    ) {
+      return Promise.reject(error);
+    }
     if (axios.isAxiosError(error)) {
       const rawData = error.response?.data;
       if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
@@ -400,10 +407,17 @@ export const api = {
   updateEngineTuning: (payload: EngineTuningConfig) =>
     unwrap<EngineTuningUpdateResult>(http.put('/system/tuning', payload)),
   resetEngineTuning: () => unwrap<EngineTuningUpdateResult>(http.post('/system/tuning/reset')),
-  initDemoSandbox: () =>
-    unwrap<{ projectId: string; projectName: string; sourceDsId: string; targetDsId: string; message: string }>(
+  initDemoSandbox: async () => {
+    const res = await unwrap<{ projectId: string; projectName: string; sourceDsId: string; targetDsId: string; message: string }>(
       http.post('/demo/init')
-    ),
+    );
+    invalidateApiCache('modules:');
+    invalidateApiCache('datasources:');
+    invalidateApiCache('overview:');
+    invalidateApiCache('projects:');
+    invalidateApiCache('system:info:');
+    return res;
+  },
 
   // Drivers
   listDrivers: () => unwrap<DriverListPayload>(http.get('/drivers')),

@@ -33,6 +33,7 @@ spring:
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
+    jdbc-type-for-null: 'null'
   global-config:
     db-config:
       id-type: assign_id

@@ -6,6 +6,8 @@ import com.company.migrator.config.HotSwappableControlDataSource;
 import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.config.MetaStoreSchemaInitializer;
 import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.controller.OverviewController;
+import com.company.migrator.controller.SystemController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.engine.BatchOrchestrator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -66,12 +68,13 @@ import javax.annotation.PreDestroy;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
  * 核心管控配置自动备份与恢复服务（方案 A：定时 + 变更防抖落盘压缩 JSON 快照 + 滚动保留最近 100 份）：
  * - 物理独立于管控库存储，即使外部/本地管控库被误删或清空，所有备份配置与历史快照依然完好可恢复
- * - 仅备份高价值核心层 9 张表（数据源、项目、字典、表映射及版本快照、水位线、批次与任务记录），轻量高速
+ * - 仅备份高价值核心层 10 张表（数据源、业务模块、项目、字典、表映射及版本快照、水位线、批次与任务记录），轻量高速
  * - 支持内容哈希去重（无变更不写盘）、原子落盘、滚动保留最新 N 份（默认 100 份）
  * - 支持全量恢复（FULL）与按项目/单表映射挑拣安全合并恢复（SELECTIVE），恢复前自动打 PRE_RESTORE 保护快照
  */
@@ -127,6 +130,8 @@ public class MetaBackupService {
     private final ObjectMapper objectMapper;
     private final AuditLogService auditLogService;
     private final ObjectProvider<BatchOrchestrator> batchOrchestratorProvider;
+    private final ObjectProvider<OverviewController> overviewControllerProvider;
+    private final ObjectProvider<SystemController> systemControllerProvider;
 
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
         @Override
@@ -151,18 +156,33 @@ public class MetaBackupService {
 
     private final Map<String, CachedBackupEntry> entryCache = new ConcurrentHashMap<String, CachedBackupEntry>();
 
+    @Autowired
     public MetaBackupService(HotSwappableControlDataSource controlDs,
                              WorkDirManager workDirManager,
                              DynamicDataSourceManager dsManager,
                              ObjectMapper objectMapper,
                              AuditLogService auditLogService,
-                             ObjectProvider<BatchOrchestrator> batchOrchestratorProvider) {
+                             ObjectProvider<BatchOrchestrator> batchOrchestratorProvider,
+                             ObjectProvider<OverviewController> overviewControllerProvider,
+                             ObjectProvider<SystemController> systemControllerProvider) {
         this.controlDs = controlDs;
         this.workDirManager = workDirManager;
         this.dsManager = dsManager;
         this.objectMapper = objectMapper;
         this.auditLogService = auditLogService;
         this.batchOrchestratorProvider = batchOrchestratorProvider;
+        this.overviewControllerProvider = overviewControllerProvider;
+        this.systemControllerProvider = systemControllerProvider;
+    }
+
+    public MetaBackupService(HotSwappableControlDataSource controlDs,
+                             WorkDirManager workDirManager,
+                             DynamicDataSourceManager dsManager,
+                             ObjectMapper objectMapper,
+                             AuditLogService auditLogService,
+                             ObjectProvider<BatchOrchestrator> batchOrchestratorProvider) {
+        this(controlDs, workDirManager, dsManager, objectMapper, auditLogService,
+                batchOrchestratorProvider, null, null);
     }
 
     @PostConstruct
@@ -295,7 +315,7 @@ public class MetaBackupService {
     }
 
     /**
-     * 执行一次核心层 9 张表全量备份。
+     * 执行一次核心层 10 张表全量备份。
      * @param trigger MANUAL / SCHEDULED / CHANGE / STARTUP / PRE_RESTORE
      * @param reason  可读触发原因
      * @param force   true=即使内容哈希未变化也强制落盘；false=无变化时自动跳过
@@ -669,7 +689,7 @@ public class MetaBackupService {
 
     /**
      * 从指定备份恢复核心层数据：
-     * - mode = FULL：单事务清空核心 9 表并全量回灌（恢复前强制先打 PRE_RESTORE 保护快照）
+     * - mode = FULL：单事务清空核心 10 表并全量回灌（恢复前强制先打 PRE_RESTORE 保护快照）
      * - mode = SELECTIVE：按勾选的项目 / 映射任务安全 UPSERT 合并，绝不清空其他项目与任务
      */
     public synchronized RestoreResult restoreBackup(String backupId, RestoreReq req) {
@@ -762,7 +782,7 @@ public class MetaBackupService {
                             continue;
                         }
                         String qualified = MetaStoreSchemaInitializer.qualifyTable(dbType, schema, tbl);
-                        long count = upsertTableRowsById(conn, tbl, qualified, dbType, rows, reviveDeleted);
+                        long count = upsertTableRowsById(conn, tbl, qualified, dbType, schema, rows, reviveDeleted);
                         result.getTableCounts().put(tbl.toUpperCase(Locale.ROOT), count);
                         totalRestored += count;
                     }
@@ -787,9 +807,25 @@ public class MetaBackupService {
             throw new BizException(ErrorCode.ENGINE_ERR, "恢复核心配置失败（已自动回滚）: " + e.getMessage(), e);
         }
 
-        // Refresh datasource pools so restored datasource configs take effect immediately
+        // Refresh datasource pools and invalidate cached overview/system counts immediately
         try {
-            dsManager.evictPoolsOnly();
+            if (dsManager != null) {
+                dsManager.evictPoolsOnly();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            OverviewController oc = overviewControllerProvider != null ? overviewControllerProvider.getIfAvailable() : null;
+            if (oc != null) {
+                oc.invalidateCache();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            SystemController sc = systemControllerProvider != null ? systemControllerProvider.getIfAvailable() : null;
+            if (sc != null) {
+                sc.invalidateCountsCache();
+            }
         } catch (Throwable ignored) {
         }
 
@@ -861,6 +897,10 @@ public class MetaBackupService {
                 Long mid = asLong(mod.get("id"));
                 if (mid != null && neededModuleIds.contains(mid)) {
                     restoredModules.add(mod);
+                    Long defSrcDs = asLong(mod.get("default_source_ds_id"));
+                    Long defTgtDs = asLong(mod.get("default_target_ds_id"));
+                    if (defSrcDs != null) neededDsIds.add(defSrcDs);
+                    if (defTgtDs != null) neededDsIds.add(defTgtDs);
                 }
             }
         }
@@ -1131,7 +1171,7 @@ public class MetaBackupService {
     }
 
     private long upsertTableRowsById(Connection conn, String tableName, String qualifiedTable, String dbType,
-                                     List<Map<String, Object>> rows, boolean reviveDeleted) throws SQLException {
+                                     String schema, List<Map<String, Object>> rows, boolean reviveDeleted) throws SQLException {
         if (rows == null || rows.isEmpty()) {
             return 0L;
         }
@@ -1203,7 +1243,7 @@ public class MetaBackupService {
                 }
 
                 // Resolve natural unique key conflicts with existing rows carrying a different id
-                resolveNaturalUniqueConflict(conn, tableName, qualifiedTable, dbType, tgtCols, row, idVal);
+                resolveNaturalUniqueConflict(conn, tableName, qualifiedTable, dbType, schema, tgtCols, row, idVal);
 
                 bindTypedParam(existsPs, 1, idVal, tgtCols.get("id"), dbType);
                 boolean exists = false;
@@ -1253,12 +1293,26 @@ public class MetaBackupService {
 
     /**
      * Prevents unique-index violations during SELECTIVE restore when the target DB already holds
-     * a different-ID row sharing the same business unique key (project_code / job_code / watermark / batch_no).
+     * a different-ID row sharing the same business unique key (module_code / project_code / job_code / watermark / batch_no).
      */
     private void resolveNaturalUniqueConflict(Connection conn, String tableName, String qualifiedTable, String dbType,
-                                              Map<String, Integer> tgtCols, Map<String, Object> row, Object targetId)
+                                              String schema, Map<String, Integer> tgtCols, Map<String, Object> row, Object targetId)
             throws SQLException {
         if ("migzyz_business_module".equalsIgnoreCase(tableName) && row.get("module_code") != null) {
+            String qualifiedProjectTable = MetaStoreSchemaInitializer.qualifyTable(dbType, schema, "migzyz_project");
+            Map<String, Integer> projectCols = inspectTargetTableColumns(conn, qualifiedProjectTable);
+            if (projectCols.containsKey("module_id")) {
+                String remapSql = "UPDATE " + qualifiedProjectTable + " SET module_id = ? "
+                        + "WHERE module_id IN (SELECT id FROM " + qualifiedTable
+                        + " WHERE module_code = ? AND deleted = ? AND id <> ?)";
+                try (PreparedStatement remapPs = conn.prepareStatement(remapSql)) {
+                    bindTypedParam(remapPs, 1, targetId, projectCols.get("module_id"), dbType);
+                    bindTypedParam(remapPs, 2, row.get("module_code"), tgtCols.get("module_code"), dbType);
+                    bindTypedParam(remapPs, 3, asInt(row.get("deleted"), 0), tgtCols.get("deleted"), dbType);
+                    bindTypedParam(remapPs, 4, targetId, tgtCols.get("id"), dbType);
+                    remapPs.executeUpdate();
+                }
+            }
             String sql = "DELETE FROM " + qualifiedTable + " WHERE module_code = ? AND deleted = ? AND id <> ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 bindTypedParam(ps, 1, row.get("module_code"), tgtCols.get("module_code"), dbType);

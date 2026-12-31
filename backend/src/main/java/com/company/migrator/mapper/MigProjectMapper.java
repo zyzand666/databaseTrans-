@@ -29,7 +29,7 @@ public interface MigProjectMapper extends BaseMapper<MigProject> {
                     @Param("name") String name,
                     @Param("updatedAt") LocalDateTime updatedAt);
 
-    @Update("UPDATE migzyz_project SET module_id = NULL, updated_at = #{updatedAt} WHERE module_id = #{moduleId}")
+    @Update("UPDATE migzyz_project SET module_id = NULL, updated_at = #{updatedAt} WHERE module_id = #{moduleId} AND deleted = 0")
     int clearModuleIdByModule(@Param("moduleId") Long moduleId,
                               @Param("updatedAt") LocalDateTime updatedAt);
 

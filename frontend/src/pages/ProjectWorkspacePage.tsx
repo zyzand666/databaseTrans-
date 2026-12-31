@@ -93,6 +93,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const [sourceDs, setSourceDs] = useState<MigDatasource | null>(null);
   const [targetDs, setTargetDs] = useState<MigDatasource | null>(null);
   const loadSeqRef = useRef(0);
+  const telemetrySeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [renamingProject, setRenamingProject] = useState(false);
@@ -187,11 +188,13 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const refreshTelemetry = useCallback(async (pid?: string) => {
     const id = pid || projectId;
     if (!id) return;
+    const seq = ++telemetrySeqRef.current;
     try {
       const [jobs, batches] = await Promise.all([
         api.listJobs(id, false).catch(() => [] as MigMappingJob[]),
         api.listBatches(id).catch(() => [] as MigExecBatch[]),
       ]);
+      if (seq !== telemetrySeqRef.current) return;
       const enabledJobs = jobs.filter((j) => j.enabled === 1).length;
       const jobNameByCode: Record<string, string> = {};
       jobs.forEach((j) => {
@@ -265,6 +268,8 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   }, [projectId, onProjectLoaded, refreshTelemetry]);
 
   useEffect(() => {
+    telemetrySeqRef.current += 1;
+    setTelemetry({ loaded: false, totalJobs: 0, enabledJobs: 0, latestBatch: null, jobNameByCode: {} });
     setGuideDismissed(false);
     setWatermarkOpen(false);
     setWatermarks([]);
@@ -537,7 +542,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
                 </button>
               </Tooltip>
             )}
-            {currentBatchOrder !== null && (currentModule || (project.sortOrder ?? 0) > 0) && (
+            {Boolean(currentModule && currentBatchOrder !== null) && (
               <span className="workspace-batch-order-pill mono">第 {currentBatchOrder} 批</span>
             )}
             {renamingProject ? (
