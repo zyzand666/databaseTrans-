@@ -1,0 +1,819 @@
+/* ==========================================================================
+   Business Modules Three-Layer Architecture Styles
+   Cool Slate + Indigo (#4f46e5) · Linear / Catalyst Light Theme
+   ========================================================================== */
+
+/* Shared Micro Primitives */
+.mod-color-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.mod-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.mod-status-dot.is-running {
+  background: var(--status-blue);
+}
+
+.mod-status-dot.is-warning {
+  background: var(--status-red);
+}
+
+@keyframes modPulseDot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.28);
+  }
+}
+
+.mod-status-dot.is-pulse {
+  animation: modPulseDot 1.6s ease-in-out infinite;
+}
+
+.mod-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.mod-icon-btn:hover:not(:disabled) {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  border-color: var(--brand-border);
+}
+
+.mod-icon-btn.is-danger:hover:not(:disabled) {
+  background: var(--status-red-soft);
+  color: var(--status-red-text);
+  border-color: var(--status-red-border);
+}
+
+.mod-icon-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+.mod-icon-btn.is-xs {
+  width: 22px;
+  height: 22px;
+}
+
+/* ==========================================================================
+   Projects Page: Split Master-Detail Layout (Modules Sider + Batches Main)
+   ========================================================================== */
+.modules-split-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.modules-sider {
+  width: 272px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: width 0.18s ease;
+}
+
+.modules-sider.is-collapsed {
+  width: 54px;
+}
+
+.modules-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Sider Header */
+.modules-sider-header {
+  padding: 11px 12px 11px 14px;
+  border-bottom: 1px solid var(--border-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.modules-sider-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.modules-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.modules-sider-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Sider Collapsed Rail */
+.modules-sider-collapsed-rail {
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.modules-collapsed-divider {
+  width: 28px;
+  height: 1px;
+  background: var(--border-muted);
+  margin: 2px 0;
+}
+
+.modules-collapsed-item {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  transition: all 0.14s ease;
+}
+
+.modules-collapsed-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.modules-collapsed-item.is-active {
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand-text);
+}
+
+/* Sider Expanded List */
+.modules-sider-list {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: calc(100vh - 240px);
+  overflow-y: auto;
+}
+
+.modules-sider-divider {
+  height: 1px;
+  background: var(--border-muted);
+  margin: 4px 2px;
+}
+
+.mod-item {
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 0.14s ease, border-color 0.14s ease;
+  user-select: none;
+}
+
+.mod-item:hover {
+  background: var(--bg-hover);
+}
+
+.mod-item.is-active {
+  background: var(--bg-active);
+  border-color: var(--brand-border);
+}
+
+.mod-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mod-item-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mod-item-name {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mod-item.is-muted .mod-item-name {
+  color: var(--text-muted);
+}
+
+.mod-item.is-active .mod-item-name {
+  color: var(--brand-text);
+  font-weight: 600;
+}
+
+.mod-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.mod-item-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.mod-item.is-active .mod-item-count {
+  background: var(--bg-surface);
+  border-color: var(--brand-border);
+  color: var(--brand-text);
+  font-weight: 600;
+}
+
+.mod-item-sub {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 22px;
+}
+
+.mod-item-sub-text {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.mod-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  flex-shrink: 0;
+}
+
+.mod-item:hover .mod-item-actions,
+.mod-item:focus-within .mod-item-actions,
+.mod-item.is-active .mod-item-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mod-item-progress {
+  margin-top: 6px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.mod-item-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.modules-sider-empty {
+  padding: 18px 10px;
+  text-align: center;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+/* ==========================================================================
+   Selected Module Context Banner (Top of Right Pane in ProjectsPage)
+   ========================================================================== */
+.module-context-banner {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-left-width: 4px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
+  padding: 14px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.module-context-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.module-context-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.module-context-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.module-context-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+}
+
+.module-context-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.module-context-remark {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.module-context-template {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.module-context-template-label {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.module-context-template-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-group);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: var(--fs-2xs);
+}
+
+.module-context-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Batches Table / Card Enhancements
+   ========================================================================== */
+.batch-order-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.batch-order-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-text);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.batch-order-arrows {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.batch-order-arrow-btn {
+  width: 20px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.batch-order-arrow-btn:hover:not(:disabled) {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  border-color: var(--brand-border);
+}
+
+.batch-order-arrow-btn:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.module-badge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 1.45;
+  max-width: 100%;
+  white-space: nowrap;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.module-badge-pill.is-clickable {
+  cursor: pointer;
+}
+
+.module-badge-pill.is-clickable:hover {
+  opacity: 0.86;
+}
+
+.module-badge-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 120px;
+}
+
+.module-badge-pill-order {
+  opacity: 0.78;
+  font-size: 11px;
+}
+
+.batch-bulk-bar {
+  padding: 8px 16px;
+  background: var(--brand-soft);
+  border-bottom: 1px solid var(--brand-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.batch-bulk-bar-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--brand-text);
+}
+
+.batch-inherit-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--status-blue-soft);
+  border: 1px solid var(--status-blue-border);
+  color: var(--status-blue-text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+
+/* ==========================================================================
+   Overview Monitor Page: Grouped Business Module Cards
+   ========================================================================== */
+.overview-module-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.overview-module-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+
+.overview-module-header {
+  padding: 13px 16px;
+  background: #fbfcfe;
+  border-left: 4px solid var(--brand-primary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.overview-module-header:hover {
+  background: var(--bg-hover);
+}
+
+.overview-module-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.overview-module-chevron {
+  color: var(--text-subtle);
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.overview-module-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+.overview-module-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.overview-module-name {
+  font-size: var(--fs-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.overview-module-code {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+}
+
+.overview-module-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  flex-shrink: 0;
+}
+
+.overview-module-metric {
+  text-align: right;
+}
+
+.overview-module-metric-label {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+  line-height: 1.3;
+}
+
+.overview-module-metric-val {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.overview-module-progress {
+  width: 132px;
+}
+
+.overview-module-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+  margin-bottom: 4px;
+}
+
+.overview-module-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border-muted);
+  overflow: hidden;
+}
+
+.overview-module-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.overview-module-body {
+  border-top: 1px solid var(--border-muted);
+}
+
+/* ==========================================================================
+   Workspace Page: Sibling Batches Quick Switch Strip & Module Chips
+   ========================================================================== */
+.workspace-siblings-strip {
+  background: #fafbfe;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
+  padding: 9px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.workspace-siblings-label {
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-subtle);
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+.workspace-sibling-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-sibling-btn:hover {
+  border-color: var(--brand-primary);
+  color: var(--brand-text);
+  background: var(--brand-soft);
+}
+
+.workspace-sibling-btn.is-active {
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.workspace-sibling-btn.is-active:hover {
+  background: var(--brand-primary-hover);
+  border-color: var(--brand-primary-hover);
+  color: #ffffff;
+}
+
+.workspace-batch-order-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-text);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Responsive Adjustments
+   ========================================================================== */
+@media (max-width: 960px) {
+  .modules-split-layout {
+    flex-direction: column;
+  }
+
+  .modules-sider,
+  .modules-sider.is-collapsed {
+    width: 100%;
+  }
+
+  .modules-sider-collapsed-rail {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .modules-collapsed-divider {
+    width: 1px;
+    height: 22px;
+    margin: 0 2px;
+  }
+
+  .modules-sider-list {
+    max-height: 260px;
+  }
+}

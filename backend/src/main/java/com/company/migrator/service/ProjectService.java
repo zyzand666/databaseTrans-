@@ -2,18 +2,22 @@ package com.company.migrator.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.controller.SystemController;
+import com.company.migrator.entity.MigBusinessModule;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigDictGroup;
 import com.company.migrator.entity.MigDictItem;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigMappingSnapshot;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigBusinessModuleMapper;
 import com.company.migrator.mapper.MigDatasourceMapper;
 import com.company.migrator.mapper.MigDictGroupMapper;
 import com.company.migrator.mapper.MigDictItemMapper;
@@ -68,6 +72,7 @@ public class ProjectService {
             Arrays.asList("READY", "DRAFT", "NOT_STARTED", "CANCELLED"));
 
     private final MigProjectMapper projectMapper;
+    private final MigBusinessModuleMapper businessModuleMapper;
     private final MigMappingJobMapper jobMapper;
     private final MigDatasourceMapper datasourceMapper;
     private final DictService dictService;
@@ -75,13 +80,18 @@ public class ProjectService {
     private final HotSwappableControlDataSource controlDs;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<SystemController> systemControllerProvider;
+    private final ObjectProvider<OverviewController> overviewControllerProvider;
 
-    public ProjectService(MigProjectMapper projectMapper, MigMappingJobMapper jobMapper,
+    public ProjectService(MigProjectMapper projectMapper,
+                          MigBusinessModuleMapper businessModuleMapper,
+                          MigMappingJobMapper jobMapper,
                           MigDatasourceMapper datasourceMapper, DictService dictService,
                           SqlSessionFactory sqlSessionFactory, HotSwappableControlDataSource controlDs,
                           ObjectMapper objectMapper,
-                          ObjectProvider<SystemController> systemControllerProvider) {
+                          ObjectProvider<SystemController> systemControllerProvider,
+                          ObjectProvider<OverviewController> overviewControllerProvider) {
         this.projectMapper = projectMapper;
+        this.businessModuleMapper = businessModuleMapper;
         this.jobMapper = jobMapper;
         this.datasourceMapper = datasourceMapper;
         this.dictService = dictService;
@@ -89,6 +99,7 @@ public class ProjectService {
         this.controlDs = controlDs;
         this.objectMapper = objectMapper;
         this.systemControllerProvider = systemControllerProvider;
+        this.overviewControllerProvider = overviewControllerProvider;
     }
 
     public List<MigProject> listAll() {
@@ -99,18 +110,28 @@ public class ProjectService {
     }
 
     public ProjectPageResult pageProjects(String keyword, int page, int pageSize) {
-        return pageProjects(keyword, null, null, page, pageSize);
+        return pageProjects(keyword, null, null, null, null, page, pageSize);
     }
 
     public ProjectPageResult pageProjects(String keyword, String status, int page, int pageSize) {
-        return pageProjects(keyword, status, null, page, pageSize);
+        return pageProjects(keyword, status, null, null, null, page, pageSize);
     }
 
     public ProjectPageResult pageProjects(String keyword, String status, String statusGroup, int page, int pageSize) {
+        return pageProjects(keyword, status, statusGroup, null, null, page, pageSize);
+    }
+
+    public ProjectPageResult pageProjects(String keyword, String status, String statusGroup,
+                                          Long moduleId, Boolean ungrouped, int page, int pageSize) {
         int safePage = Math.max(1, page);
         int safeSize = Math.min(100, Math.max(1, pageSize));
         LambdaQueryWrapper<MigProject> qw = new LambdaQueryWrapper<MigProject>()
                 .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()));
+        if (Boolean.TRUE.equals(ungrouped)) {
+            qw.isNull(MigProject::getModuleId);
+        } else if (moduleId != null) {
+            qw.eq(MigProject::getModuleId, moduleId);
+        }
         if (status != null && !status.trim().isEmpty()) {
             qw.eq(MigProject::getStatus, status.trim().toUpperCase());
         }
@@ -123,7 +144,11 @@ public class ProjectService {
                     .or().like(MigProject::getTargetSchema, kw)
                     .or().like(MigProject::getRemark, kw));
         }
-        qw.orderByDesc(MigProject::getUpdatedAt, MigProject::getId);
+        if (!Boolean.TRUE.equals(ungrouped) && moduleId != null) {
+            qw.orderByAsc(MigProject::getSortOrder, MigProject::getCreatedAt, MigProject::getId);
+        } else {
+            qw.orderByDesc(MigProject::getUpdatedAt, MigProject::getId);
+        }
 
         Page<MigProject> p = projectMapper.selectPage(new Page<MigProject>(safePage, safeSize), qw);
         ProjectPageResult res = new ProjectPageResult();
@@ -189,6 +214,14 @@ public class ProjectService {
                 null, null,
                 req.getSourceSchema(), req.getTargetSchema(),
                 verifyDatasources);
+        if (req.getModuleId() != null) {
+            ensureModuleExists(req.getModuleId());
+            if (req.getSortOrder() == null || req.getSortOrder().intValue() <= 0) {
+                req.setSortOrder(nextSortOrderInModule(req.getModuleId()));
+            }
+        } else if (req.getSortOrder() == null || req.getSortOrder().intValue() < 0) {
+            req.setSortOrder(0);
+        }
         if (req.getProjectCode() == null || req.getProjectCode().trim().isEmpty()) {
             req.setProjectCode("PRJ_" + System.currentTimeMillis() + "_"
                     + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
@@ -240,6 +273,24 @@ public class ProjectService {
         if (req.getProjectCode() != null && !req.getProjectCode().trim().isEmpty()) {
             existing.setProjectCode(normalizeAndCheckCode(req.getProjectCode(), id));
         }
+        boolean clearModule = Boolean.TRUE.equals(req.getClearModule());
+        if (clearModule) {
+            existing.setModuleId(null);
+            if (req.getSortOrder() != null && req.getSortOrder().intValue() > 0) {
+                existing.setSortOrder(req.getSortOrder());
+            }
+        } else if (req.getModuleId() != null) {
+            ensureModuleExists(req.getModuleId());
+            boolean moduleChanged = !req.getModuleId().equals(existing.getModuleId());
+            existing.setModuleId(req.getModuleId());
+            if (req.getSortOrder() != null && req.getSortOrder().intValue() > 0) {
+                existing.setSortOrder(req.getSortOrder());
+            } else if (moduleChanged) {
+                existing.setSortOrder(nextSortOrderInModule(req.getModuleId()));
+            }
+        } else if (req.getSortOrder() != null && req.getSortOrder().intValue() > 0) {
+            existing.setSortOrder(req.getSortOrder());
+        }
         existing.setSourceDsId(effectiveSourceDsId);
         existing.setSourceSchema(newSourceSchema);
         existing.setTargetDsId(effectiveTargetDsId);
@@ -252,6 +303,11 @@ public class ProjectService {
         }
         existing.setUpdatedAt(LocalDateTime.now());
         projectMapper.updateById(existing);
+        if (clearModule) {
+            projectMapper.update(null, new LambdaUpdateWrapper<MigProject>()
+                    .eq(MigProject::getId, id)
+                    .set(MigProject::getModuleId, null));
+        }
 
         boolean srcChanged = !safeEquals(oldSourceSchema, newSourceSchema) && newSourceSchema != null;
         boolean tgtChanged = !safeEquals(oldTargetSchema, newTargetSchema) && newTargetSchema != null;
@@ -362,22 +418,118 @@ public class ProjectService {
     }
 
     private void invalidateSystemCountsCache() {
-        if (systemControllerProvider == null) {
-            return;
+        final SystemController sc = systemControllerProvider != null ? systemControllerProvider.getIfAvailable() : null;
+        final OverviewController oc = overviewControllerProvider != null ? overviewControllerProvider.getIfAvailable() : null;
+        if (sc != null) {
+            sc.invalidateCountsCache();
         }
-        final SystemController sc = systemControllerProvider.getIfAvailable();
-        if (sc == null) {
-            return;
+        if (oc != null) {
+            oc.invalidateCache();
         }
-        sc.invalidateCountsCache();
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+        if ((sc != null || oc != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    sc.invalidateCountsCache();
+                    if (sc != null) {
+                        sc.invalidateCountsCache();
+                    }
+                    if (oc != null) {
+                        oc.invalidateCache();
+                    }
                 }
             });
         }
+    }
+
+    private MigBusinessModule ensureModuleExists(Long moduleId) {
+        MigBusinessModule mod = businessModuleMapper.selectById(moduleId);
+        if (mod == null) {
+            throw new BizException(ErrorCode.NOT_FOUND, "所属业务模块不存在或已删除: " + moduleId);
+        }
+        return mod;
+    }
+
+    private int nextSortOrderInModule(Long moduleId) {
+        Integer max = moduleId != null
+                ? projectMapper.selectMaxSortOrderByModule(moduleId)
+                : projectMapper.selectMaxSortOrderUngrouped();
+        return (max != null && max.intValue() > 0 ? max.intValue() : 0) + 1;
+    }
+
+    @Transactional
+    public int batchMoveModule(List<Long> projectIds, Long targetModuleId) {
+        if (projectIds == null || projectIds.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "待调整的迁移批次 ID 列表不能为空");
+        }
+        Set<Long> orderedUniqueIds = new LinkedHashSet<Long>();
+        for (Long pid : projectIds) {
+            if (pid != null) {
+                orderedUniqueIds.add(pid);
+            }
+        }
+        if (orderedUniqueIds.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "待调整的迁移批次 ID 列表不能为空");
+        }
+        if (targetModuleId != null) {
+            ensureModuleExists(targetModuleId);
+        }
+        List<MigProject> existingList = projectMapper.selectBatchIds(orderedUniqueIds);
+        Set<Long> validIds = new HashSet<Long>();
+        if (existingList != null) {
+            for (MigProject p : existingList) {
+                if (p != null && p.getId() != null) {
+                    validIds.add(p.getId());
+                }
+            }
+        }
+        if (validIds.isEmpty()) {
+            return 0;
+        }
+        int nextOrder = nextSortOrderInModule(targetModuleId);
+        LocalDateTime now = LocalDateTime.now();
+        int moved = 0;
+        for (Long pid : orderedUniqueIds) {
+            if (!validIds.contains(pid)) {
+                continue;
+            }
+            projectMapper.update(null, new LambdaUpdateWrapper<MigProject>()
+                    .eq(MigProject::getId, pid)
+                    .set(MigProject::getModuleId, targetModuleId)
+                    .set(MigProject::getSortOrder, nextOrder++)
+                    .set(MigProject::getUpdatedAt, now));
+            moved++;
+        }
+        invalidateSystemCountsCache();
+        return moved;
+    }
+
+    @Transactional
+    public void reorderProjects(Long moduleId, List<Long> orderedProjectIds) {
+        if (orderedProjectIds == null || orderedProjectIds.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "排序批次 ID 列表不能为空");
+        }
+        Set<Long> orderedUniqueIds = new LinkedHashSet<Long>();
+        for (Long pid : orderedProjectIds) {
+            if (pid != null) {
+                orderedUniqueIds.add(pid);
+            }
+        }
+        if (orderedUniqueIds.isEmpty()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "排序批次 ID 列表不能为空");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        int order = 1;
+        for (Long pid : orderedUniqueIds) {
+            LambdaUpdateWrapper<MigProject> uw = new LambdaUpdateWrapper<MigProject>()
+                    .eq(MigProject::getId, pid)
+                    .set(MigProject::getSortOrder, order++)
+                    .set(MigProject::getUpdatedAt, now);
+            if (moduleId != null) {
+                uw.eq(MigProject::getModuleId, moduleId);
+            }
+            projectMapper.update(null, uw);
+        }
+        invalidateSystemCountsCache();
     }
 
     /**
@@ -750,6 +902,11 @@ public class ProjectService {
         if (updated <= 0) {
             throw new BizException(ErrorCode.NOT_FOUND, "迁移批次恢复失败，可能已被恢复或不存在");
         }
+        if (deleted.getModuleId() != null && businessModuleMapper.selectById(deleted.getModuleId()) == null) {
+            projectMapper.update(null, new LambdaUpdateWrapper<MigProject>()
+                    .eq(MigProject::getId, id)
+                    .set(MigProject::getModuleId, null));
+        }
         invalidateSystemCountsCache();
         return getById(id);
     }
@@ -1069,11 +1226,23 @@ public class ProjectService {
                 newSrcSchema, newTgtSchema,
                 true);
 
+        Long targetModuleId = null;
+        if (req.getModuleId() != null) {
+            ensureModuleExists(req.getModuleId());
+            targetModuleId = req.getModuleId();
+        } else if (srcProject.getModuleId() != null
+                && businessModuleMapper.selectById(srcProject.getModuleId()) != null) {
+            targetModuleId = srcProject.getModuleId();
+        }
+        int targetSortOrder = targetModuleId != null ? nextSortOrderInModule(targetModuleId) : 0;
+
         LocalDateTime now = LocalDateTime.now();
         MigProject cloned = new MigProject();
         cloned.setId(IdWorker.getId());
         cloned.setProjectCode(newCode);
         cloned.setName(newName);
+        cloned.setModuleId(targetModuleId);
+        cloned.setSortOrder(targetSortOrder);
         cloned.setSourceDsId(effectiveSourceDsId);
         cloned.setTargetDsId(effectiveTargetDsId);
         cloned.setSourceSchema(newSrcSchema);
@@ -1322,10 +1491,23 @@ public class ProjectService {
     public static class CloneProjectReq {
         private String projectCode;
         private String projectName;
+        private Long moduleId;
         private Long sourceDsId;
         private Long targetDsId;
         private String sourceSchema;
         private String targetSchema;
         private Boolean includeDisabled = Boolean.TRUE;
+    }
+
+    @Data
+    public static class BatchMoveModuleReq {
+        private List<Long> projectIds;
+        private Long targetModuleId;
+    }
+
+    @Data
+    public static class ReorderProjectsReq {
+        private Long moduleId;
+        private List<Long> orderedProjectIds;
     }
 }

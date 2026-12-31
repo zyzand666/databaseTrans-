@@ -9,6 +9,7 @@ import {
   Progress,
   Row,
   Segmented,
+  Select,
   Space,
   Spin,
   Switch,
@@ -20,8 +21,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
+  ExternalLink,
   FolderKanban,
+  Layers,
   LayoutGrid,
   List,
   RefreshCw,
@@ -31,8 +37,10 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { BatchProgressItem, OverviewProgressPayload } from '../types/migrator';
+import type { BatchProgressItem, OverviewModuleMeta, OverviewProgressPayload } from '../types/migrator';
 import { KpiCard, PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
+import { getModuleColorMeta } from '../components/modules/moduleColors';
+import '../styles/modules.css';
 
 const GEIST_PROGRESS_TOKENS = {
   amber: 'var(--status-amber)',
@@ -45,6 +53,11 @@ const GEIST_PROGRESS_TOKENS = {
   blueBorder: 'var(--status-blue-border)',
   redBorder: 'var(--status-red-border)',
 } as const;
+
+const UNGROUPED_KEY = 'UNGROUPED';
+const VIEW_MODE_STORAGE_KEY = 'dbm.overview.viewMode';
+
+type OverviewViewMode = 'grouped' | 'table' | 'cards';
 
 const STATUS_META: Record<string, { label: string; tone: PillTone; pulse?: boolean }> = {
   RUNNING: { label: '执行中', tone: 'blue', pulse: true },
@@ -111,6 +124,18 @@ function isWarningItem(item: BatchProgressItem): boolean {
   return isWarningStatus(item.status) || (item.pendingDirtyRows ?? 0) > 0;
 }
 
+function readInitialViewMode(): OverviewViewMode {
+  try {
+    const saved = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (saved === 'table' || saved === 'cards' || saved === 'grouped') {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'grouped';
+}
+
 // Shared 1-second clock so all running batch rows share ONE single setInterval
 const overviewClockListeners = new Set<() => void>();
 let overviewClockTimer: number | null = null;
@@ -154,6 +179,22 @@ const LiveElapsed = React.memo(function LiveElapsed({
   return <span className="mono">{formatDuration(startTime, endTime, running ? nowMs : undefined)}</span>;
 });
 
+interface ModuleGroupBucket {
+  key: string;
+  mod: OverviewModuleMeta | null;
+  sortOrder: number;
+  items: BatchProgressItem[];
+  completedBatches: number;
+  runningBatches: number;
+  warningBatches: number;
+  totalJobs: number;
+  finishedJobs: number;
+  writeRows: number;
+  readRows: number;
+  pendingDirtyRows: number;
+  progressPct: number;
+}
+
 export default function OverviewMonitorPage() {
   const navigate = useNavigate();
   const [data, setData] = useState<OverviewProgressPayload | null>(null);
@@ -161,15 +202,11 @@ export default function OverviewMonitorPage() {
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string>('');
+  const [moduleFilter, setModuleFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'RUNNING' | 'SUCCESS' | 'WARNING' | 'NOT_STARTED'>('ALL');
   const [keyword, setKeyword] = useState<string>('');
-  const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
-    try {
-      return window.localStorage.getItem('dbm.overview.viewMode') === 'cards' ? 'cards' : 'table';
-    } catch {
-      return 'table';
-    }
-  });
+  const [viewMode, setViewMode] = useState<OverviewViewMode>(readInitialViewMode);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
 
   const inFlightRef = useRef(false);
 
@@ -178,7 +215,7 @@ export default function OverviewMonitorPage() {
     inFlightRef.current = true;
     if (!silent) setRefreshing(true);
     try {
-      const res = await api.getOverviewBatchesProgress();
+      const res = await api.getOverviewBatchesProgress(!silent);
       setData(res);
       const now = new Date();
       setLastRefreshedAt(
@@ -223,10 +260,10 @@ export default function OverviewMonitorPage() {
     };
   }, [autoRefresh, hasRunning, fetchOverview]);
 
-  const handleViewChange = (mode: 'table' | 'cards') => {
+  const handleViewChange = (mode: OverviewViewMode) => {
     setViewMode(mode);
     try {
-      window.localStorage.setItem('dbm.overview.viewMode', mode);
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
     } catch {
       // ignore
     }
@@ -234,6 +271,78 @@ export default function OverviewMonitorPage() {
 
   const summary = data?.summary;
   const allItems = data?.items ?? [];
+
+  // Build sorted module catalog from payload.modules + fallback from item fields
+  const sortedModules = useMemo<OverviewModuleMeta[]>(() => {
+    const map = new Map<string, OverviewModuleMeta>();
+    for (const mod of data?.modules ?? []) {
+      if (mod?.id) {
+        map.set(mod.id, mod);
+      }
+    }
+    for (const item of allItems) {
+      if (item.moduleId && !map.has(item.moduleId)) {
+        map.set(item.moduleId, {
+          id: item.moduleId,
+          moduleCode: item.moduleCode || '',
+          name: item.moduleName || '未命名模块',
+          owner: item.moduleOwner,
+          colorTone: item.moduleColorTone,
+          sortOrder: item.moduleSortOrder ?? 999,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const ao = a.sortOrder ?? 0;
+      const bo = b.sortOrder ?? 0;
+      if (ao !== bo) return ao - bo;
+      return (a.id || '').localeCompare(b.id || '');
+    });
+  }, [data?.modules, allItems]);
+
+  const moduleMetaById = useMemo(() => {
+    const map = new Map<string, OverviewModuleMeta>();
+    for (const m of sortedModules) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [sortedModules]);
+
+  const moduleBatchCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    let ungrouped = 0;
+    for (const item of allItems) {
+      if (item.moduleId) {
+        counts.set(item.moduleId, (counts.get(item.moduleId) ?? 0) + 1);
+      } else {
+        ungrouped += 1;
+      }
+    }
+    counts.set(UNGROUPED_KEY, ungrouped);
+    return counts;
+  }, [allItems]);
+
+  const moduleProgressStats = useMemo(() => {
+    const totalModules = summary?.totalModules ?? sortedModules.length;
+    if (typeof summary?.completedModules === 'number') {
+      return { totalModules, completedModules: summary.completedModules };
+    }
+    let completed = 0;
+    for (const m of sortedModules) {
+      const list = allItems.filter((i) => i.moduleId === m.id);
+      if (list.length > 0 && list.every((i) => i.status === 'SUCCESS')) {
+        completed += 1;
+      }
+    }
+    return { totalModules, completedModules: completed };
+  }, [summary?.totalModules, summary?.completedModules, sortedModules, allItems]);
+
+  // Reset module filter if selected module was deleted
+  useEffect(() => {
+    if (moduleFilter !== 'ALL' && moduleFilter !== UNGROUPED_KEY && !moduleMetaById.has(moduleFilter)) {
+      setModuleFilter('ALL');
+    }
+  }, [moduleFilter, moduleMetaById]);
 
   const statusCounts = useMemo(() => {
     let running = 0;
@@ -254,11 +363,14 @@ export default function OverviewMonitorPage() {
   const filteredItems = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     return allItems.filter((item) => {
+      if (moduleFilter === UNGROUPED_KEY && item.moduleId) return false;
+      if (moduleFilter !== 'ALL' && moduleFilter !== UNGROUPED_KEY && item.moduleId !== moduleFilter) return false;
       if (statusFilter === 'RUNNING' && !isRunningStatus(item.status)) return false;
       if (statusFilter === 'SUCCESS' && item.status !== 'SUCCESS') return false;
       if (statusFilter === 'WARNING' && !isWarningItem(item)) return false;
       if (statusFilter === 'NOT_STARTED' && item.status !== 'NOT_STARTED' && item.status !== 'CANCELLED') return false;
       if (!kw) return true;
+      const mod = item.moduleId ? moduleMetaById.get(item.moduleId) : null;
       return (
         (item.projectName || '').toLowerCase().includes(kw) ||
         (item.projectCode || '').toLowerCase().includes(kw) ||
@@ -266,24 +378,165 @@ export default function OverviewMonitorPage() {
         (item.targetSchema || '').toLowerCase().includes(kw) ||
         (item.sourceDsName || '').toLowerCase().includes(kw) ||
         (item.targetDsName || '').toLowerCase().includes(kw) ||
-        (item.remark || '').toLowerCase().includes(kw)
+        (item.remark || '').toLowerCase().includes(kw) ||
+        (item.moduleName || mod?.name || '').toLowerCase().includes(kw) ||
+        (item.moduleCode || mod?.moduleCode || '').toLowerCase().includes(kw) ||
+        (item.moduleOwner || mod?.owner || '').toLowerCase().includes(kw)
       );
     });
-  }, [allItems, statusFilter, keyword]);
+  }, [allItems, moduleFilter, statusFilter, keyword, moduleMetaById]);
 
-  const goMonitor = (item: BatchProgressItem) => {
-    const query = item.latestRunId ? `?tab=monitor&batchId=${item.latestRunId}` : '?tab=monitor';
-    navigate(`/projects/${item.projectId}/workspace${query}`);
-  };
+  const moduleGroups = useMemo<ModuleGroupBucket[]>(() => {
+    const buckets = new Map<string, BatchProgressItem[]>();
+    for (const item of filteredItems) {
+      const key = item.moduleId || UNGROUPED_KEY;
+      const arr = buckets.get(key);
+      if (arr) {
+        arr.push(item);
+      } else {
+        buckets.set(key, [item]);
+      }
+    }
 
-  const goVerify = (item: BatchProgressItem) => {
-    const query = item.latestRunId ? `?tab=verify&batchId=${item.latestRunId}` : '?tab=verify';
-    navigate(`/projects/${item.projectId}/workspace${query}`);
-  };
+    const result: ModuleGroupBucket[] = [];
+    buckets.forEach((items, key) => {
+      const mod = key === UNGROUPED_KEY ? null : moduleMetaById.get(key) || null;
+      const sorted = [...items].sort((a, b) => {
+        const ao = a.sortOrder ?? 0;
+        const bo = b.sortOrder ?? 0;
+        if (ao !== bo) return ao - bo;
+        return (a.projectName || '').localeCompare(b.projectName || '');
+      });
+      const completedBatches = sorted.filter((b) => b.status === 'SUCCESS').length;
+      const runningBatches = sorted.filter((b) => isRunningStatus(b.status)).length;
+      const warningBatches = sorted.filter((b) => isWarningItem(b)).length;
+      const totalJobs = sorted.reduce((acc, b) => acc + (b.runTotalJobs || b.enabledJobs || 0), 0);
+      const finishedJobs = sorted.reduce((acc, b) => acc + (b.runFinishedJobs || 0), 0);
+      const writeRows = sorted.reduce((acc, b) => acc + (b.writeRows || 0), 0);
+      const readRows = sorted.reduce((acc, b) => acc + (b.readRows || 0), 0);
+      const pendingDirtyRows = sorted.reduce((acc, b) => acc + (b.pendingDirtyRows || 0), 0);
+      const progressPct =
+        totalJobs > 0
+          ? Math.min(100, Math.round((finishedJobs / totalJobs) * 100))
+          : sorted.length > 0 && completedBatches === sorted.length
+            ? 100
+            : 0;
+      const groupSortOrder =
+        key === UNGROUPED_KEY
+          ? Number.MAX_SAFE_INTEGER
+          : (mod?.sortOrder ?? sorted[0]?.moduleSortOrder ?? 9999);
+      result.push({
+        key,
+        mod,
+        sortOrder: groupSortOrder,
+        items: sorted,
+        completedBatches,
+        runningBatches,
+        warningBatches,
+        totalJobs,
+        finishedJobs,
+        writeRows,
+        readRows,
+        pendingDirtyRows,
+        progressPct,
+      });
+    });
 
-  const goConfig = (item: BatchProgressItem) => {
-    navigate(`/projects/${item.projectId}/workspace?tab=dag`);
-  };
+    result.sort((a, b) => {
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.key.localeCompare(b.key);
+    });
+    return result;
+  }, [filteredItems, moduleMetaById]);
+
+  const allGroupsExpanded = useMemo(
+    () => moduleGroups.length > 0 && moduleGroups.every((g) => !collapsedGroups.has(g.key)),
+    [moduleGroups, collapsedGroups]
+  );
+
+  const toggleGroupExpand = useCallback((groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleExpandAllGroups = useCallback(() => {
+    if (allGroupsExpanded) {
+      setCollapsedGroups(new Set(moduleGroups.map((g) => g.key)));
+    } else {
+      setCollapsedGroups(new Set());
+    }
+  }, [allGroupsExpanded, moduleGroups]);
+
+  const goMonitor = useCallback(
+    (item: BatchProgressItem) => {
+      const query = item.latestRunId ? `?tab=monitor&batchId=${item.latestRunId}` : '?tab=monitor';
+      navigate(`/projects/${item.projectId}/workspace${query}`);
+    },
+    [navigate]
+  );
+
+  const goVerify = useCallback(
+    (item: BatchProgressItem) => {
+      const query = item.latestRunId ? `?tab=verify&batchId=${item.latestRunId}` : '?tab=verify';
+      navigate(`/projects/${item.projectId}/workspace${query}`);
+    },
+    [navigate]
+  );
+
+  const goConfig = useCallback(
+    (item: BatchProgressItem) => {
+      navigate(`/projects/${item.projectId}/workspace?tab=dag`);
+    },
+    [navigate]
+  );
+
+  const renderModuleBadge = useCallback(
+    (r: BatchProgressItem) => {
+      const mod = r.moduleId ? moduleMetaById.get(r.moduleId) : null;
+      const modName = mod?.name || r.moduleName;
+      if (!r.moduleId || !modName) {
+        return (
+          <Tooltip title="点击筛选全部未分组批次">
+            <button
+              type="button"
+              className="module-badge-pill is-clickable"
+              onClick={() => setModuleFilter(UNGROUPED_KEY)}
+            >
+              <span>未分组</span>
+            </button>
+          </Tooltip>
+        );
+      }
+      const color = getModuleColorMeta(mod?.colorTone || r.moduleColorTone);
+      const orderNum = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : null;
+      return (
+        <Tooltip title={`点击按「${modName}」筛选`}>
+          <button
+            type="button"
+            className="module-badge-pill is-clickable"
+            style={{
+              background: color.soft,
+              color: color.text,
+              borderColor: color.border,
+            }}
+            onClick={() => setModuleFilter(r.moduleId!)}
+          >
+            <span className="mod-color-dot" style={{ background: color.hex }} />
+            <span className="module-badge-pill-name">{modName}</span>
+            {orderNum !== null && <span className="module-badge-pill-order mono">#{orderNum}</span>}
+          </button>
+        </Tooltip>
+      );
+    },
+    [moduleMetaById]
+  );
 
   const overallStrokeColor =
     warningBatchCount > 0
@@ -301,204 +554,284 @@ export default function OverviewMonitorPage() {
     whiteSpace: 'nowrap',
   };
 
-  const columns = [
-    {
-      title: '迁移批次',
-      key: 'batch',
-      width: 240,
-      render: (_: unknown, r: BatchProgressItem) => (
-        <div style={{ minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <a
-              onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
-              style={{
-                fontWeight: 600,
-                color: 'var(--text-primary)',
-                fontSize: 'var(--fs-sm)',
-              }}
-            >
-              {r.projectName}
-            </a>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3, flexWrap: 'wrap' }}>
-            <span className="code-inline">{r.projectCode}</span>
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-              {r.sourceDbType || 'SRC'}({r.sourceSchema || '-'})
-            </span>
-            <ArrowRight size={11} color="var(--text-subtle)" />
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-              {r.targetDbType || 'TGT'}({r.targetSchema || '-'})
-            </span>
-          </div>
-        </div>
-      ),
-    },
-    {
-      title: '最新状态',
-      dataIndex: 'status',
-      width: 102,
-      render: (status: string, r: BatchProgressItem) => (
-        <Space direction="vertical" size={2}>
-          {renderBatchStatus(status)}
-          {r.runCount > 0 && (
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-              共执行 {r.runCount} 次
-            </span>
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: '任务完成进度',
-      key: 'progress',
-      width: 176,
-      render: (_: unknown, r: BatchProgressItem) => {
-        const running = isRunningStatus(r.status);
-        const warn = isWarningStatus(r.status);
-        const stroke = warn
-          ? GEIST_PROGRESS_TOKENS.red
-          : running
-            ? GEIST_PROGRESS_TOKENS.blue
-            : r.status === 'SUCCESS'
-              ? GEIST_PROGRESS_TOKENS.green
-              : GEIST_PROGRESS_TOKENS.muted;
-        return (
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 }}>
-              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)', fontWeight: 500 }}>
-                {r.runFinishedJobs} / {r.runTotalJobs} 任务
-              </span>
-              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 600 }}>
-                {r.progressPct}%
-              </span>
-            </div>
-            <Progress
-              percent={r.progressPct}
-              size="small"
-              showInfo={false}
-              strokeColor={stroke}
-              trailColor={GEIST_PROGRESS_TOKENS.trail}
-              status={running ? 'active' : 'normal'}
-            />
-            {r.totalJobs !== r.enabledJobs && (
-              <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
-                已启用 {r.enabledJobs} / 共配 {r.totalJobs} 个任务
-              </div>
-            )}
-          </div>
-        );
-      },
-    },
-    {
-      title: '最新一轮数据量 / 异常',
-      key: 'rows',
-      width: 188,
-      render: (_: unknown, r: BatchProgressItem) => {
-        const running = isRunningStatus(r.status);
-        return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-            <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-              写入 <strong>{formatRows(r.writeRows)}</strong>
-              <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
-                / 读 {formatRows(r.readRows)}
-              </span>
-            </div>
+  const sharedBatchColumns = useMemo(
+    () => [
+      {
+        title: '迁移批次',
+        key: 'batch',
+        width: 240,
+        render: (_: unknown, r: BatchProgressItem) => (
+          <div style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              {running && r.currentTps > 0 && (
-                <StatusPill tone="blue" mono>
-                  {Math.round(r.currentTps).toLocaleString()} rows/s
-                </StatusPill>
-              )}
-              {r.pendingDirtyRows > 0 ? (
-                <Tooltip title="点击前往异常修复">
-                  <span style={{ cursor: 'pointer' }} onClick={() => goVerify(r)}>
-                    <StatusPill tone="red" dot mono>
-                      待修异常 {r.pendingDirtyRows}
-                    </StatusPill>
-                  </span>
-                </Tooltip>
-              ) : r.dirtyRows > 0 ? (
-                <StatusPill tone="amber" mono>
-                  累计异常 {r.dirtyRows} (已处理)
-                </StatusPill>
-              ) : r.latestRunId ? (
-                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>0 异常</span>
-              ) : (
-                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>尚未发起执行</span>
-              )}
+              <a
+                onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
+                style={{
+                  fontWeight: 600,
+                  color: 'var(--text-primary)',
+                  fontSize: 'var(--fs-sm)',
+                }}
+              >
+                {r.projectName}
+              </a>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3, flexWrap: 'wrap' }}>
+              <span className="code-inline">{r.projectCode}</span>
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                {r.sourceDbType || 'SRC'}({r.sourceSchema || '-'})
+              </span>
+              <ArrowRight size={11} color="var(--text-subtle)" />
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                {r.targetDbType || 'TGT'}({r.targetSchema || '-'})
+              </span>
             </div>
           </div>
-        );
-      },
-    },
-    {
-      title: '最近执行记录',
-      key: 'latestRun',
-      width: 172,
-      render: (_: unknown, r: BatchProgressItem) =>
-        r.latestRunNo ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-              {r.latestRunNo}
-            </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-              <span className="mono">{formatShortTime(r.latestStartTime)}</span>
-            </div>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)' }}>
-              <Clock size={11} />
-              耗时 <LiveElapsed startTime={r.latestStartTime} endTime={r.latestEndTime} running={isRunningStatus(r.status)} />
-            </div>
-          </div>
-        ) : (
-          <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>-</span>
         ),
-    },
-    {
-      title: '下钻查看',
-      key: 'actions',
-      width: 186,
-      fixed: 'right' as const,
-      align: 'right' as const,
-      render: (_: unknown, r: BatchProgressItem) => (
-        <Space size={4}>
-          {r.latestRunId ? (
-            <>
-              <Button size="small" type={isRunningStatus(r.status) ? 'primary' : 'default'} onClick={() => goMonitor(r)}>
-                实时监控
-              </Button>
-              {r.pendingDirtyRows > 0 && (
-                <Button size="small" danger onClick={() => goVerify(r)}>
-                  修异常
-                </Button>
+      },
+      {
+        title: '最新状态',
+        dataIndex: 'status',
+        width: 102,
+        render: (status: string, r: BatchProgressItem) => (
+          <Space direction="vertical" size={2}>
+            {renderBatchStatus(status)}
+            {r.runCount > 0 && (
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                共执行 {r.runCount} 次
+              </span>
+            )}
+          </Space>
+        ),
+      },
+      {
+        title: '任务完成进度',
+        key: 'progress',
+        width: 176,
+        render: (_: unknown, r: BatchProgressItem) => {
+          const running = isRunningStatus(r.status);
+          const warn = isWarningStatus(r.status);
+          const stroke = warn
+            ? GEIST_PROGRESS_TOKENS.red
+            : running
+              ? GEIST_PROGRESS_TOKENS.blue
+              : r.status === 'SUCCESS'
+                ? GEIST_PROGRESS_TOKENS.green
+                : GEIST_PROGRESS_TOKENS.muted;
+          return (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 }}>
+                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)', fontWeight: 500 }}>
+                  {r.runFinishedJobs} / {r.runTotalJobs} 任务
+                </span>
+                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                  {r.progressPct}%
+                </span>
+              </div>
+              <Progress
+                percent={r.progressPct}
+                size="small"
+                showInfo={false}
+                strokeColor={stroke}
+                trailColor={GEIST_PROGRESS_TOKENS.trail}
+                status={running ? 'active' : 'normal'}
+              />
+              {r.totalJobs !== r.enabledJobs && (
+                <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
+                  已启用 {r.enabledJobs} / 共配 {r.totalJobs} 个任务
+                </div>
               )}
-              <Tooltip title="进入该批次表映射配置">
-                <Button
-                  size="small"
-                  icon={<Settings2 size={13} strokeWidth={1.75} />}
-                  onClick={() => goConfig(r)}
-                />
-              </Tooltip>
-            </>
+            </div>
+          );
+        },
+      },
+      {
+        title: '最新一轮数据量 / 异常',
+        key: 'rows',
+        width: 188,
+        render: (_: unknown, r: BatchProgressItem) => {
+          const running = isRunningStatus(r.status);
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                写入 <strong>{formatRows(r.writeRows)}</strong>
+                <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
+                  / 读 {formatRows(r.readRows)}
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {running && r.currentTps > 0 && (
+                  <StatusPill tone="blue" mono>
+                    {Math.round(r.currentTps).toLocaleString()} rows/s
+                  </StatusPill>
+                )}
+                {r.pendingDirtyRows > 0 ? (
+                  <Tooltip title="点击前往异常修复">
+                    <span style={{ cursor: 'pointer' }} onClick={() => goVerify(r)}>
+                      <StatusPill tone="red" dot mono>
+                        待修异常 {r.pendingDirtyRows}
+                      </StatusPill>
+                    </span>
+                  </Tooltip>
+                ) : r.dirtyRows > 0 ? (
+                  <StatusPill tone="amber" mono>
+                    累计异常 {r.dirtyRows} (已处理)
+                  </StatusPill>
+                ) : r.latestRunId ? (
+                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>0 异常</span>
+                ) : (
+                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>尚未发起执行</span>
+                )}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        title: '最近执行记录',
+        key: 'latestRun',
+        width: 172,
+        render: (_: unknown, r: BatchProgressItem) =>
+          r.latestRunNo ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
+                {r.latestRunNo}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                <span className="mono">{formatShortTime(r.latestStartTime)}</span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)' }}>
+                <Clock size={11} />
+                耗时 <LiveElapsed startTime={r.latestStartTime} endTime={r.latestEndTime} running={isRunningStatus(r.status)} />
+              </div>
+            </div>
           ) : (
-            <Button
-              size="small"
-              type="primary"
-              icon={<Settings2 size={13} strokeWidth={1.75} />}
-              onClick={() => goConfig(r)}
-            >
-              去配置
-            </Button>
-          )}
-        </Space>
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>-</span>
+          ),
+      },
+      {
+        title: '下钻查看',
+        key: 'actions',
+        width: 186,
+        fixed: 'right' as const,
+        align: 'right' as const,
+        render: (_: unknown, r: BatchProgressItem) => (
+          <Space size={4}>
+            {r.latestRunId ? (
+              <>
+                <Button size="small" type={isRunningStatus(r.status) ? 'primary' : 'default'} onClick={() => goMonitor(r)}>
+                  实时监控
+                </Button>
+                {r.pendingDirtyRows > 0 && (
+                  <Button size="small" danger onClick={() => goVerify(r)}>
+                    修异常
+                  </Button>
+                )}
+                <Tooltip title="进入该批次表映射配置">
+                  <Button
+                    size="small"
+                    icon={<Settings2 size={13} strokeWidth={1.75} />}
+                    onClick={() => goConfig(r)}
+                  />
+                </Tooltip>
+              </>
+            ) : (
+              <Button
+                size="small"
+                type="primary"
+                icon={<Settings2 size={13} strokeWidth={1.75} />}
+                onClick={() => goConfig(r)}
+              >
+                去配置
+              </Button>
+            )}
+          </Space>
+        ),
+      },
+    ],
+    [goConfig, goMonitor, goVerify]
+  );
+
+  const flatTableColumns = useMemo(
+    () => [
+      {
+        title: '所属业务模块',
+        key: 'module',
+        width: 164,
+        render: (_: unknown, r: BatchProgressItem) => renderModuleBadge(r),
+      },
+      ...sharedBatchColumns,
+    ],
+    [renderModuleBadge, sharedBatchColumns]
+  );
+
+  const groupedBatchColumns = useMemo(
+    () => [
+      {
+        title: '批次序',
+        key: 'sortOrder',
+        width: 74,
+        render: (_: unknown, r: BatchProgressItem, idx: number) => {
+          const order = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : idx + 1;
+          return <span className="workspace-batch-order-pill mono">#{order}</span>;
+        },
+      },
+      ...sharedBatchColumns,
+    ],
+    [sharedBatchColumns]
+  );
+
+  const moduleSelectOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: React.ReactNode }> = [
+      {
+        value: 'ALL',
+        label: (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>全部业务模块</span>
+            <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+              ({allItems.length})
+            </span>
+          </span>
+        ),
+      },
+    ];
+    for (const m of sortedModules) {
+      const color = getModuleColorMeta(m.colorTone);
+      const cnt = moduleBatchCountMap.get(m.id) ?? 0;
+      opts.push({
+        value: m.id,
+        label: (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span className="mod-color-dot" style={{ background: color.hex }} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 140 }}>
+              {m.name}
+            </span>
+            <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+              ({cnt})
+            </span>
+          </span>
+        ),
+      });
+    }
+    const ungroupedCnt = moduleBatchCountMap.get(UNGROUPED_KEY) ?? 0;
+    opts.push({
+      value: UNGROUPED_KEY,
+      label: (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span className="mod-color-dot" style={{ background: 'var(--text-subtle)' }} />
+          <span>未分组</span>
+          <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+            ({ungroupedCnt})
+          </span>
+        </span>
       ),
-    },
-  ];
+    });
+    return opts;
+  }, [allItems.length, moduleBatchCountMap, sortedModules]);
 
   return (
     <div>
       <PageHeader
         title="迁移总览监控"
-        subtitle="按各迁移批次「最新一轮执行记录」实时汇总全盘推进进度、数据吞吐与异常告警；点击任意批次可下钻查看实时详情"
+        subtitle="支持按业务模块聚合汇报各波次迁移推进，也可随时切换平铺视图快速定位异常批次；点击任意批次可下钻实时详情"
         extra={
           <Space size={10} wrap>
             <span
@@ -557,7 +890,7 @@ export default function OverviewMonitorPage() {
         >
           <Spin size="large" />
           <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
-            正在汇总各迁移批次进度...
+            正在汇总各业务模块与迁移批次进度...
           </span>
         </div>
       ) : (
@@ -568,13 +901,23 @@ export default function OverviewMonitorPage() {
               label="迁移批次推进"
               value={`${summary?.completedBatches ?? 0} / ${summary?.totalBatches ?? 0}`}
               sub={
-                <Tooltip
-                  title={`执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
-                >
-                  <span style={kpiSubEllipsisStyle}>
-                    执行中 {statusCounts.running} · 异常 {statusCounts.warning} · 未开始 {statusCounts.notStarted}
-                  </span>
-                </Tooltip>
+                moduleProgressStats.totalModules > 0 ? (
+                  <Tooltip
+                    title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
+                  >
+                    <span style={kpiSubEllipsisStyle}>
+                      共 {moduleProgressStats.totalModules} 个业务模块 · {moduleProgressStats.completedModules} 个已全完成
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <Tooltip
+                    title={`执行中 ${statusCounts.running} · 有异常 ${statusCounts.warning} · 未开始 ${statusCounts.notStarted}`}
+                  >
+                    <span style={kpiSubEllipsisStyle}>
+                      执行中 {statusCounts.running} · 异常 {statusCounts.warning} · 未开始 {statusCounts.notStarted}
+                    </span>
+                  </Tooltip>
+                )
               }
               valueTone={
                 statusCounts.running > 0
@@ -711,19 +1054,81 @@ export default function OverviewMonitorPage() {
             />
           </Card>
 
-          {/* Filter Toolbar + Batch Progress List / Cards */}
+          {/* Filter Toolbar + Module Grouped / Flat Views */}
           <Card
             size="small"
             title={
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span>各迁移批次进度明细</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>{viewMode === 'grouped' ? '按业务模块聚合进度' : '各迁移批次进度明细'}</span>
                 <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 400 }}>
-                  共 {filteredItems.length} / {allItems.length} 批
+                  {viewMode === 'grouped'
+                    ? `${moduleGroups.length} 组 · 共 ${filteredItems.length} / ${allItems.length} 批`
+                    : `共 ${filteredItems.length} / ${allItems.length} 批`}
                 </span>
               </div>
             }
             extra={
               <Space size={8} wrap>
+                <Segmented
+                  size="small"
+                  value={viewMode}
+                  onChange={(v) => handleViewChange(v as OverviewViewMode)}
+                  options={[
+                    {
+                      value: 'grouped',
+                      label: '按模块分组',
+                      icon: <Layers size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                    {
+                      value: 'table',
+                      label: '平铺表格',
+                      icon: <List size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                    {
+                      value: 'cards',
+                      label: '平铺卡片',
+                      icon: <LayoutGrid size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                  ]}
+                />
+                {viewMode === 'grouped' && moduleGroups.length > 0 && (
+                  <Button
+                    size="small"
+                    icon={
+                      allGroupsExpanded ? (
+                        <ChevronsDownUp size={13} strokeWidth={1.8} />
+                      ) : (
+                        <ChevronsUpDown size={13} strokeWidth={1.8} />
+                      )
+                    }
+                    onClick={toggleExpandAllGroups}
+                  >
+                    {allGroupsExpanded ? '全部收起' : '全部展开'}
+                  </Button>
+                )}
+              </Space>
+            }
+          >
+            {/* Filter Sub-bar */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 10,
+                marginBottom: 14,
+              }}
+            >
+              <Space size={8} wrap>
+                <Select
+                  size="small"
+                  value={moduleFilter}
+                  onChange={setModuleFilter}
+                  style={{ minWidth: 186 }}
+                  popupMatchSelectWidth={false}
+                  options={moduleSelectOptions}
+                />
                 <Segmented
                   size="small"
                   value={statusFilter}
@@ -736,32 +1141,39 @@ export default function OverviewMonitorPage() {
                     { label: `未开始 (${statusCounts.notStarted})`, value: 'NOT_STARTED' },
                   ]}
                 />
+              </Space>
+              <Space size={8} wrap>
                 <Input
                   size="small"
                   allowClear
-                  style={{ width: 210 }}
-                  placeholder="搜索批次名称 / 编码 / Schema..."
+                  style={{ width: 224 }}
+                  placeholder="搜索模块 / 批次名 / 编码 / Schema..."
                   prefix={<Search size={13} color="var(--text-subtle)" />}
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
                 />
-                <Segmented
-                  size="small"
-                  value={viewMode}
-                  onChange={(v) => handleViewChange(v as 'table' | 'cards')}
-                  options={[
-                    { value: 'table', icon: <List size={13} style={{ verticalAlign: '-2px' }} /> },
-                    { value: 'cards', icon: <LayoutGrid size={13} style={{ verticalAlign: '-2px' }} /> },
-                  ]}
-                />
+                {(moduleFilter !== 'ALL' || statusFilter !== 'ALL' || keyword.trim() !== '') && (
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setModuleFilter('ALL');
+                      setStatusFilter('ALL');
+                      setKeyword('');
+                    }}
+                  >
+                    重置筛选
+                  </Button>
+                )}
               </Space>
-            }
-          >
+            </div>
+
             {filteredItems.length === 0 ? (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
                 description={
-                  allItems.length === 0 ? '尚未创建任何迁移批次，请先前往「迁移批次管理」新建' : '当前筛选条件下暂无迁移批次'
+                  allItems.length === 0
+                    ? '尚未创建任何迁移批次，请先前往「迁移批次管理」新建'
+                    : '当前筛选条件下暂无迁移批次'
                 }
               >
                 {allItems.length === 0 && (
@@ -770,14 +1182,140 @@ export default function OverviewMonitorPage() {
                   </Button>
                 )}
               </Empty>
+            ) : viewMode === 'grouped' ? (
+              <div className="overview-module-groups">
+                {moduleGroups.map((g) => {
+                  const isExpanded = !collapsedGroups.has(g.key);
+                  const colorMeta = g.mod ? getModuleColorMeta(g.mod.colorTone) : null;
+                  const accentHex = colorMeta ? colorMeta.hex : '#64748b';
+                  const manageUrl = g.mod
+                    ? `/projects?moduleId=${encodeURIComponent(g.mod.id)}`
+                    : '/projects?moduleId=UNGROUPED';
+
+                  return (
+                    <div key={g.key} className="overview-module-card">
+                      {/* Group Summary Header */}
+                      <div
+                        className="overview-module-header"
+                        style={{ borderLeftColor: accentHex }}
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isExpanded}
+                        onClick={() => toggleGroupExpand(g.key)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleGroupExpand(g.key);
+                          }
+                        }}
+                      >
+                        <div className="overview-module-header-left">
+                          <ChevronRight
+                            size={15}
+                            strokeWidth={2.2}
+                            className={`overview-module-chevron${isExpanded ? ' is-expanded' : ''}`}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="overview-module-title-row">
+                              <span className="overview-module-name">
+                                {g.mod ? g.mod.name : '未分组批次'}
+                              </span>
+                              {g.mod?.moduleCode && (
+                                <span className="overview-module-code mono">{g.mod.moduleCode}</span>
+                              )}
+                              {g.mod?.owner && <StatusPill tone="neutral">{g.mod.owner}</StatusPill>}
+                              {g.runningBatches > 0 && (
+                                <StatusPill tone="blue" dot pulse>
+                                  {g.runningBatches} 批执行中
+                                </StatusPill>
+                              )}
+                              {g.pendingDirtyRows > 0 ? (
+                                <StatusPill tone="red" dot mono>
+                                  待修异常 {formatRows(g.pendingDirtyRows)}
+                                </StatusPill>
+                              ) : g.warningBatches > 0 ? (
+                                <StatusPill tone="amber" dot>
+                                  {g.warningBatches} 批需关注
+                                </StatusPill>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="overview-module-metrics">
+                          <div className="overview-module-metric">
+                            <div className="overview-module-metric-label">批次完成</div>
+                            <div className="overview-module-metric-val mono">
+                              {g.completedBatches} / {g.items.length}
+                            </div>
+                          </div>
+                          <div className="overview-module-metric">
+                            <div className="overview-module-metric-label">任务进度</div>
+                            <div className="overview-module-metric-val mono">
+                              {g.finishedJobs} / {g.totalJobs}
+                            </div>
+                          </div>
+                          <div className="overview-module-metric">
+                            <div className="overview-module-metric-label">累计写入</div>
+                            <div className="overview-module-metric-val mono">{formatRows(g.writeRows)}</div>
+                          </div>
+                          <div className="overview-module-progress">
+                            <div className="overview-module-progress-head">
+                              <span>模块总进度</span>
+                              <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                {g.progressPct}%
+                              </span>
+                            </div>
+                            <div className="overview-module-progress-track">
+                              <div
+                                className="overview-module-progress-bar"
+                                style={{
+                                  width: `${g.progressPct}%`,
+                                  background: accentHex,
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <Tooltip title={`前往「${g.mod ? g.mod.name : '未分组'}」批次管理`}>
+                            <Button
+                              size="small"
+                              icon={<ExternalLink size={12} strokeWidth={1.9} />}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(manageUrl);
+                              }}
+                            >
+                              管理批次
+                            </Button>
+                          </Tooltip>
+                        </div>
+                      </div>
+
+                      {/* Expanded Batch Rows */}
+                      {isExpanded && (
+                        <div className="overview-module-body">
+                          <Table
+                            rowKey="projectId"
+                            size="small"
+                            columns={groupedBatchColumns}
+                            dataSource={g.items}
+                            pagination={false}
+                            scroll={{ x: 1120 }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             ) : viewMode === 'table' ? (
               <Table
                 rowKey="projectId"
                 size="small"
-                columns={columns}
+                columns={flatTableColumns}
                 dataSource={filteredItems}
                 pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 个迁移批次` }}
-                scroll={{ x: 1064 }}
+                scroll={{ x: 1228 }}
               />
             ) : (
               <Row gutter={[14, 14]}>
@@ -813,6 +1351,9 @@ export default function OverviewMonitorPage() {
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                           <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                              {renderModuleBadge(item)}
+                            </div>
                             <a
                               onClick={() => (item.latestRunId ? goMonitor(item) : goConfig(item))}
                               style={{

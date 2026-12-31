@@ -165,7 +165,8 @@ public class FullRowVerifyServiceTest {
         String memUrl = "jdbc:h2:mem:v6_idempotent_test_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
         try (Connection conn = DriverManager.getConnection(memUrl, "sa", "")) {
             int firstCreated = MetaStoreSchemaInitializer.ensureSchema(conn, "H2", null);
-            Assertions.assertEquals(18, firstCreated, "15 V1 tables + 3 V6 tables should be created on empty DB");
+            Assertions.assertEquals(MetaStoreSchemaInitializer.allManagedTables().size(), firstCreated,
+                    "All V1 baseline + incremental CREATE_TABLE tables should be created on empty DB");
 
             try (Statement st = conn.createStatement()) {
                 st.executeUpdate("INSERT INTO migzyz_full_verify_run "

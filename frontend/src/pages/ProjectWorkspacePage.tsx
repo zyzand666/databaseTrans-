@@ -1,10 +1,20 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Alert, Button, Drawer, Empty, Input, Popconfirm, Result, Space, Spin, Table, Tooltip, message } from 'antd';
-import { ArrowLeft, ArrowRight, Check, Gauge, Hash, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
+import { Alert, Button, Drawer, Dropdown, Empty, Input, Popconfirm, Result, Space, Spin, Table, Tooltip, message } from 'antd';
+import { ArrowLeft, ArrowRight, Check, ChevronDown, Gauge, Hash, Layers, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { MigDatasource, MigExecBatch, MigJobWatermark, MigMappingJob, MigProject, TableSequenceConfig } from '../types/migrator';
+import type {
+  MigBusinessModule,
+  MigDatasource,
+  MigExecBatch,
+  MigJobWatermark,
+  MigMappingJob,
+  MigProject,
+  TableSequenceConfig,
+} from '../types/migrator';
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
+import { getModuleColorMeta } from '../components/modules/moduleColors';
+import '../styles/modules.css';
 
 const PreImportTab = lazy(() => import('../components/workspace/PreImportTab'));
 const DagOrchestrationTab = lazy(() => import('../components/workspace/DagOrchestrationTab'));
@@ -33,7 +43,30 @@ const PIPELINE_STEPS: Array<{ key: TabKey; num: string; title: string; desc: str
 ];
 
 interface Props {
-  onProjectLoaded?: (project: MigProject | null) => void;
+  onProjectLoaded?: (project: MigProject | null, module?: MigBusinessModule | null) => void;
+}
+
+function sortSiblingBatches(list: MigProject[]): MigProject[] {
+  return [...list].sort((a, b) => {
+    const ao = a.sortOrder ?? 0;
+    const bo = b.sortOrder ?? 0;
+    if (ao !== bo) return ao - bo;
+    const at = a.createdAt || '';
+    const bt = b.createdAt || '';
+    if (at !== bt) return at.localeCompare(bt);
+    return (a.id || '').localeCompare(b.id || '');
+  });
+}
+
+function formatShortSiblingLabel(name: string): string {
+  const trimmed = (name || '').trim();
+  if (trimmed.length <= 18) return trimmed;
+  const splitIdx = trimmed.indexOf('·');
+  if (splitIdx > 1) {
+    const head = trimmed.slice(0, splitIdx).trim();
+    if (head.length >= 2) return head;
+  }
+  return trimmed;
 }
 
 export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
@@ -55,8 +88,11 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     verify: resolvedTab === 'verify',
   });
   const [project, setProject] = useState<MigProject | null>(null);
+  const [currentModule, setCurrentModule] = useState<MigBusinessModule | null>(null);
+  const [siblings, setSiblings] = useState<MigProject[]>([]);
   const [sourceDs, setSourceDs] = useState<MigDatasource | null>(null);
   const [targetDs, setTargetDs] = useState<MigDatasource | null>(null);
+  const loadSeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [renamingProject, setRenamingProject] = useState(false);
@@ -175,24 +211,56 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
 
   const loadWorkspace = useCallback(async () => {
     if (!projectId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setLoadError(null);
-    // Start telemetry prefetch in parallel with project+datasources (coalesced with child tab calls via client dedup)
+    // Start telemetry prefetch in parallel with project+datasources+modules (coalesced with child tab calls via client dedup)
     void refreshTelemetry(projectId);
     try {
-      const [p, dsList] = await Promise.all([api.getProject(projectId), api.listDatasources()]);
+      const [p, dsList, modList] = await Promise.all([
+        api.getProject(projectId),
+        api.listDatasources(),
+        api.listModules().catch(() => [] as MigBusinessModule[]),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      const matchedModule = p.moduleId
+        ? modList.find((m) => m.id === p.moduleId) || null
+        : null;
       setProject(p);
+      setCurrentModule(matchedModule);
       setSourceDs(dsList.find((d) => d.id === p.sourceDsId) || null);
       setTargetDs(dsList.find((d) => d.id === p.targetDsId) || null);
-      onProjectLoaded?.(p);
+      onProjectLoaded?.(p, matchedModule);
+
+      // Load sibling batches under the same module (or ungrouped) for quick switching
+      const siblingPromise = p.moduleId
+        ? api.pageProjects({ moduleId: p.moduleId, page: 1, pageSize: 100 })
+        : api.pageProjects({ ungrouped: true, page: 1, pageSize: 100 });
+      siblingPromise
+        .then((pageRes) => {
+          if (seq !== loadSeqRef.current) return;
+          const recs = pageRes?.records || [];
+          const hasCurrent = recs.some((item) => item.id === p.id);
+          const merged = hasCurrent ? recs : [...recs, p];
+          setSiblings(sortSiblingBatches(merged));
+        })
+        .catch(() => {
+          if (seq !== loadSeqRef.current) return;
+          setSiblings([p]);
+        });
     } catch (e: unknown) {
+      if (seq !== loadSeqRef.current) return;
       const msg = e instanceof Error ? e.message : '加载迁移批次失败';
       setLoadError(msg);
       setProject(null);
-      onProjectLoaded?.(null);
+      setCurrentModule(null);
+      setSiblings([]);
+      onProjectLoaded?.(null, null);
       message.error(msg);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [projectId, onProjectLoaded, refreshTelemetry]);
 
@@ -200,6 +268,9 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     setGuideDismissed(false);
     setWatermarkOpen(false);
     setWatermarks([]);
+    setRenamingProject(false);
+    setDirtyTargetTableHint(undefined);
+    setActiveBatchId(urlBatchId);
     setVisitedTabs({
       prepare: resolvedTab === 'prepare',
       dag: resolvedTab === 'dag',
@@ -283,6 +354,8 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
       const updated = await api.updateProject(project.id, {
         name: trimmed,
         projectCode: project.projectCode,
+        moduleId: project.moduleId,
+        sortOrder: project.sortOrder,
         sourceDsId: project.sourceDsId,
         sourceSchema: project.sourceSchema,
         targetDsId: project.targetDsId,
@@ -290,7 +363,8 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
         remark: project.remark,
       });
       setProject(updated);
-      onProjectLoaded?.(updated);
+      setSiblings((prev) => prev.map((item) => (item.id === updated.id ? { ...item, name: updated.name } : item)));
+      onProjectLoaded?.(updated, currentModule);
       setRenamingProject(false);
       message.success(`批次名称已修改为「${updated.name}」`);
     } catch (e: unknown) {
@@ -298,7 +372,66 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     } finally {
       setSavingProjectName(false);
     }
-  }, [onProjectLoaded, project, projectNameDraft, savingProjectName]);
+  }, [currentModule, onProjectLoaded, project, projectNameDraft, savingProjectName]);
+
+  const handleSwitchSibling = useCallback(
+    (targetProjectId: string) => {
+      if (!targetProjectId || targetProjectId === projectId) return;
+      navigate(`/projects/${targetProjectId}/workspace?tab=${activeTab}`);
+    },
+    [activeTab, navigate, projectId]
+  );
+
+  const siblingMenuItems = useMemo(
+    () =>
+      siblings.map((s, idx) => {
+        const order = s.sortOrder && s.sortOrder > 0 ? s.sortOrder : idx + 1;
+        const isCurrent = s.id === project?.id;
+        return {
+          key: s.id,
+          label: (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                minWidth: 230,
+                maxWidth: 340,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: isCurrent ? 'var(--brand-text)' : 'var(--text-subtle)',
+                    flexShrink: 0,
+                  }}
+                >
+                  #{order}
+                </span>
+                <span
+                  style={{
+                    fontWeight: isCurrent ? 600 : 500,
+                    color: isCurrent ? 'var(--brand-text)' : 'var(--text-primary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {s.name}
+                </span>
+              </div>
+              {isCurrent && <Check size={13} strokeWidth={2.3} color="var(--brand-primary)" style={{ flexShrink: 0 }} />}
+            </div>
+          ),
+          onClick: () => handleSwitchSibling(s.id),
+        };
+      }),
+    [handleSwitchSibling, project?.id, siblings]
+  );
 
   const handleSelectVerifyBatch = useCallback(
     (bid: string) => {
@@ -337,6 +470,17 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
 
   const srcMetaLabel = `${sourceDs?.name || project.sourceDsId}${sourceDs?.dbType ? ` (${sourceDs.dbType})` : ''} · ${project.sourceSchema}`;
   const tgtMetaLabel = `${targetDs?.name || project.targetDsId}${targetDs?.dbType ? ` (${targetDs.dbType})` : ''} · ${project.targetSchema}`;
+  const moduleColor = currentModule ? getModuleColorMeta(currentModule.colorTone) : null;
+  const moduleBackUrl = currentModule
+    ? `/projects?moduleId=${encodeURIComponent(currentModule.id)}`
+    : '/projects?moduleId=UNGROUPED';
+  const currentSiblingIdx = siblings.findIndex((s) => s.id === project.id);
+  const currentBatchOrder =
+    project.sortOrder && project.sortOrder > 0
+      ? project.sortOrder
+      : currentSiblingIdx >= 0
+        ? currentSiblingIdx + 1
+        : null;
 
   return (
     <div>
@@ -346,20 +490,56 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          marginBottom: 16,
+          marginBottom: siblings.length > 1 ? 12 : 16,
           flexWrap: 'wrap',
           gap: 12,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <Button
             size="small"
             icon={<ArrowLeft size={14} strokeWidth={1.8} />}
-            onClick={() => navigate('/projects')}
+            onClick={() => navigate(currentModule ? moduleBackUrl : '/projects')}
           >
             批次列表
           </Button>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {currentModule && moduleColor ? (
+              <Tooltip
+                title={`所属业务模块：${currentModule.name}${
+                  currentModule.owner ? ` · 负责人：${currentModule.owner}` : ''
+                }（点击查看该模块全部批次）`}
+              >
+                <button
+                  type="button"
+                  className="module-badge-pill is-clickable"
+                  style={{
+                    background: moduleColor.soft,
+                    color: moduleColor.text,
+                    borderColor: moduleColor.border,
+                  }}
+                  onClick={() => navigate(moduleBackUrl)}
+                >
+                  <span className="mod-color-dot" style={{ background: moduleColor.hex }} />
+                  <span className="module-badge-pill-name" style={{ maxWidth: 160 }}>
+                    {currentModule.name}
+                  </span>
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip title="该批次尚未归入业务模块（点击查看未分组批次）">
+                <button
+                  type="button"
+                  className="module-badge-pill is-clickable"
+                  onClick={() => navigate('/projects?moduleId=UNGROUPED')}
+                >
+                  未分组
+                </button>
+              </Tooltip>
+            )}
+            {currentBatchOrder !== null && (currentModule || (project.sortOrder ?? 0) > 0) && (
+              <span className="workspace-batch-order-pill mono">第 {currentBatchOrder} 批</span>
+            )}
             {renamingProject ? (
               <Space size={6}>
                 <Input
@@ -423,6 +603,14 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               <StatusPill tone="neutral" mono>
                 {project.projectCode}
               </StatusPill>
+            )}
+            {siblings.length > 1 && (
+              <Dropdown trigger={['click']} menu={{ items: siblingMenuItems }}>
+                <Button size="small" icon={<Layers size={12} strokeWidth={1.9} />}>
+                  <span>切换批次 ({siblings.length})</span>
+                  <ChevronDown size={12} strokeWidth={2} style={{ marginLeft: 2, verticalAlign: '-1px' }} />
+                </Button>
+              </Dropdown>
             )}
           </div>
         </div>
@@ -505,6 +693,36 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           </Tooltip>
         </Space>
       </div>
+
+      {/* Sibling Batches Quick Switch Strip (when module has multiple batches) */}
+      {siblings.length > 1 && (
+        <div className="workspace-siblings-strip" aria-label="同模块批次快切">
+          <span className="workspace-siblings-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {moduleColor && <span className="mod-color-dot" style={{ background: moduleColor.hex }} />}
+            <span>{currentModule ? `${currentModule.name} · 同模块快切：` : '未分组批次快切：'}</span>
+          </span>
+          {siblings.map((s, idx) => {
+            const order = s.sortOrder && s.sortOrder > 0 ? s.sortOrder : idx + 1;
+            const isCurrent = s.id === project.id;
+            return (
+              <Tooltip key={s.id} title={`#${order} ${s.name}${s.projectCode ? ` (${s.projectCode})` : ''}`}>
+                <button
+                  type="button"
+                  className={`workspace-sibling-btn${isCurrent ? ' is-active' : ''}`}
+                  onClick={() => handleSwitchSibling(s.id)}
+                >
+                  <span className="mono" style={{ opacity: isCurrent ? 0.92 : 0.72, flexShrink: 0 }}>
+                    #{order}
+                  </span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {formatShortSiblingLabel(s.name)}
+                  </span>
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+      )}
 
       {/* Unified 4-Stage Pipeline Stepper with Live Telemetry Badges */}
       <div className="geist-stepper" role="tablist" aria-label="迁移工作台阶段导航">

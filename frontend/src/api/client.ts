@@ -62,6 +62,7 @@ import type {
   MetaStoreStatus,
   MetaStoreSwitchReq,
   MetaStoreSwitchResult,
+  MigBusinessModule,
   MigDatasource,
   MigDdlHistory,
   MigDirtyRecord,
@@ -194,6 +195,14 @@ export function invalidateMetadataReadCache(dsId?: string) {
       apiReadCache.delete(key);
     }
   }
+}
+
+function invalidateModuleProjectCaches() {
+  invalidateApiCache('modules:');
+  invalidateApiCache('projects:');
+  invalidateApiCache('project:');
+  invalidateApiCache('overview:');
+  invalidateApiCache('system:info:');
 }
 
 function broadcastMetadataCacheBust(dsId?: string) {
@@ -375,8 +384,18 @@ export const api = {
     badgeTone?: BrandBadgeTone;
   }) => unwrap<SystemBranding>(http.put('/system/branding', payload)),
   resetSystemBranding: () => unwrap<SystemBranding>(http.post('/system/branding/reset')),
-  getOverviewBatchesProgress: () =>
-    unwrap<OverviewProgressPayload>(http.get('/overview/batches-progress')),
+  getOverviewBatchesProgress: (forceRefresh = false) =>
+    dedupedGet(
+      'overview:batches-progress',
+      1000,
+      () =>
+        unwrap<OverviewProgressPayload>(
+          http.get('/overview/batches-progress', {
+            params: forceRefresh ? { refresh: true } : undefined,
+          })
+        ),
+      forceRefresh
+    ),
   getEngineTuning: () => unwrap<EngineTuningView>(http.get('/system/tuning')),
   updateEngineTuning: (payload: EngineTuningConfig) =>
     unwrap<EngineTuningUpdateResult>(http.put('/system/tuning', payload)),
@@ -478,54 +497,104 @@ export const api = {
       http.post(`/datasources/${dsId}/tables/inspect-batch`, payload, HEAVY_TIMEOUT)
     ),
 
+  // Business Modules
+  listModules: (forceRefresh = false) =>
+    dedupedGet(
+      'modules:list',
+      10000,
+      () => unwrap<MigBusinessModule[]>(http.get('/modules')),
+      forceRefresh
+    ),
+  getModule: (id: string) =>
+    unwrap<MigBusinessModule>(http.get(`/modules/${encodeURIComponent(id)}`)),
+  createModule: async (payload: Partial<MigBusinessModule>) => {
+    const res = await unwrap<MigBusinessModule>(http.post('/modules', payload));
+    invalidateModuleProjectCaches();
+    return res;
+  },
+  updateModule: async (id: string, payload: Partial<MigBusinessModule>) => {
+    const res = await unwrap<MigBusinessModule>(
+      http.put(`/modules/${encodeURIComponent(id)}`, payload)
+    );
+    invalidateModuleProjectCaches();
+    return res;
+  },
+  deleteModule: async (id: string) => {
+    await unwrap<void>(http.delete(`/modules/${encodeURIComponent(id)}`));
+    invalidateModuleProjectCaches();
+  },
+  reorderModules: async (orderedIds: string[]) => {
+    await unwrap<void>(http.post('/modules/reorder', { orderedIds }));
+    invalidateModuleProjectCaches();
+  },
+
   // Projects
   listProjects: () => unwrap<MigProject[]>(http.get('/projects')),
   pageProjects: (
-    params?: { keyword?: string; status?: string; statusGroup?: string; page?: number; pageSize?: number },
+    params?: {
+      keyword?: string;
+      status?: string;
+      statusGroup?: string;
+      moduleId?: string;
+      ungrouped?: boolean;
+      page?: number;
+      pageSize?: number;
+    },
     signal?: AbortSignal
   ) => unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })),
   getProject: (id: string) =>
     dedupedGet(`project:${id}:detail`, 5000, () => unwrap<MigProject>(http.get(`/projects/${id}`))),
   createProject: async (payload: Partial<MigProject>) => {
     const res = await unwrap<MigProject>(http.post('/projects', payload));
-    invalidateApiCache('project:');
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
     return res;
   },
-  updateProject: async (id: string, payload: Partial<MigProject>) => {
+  updateProject: async (id: string, payload: Partial<MigProject> & { clearModule?: boolean }) => {
     const res = await unwrap<MigProject>(http.put(`/projects/${id}`, payload));
     invalidateApiCache(`project:${id}:`);
+    invalidateApiCache('modules:');
+    invalidateApiCache('projects:');
+    invalidateApiCache('overview:');
     return res;
   },
   deleteProject: async (id: string) => {
     await unwrap<void>(http.delete(`/projects/${id}`));
     invalidateApiCache(`project:${id}:`);
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
   },
   cloneProject: async (projectId: string, body: CloneProjectRequest) => {
     const res = await unwrap<MigProject>(http.post(`/projects/${projectId}/clone`, body, HEAVY_TIMEOUT));
-    invalidateApiCache('project:');
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
     return res;
+  },
+  batchMoveProjectsModule: async (projectIds: string[], targetModuleId: string | null) => {
+    const res = await unwrap<{ movedCount: number }>(
+      http.post('/projects/batch-move-module', { projectIds, targetModuleId })
+    );
+    invalidateModuleProjectCaches();
+    return res;
+  },
+  reorderProjects: async (moduleId: string | null, orderedProjectIds: string[]) => {
+    await unwrap<void>(
+      http.post('/projects/reorder', { moduleId, orderedProjectIds })
+    );
+    invalidateModuleProjectCaches();
   },
   listDeletedProjects: () => unwrap<DeletedProjectVo[]>(http.get('/projects/recycle-bin')),
   restoreProject: async (id: string) => {
     const res = await unwrap<MigProject>(http.post(`/projects/${id}/restore`));
-    invalidateApiCache('project:');
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
     return res;
   },
   purgeRecycledProject: async (id: string) => {
     await unwrap<void>(http.delete(`/projects/recycle-bin/${encodeURIComponent(id)}`));
-    invalidateApiCache('project:');
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
   },
   clearRecycleBin: async () => {
     const res = await unwrap<{ deletedCount?: number; purgedCount?: number } | void>(
       http.delete('/projects/recycle-bin')
     );
-    invalidateApiCache('project:');
-    invalidateApiCache('system:info:');
+    invalidateModuleProjectCaches();
     return res;
   },
   runPrecheck: (projectId: string) => unwrap<PrecheckReport>(http.post(`/projects/${projectId}/precheck`, undefined, HEAVY_TIMEOUT)),

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert,
   AutoComplete,
@@ -11,6 +11,7 @@ import {
   Empty,
   Form,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Row,
@@ -24,21 +25,29 @@ import {
   message,
 } from 'antd';
 import type { MenuProps } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Download,
   FlaskConical,
+  FolderInput,
   FolderKanban,
   GitBranch,
+  Inbox,
   Info,
+  Layers,
   LayoutGrid,
   List,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -50,9 +59,20 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { DeletedProjectVo, MigDatasource, MigMappingJob, MigProject, SystemInfo } from '../types/migrator';
+import type {
+  DeletedProjectVo,
+  MigBusinessModule,
+  MigDatasource,
+  MigMappingJob,
+  MigProject,
+  SystemInfo,
+} from '../types/migrator';
 import { KpiCard, PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
 import JobImportModal from '../components/workspace/JobImportModal';
+import BusinessModuleModal from '../components/modules/BusinessModuleModal';
+import MoveModuleModal from '../components/modules/MoveModuleModal';
+import { getModuleColorMeta } from '../components/modules/moduleColors';
+import '../styles/modules.css';
 
 interface Props {
   onInitDemo: () => Promise<void>;
@@ -70,6 +90,7 @@ const PROJECT_STATUS_META: Record<string, { label: string; tone: PillTone; pulse
   ARCHIVED: { label: '已归档', tone: 'neutral' },
   FAILED: { label: '异常', tone: 'red' },
   ERROR: { label: '异常', tone: 'red' },
+  PARTIAL_FAIL: { label: '部分异常', tone: 'amber' },
 };
 
 type NormalizedDsRole = 'SOURCE' | 'TARGET' | 'BOTH';
@@ -100,8 +121,42 @@ interface DsSelectOption {
   disabled?: boolean;
 }
 
+interface ModuleSelectOption {
+  value: string;
+  label: string;
+  searchText: string;
+  module: MigBusinessModule;
+}
+
+const SIDER_COLLAPSED_STORAGE_KEY = 'dbm.projects.moduleSiderCollapsed';
+
 export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Business module state
+  const [modules, setModules] = useState<MigBusinessModule[]>([]);
+  const [modulesLoading, setModulesLoading] = useState(false);
+  const [modulesLoaded, setModulesLoaded] = useState(false);
+  const [ungroupedCount, setUngroupedCount] = useState(0);
+  const [siderCollapsed, setSiderCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDER_COLLAPSED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [moduleModalOpen, setModuleModalOpen] = useState(false);
+  const [editingModule, setEditingModule] = useState<MigBusinessModule | null>(null);
+  const [moveModalProjects, setMoveModalProjects] = useState<MigProject[]>([]);
+  const [reorderingModule, setReorderingModule] = useState(false);
+  const [reorderingBatch, setReorderingBatch] = useState(false);
+
+  // Batch table selection state
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [selectedProjects, setSelectedProjects] = useState<MigProject[]>([]);
+
+  // Projects list state
   const [projects, setProjects] = useState<MigProject[]>([]);
   const [projectTotal, setProjectTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -115,6 +170,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [importLoadingId, setImportLoadingId] = useState<string | null>(null);
   const [importModalProject, setImportModalProject] = useState<MigProject | null>(null);
   const [importModalJobs, setImportModalJobs] = useState<MigMappingJob[]>([]);
+
+  // Clone modal state
   const [cloneSource, setCloneSource] = useState<MigProject | null>(null);
   const [cloning, setCloning] = useState(false);
   const [cloneSrcSchemas, setCloneSrcSchemas] = useState<string[]>([]);
@@ -128,6 +185,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const watchedCloneSourceSchema = Form.useWatch('sourceSchema', cloneForm);
   const watchedCloneTargetDsId = Form.useWatch('targetDsId', cloneForm);
   const watchedCloneTargetSchema = Form.useWatch('targetSchema', cloneForm);
+
+  // Filters & view mode
   const [keywordInput, setKeywordInput] = useState('');
   const [keyword, setKeyword] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'DONE' | 'FAILED'>('ALL');
@@ -139,11 +198,20 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       return 'table';
     }
   });
+
+  // Create / Edit batch modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<MigProject | null>(null);
+  const [inheritedTemplateModName, setInheritedTemplateModName] = useState<string | null>(null);
+  const lastSuggestedCodeRef = useRef<string>('');
+  const nextOrderReqSeqRef = useRef(0);
+
+  // Inline rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingSaving, setRenamingSaving] = useState(false);
+
+  // Recycle bin state
   const [recycleOpen, setRecycleOpen] = useState(false);
   const [deletedProjects, setDeletedProjects] = useState<DeletedProjectVo[]>([]);
   const [recycleLoading, setRecycleLoading] = useState(false);
@@ -152,6 +220,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [clearingRecycleBin, setClearingRecycleBin] = useState(false);
   const [recycleKeyword, setRecycleKeyword] = useState('');
   const keywordDebounceInitRef = useRef(true);
+
+  // Create / Edit modal schema options
   const [srcSchemas, setSrcSchemas] = useState<string[]>([]);
   const [tgtSchemas, setTgtSchemas] = useState<string[]>([]);
   const [srcSchemaLoading, setSrcSchemaLoading] = useState(false);
@@ -164,17 +234,107 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const watchedTargetDsId = Form.useWatch('targetDsId', form);
   const watchedTargetSchema = Form.useWatch('targetSchema', form);
 
+  // Derive selectedModuleFilter from URL query ?moduleId=xxx | UNGROUPED
+  const urlModuleParam = searchParams.get('moduleId');
+  const selectedModuleFilter = useMemo(() => {
+    if (!urlModuleParam || !urlModuleParam.trim()) return 'ALL';
+    if (urlModuleParam.trim().toUpperCase() === 'UNGROUPED') return 'UNGROUPED';
+    return urlModuleParam.trim();
+  }, [urlModuleParam]);
+
+  const moduleMap = useMemo(() => new Map(modules.map((m) => [m.id, m])), [modules]);
+
+  const activeModule = useMemo(() => {
+    if (selectedModuleFilter === 'ALL' || selectedModuleFilter === 'UNGROUPED') return null;
+    return moduleMap.get(selectedModuleFilter) ?? null;
+  }, [selectedModuleFilter, moduleMap]);
+
+  const isSingleModule = Boolean(activeModule);
+
+  const moduleBatchesSum = useMemo(
+    () => modules.reduce((sum, m) => sum + (m.batchCount ?? 0), 0),
+    [modules]
+  );
+
+  const allBatchesCount = modulesLoaded
+    ? moduleBatchesSum + ungroupedCount
+    : sysInfo?.projectCount ?? projectTotal;
+
+  const selectModuleFilter = (nextFilter: string) => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextFilter === 'ALL') {
+      nextParams.delete('moduleId');
+    } else {
+      nextParams.set('moduleId', nextFilter);
+    }
+    setSearchParams(nextParams, { replace: true });
+    setPage(1);
+    setSelectedRowKeys([]);
+    setSelectedProjects([]);
+  };
+
+  // Reset stale moduleId in URL if that module no longer exists after modules finish loading
+  useEffect(() => {
+    if (!modulesLoaded) return;
+    if (
+      selectedModuleFilter !== 'ALL' &&
+      selectedModuleFilter !== 'UNGROUPED' &&
+      !moduleMap.has(selectedModuleFilter)
+    ) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('moduleId');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [modulesLoaded, selectedModuleFilter, moduleMap, searchParams, setSearchParams]);
+
+  const toggleSiderCollapsed = () => {
+    setSiderCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDER_COLLAPSED_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const loadModules = async (forceRefresh = false) => {
+    setModulesLoading(true);
+    try {
+      const [list, ungroupedRes] = await Promise.all([
+        api.listModules(forceRefresh),
+        api.pageProjects({ ungrouped: true, page: 1, pageSize: 1 }),
+      ]);
+      setModules(list);
+      setUngroupedCount(ungroupedRes.total);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载业务模块失败');
+    } finally {
+      setModulesLoading(false);
+      setModulesLoaded(true);
+    }
+  };
+
   const loadProjectsPage = async (
     nextPage = page,
     nextSize = pageSize,
     nextKw = keyword,
-    nextStatusGroup = statusFilter
+    nextStatusGroup = statusFilter,
+    nextModuleFilter = selectedModuleFilter
   ) => {
     setLoading(true);
     try {
+      const isUngrouped = nextModuleFilter === 'UNGROUPED';
+      const modId =
+        nextModuleFilter !== 'ALL' && nextModuleFilter !== 'UNGROUPED'
+          ? nextModuleFilter
+          : undefined;
       const res = await api.pageProjects({
         keyword: nextKw.trim() || undefined,
         statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
+        moduleId: modId,
+        ungrouped: isUngrouped ? true : undefined,
         page: nextPage,
         pageSize: nextSize,
       });
@@ -210,9 +370,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
-  const refreshProjectsAndStats = async () => {
+  const refreshProjectsAndStats = async (overrideModuleFilter?: string) => {
     await Promise.all([
-      loadProjectsPage(page, pageSize, keyword, statusFilter),
+      loadProjectsPage(page, pageSize, keyword, statusFilter, overrideModuleFilter ?? selectedModuleFilter),
+      loadModules(true),
       refreshSystemInfoOnly(),
     ]);
   };
@@ -232,11 +393,16 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   };
 
   const loadAll = async () => {
-    await Promise.all([loadProjectsPage(page, pageSize, keyword, statusFilter), loadMeta(true)]);
+    await Promise.all([
+      loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter),
+      loadModules(true),
+      loadMeta(true),
+    ]);
   };
 
   useEffect(() => {
-    loadMeta(false);
+    void loadMeta(false);
+    void loadModules(false);
   }, []);
 
   useEffect(() => {
@@ -252,8 +418,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   }, [keywordInput]);
 
   useEffect(() => {
-    loadProjectsPage(page, pageSize, keyword, statusFilter);
-  }, [page, pageSize, keyword, statusFilter]);
+    void loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter);
+    setSelectedRowKeys([]);
+    setSelectedProjects([]);
+  }, [page, pageSize, keyword, statusFilter, selectedModuleFilter]);
 
   const dsMap = useMemo(() => new Map(datasources.map((d) => [d.id, d])), [datasources]);
 
@@ -286,6 +454,69 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         }),
     [datasources]
   );
+
+  const moduleSelectOptions = useMemo<ModuleSelectOption[]>(
+    () =>
+      modules.map((m) => ({
+        value: m.id,
+        label: m.name,
+        searchText: `${m.name} ${m.moduleCode || ''} ${m.owner || ''}`.toLowerCase(),
+        module: m,
+      })),
+    [modules]
+  );
+
+  const renderModuleOption = (oriOption: { data?: unknown }) => {
+    const data = oriOption.data as ModuleSelectOption | undefined;
+    if (!data?.module) return null;
+    const mod = data.module;
+    const color = getModuleColorMeta(mod.colorTone);
+    return (
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          minWidth: 0,
+        }}
+      >
+        <span
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            minWidth: 0,
+            flex: 1,
+          }}
+        >
+          <span className="mod-color-dot" style={{ background: color.hex }} />
+          <span
+            style={{
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              fontWeight: 500,
+              color: 'var(--text-primary)',
+            }}
+          >
+            {mod.name}
+          </span>
+          {mod.moduleCode && (
+            <span
+              className="mono"
+              style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', flexShrink: 0 }}
+            >
+              {mod.moduleCode}
+            </span>
+          )}
+        </span>
+        <StatusPill tone="neutral" mono style={{ flexShrink: 0 }}>
+          {mod.batchCount ?? 0} 批
+        </StatusPill>
+      </div>
+    );
+  };
 
   const buildDsOptions = (side: 'source' | 'target', preservedId?: string): DsSelectOption[] => {
     const eligible = side === 'source' ? sourceDatasources : targetDatasources;
@@ -512,7 +743,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       }
     } catch {
       if (reqSeq !== seqRef.current) return;
-      // Allow manual typing via AutoComplete if DB is temporarily unreachable
       if (!preserveCurrent) {
         const ds = dsMap.get(dsId);
         if (ds?.defaultSchema) {
@@ -527,15 +757,90 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
+  const applyModuleDefaultsForCreate = (modId?: string | null) => {
+    const reqSeq = ++nextOrderReqSeqRef.current;
+    const mod = modId ? moduleMap.get(modId) : undefined;
+
+    const estimatedNextOrder = mod ? (mod.batchCount ?? 0) + 1 : 1;
+    form.setFieldValue('sortOrder', estimatedNextOrder);
+
+    const currentCode = String(form.getFieldValue('projectCode') || '').trim();
+    if (mod?.moduleCode) {
+      if (!currentCode || currentCode === lastSuggestedCodeRef.current) {
+        const suggested = `${mod.moduleCode}_B${estimatedNextOrder}`;
+        lastSuggestedCodeRef.current = suggested;
+        form.setFieldValue('projectCode', suggested);
+      }
+    } else if (currentCode && currentCode === lastSuggestedCodeRef.current) {
+      lastSuggestedCodeRef.current = '';
+      form.setFieldValue('projectCode', undefined);
+    }
+
+    if (mod) {
+      void api
+        .pageProjects({ moduleId: mod.id, page: 1, pageSize: 100 })
+        .then((res) => {
+          if (reqSeq !== nextOrderReqSeqRef.current) return;
+          const maxOrder = res.records.reduce((max, item) => Math.max(max, item.sortOrder ?? 0), 0);
+          const exactNext = Math.max(maxOrder + 1, 1);
+          form.setFieldValue('sortOrder', exactNext);
+          const curCode = String(form.getFieldValue('projectCode') || '').trim();
+          if (mod.moduleCode && (!curCode || curCode === lastSuggestedCodeRef.current)) {
+            const suggested = `${mod.moduleCode}_B${exactNext}`;
+            lastSuggestedCodeRef.current = suggested;
+            form.setFieldValue('projectCode', suggested);
+          }
+        })
+        .catch(() => {
+          // Keep estimated order on transient error
+        });
+    }
+
+    const hasTemplate = Boolean(mod && (mod.defaultSourceDsId || mod.defaultTargetDsId));
+    if (mod && hasTemplate) {
+      if (mod.defaultSourceDsId) {
+        form.setFieldValue('sourceDsId', mod.defaultSourceDsId);
+        if (mod.defaultSourceSchema) {
+          form.setFieldValue('sourceSchema', mod.defaultSourceSchema);
+        } else {
+          form.setFieldValue('sourceSchema', undefined);
+        }
+        void loadSchemasFor(mod.defaultSourceDsId, 'source', Boolean(mod.defaultSourceSchema), true);
+      }
+      if (mod.defaultTargetDsId) {
+        form.setFieldValue('targetDsId', mod.defaultTargetDsId);
+        if (mod.defaultTargetSchema) {
+          form.setFieldValue('targetSchema', mod.defaultTargetSchema);
+        } else {
+          form.setFieldValue('targetSchema', undefined);
+        }
+        void loadSchemasFor(mod.defaultTargetDsId, 'target', Boolean(mod.defaultTargetSchema), true);
+      }
+      setInheritedTemplateModName(mod.name);
+    } else {
+      setInheritedTemplateModName(null);
+    }
+  };
+
   const openCreate = () => {
     form.resetFields();
     srcSchemaSeqRef.current += 1;
     tgtSchemaSeqRef.current += 1;
+    nextOrderReqSeqRef.current += 1;
+    lastSuggestedCodeRef.current = '';
     setEditing(null);
+    setInheritedTemplateModName(null);
     setSrcSchemas([]);
     setTgtSchemas([]);
     setSrcSchemaLoading(false);
     setTgtSchemaLoading(false);
+
+    if (activeModule) {
+      form.setFieldValue('moduleId', activeModule.id);
+      applyModuleDefaultsForCreate(activeModule.id);
+    } else {
+      form.setFieldValue('sortOrder', 1);
+    }
     setModalOpen(true);
   };
 
@@ -543,12 +848,19 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     form.resetFields();
     srcSchemaSeqRef.current += 1;
     tgtSchemaSeqRef.current += 1;
+    nextOrderReqSeqRef.current += 1;
+    lastSuggestedCodeRef.current = '';
     setEditing(p);
+    setInheritedTemplateModName(null);
     setSrcSchemas([]);
     setTgtSchemas([]);
     setSrcSchemaLoading(false);
     setTgtSchemaLoading(false);
-    form.setFieldsValue(p);
+    form.setFieldsValue({
+      ...p,
+      moduleId: p.moduleId || undefined,
+      sortOrder: p.sortOrder && p.sortOrder > 0 ? p.sortOrder : undefined,
+    });
     if (p.sourceDsId && (!metaLoaded || dsMap.has(p.sourceDsId))) {
       void loadSchemasFor(p.sourceDsId, 'source', true, true);
     }
@@ -556,6 +868,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       void loadSchemasFor(p.targetDsId, 'target', true, true);
     }
     setModalOpen(true);
+  };
+
+  const handleCreateModalModuleChange = (val?: string) => {
+    if (!editing) {
+      applyModuleDefaultsForCreate(val ?? null);
+    }
   };
 
   const startInlineRename = (p: MigProject) => {
@@ -598,7 +916,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         targetSchema: p.targetSchema,
         remark: p.remark,
       });
-      setProjects((prev) => prev.map((item) => (item.id === p.id ? { ...item, name: updated.name, updatedAt: updated.updatedAt } : item)));
+      setProjects((prev) =>
+        prev.map((item) =>
+          item.id === p.id ? { ...item, name: updated.name, updatedAt: updated.updatedAt } : item
+        )
+      );
       setRenamingId(null);
       message.success(`批次名称已修改为「${updated.name}」`);
     } catch (e: unknown) {
@@ -617,16 +939,35 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
     setSaving(true);
     try {
+      const nextModuleId = vals.moduleId || null;
+      const nextSortOrder =
+        typeof vals.sortOrder === 'number' && vals.sortOrder > 0 ? vals.sortOrder : undefined;
+
       if (editing) {
-        await api.updateProject(editing.id, vals);
+        const payload: Partial<MigProject> & { clearModule?: boolean } = {
+          ...vals,
+          name: vals.name?.trim(),
+          projectCode: vals.projectCode?.trim() || undefined,
+          moduleId: nextModuleId,
+          sortOrder: nextSortOrder,
+          clearModule: Boolean(editing.moduleId && !nextModuleId),
+        };
+        await api.updateProject(editing.id, payload);
         message.success('迁移批次已更新');
         setModalOpen(false);
-        refreshProjectsAndStats();
+        void refreshProjectsAndStats();
       } else {
-        const created = await api.createProject(vals);
+        const payload: Partial<MigProject> = {
+          ...vals,
+          name: vals.name?.trim(),
+          projectCode: vals.projectCode?.trim() || undefined,
+          moduleId: nextModuleId,
+          sortOrder: nextSortOrder,
+        };
+        const created = await api.createProject(payload);
         message.success('迁移批次已创建');
         setModalOpen(false);
-        refreshProjectsAndStats();
+        void refreshProjectsAndStats();
         if (enterWorkspaceAfter && created?.id) {
           navigate(`/projects/${created.id}/workspace`);
         }
@@ -635,6 +976,83 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       message.error(e instanceof Error ? e.message : '保存迁移批次失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Module sidebar actions
+  const handleMoveModule = async (modId: string, delta: -1 | 1, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (reorderingModule) return;
+    const idx = modules.findIndex((m) => m.id === modId);
+    const swapIdx = idx + delta;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= modules.length) return;
+    const nextList = [...modules];
+    const [moved] = nextList.splice(idx, 1);
+    nextList.splice(swapIdx, 0, moved);
+    setModules(nextList);
+    setReorderingModule(true);
+    try {
+      await api.reorderModules(nextList.map((m) => m.id));
+      await loadModules(true);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : '调整业务模块顺序失败');
+      await loadModules(true);
+    } finally {
+      setReorderingModule(false);
+    }
+  };
+
+  const handleDeleteModule = async (mod: MigBusinessModule) => {
+    try {
+      await api.deleteModule(mod.id);
+      message.success(`已删除业务模块「${mod.name}」，其下属批次已归入未分组`);
+      const nextFilter = selectedModuleFilter === mod.id ? 'ALL' : selectedModuleFilter;
+      if (selectedModuleFilter === mod.id) {
+        selectModuleFilter('ALL');
+      }
+      await Promise.all([
+        loadModules(true),
+        loadProjectsPage(1, pageSize, keyword, statusFilter, nextFilter),
+        refreshSystemInfoOnly(),
+      ]);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : '删除业务模块失败');
+    }
+  };
+
+  // Reorder batches inside a single business module
+  const canReorderBatches =
+    isSingleModule && !keyword.trim() && statusFilter === 'ALL' && !reorderingBatch;
+
+  const handleMoveBatchOrder = async (project: MigProject, delta: -1 | 1) => {
+    if (!activeModule || !canReorderBatches) return;
+    setReorderingBatch(true);
+    try {
+      let fullList = projects;
+      if (projectTotal > projects.length) {
+        const res = await api.pageProjects({
+          moduleId: activeModule.id,
+          page: 1,
+          pageSize: Math.min(100, projectTotal),
+        });
+        fullList = res.records;
+      }
+      const idx = fullList.findIndex((p) => p.id === project.id);
+      const swapIdx = idx + delta;
+      if (idx < 0 || swapIdx < 0 || swapIdx >= fullList.length) return;
+      const reordered = [...fullList];
+      const [moved] = reordered.splice(idx, 1);
+      reordered.splice(swapIdx, 0, moved);
+      await api.reorderProjects(
+        activeModule.id,
+        reordered.map((p) => p.id)
+      );
+      message.success(`已将「${project.name}」调整为第 ${swapIdx + 1} 批`);
+      await loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : '调整批次顺序失败');
+    } finally {
+      setReorderingBatch(false);
     }
   };
 
@@ -719,6 +1137,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     cloneForm.setFieldsValue({
       projectName: `${p.name} (副本)`,
       projectCode: `${p.projectCode || 'PROJ'}_COPY_${suffix}`,
+      moduleId: p.moduleId || undefined,
       sourceDsId: p.sourceDsId,
       sourceSchema: p.sourceSchema,
       targetDsId: p.targetDsId,
@@ -738,6 +1157,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     let vals: {
       projectCode: string;
       projectName: string;
+      moduleId?: string | null;
       sourceDsId?: string;
       targetDsId?: string;
       sourceSchema?: string;
@@ -754,6 +1174,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       const created = await api.cloneProject(cloneSource.id, {
         projectCode: vals.projectCode.trim(),
         projectName: vals.projectName.trim(),
+        moduleId: vals.moduleId || null,
         sourceDsId: vals.sourceDsId || undefined,
         targetDsId: vals.targetDsId || undefined,
         sourceSchema: vals.sourceSchema?.trim() || undefined,
@@ -762,7 +1183,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       });
       message.success(`已克隆迁移批次「${created.name}」`);
       setCloneSource(null);
-      refreshProjectsAndStats();
+      void refreshProjectsAndStats();
       if (enterWorkspaceAfter && created?.id) {
         navigate(`/projects/${created.id}/workspace`);
       }
@@ -790,9 +1211,9 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       message.success(`已将迁移批次「${r.name}」移入回收站，可随时一键恢复`);
       if (projects.length <= 1 && page > 1) {
         setPage(page - 1);
-        refreshSystemInfoOnly();
+        void Promise.all([loadModules(true), refreshSystemInfoOnly()]);
       } else {
-        refreshProjectsAndStats();
+        void refreshProjectsAndStats();
       }
       void loadDeletedProjects(true);
     } catch (e: unknown) {
@@ -842,7 +1263,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const confirmDeleteProject = (r: MigProject) => {
     Modal.confirm({
       title: `确认将迁移批次「${r.name}」移入回收站？`,
-      content: '移入回收站后该批次将从列表中隐藏，但其名下的映射任务、历史版本快照与执行记录均会完整保留，可随时在「回收站」一键恢复。',
+      content:
+        '移入回收站后该批次将从列表中隐藏，但其名下的映射任务、历史版本快照与执行记录均会完整保留，可随时在「回收站」一键恢复。',
       okText: '移入回收站',
       cancelText: '取消',
       okButtonProps: { danger: true },
@@ -857,6 +1279,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         label: '编辑批次配置',
         icon: <Pencil size={13} strokeWidth={1.8} />,
         onClick: () => openEdit(r),
+      },
+      {
+        key: 'move',
+        label: '调整所属业务模块',
+        icon: <FolderInput size={13} strokeWidth={1.8} />,
+        onClick: () => setMoveModalProjects([r]),
       },
       {
         key: 'clone',
@@ -898,11 +1326,404 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
+  const renderModuleContextBanner = (mod: MigBusinessModule) => {
+    const color = getModuleColorMeta(mod.colorTone);
+    const srcDs = mod.defaultSourceDsId ? dsMap.get(mod.defaultSourceDsId) : undefined;
+    const tgtDs = mod.defaultTargetDsId ? dsMap.get(mod.defaultTargetDsId) : undefined;
+    const srcDsLabel = mod.defaultSourceDsName || srcDs?.name;
+    const tgtDsLabel = mod.defaultTargetDsName || tgtDs?.name;
+    const hasTemplate = Boolean(mod.defaultSourceDsId || mod.defaultTargetDsId);
+    const pct = mod.progressPct ?? 0;
+    const doneBatches = mod.completedBatchCount ?? 0;
+    const totalBatches = mod.batchCount ?? 0;
+
+    return (
+      <div className="module-context-banner" style={{ borderLeftColor: color.hex }}>
+        <div className="module-context-main">
+          <div className="module-context-header">
+            <span className="module-context-title">{mod.name}</span>
+            {mod.moduleCode && <span className="module-context-code mono">{mod.moduleCode}</span>}
+            {mod.owner && <StatusPill tone="neutral">负责人：{mod.owner}</StatusPill>}
+            <span
+              className="module-context-progress-pill mono"
+              style={{
+                background: color.soft,
+                color: color.text,
+                borderColor: color.border,
+              }}
+            >
+              整体进度 {pct}% · {doneBatches}/{totalBatches} 批完成
+            </span>
+            {(mod.runningBatchCount ?? 0) > 0 && (
+              <StatusPill tone="blue" dot pulse mono>
+                {mod.runningBatchCount} 批运行中
+              </StatusPill>
+            )}
+            {(mod.warningBatchCount ?? 0) > 0 && (
+              <StatusPill tone="red" dot mono>
+                {mod.warningBatchCount} 批待处理异常
+              </StatusPill>
+            )}
+          </div>
+          {mod.remark && <p className="module-context-remark">{mod.remark}</p>}
+          <div className="module-context-template">
+            <span className="module-context-template-label">默认库模板：</span>
+            {hasTemplate ? (
+              <span className="module-context-template-pill mono">
+                <span>
+                  {srcDsLabel
+                    ? `${srcDsLabel}${mod.defaultSourceSchema ? ` (${mod.defaultSourceSchema})` : ''}`
+                    : '未指定源库'}
+                </span>
+                <ArrowRight size={12} color="var(--text-subtle)" />
+                <span>
+                  {tgtDsLabel
+                    ? `${tgtDsLabel}${mod.defaultTargetSchema ? ` (${mod.defaultTargetSchema})` : ''}`
+                    : '未指定目标库'}
+                </span>
+              </span>
+            ) : (
+              <span style={{ color: 'var(--text-subtle)' }}>
+                未配置默认模板（新建批次时手动选择数据源）
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="module-context-actions">
+          <Button
+            size="small"
+            icon={<Pencil size={13} strokeWidth={1.85} />}
+            onClick={() => {
+              setEditingModule(mod);
+              setModuleModalOpen(true);
+            }}
+          >
+            编辑模块与模板
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderModuleBadgeForProject = (r: MigProject) => {
+    if (!r.moduleId) {
+      return (
+        <button
+          type="button"
+          className="module-badge-pill is-clickable"
+          onClick={(e) => {
+            e.stopPropagation();
+            selectModuleFilter('UNGROUPED');
+          }}
+          title="点击查看所有未分组批次"
+        >
+          <span>未分组</span>
+        </button>
+      );
+    }
+    const mod = moduleMap.get(r.moduleId);
+    if (!mod) {
+      return <StatusPill tone="neutral">未分组</StatusPill>;
+    }
+    const color = getModuleColorMeta(mod.colorTone);
+    return (
+      <Tooltip title={`点击切换到「${mod.name}」`}>
+        <button
+          type="button"
+          className="module-badge-pill is-clickable"
+          style={{
+            background: color.soft,
+            color: color.text,
+            borderColor: color.border,
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            selectModuleFilter(mod.id);
+          }}
+        >
+          <span className="mod-color-dot" style={{ background: color.hex, width: 7, height: 7 }} />
+          <span className="module-badge-pill-name">{mod.name}</span>
+          {r.sortOrder && r.sortOrder > 0 && (
+            <span className="module-badge-pill-order mono">#{r.sortOrder}</span>
+          )}
+        </button>
+      </Tooltip>
+    );
+  };
+
+  const tableColumns: ColumnsType<MigProject> = [
+    ...(isSingleModule
+      ? [
+          {
+            title: '批次顺序',
+            key: 'sortOrder',
+            width: 118,
+            render: (_: unknown, r: MigProject, idx: number) => {
+              const globalIdx = (page - 1) * pageSize + idx;
+              const isFirst = globalIdx <= 0;
+              const isLast = globalIdx >= projectTotal - 1;
+              const orderDisplay = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : globalIdx + 1;
+              const disabledReason =
+                keyword.trim() || statusFilter !== 'ALL'
+                  ? '清空搜索与状态筛选后可调整批次顺序'
+                  : undefined;
+
+              return (
+                <div className="batch-order-cell">
+                  <span className="batch-order-badge mono">第 {orderDisplay} 批</span>
+                  <div className="batch-order-arrows">
+                    <Tooltip title={disabledReason || (isFirst ? '已是第一批' : '上移一批')}>
+                      <button
+                        type="button"
+                        className="batch-order-arrow-btn"
+                        disabled={!canReorderBatches || isFirst}
+                        aria-label={`将 ${r.name} 上移一批`}
+                        onClick={() => void handleMoveBatchOrder(r, -1)}
+                      >
+                        <ChevronUp size={12} strokeWidth={2.4} />
+                      </button>
+                    </Tooltip>
+                    <Tooltip title={disabledReason || (isLast ? '已是最后一批' : '下移一批')}>
+                      <button
+                        type="button"
+                        className="batch-order-arrow-btn"
+                        disabled={!canReorderBatches || isLast}
+                        aria-label={`将 ${r.name} 下移一批`}
+                        onClick={() => void handleMoveBatchOrder(r, 1)}
+                      >
+                        <ChevronDown size={12} strokeWidth={2.4} />
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+              );
+            },
+          },
+        ]
+      : [
+          {
+            title: '所属业务模块',
+            key: 'module',
+            width: 176,
+            render: (_: unknown, r: MigProject) => renderModuleBadgeForProject(r),
+          },
+        ]),
+    {
+      title: '批次名称',
+      dataIndex: 'name',
+      width: 340,
+      render: (v: string, r: MigProject) => {
+        const workspaceUrl = `/projects/${r.id}/workspace`;
+        return (
+          <div style={{ minWidth: 0 }}>
+            {renamingId === r.id ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <Input
+                  size="small"
+                  autoFocus
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={renameDraft}
+                  disabled={renamingSaving}
+                  maxLength={128}
+                  placeholder="输入新批次名称"
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onPressEnter={() => void saveInlineRename(r)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') cancelInlineRename();
+                  }}
+                />
+                <Tooltip title="保存 (Enter)">
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={renamingSaving}
+                    aria-label="保存批次名称"
+                    icon={<Check size={12} strokeWidth={2.2} />}
+                    onClick={() => void saveInlineRename(r)}
+                  />
+                </Tooltip>
+                <Tooltip title="取消 (Esc)">
+                  <Button
+                    size="small"
+                    disabled={renamingSaving}
+                    aria-label="取消重命名"
+                    icon={<X size={12} strokeWidth={2} />}
+                    onClick={cancelInlineRename}
+                  />
+                </Tooltip>
+              </div>
+            ) : (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+                <a
+                  href={workspaceUrl}
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                      e.preventDefault();
+                      navigate(workspaceUrl);
+                    }
+                  }}
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 'var(--fs-base)',
+                    color: 'var(--text-primary)',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {v}
+                </a>
+                <Tooltip title="修改批次名称">
+                  <button
+                    type="button"
+                    className="inline-rename-btn"
+                    aria-label={`修改批次 ${v} 名称`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startInlineRename(r);
+                    }}
+                  >
+                    <Pencil size={12} strokeWidth={1.9} />
+                  </button>
+                </Tooltip>
+              </div>
+            )}
+            {r.projectCode && (
+              <div
+                className="mono"
+                style={{
+                  marginTop: 2,
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-subtle)',
+                }}
+              >
+                {r.projectCode}
+              </div>
+            )}
+            {r.remark && (
+              <div
+                style={{
+                  marginTop: 4,
+                  fontSize: 'var(--fs-xs)',
+                  color: 'var(--text-muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  display: '-webkit-box',
+                  WebkitLineClamp: 2,
+                  WebkitBoxOrient: 'vertical',
+                }}
+                title={r.remark}
+              >
+                {r.remark}
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      title: '迁移链路 (源库 → 目标库)',
+      key: 'pipeline',
+      render: (_: unknown, r: MigProject) => {
+        const s = dsMap.get(r.sourceDsId);
+        const t = dsMap.get(r.targetDsId);
+        const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
+        const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
+        const pillStyle: React.CSSProperties = {
+          maxWidth: '100%',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          display: 'inline-block',
+          verticalAlign: 'middle',
+        };
+        return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+            <Tooltip title={srcLabel}>
+              <StatusPill tone="neutral" mono style={pillStyle}>
+                {srcLabel}
+              </StatusPill>
+            </Tooltip>
+            <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+            <Tooltip title={tgtLabel}>
+              <StatusPill tone="green" mono style={pillStyle}>
+                {tgtLabel}
+              </StatusPill>
+            </Tooltip>
+          </div>
+        );
+      },
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 104,
+      render: (st: string) => {
+        const meta = PROJECT_STATUS_META[(st || '').toUpperCase()] || {
+          label: st || '未知',
+          tone: 'neutral' as PillTone,
+        };
+        return (
+          <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
+            {meta.label}
+          </StatusPill>
+        );
+      },
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 190,
+      fixed: 'right',
+      align: 'right',
+      render: (_: unknown, r: MigProject) => (
+        <Space size={6}>
+          <Button
+            type="primary"
+            size="small"
+            onClick={() => navigate(`/projects/${r.id}/workspace`)}
+          >
+            进入工作台
+          </Button>
+          <Tooltip title="调整所属业务模块">
+            <Button
+              size="small"
+              aria-label={`调整 ${r.name} 所属业务模块`}
+              icon={<FolderInput size={13} strokeWidth={1.9} />}
+              onClick={() => setMoveModalProjects([r])}
+            />
+          </Tooltip>
+          <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
+            <Button
+              size="small"
+              aria-label="更多批次操作"
+              loading={exportingId === r.id || importLoadingId === r.id}
+              icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
+            />
+          </Dropdown>
+        </Space>
+      ),
+    },
+  ];
+
+  const showFullEmptyHero =
+    allBatchesCount === 0 &&
+    modules.length === 0 &&
+    !keyword.trim() &&
+    statusFilter === 'ALL' &&
+    selectedModuleFilter === 'ALL' &&
+    !loading &&
+    modulesLoaded;
+
+  const listCardTitle = activeModule
+    ? `${activeModule.name} · 迁移批次`
+    : selectedModuleFilter === 'UNGROUPED'
+      ? '未分组迁移批次'
+      : '全部迁移批次';
+
   return (
     <div>
       <PageHeader
         title="迁移批次管理"
-        subtitle="按业务阶段或机构分批管理本项目的跨库数据迁移，每个批次可独立配置表映射、执行顺序、试运行与异常核对"
+        subtitle="按业务模块分类组织各波次跨库迁移，支持模块默认源/目标库模板继承、批次顺序编排与批量归组"
         extra={
           <>
             <Button
@@ -914,17 +1735,19 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             >
               回收站{deletedProjects.length > 0 ? ` (${deletedProjects.length})` : ''}
             </Button>
-            <Button
-              icon={<RefreshCw size={14} strokeWidth={1.8} />}
-              onClick={loadAll}
-            >
+            <Button icon={<RefreshCw size={14} strokeWidth={1.8} />} onClick={loadAll}>
               刷新
             </Button>
             <Button
-              type="primary"
-              icon={<Plus size={14} strokeWidth={2} />}
-              onClick={openCreate}
+              icon={<Layers size={14} strokeWidth={1.85} />}
+              onClick={() => {
+                setEditingModule(null);
+                setModuleModalOpen(true);
+              }}
             >
+              新建业务模块
+            </Button>
+            <Button type="primary" icon={<Plus size={14} strokeWidth={2} />} onClick={openCreate}>
               新建迁移批次
             </Button>
           </>
@@ -934,8 +1757,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       <div className="geist-kpi-grid">
         <KpiCard
           label="迁移批次"
-          value={(sysInfo?.projectCount ?? projectTotal).toLocaleString()}
-          sub="支持模板导出与跨环境复用"
+          value={(sysInfo?.projectCount ?? allBatchesCount).toLocaleString()}
+          sub={
+            modules.length > 0
+              ? `已归入 ${modules.length} 个业务模块 · 支持模板导出与跨环境复用`
+              : '支持模板导出与跨环境复用'
+          }
           icon={<FolderKanban size={15} strokeWidth={1.75} />}
         />
         <KpiCard
@@ -958,7 +1785,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         />
       </div>
 
-      {projectTotal === 0 && !keyword.trim() && statusFilter === 'ALL' && !loading ? (
+      {showFullEmptyHero ? (
         <div className="geist-empty-hero">
           <div
             style={{
@@ -988,7 +1815,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               lineHeight: 1.65,
             }}
           >
-            您可以先在「数据库连接管理」中配置真实 Oracle / openGauss / 达梦 DM8 连接，或者点击下方按钮一键生成体验示例，直接上手体验合表拆表、进度监控与异常记录在线修改。
+            您可以先新建「业务模块」配置默认源/目标库模板，或点击下方按钮一键生成体验示例，直接上手体验合表拆表、进度监控与异常记录在线修改。
           </p>
           <Space size={10} wrap>
             <Button
@@ -1002,459 +1829,675 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             </Button>
             <Button
               size="large"
-              icon={<Plus size={15} strokeWidth={1.8} />}
-              onClick={openCreate}
+              icon={<Layers size={15} strokeWidth={1.8} />}
+              onClick={() => {
+                setEditingModule(null);
+                setModuleModalOpen(true);
+              }}
             >
+              新建业务模块
+            </Button>
+            <Button size="large" icon={<Plus size={15} strokeWidth={1.8} />} onClick={openCreate}>
               手动新建批次
             </Button>
           </Space>
         </div>
       ) : (
-        <Card
-          styles={{ body: { padding: 0 } }}
-          title={
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span>全部迁移批次</span>
-              <StatusPill tone="neutral" mono>
-                {projectTotal.toLocaleString()}
-              </StatusPill>
-            </div>
-          }
-          extra={
-            <Space size={8} wrap>
-              <Segmented
-                size="small"
-                value={statusFilter}
-                onChange={(v) => {
-                  setPage(1);
-                  setStatusFilter(v as 'ALL' | 'ACTIVE' | 'DONE' | 'FAILED');
-                }}
-                options={[
-                  { value: 'ALL', label: '全部' },
-                  { value: 'ACTIVE', label: '进行中' },
-                  { value: 'DONE', label: '已完成' },
-                  { value: 'FAILED', label: '异常' },
-                ]}
-              />
-              <Input
-                allowClear
-                size="small"
-                style={{ width: 220 }}
-                prefix={<Search size={13} color="var(--text-subtle)" />}
-                placeholder="搜索批次名称、Schema 或说明..."
-                value={keywordInput}
-                onChange={(e) => setKeywordInput(e.target.value)}
-                onPressEnter={() => {
-                  setPage(1);
-                  setKeyword(keywordInput);
-                }}
-              />
-              <Segmented
-                size="small"
-                value={viewMode}
-                onChange={(v) => handleViewModeChange(v as 'table' | 'cards')}
-                options={[
-                  {
-                    value: 'table',
-                    label: (
-                      <Tooltip title="精简工程表格视图">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <List size={13} strokeWidth={1.9} />
-                          <span>表格</span>
-                        </span>
-                      </Tooltip>
-                    ),
-                  },
-                  {
-                    value: 'cards',
-                    label: (
-                      <Tooltip title="拓扑卡片网格视图">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <LayoutGrid size={13} strokeWidth={1.9} />
-                          <span>卡片</span>
-                        </span>
-                      </Tooltip>
-                    ),
-                  },
-                ]}
-              />
-            </Space>
-          }
-        >
-          {viewMode === 'cards' ? (
-            <Spin spinning={loading}>
-              {projects.length === 0 ? (
-                <div style={{ padding: '44px 20px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 'var(--fs-sm)' }}>
-                  当前筛选条件下暂无匹配批次
+        <div className="modules-split-layout">
+          {/* Left Business Modules Sidebar */}
+          <aside className={`modules-sider${siderCollapsed ? ' is-collapsed' : ''}`}>
+            {siderCollapsed ? (
+              <div className="modules-sider-collapsed-rail">
+                <Tooltip title="展开业务模块栏" placement="right">
+                  <button
+                    type="button"
+                    className="mod-icon-btn"
+                    aria-label="展开业务模块栏"
+                    onClick={toggleSiderCollapsed}
+                  >
+                    <PanelLeftOpen size={15} strokeWidth={1.9} />
+                  </button>
+                </Tooltip>
+                <div className="modules-collapsed-divider" />
+                <Tooltip title={`全部批次 (${allBatchesCount})`} placement="right">
+                  <button
+                    type="button"
+                    className={`modules-collapsed-item${selectedModuleFilter === 'ALL' ? ' is-active' : ''}`}
+                    onClick={() => selectModuleFilter('ALL')}
+                  >
+                    全
+                  </button>
+                </Tooltip>
+                <Tooltip title={`未分组 (${ungroupedCount})`} placement="right">
+                  <button
+                    type="button"
+                    className={`modules-collapsed-item${selectedModuleFilter === 'UNGROUPED' ? ' is-active' : ''}`}
+                    onClick={() => selectModuleFilter('UNGROUPED')}
+                  >
+                    <Inbox size={14} strokeWidth={1.9} />
+                  </button>
+                </Tooltip>
+                {modules.length > 0 && <div className="modules-collapsed-divider" />}
+                {modules.map((m) => {
+                  const color = getModuleColorMeta(m.colorTone);
+                  const isActive = selectedModuleFilter === m.id;
+                  return (
+                    <Tooltip
+                      key={m.id}
+                      title={`${m.name} (${m.batchCount ?? 0} 批 · ${m.progressPct ?? 0}%)`}
+                      placement="right"
+                    >
+                      <button
+                        type="button"
+                        className={`modules-collapsed-item${isActive ? ' is-active' : ''}`}
+                        onClick={() => selectModuleFilter(m.id)}
+                      >
+                        <span
+                          className="mod-color-dot"
+                          style={{ background: color.hex, width: 10, height: 10 }}
+                        />
+                      </button>
+                    </Tooltip>
+                  );
+                })}
+                <div className="modules-collapsed-divider" />
+                <Tooltip title="新建业务模块" placement="right">
+                  <button
+                    type="button"
+                    className="mod-icon-btn"
+                    aria-label="新建业务模块"
+                    onClick={() => {
+                      setEditingModule(null);
+                      setModuleModalOpen(true);
+                    }}
+                  >
+                    <Plus size={14} strokeWidth={2} />
+                  </button>
+                </Tooltip>
+              </div>
+            ) : (
+              <>
+                <div className="modules-sider-header">
+                  <div className="modules-sider-title">
+                    <Layers size={14} strokeWidth={2} color="var(--brand-primary)" />
+                    <span>业务模块</span>
+                    <span className="modules-count-badge mono">{modules.length}</span>
+                  </div>
+                  <div className="modules-sider-actions">
+                    <Tooltip title="新建业务模块">
+                      <button
+                        type="button"
+                        className="mod-icon-btn"
+                        aria-label="新建业务模块"
+                        onClick={() => {
+                          setEditingModule(null);
+                          setModuleModalOpen(true);
+                        }}
+                      >
+                        <Plus size={14} strokeWidth={2.1} />
+                      </button>
+                    </Tooltip>
+                    <Tooltip title="收起模块栏">
+                      <button
+                        type="button"
+                        className="mod-icon-btn"
+                        aria-label="收起模块栏"
+                        onClick={toggleSiderCollapsed}
+                      >
+                        <PanelLeftClose size={14} strokeWidth={1.9} />
+                      </button>
+                    </Tooltip>
+                  </div>
                 </div>
-              ) : (
-                <div className="project-card-grid">
-                  {projects.map((r) => {
-                    const s = dsMap.get(r.sourceDsId);
-                    const t = dsMap.get(r.targetDsId);
-                    const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
-                    const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
-                    const meta = PROJECT_STATUS_META[(r.status || '').toUpperCase()] || {
-                      label: r.status || '未知',
-                      tone: 'neutral' as PillTone,
-                    };
-                    return (
-                      <div key={r.id} className="project-card">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            {renamingId === r.id ? (
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <Input
-                                  size="small"
-                                  autoFocus
-                                  style={{ flex: 1, minWidth: 0 }}
-                                  value={renameDraft}
-                                  disabled={renamingSaving}
-                                  maxLength={128}
-                                  placeholder="输入新批次名称"
-                                  onChange={(e) => setRenameDraft(e.target.value)}
-                                  onPressEnter={() => void saveInlineRename(r)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Escape') cancelInlineRename();
-                                  }}
+
+                <Spin spinning={modulesLoading && !modulesLoaded} size="small">
+                  <div className="modules-sider-list">
+                    {/* Built-in: ALL */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className={`mod-item${selectedModuleFilter === 'ALL' ? ' is-active' : ''}`}
+                      onClick={() => selectModuleFilter('ALL')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') selectModuleFilter('ALL');
+                      }}
+                    >
+                      <div className="mod-item-row">
+                        <span className="mod-item-name-wrap">
+                          <LayoutGrid size={14} strokeWidth={1.9} />
+                          <span className="mod-item-name">全部批次</span>
+                        </span>
+                        <span className="mod-item-count mono">{allBatchesCount}</span>
+                      </div>
+                    </div>
+
+                    {/* Built-in: UNGROUPED */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className={`mod-item is-muted${selectedModuleFilter === 'UNGROUPED' ? ' is-active' : ''}`}
+                      onClick={() => selectModuleFilter('UNGROUPED')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') selectModuleFilter('UNGROUPED');
+                      }}
+                    >
+                      <div className="mod-item-row">
+                        <span className="mod-item-name-wrap">
+                          <Inbox size={14} strokeWidth={1.85} />
+                          <span className="mod-item-name">未分组</span>
+                        </span>
+                        <span className="mod-item-count mono">{ungroupedCount}</span>
+                      </div>
+                    </div>
+
+                    <div className="modules-sider-divider" />
+
+                    {modules.length === 0 ? (
+                      <div className="modules-sider-empty">
+                        <div>暂未创建业务模块</div>
+                        <Button
+                          size="small"
+                          type="link"
+                          icon={<Plus size={12} strokeWidth={2} />}
+                          style={{ marginTop: 4 }}
+                          onClick={() => {
+                            setEditingModule(null);
+                            setModuleModalOpen(true);
+                          }}
+                        >
+                          新建第一个模块
+                        </Button>
+                      </div>
+                    ) : (
+                      modules.map((m, idx) => {
+                        const color = getModuleColorMeta(m.colorTone);
+                        const isActive = selectedModuleFilter === m.id;
+                        const runningCnt = m.runningBatchCount ?? 0;
+                        const warningCnt = m.warningBatchCount ?? 0;
+                        const pct = m.progressPct ?? 0;
+
+                        return (
+                          <div
+                            key={m.id}
+                            role="button"
+                            tabIndex={0}
+                            className={`mod-item${isActive ? ' is-active' : ''}`}
+                            onClick={() => selectModuleFilter(m.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') selectModuleFilter(m.id);
+                            }}
+                          >
+                            <div className="mod-item-row">
+                              <span className="mod-item-name-wrap" title={m.name}>
+                                <span
+                                  className="mod-color-dot"
+                                  style={{ background: color.hex }}
                                 />
-                                <Button
-                                  size="small"
-                                  type="primary"
-                                  loading={renamingSaving}
-                                  aria-label="保存批次名称"
-                                  icon={<Check size={12} strokeWidth={2.2} />}
-                                  onClick={() => void saveInlineRename(r)}
-                                />
-                                <Button
-                                  size="small"
-                                  disabled={renamingSaving}
-                                  aria-label="取消重命名"
-                                  icon={<X size={12} strokeWidth={2} />}
-                                  onClick={cancelInlineRename}
-                                />
-                              </div>
-                            ) : (
-                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
-                                <a
-                                  href={`/projects/${r.id}/workspace`}
-                                  onClick={(e) => {
-                                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
-                                      e.preventDefault();
-                                      navigate(`/projects/${r.id}/workspace`);
-                                    }
-                                  }}
-                                  style={{
-                                    fontWeight: 600,
-                                    fontSize: 'var(--fs-md)',
-                                    color: 'var(--text-primary)',
-                                    wordBreak: 'break-word',
-                                  }}
-                                >
-                                  {r.name}
-                                </a>
-                                <Tooltip title="修改批次名称">
+                                <span className="mod-item-name">{m.name}</span>
+                              </span>
+                              <span className="mod-item-badges">
+                                {runningCnt > 0 && (
+                                  <Tooltip title={`${runningCnt} 个批次正在运行`}>
+                                    <span className="mod-status-dot is-running is-pulse" />
+                                  </Tooltip>
+                                )}
+                                {warningCnt > 0 && (
+                                  <Tooltip title={`${warningCnt} 个批次有异常待处理`}>
+                                    <span className="mod-status-dot is-warning" />
+                                  </Tooltip>
+                                )}
+                                <span className="mod-item-count mono">{m.batchCount ?? 0}</span>
+                              </span>
+                            </div>
+
+                            <div className="mod-item-sub">
+                              <span
+                                className="mod-item-sub-text"
+                                title={m.owner || m.moduleCode}
+                              >
+                                {m.owner || m.moduleCode}
+                              </span>
+                              <span
+                                className="mod-item-actions"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <Tooltip title="上移模块">
                                   <button
                                     type="button"
-                                    className="inline-rename-btn"
-                                    aria-label={`修改批次 ${r.name} 名称`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      startInlineRename(r);
-                                    }}
+                                    className="mod-icon-btn is-xs"
+                                    disabled={idx === 0 || reorderingModule}
+                                    aria-label={`上移模块 ${m.name}`}
+                                    onClick={(e) => void handleMoveModule(m.id, -1, e)}
                                   >
-                                    <Pencil size={12} strokeWidth={1.9} />
+                                    <ChevronUp size={12} strokeWidth={2.2} />
                                   </button>
                                 </Tooltip>
-                              </div>
-                            )}
-                            {r.projectCode && (
-                              <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
-                                {r.projectCode}
-                              </div>
-                            )}
+                                <Tooltip title="下移模块">
+                                  <button
+                                    type="button"
+                                    className="mod-icon-btn is-xs"
+                                    disabled={idx === modules.length - 1 || reorderingModule}
+                                    aria-label={`下移模块 ${m.name}`}
+                                    onClick={(e) => void handleMoveModule(m.id, 1, e)}
+                                  >
+                                    <ChevronDown size={12} strokeWidth={2.2} />
+                                  </button>
+                                </Tooltip>
+                                <Tooltip title="编辑模块与默认模板">
+                                  <button
+                                    type="button"
+                                    className="mod-icon-btn is-xs"
+                                    aria-label={`编辑模块 ${m.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setEditingModule(m);
+                                      setModuleModalOpen(true);
+                                    }}
+                                  >
+                                    <Pencil size={11} strokeWidth={2.1} />
+                                  </button>
+                                </Tooltip>
+                                <Popconfirm
+                                  title={`确认删除业务模块「${m.name}」？`}
+                                  description="删除模块不会删除批次，下属批次将自动归入未分组。"
+                                  okText="确认删除"
+                                  cancelText="取消"
+                                  okButtonProps={{ danger: true }}
+                                  onConfirm={() => void handleDeleteModule(m)}
+                                  onCancel={(e) => e?.stopPropagation()}
+                                >
+                                  <Tooltip title="删除业务模块">
+                                    <button
+                                      type="button"
+                                      className="mod-icon-btn is-xs is-danger"
+                                      aria-label={`删除模块 ${m.name}`}
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <Trash2 size={11} strokeWidth={2.1} />
+                                    </button>
+                                  </Tooltip>
+                                </Popconfirm>
+                              </span>
+                            </div>
+
+                            <div className="mod-item-progress">
+                              <div
+                                className="mod-item-progress-bar"
+                                style={{ width: `${pct}%`, background: color.hex }}
+                              />
+                            </div>
                           </div>
-                          <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
-                            {meta.label}
-                          </StatusPill>
-                        </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </Spin>
+              </>
+            )}
+          </aside>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <Tooltip title={srcLabel}>
-                            <StatusPill tone="neutral" mono style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {srcLabel}
-                            </StatusPill>
+          {/* Right Batches Main Area */}
+          <div className="modules-main">
+            {activeModule && renderModuleContextBanner(activeModule)}
+
+            <Card
+              styles={{ body: { padding: 0 } }}
+              title={
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>{listCardTitle}</span>
+                  <StatusPill tone="neutral" mono>
+                    {projectTotal.toLocaleString()}
+                  </StatusPill>
+                  {isSingleModule && !keyword.trim() && statusFilter === 'ALL' && (
+                    <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', fontWeight: 400 }}>
+                      按模块内批次顺序展示，可直接上下调序
+                    </span>
+                  )}
+                </div>
+              }
+              extra={
+                <Space size={8} wrap>
+                  <Segmented
+                    size="small"
+                    value={statusFilter}
+                    onChange={(v) => {
+                      setPage(1);
+                      setStatusFilter(v as 'ALL' | 'ACTIVE' | 'DONE' | 'FAILED');
+                    }}
+                    options={[
+                      { value: 'ALL', label: '全部' },
+                      { value: 'ACTIVE', label: '进行中' },
+                      { value: 'DONE', label: '已完成' },
+                      { value: 'FAILED', label: '异常' },
+                    ]}
+                  />
+                  <Input
+                    allowClear
+                    size="small"
+                    style={{ width: 210 }}
+                    prefix={<Search size={13} color="var(--text-subtle)" />}
+                    placeholder="搜索批次名称、Schema 或说明..."
+                    value={keywordInput}
+                    onChange={(e) => setKeywordInput(e.target.value)}
+                    onPressEnter={() => {
+                      setPage(1);
+                      setKeyword(keywordInput);
+                    }}
+                  />
+                  <Segmented
+                    size="small"
+                    value={viewMode}
+                    onChange={(v) => handleViewModeChange(v as 'table' | 'cards')}
+                    options={[
+                      {
+                        value: 'table',
+                        label: (
+                          <Tooltip title="精简工程表格视图">
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <List size={13} strokeWidth={1.9} />
+                              <span>表格</span>
+                            </span>
                           </Tooltip>
-                          <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
-                          <Tooltip title={tgtLabel}>
-                            <StatusPill tone="green" mono style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {tgtLabel}
-                            </StatusPill>
+                        ),
+                      },
+                      {
+                        value: 'cards',
+                        label: (
+                          <Tooltip title="拓扑卡片网格视图">
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <LayoutGrid size={13} strokeWidth={1.9} />
+                              <span>卡片</span>
+                            </span>
                           </Tooltip>
-                        </div>
-
-                        {r.remark && (
-                          <div
-                            style={{
-                              fontSize: 'var(--fs-xs)',
-                              color: 'var(--text-muted)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              display: '-webkit-box',
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: 'vertical',
-                            }}
-                            title={r.remark}
-                          >
-                            {r.remark}
-                          </div>
-                        )}
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'flex-end',
-                            alignItems: 'center',
-                            gap: 6,
-                            paddingTop: 8,
-                            borderTop: '1px solid var(--border-muted)',
-                          }}
-                        >
-                          <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
-                            <Button
-                              size="small"
-                              aria-label="更多操作"
-                              loading={exportingId === r.id || importLoadingId === r.id}
-                              icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
-                            />
-                          </Dropdown>
-                          <Button
-                            type="primary"
-                            size="small"
-                            onClick={() => navigate(`/projects/${r.id}/workspace`)}
-                          >
-                            进入工作台
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                        ),
+                      },
+                    ]}
+                  />
+                </Space>
+              }
+            >
+              {selectedRowKeys.length > 0 && (
+                <div className="batch-bulk-bar">
+                  <div className="batch-bulk-bar-info">
+                    <span>
+                      已选 <strong className="mono">{selectedRowKeys.length}</strong> 个批次
+                    </span>
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<FolderInput size={13} strokeWidth={1.9} />}
+                      onClick={() => setMoveModalProjects(selectedProjects)}
+                    >
+                      批量调整所属模块
+                    </Button>
+                  </div>
+                  <Button
+                    size="small"
+                    type="text"
+                    onClick={() => {
+                      setSelectedRowKeys([]);
+                      setSelectedProjects([]);
+                    }}
+                  >
+                    取消选择
+                  </Button>
                 </div>
               )}
-            </Spin>
-          ) : (
-          <Table
-            rowKey="id"
-            loading={loading}
-            scroll={{ x: 1120 }}
-            dataSource={projects}
-            pagination={{
-              current: page,
-              pageSize,
-              total: projectTotal,
-              showSizeChanger: true,
-              pageSizeOptions: ['10', '20', '50'],
-              showTotal: (t) => `共 ${t.toLocaleString()} 个迁移批次`,
-              onChange: (p, ps) => {
-                setPage(p);
-                setPageSize(ps);
-              },
-            }}
-            columns={[
-              {
-                title: '批次名称',
-                dataIndex: 'name',
-                width: 380,
-                render: (v: string, r: MigProject) => {
-                  const workspaceUrl = `/projects/${r.id}/workspace`;
-                  return (
-                    <div style={{ minWidth: 0 }}>
-                      {renamingId === r.id ? (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          <Input
-                            size="small"
-                            autoFocus
-                            style={{ flex: 1, minWidth: 200 }}
-                            value={renameDraft}
-                            disabled={renamingSaving}
-                            maxLength={128}
-                            placeholder="输入新批次名称"
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onPressEnter={() => void saveInlineRename(r)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') cancelInlineRename();
-                            }}
-                          />
-                          <Tooltip title="保存 (Enter)">
-                            <Button
-                              size="small"
-                              type="primary"
-                              loading={renamingSaving}
-                              aria-label="保存批次名称"
-                              icon={<Check size={12} strokeWidth={2.2} />}
-                              onClick={() => void saveInlineRename(r)}
-                            />
-                          </Tooltip>
-                          <Tooltip title="取消 (Esc)">
-                            <Button
-                              size="small"
-                              disabled={renamingSaving}
-                              aria-label="取消重命名"
-                              icon={<X size={12} strokeWidth={2} />}
-                              onClick={cancelInlineRename}
-                            />
-                          </Tooltip>
-                        </div>
-                      ) : (
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
-                          <a
-                            href={workspaceUrl}
-                            onClick={(e) => {
-                              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
-                                e.preventDefault();
-                                navigate(workspaceUrl);
-                              }
-                            }}
-                            style={{
-                              fontWeight: 600,
-                              fontSize: 'var(--fs-base)',
-                              color: 'var(--text-primary)',
-                              wordBreak: 'break-word',
-                            }}
-                          >
-                            {v}
-                          </a>
-                          <Tooltip title="修改批次名称">
-                            <button
-                              type="button"
-                              className="inline-rename-btn"
-                              aria-label={`修改批次 ${v} 名称`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                startInlineRename(r);
+
+              {viewMode === 'cards' ? (
+                <Spin spinning={loading}>
+                  {projects.length === 0 ? (
+                    <div
+                      style={{
+                        padding: '44px 20px',
+                        textAlign: 'center',
+                        color: 'var(--text-muted)',
+                        fontSize: 'var(--fs-sm)',
+                      }}
+                    >
+                      当前筛选条件下暂无匹配批次
+                    </div>
+                  ) : (
+                    <div className="project-card-grid">
+                      {projects.map((r, idx) => {
+                        const s = dsMap.get(r.sourceDsId);
+                        const t = dsMap.get(r.targetDsId);
+                        const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
+                        const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
+                        const meta = PROJECT_STATUS_META[(r.status || '').toUpperCase()] || {
+                          label: r.status || '未知',
+                          tone: 'neutral' as PillTone,
+                        };
+                        const orderDisplay =
+                          r.sortOrder && r.sortOrder > 0 ? r.sortOrder : (page - 1) * pageSize + idx + 1;
+
+                        return (
+                          <div key={r.id} className="project-card">
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
                               }}
                             >
-                              <Pencil size={12} strokeWidth={1.9} />
-                            </button>
-                          </Tooltip>
-                        </div>
-                      )}
-                      {r.projectCode && (
-                        <div
-                          className="mono"
-                          style={{
-                            marginTop: 2,
-                            fontSize: 'var(--fs-xs)',
-                            color: 'var(--text-subtle)',
-                          }}
-                        >
-                          {r.projectCode}
-                        </div>
-                      )}
-                      {r.remark && (
-                        <div
-                          style={{
-                            marginTop: 4,
-                            fontSize: 'var(--fs-xs)',
-                            color: 'var(--text-muted)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            display: '-webkit-box',
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: 'vertical',
-                          }}
-                          title={r.remark}
-                        >
-                          {r.remark}
-                        </div>
-                      )}
+                              {isSingleModule ? (
+                                <span className="batch-order-badge mono">第 {orderDisplay} 批</span>
+                              ) : (
+                                renderModuleBadgeForProject(r)
+                              )}
+                              <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
+                                {meta.label}
+                              </StatusPill>
+                            </div>
+
+                            <div style={{ minWidth: 0 }}>
+                              {renamingId === r.id ? (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                  <Input
+                                    size="small"
+                                    autoFocus
+                                    style={{ flex: 1, minWidth: 0 }}
+                                    value={renameDraft}
+                                    disabled={renamingSaving}
+                                    maxLength={128}
+                                    placeholder="输入新批次名称"
+                                    onChange={(e) => setRenameDraft(e.target.value)}
+                                    onPressEnter={() => void saveInlineRename(r)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Escape') cancelInlineRename();
+                                    }}
+                                  />
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    loading={renamingSaving}
+                                    aria-label="保存批次名称"
+                                    icon={<Check size={12} strokeWidth={2.2} />}
+                                    onClick={() => void saveInlineRename(r)}
+                                  />
+                                  <Button
+                                    size="small"
+                                    disabled={renamingSaving}
+                                    aria-label="取消重命名"
+                                    icon={<X size={12} strokeWidth={2} />}
+                                    onClick={cancelInlineRename}
+                                  />
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    maxWidth: '100%',
+                                  }}
+                                >
+                                  <a
+                                    href={`/projects/${r.id}/workspace`}
+                                    onClick={(e) => {
+                                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                                        e.preventDefault();
+                                        navigate(`/projects/${r.id}/workspace`);
+                                      }
+                                    }}
+                                    style={{
+                                      fontWeight: 600,
+                                      fontSize: 'var(--fs-md)',
+                                      color: 'var(--text-primary)',
+                                      wordBreak: 'break-word',
+                                    }}
+                                  >
+                                    {r.name}
+                                  </a>
+                                  <Tooltip title="修改批次名称">
+                                    <button
+                                      type="button"
+                                      className="inline-rename-btn"
+                                      aria-label={`修改批次 ${r.name} 名称`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        startInlineRename(r);
+                                      }}
+                                    >
+                                      <Pencil size={12} strokeWidth={1.9} />
+                                    </button>
+                                  </Tooltip>
+                                </div>
+                              )}
+                              {r.projectCode && (
+                                <div
+                                  className="mono"
+                                  style={{
+                                    fontSize: 'var(--fs-xs)',
+                                    color: 'var(--text-subtle)',
+                                    marginTop: 2,
+                                  }}
+                                >
+                                  {r.projectCode}
+                                </div>
+                              )}
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <Tooltip title={srcLabel}>
+                                <StatusPill
+                                  tone="neutral"
+                                  mono
+                                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                                >
+                                  {srcLabel}
+                                </StatusPill>
+                              </Tooltip>
+                              <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+                              <Tooltip title={tgtLabel}>
+                                <StatusPill
+                                  tone="green"
+                                  mono
+                                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                                >
+                                  {tgtLabel}
+                                </StatusPill>
+                              </Tooltip>
+                            </div>
+
+                            {r.remark && (
+                              <div
+                                style={{
+                                  fontSize: 'var(--fs-xs)',
+                                  color: 'var(--text-muted)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  display: '-webkit-box',
+                                  WebkitLineClamp: 2,
+                                  WebkitBoxOrient: 'vertical',
+                                }}
+                                title={r.remark}
+                              >
+                                {r.remark}
+                              </div>
+                            )}
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'flex-end',
+                                alignItems: 'center',
+                                gap: 6,
+                                paddingTop: 8,
+                                borderTop: '1px solid var(--border-muted)',
+                              }}
+                            >
+                              <Tooltip title="调整所属业务模块">
+                                <Button
+                                  size="small"
+                                  aria-label="调整所属业务模块"
+                                  icon={<FolderInput size={13} strokeWidth={1.9} />}
+                                  onClick={() => setMoveModalProjects([r])}
+                                />
+                              </Tooltip>
+                              <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
+                                <Button
+                                  size="small"
+                                  aria-label="更多操作"
+                                  loading={exportingId === r.id || importLoadingId === r.id}
+                                  icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
+                                />
+                              </Dropdown>
+                              <Button
+                                type="primary"
+                                size="small"
+                                onClick={() => navigate(`/projects/${r.id}/workspace`)}
+                              >
+                                进入工作台
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                },
-              },
-              {
-                title: '迁移链路 (源库 → 目标库)',
-                render: (_: unknown, r: MigProject) => {
-                  const s = dsMap.get(r.sourceDsId);
-                  const t = dsMap.get(r.targetDsId);
-                  const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
-                  const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
-                  const pillStyle: React.CSSProperties = {
-                    maxWidth: '100%',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    display: 'inline-block',
-                    verticalAlign: 'middle',
-                  };
-                  return (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                      <Tooltip title={srcLabel}>
-                        <StatusPill tone="neutral" mono style={pillStyle}>
-                          {srcLabel}
-                        </StatusPill>
-                      </Tooltip>
-                      <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
-                      <Tooltip title={tgtLabel}>
-                        <StatusPill tone="green" mono style={pillStyle}>
-                          {tgtLabel}
-                        </StatusPill>
-                      </Tooltip>
-                    </div>
-                  );
-                },
-              },
-              {
-                title: '状态',
-                dataIndex: 'status',
-                width: 100,
-                render: (st: string) => {
-                  const meta = PROJECT_STATUS_META[(st || '').toUpperCase()] || {
-                    label: st || '未知',
-                    tone: 'neutral' as PillTone,
-                  };
-                  return (
-                    <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
-                      {meta.label}
-                    </StatusPill>
-                  );
-                },
-              },
-              {
-                title: '操作',
-                width: 158,
-                fixed: 'right',
-                align: 'right',
-                render: (_: unknown, r: MigProject) => (
-                  <Space size={6}>
-                    <Button
-                      type="primary"
-                      size="small"
-                      onClick={() => navigate(`/projects/${r.id}/workspace`)}
-                    >
-                      进入工作台
-                    </Button>
-                    <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
-                      <Button
-                        size="small"
-                        aria-label="更多批次操作"
-                        loading={exportingId === r.id || importLoadingId === r.id}
-                        icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
-                      />
-                    </Dropdown>
-                  </Space>
-                ),
-              },
-            ]}
-          />
-          )}
-        </Card>
+                  )}
+                </Spin>
+              ) : (
+                <Table
+                  rowKey="id"
+                  loading={loading}
+                  scroll={{ x: 960 }}
+                  dataSource={projects}
+                  rowSelection={{
+                    selectedRowKeys,
+                    onChange: (keys, rows) => {
+                      setSelectedRowKeys(keys);
+                      setSelectedProjects(rows);
+                    },
+                  }}
+                  pagination={{
+                    current: page,
+                    pageSize,
+                    total: projectTotal,
+                    showSizeChanger: true,
+                    pageSizeOptions: ['10', '20', '50'],
+                    showTotal: (t) => `共 ${t.toLocaleString()} 个迁移批次`,
+                    onChange: (p, ps) => {
+                      setPage(p);
+                      setPageSize(ps);
+                    },
+                  }}
+                  columns={tableColumns}
+                />
+              )}
+            </Card>
+          </div>
+        </div>
       )}
 
+      {/* Create / Edit Migration Batch Modal */}
       <Modal
         title={editing ? '编辑迁移批次' : '新建迁移批次'}
         open={modalOpen}
+        centered
         destroyOnHidden
+        styles={{ body: { maxHeight: 'calc(100vh - 210px)', overflowY: 'auto', paddingRight: 4 } }}
         onCancel={() => setModalOpen(false)}
         footer={
           <Space>
@@ -1475,7 +2518,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             )}
           </Space>
         }
-        width={640}
+        width={660}
       >
         <Form form={form} layout="vertical">
           {editing && editCompatIssues.length > 0 && (
@@ -1487,29 +2530,95 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
               message={`当前批次原关联的${editCompatIssues.join('；')}。若仅修改名称、备注或 Schema 可保留原配置；如需更换数据源或克隆新批次，须选择合规的「来源库/目标库」或「通用库」。`}
             />
           )}
+
+          <div className="form-section-group">
+            <div className="form-section-title">归属业务模块与批次顺序</div>
+            <Row gutter={16}>
+              <Col span={16}>
+                <Form.Item
+                  name="moduleId"
+                  label="所属业务模块"
+                  tooltip="可将批次归入对应业务模块；新建时若模块配置了默认源/目标库模板将自动继承"
+                  style={{ marginBottom: inheritedTemplateModName && !editing ? 12 : 0 }}
+                >
+                  <Select
+                    allowClear
+                    showSearch
+                    placeholder="可选，不选则归入「未分组」"
+                    options={moduleSelectOptions}
+                    optionRender={renderModuleOption}
+                    filterOption={(input, option) =>
+                      String(option?.searchText || '').includes(input.trim().toLowerCase())
+                    }
+                    onChange={(val) => handleCreateModalModuleChange(val)}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item
+                  name="sortOrder"
+                  label="模块内批次序号"
+                  tooltip="编排同一业务模块下的执行先后顺序（如第 1 批、第 2 批）"
+                  style={{ marginBottom: inheritedTemplateModName && !editing ? 12 : 0 }}
+                >
+                  <InputNumber
+                    min={1}
+                    max={9999}
+                    precision={0}
+                    style={{ width: '100%' }}
+                    className="mono"
+                    placeholder="自动顺延"
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+
+            {!editing && inheritedTemplateModName && (
+              <div className="batch-inherit-banner" style={{ marginBottom: 0 }}>
+                <Info size={14} strokeWidth={2} style={{ marginTop: 2, flexShrink: 0 }} />
+                <span>
+                  已自动继承「<strong>{inheritedTemplateModName}</strong>」的默认源/目标库模板（可按需手动修改）
+                </span>
+              </div>
+            )}
+          </div>
+
           <div className="form-section-group">
             <div className="form-section-title">批次基本信息</div>
-            <Form.Item
-              name="name"
-              label="批次名称"
-              rules={[
-                { required: true, whitespace: true, message: '请输入批次名称' },
-                {
-                  validator: (_, value?: string) => {
-                    const trimmed = (value || '').trim().toLowerCase();
-                    if (!trimmed) return Promise.resolve();
-                    const dup = projects.some(
-                      (p) => p.id !== editing?.id && p.name.trim().toLowerCase() === trimmed
-                    );
-                    return dup
-                      ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
-                      : Promise.resolve();
-                  },
-                },
-              ]}
-            >
-              <Input placeholder="如 第一批-核心基础档案（Oracle 迁达梦 DM8，不可重名）" />
-            </Form.Item>
+            <Row gutter={16}>
+              <Col span={14}>
+                <Form.Item
+                  name="name"
+                  label="批次名称"
+                  rules={[
+                    { required: true, whitespace: true, message: '请输入批次名称' },
+                    {
+                      validator: (_, value?: string) => {
+                        const trimmed = (value || '').trim().toLowerCase();
+                        if (!trimmed) return Promise.resolve();
+                        const dup = projects.some(
+                          (p) => p.id !== editing?.id && p.name.trim().toLowerCase() === trimmed
+                        );
+                        return dup
+                          ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
+                          : Promise.resolve();
+                      },
+                    },
+                  ]}
+                >
+                  <Input placeholder="如 第一批-核心基础档案（不可重名）" />
+                </Form.Item>
+              </Col>
+              <Col span={10}>
+                <Form.Item
+                  name="projectCode"
+                  label="批次编码"
+                  tooltip="可选，留空自动生成；选择业务模块时将友好建议前缀编码，可随时修改"
+                >
+                  <Input className="mono" placeholder="留空自动生成，如 CREDIT_B1" />
+                </Form.Item>
+              </Col>
+            </Row>
 
             <Form.Item name="remark" label="批次说明" style={{ marginBottom: 0 }}>
               <Input.TextArea rows={2} placeholder="记录业务背景、源库字符集或注意事项" />
@@ -1558,7 +2667,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                     onOpenChange={(open) => {
                       const dsId = form.getFieldValue('sourceDsId');
                       if (open && dsId && srcSchemas.length === 0 && !srcSchemaLoading) {
-                        loadSchemasFor(dsId, 'source', true, false);
+                        void loadSchemasFor(dsId, 'source', true, false);
                       }
                     }}
                   >
@@ -1614,7 +2723,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                     onOpenChange={(open) => {
                       const dsId = form.getFieldValue('targetDsId');
                       if (open && dsId && tgtSchemas.length === 0 && !tgtSchemaLoading) {
-                        loadSchemasFor(dsId, 'target', true, false);
+                        void loadSchemasFor(dsId, 'target', true, false);
                       }
                     }}
                   >
@@ -1674,6 +2783,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           )}
         </Form>
       </Modal>
+
+      {/* Clone Migration Batch Modal */}
       <Modal
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1725,7 +2836,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         )}
         <Form form={cloneForm} layout="vertical">
           <div className="form-section-group">
-            <div className="form-section-title">新批次基本信息</div>
+            <div className="form-section-title">新批次基本信息与归属</div>
             <Row gutter={16}>
               <Col span={12}>
                 <Form.Item
@@ -1744,7 +2855,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       },
                     },
                   ]}
-                  style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="输入新批次名称" />
                 </Form.Item>
@@ -1755,12 +2865,28 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   label="新批次编码"
                   tooltip="唯一标识该迁移批次的编码，建议使用字母、数字与下划线"
                   rules={[{ required: true, whitespace: true, message: '请输入新批次编码' }]}
-                  style={{ marginBottom: 0 }}
                 >
                   <Input className="mono" placeholder="如 BATCH_02_COPY" />
                 </Form.Item>
               </Col>
             </Row>
+            <Form.Item
+              name="moduleId"
+              label="目标所属业务模块"
+              tooltip="默认沿用原批次的所属业务模块，也可指定到其他业务模块或设为未分组"
+              style={{ marginBottom: 0 }}
+            >
+              <Select
+                allowClear
+                showSearch
+                placeholder="不选则归入「未分组」"
+                options={moduleSelectOptions}
+                optionRender={renderModuleOption}
+                filterOption={(input, option) =>
+                  String(option?.searchText || '').includes(input.trim().toLowerCase())
+                }
+              />
+            </Form.Item>
           </div>
 
           <div className="form-section-group">
@@ -1972,6 +3098,43 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         </Form>
       </Modal>
 
+      {/* Business Module Create / Edit Modal */}
+      <BusinessModuleModal
+        open={moduleModalOpen}
+        editingModule={editingModule}
+        datasources={datasources}
+        onCancel={() => {
+          setModuleModalOpen(false);
+          setEditingModule(null);
+        }}
+        onSaved={(saved) => {
+          const wasCreate = !editingModule;
+          setModuleModalOpen(false);
+          setEditingModule(null);
+          if (wasCreate && saved?.id) {
+            void loadModules(true).then(() => {
+              selectModuleFilter(saved.id);
+            });
+          } else {
+            void refreshProjectsAndStats();
+          }
+        }}
+      />
+
+      {/* Move Batch(es) to Business Module Modal */}
+      <MoveModuleModal
+        open={moveModalProjects.length > 0}
+        projects={moveModalProjects}
+        modules={modules}
+        onCancel={() => setMoveModalProjects([])}
+        onMoved={() => {
+          setMoveModalProjects([]);
+          setSelectedRowKeys([]);
+          setSelectedProjects([]);
+          void refreshProjectsAndStats();
+        }}
+      />
+
       {importModalProject && (
         <JobImportModal
           open={Boolean(importModalProject)}
@@ -1987,6 +3150,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         />
       )}
 
+      {/* Recycle Bin Drawer */}
       <Drawer
         open={recycleOpen}
         destroyOnHidden

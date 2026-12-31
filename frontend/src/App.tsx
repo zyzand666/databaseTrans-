@@ -16,8 +16,9 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from './api/client';
-import type { SystemBranding, SystemInfo } from './types/migrator';
+import type { MigBusinessModule, MigProject, SystemBranding, SystemInfo } from './types/migrator';
 import { StatusPill } from './components/ui/GeistUI';
+import { getModuleColorMeta } from './components/modules/moduleColors';
 import { FontScaleSwitcher } from './theme/FontScaleContext';
 import SystemBrandingModal, {
   resolveBrandToneColor,
@@ -651,7 +652,10 @@ export default function App() {
   const location = useLocation();
   const [collapsed, setCollapsed] = useState<boolean>(readInitialSiderCollapsed);
   const [demoLoading, setDemoLoading] = useState(false);
-  const [workspaceProjectName, setWorkspaceProjectName] = useState<string>('');
+  const [workspaceContext, setWorkspaceContext] = useState<{
+    project: MigProject;
+    module: MigBusinessModule | null;
+  } | null>(null);
   const [brandingModalOpen, setBrandingModalOpen] = useState(false);
 
   const handleToggleCollapsed = useCallback(() => {
@@ -684,7 +688,7 @@ export default function App() {
 
   useEffect(() => {
     if (!isWorkspaceRoute) {
-      setWorkspaceProjectName('');
+      setWorkspaceContext(null);
     }
   }, [isWorkspaceRoute]);
 
@@ -703,9 +707,16 @@ export default function App() {
     }
   }, [navigate]);
 
-  const handleProjectLoaded = useCallback((p: { name?: string } | null) => {
-    setWorkspaceProjectName(p?.name || '');
-  }, []);
+  const handleProjectLoaded = useCallback(
+    (p: MigProject | null, mod?: MigBusinessModule | null) => {
+      if (!p) {
+        setWorkspaceContext(null);
+        return;
+      }
+      setWorkspaceContext({ project: p, module: mod ?? null });
+    },
+    []
+  );
 
   const selectedKey = location.pathname.startsWith('/overview') || location.pathname === '/'
     ? '/overview'
@@ -724,8 +735,12 @@ export default function App() {
                 : '/projects';
 
   const currentSectionLabel = isWorkspaceRoute
-    ? workspaceProjectName || '批次工作台'
+    ? workspaceContext?.project?.name || '批次工作台'
     : NAV_ITEMS.find((i) => i.key === selectedKey)?.label || '迁移总览监控';
+
+  const workspaceModuleColor = workspaceContext?.module
+    ? getModuleColorMeta(workspaceContext.module.colorTone)
+    : null;
 
   if (isFullscreenEditor) {
     return (
@@ -822,11 +837,54 @@ export default function App() {
                 <button
                   type="button"
                   className="geist-breadcrumb-btn"
-                  style={{ whiteSpace: 'nowrap' }}
+                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                   onClick={() => navigate('/projects')}
                 >
                   迁移批次管理
                 </button>
+                {workspaceContext && (
+                  <>
+                    <span className="geist-header-sep">/</span>
+                    <button
+                      type="button"
+                      className="geist-breadcrumb-btn"
+                      style={{
+                        maxWidth: 190,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                      }}
+                      title={
+                        workspaceContext.module
+                          ? `所属业务模块：${workspaceContext.module.name}（点击查看该模块全部批次）`
+                          : '未分组批次（点击查看全部未分组批次）'
+                      }
+                      onClick={() =>
+                        navigate(
+                          workspaceContext.module
+                            ? `/projects?moduleId=${encodeURIComponent(workspaceContext.module.id)}`
+                            : '/projects?moduleId=UNGROUPED'
+                        )
+                      }
+                    >
+                      {workspaceModuleColor && (
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: '50%',
+                            background: workspaceModuleColor.hex,
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {workspaceContext.module ? workspaceContext.module.name : '未分组'}
+                      </span>
+                    </button>
+                  </>
+                )}
               </>
             )}
             <span className="geist-header-sep">/</span>

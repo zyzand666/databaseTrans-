@@ -498,7 +498,40 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_run_tbl", "(run_id, table_run_id, id)"),
             new IncrementalChange(
                     "V6", "2026-12-29", "全量精校：为精校差异明细表补充 (table_run_id, diff_type, id) 索引",
-                    MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_tbl_type", "(table_run_id, diff_type, id)")
+                    MigrationKind.ADD_INDEX, "migzyz_full_verify_diff", "idx_migzyz_fv_diff_tbl_type", "(table_run_id, diff_type, id)"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：新增业务模块分组表 migzyz_business_module",
+                    MigrationKind.CREATE_TABLE, "migzyz_business_module", "业务模块分组表",
+                    "id {BIGINT} PRIMARY KEY,"
+                            + " module_code {VC64} NOT NULL,"
+                            + " name {VC128} NOT NULL,"
+                            + " owner {VC128},"
+                            + " color_tone {VC24} DEFAULT 'indigo' NOT NULL,"
+                            + " sort_order {INT} DEFAULT 0 NOT NULL,"
+                            + " default_source_ds_id {BIGINT},"
+                            + " default_source_schema {VC128},"
+                            + " default_target_ds_id {BIGINT},"
+                            + " default_target_schema {VC128},"
+                            + " remark {VC512},"
+                            + " created_by {VC64} DEFAULT 'admin',"
+                            + " created_at {TS} DEFAULT CURRENT_TIMESTAMP NOT NULL,"
+                            + " updated_at {TS} DEFAULT CURRENT_TIMESTAMP NOT NULL,"
+                            + " deleted {SMALLINT} DEFAULT 0 NOT NULL"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：为业务模块表补充 (module_code, deleted) 唯一索引",
+                    MigrationKind.ADD_UNIQUE_INDEX, "migzyz_business_module", "uk_migzyz_module_code", "(module_code, deleted)"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：为业务模块表补充 (deleted, sort_order, id) 排序索引",
+                    MigrationKind.ADD_INDEX, "migzyz_business_module", "idx_migzyz_module_del_sort", "(deleted, sort_order, id)"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：为迁移项目表新增所属业务模块列 module_id",
+                    MigrationKind.ADD_COLUMN, "migzyz_project", "module_id", "{BIGINT}"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：为迁移项目表新增模块内批次序号列 sort_order",
+                    MigrationKind.ADD_COLUMN, "migzyz_project", "sort_order", "{INT} DEFAULT 0"),
+            new IncrementalChange(
+                    "V7", "2026-12-31", "业务模块三层架构：为迁移项目表补充 (deleted, module_id, sort_order, id) 复合索引",
+                    MigrationKind.ADD_INDEX, "migzyz_project", "idx_migzyz_prj_mod_sort", "(deleted, module_id, sort_order, id)")
     ));
 
     private static final List<TableDef> ALL_MANAGED_TABLES = buildAllManagedTables();

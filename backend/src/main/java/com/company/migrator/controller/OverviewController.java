@@ -6,11 +6,13 @@ import com.company.migrator.common.Result;
 import com.company.migrator.config.HotSwappableControlDataSource;
 import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.engine.BatchOrchestrator;
+import com.company.migrator.entity.MigBusinessModule;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigDirtyRecord;
 import com.company.migrator.entity.MigExecBatch;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigBusinessModuleMapper;
 import com.company.migrator.mapper.MigDatasourceMapper;
 import com.company.migrator.mapper.MigDirtyRecordMapper;
 import com.company.migrator.mapper.MigExecBatchMapper;
@@ -44,6 +46,7 @@ public class OverviewController {
     private static final List<String> ACTIVE_RUN_STATUSES = Collections.unmodifiableList(
             Arrays.asList("RUNNING", "PENDING"));
 
+    private final MigBusinessModuleMapper moduleMapper;
     private final MigProjectMapper projectMapper;
     private final MigDatasourceMapper datasourceMapper;
     private final MigMappingJobMapper jobMapper;
@@ -54,13 +57,15 @@ public class OverviewController {
     private final Object overviewCacheLock = new Object();
     private volatile OverviewCacheSnapshot cachedOverview;
 
-    public OverviewController(MigProjectMapper projectMapper,
+    public OverviewController(MigBusinessModuleMapper moduleMapper,
+                              MigProjectMapper projectMapper,
                               MigDatasourceMapper datasourceMapper,
                               MigMappingJobMapper jobMapper,
                               MigExecBatchMapper batchMapper,
                               MigDirtyRecordMapper dirtyMapper,
                               BatchOrchestrator orchestrator,
                               HotSwappableControlDataSource controlDs) {
+        this.moduleMapper = moduleMapper;
         this.projectMapper = projectMapper;
         this.datasourceMapper = datasourceMapper;
         this.jobMapper = jobMapper;
@@ -68,6 +73,15 @@ public class OverviewController {
         this.dirtyMapper = dirtyMapper;
         this.orchestrator = orchestrator;
         this.controlDs = controlDs;
+    }
+
+    /**
+     * 业务模块或批次归属/排序变更后立即失效总览短缓存，确保前端刷新立即可见最新分组。
+     */
+    public void invalidateCache() {
+        synchronized (overviewCacheLock) {
+            cachedOverview = null;
+        }
     }
 
     @GetMapping("/batches-progress")
@@ -96,13 +110,36 @@ public class OverviewController {
     }
 
     private OverviewProgressPayload loadOverviewProgressPayload() {
+        List<MigBusinessModule> allModules = moduleMapper.selectList(
+                new LambdaQueryWrapper<MigBusinessModule>()
+                        .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId));
+        List<OverviewModuleMeta> moduleMetas = new ArrayList<OverviewModuleMeta>();
+        Map<Long, MigBusinessModule> moduleMap = new HashMap<Long, MigBusinessModule>();
+        if (allModules != null) {
+            for (MigBusinessModule m : allModules) {
+                if (m == null || m.getId() == null) {
+                    continue;
+                }
+                moduleMap.put(m.getId(), m);
+                OverviewModuleMeta meta = new OverviewModuleMeta();
+                meta.setId(m.getId());
+                meta.setModuleCode(m.getModuleCode());
+                meta.setName(m.getName());
+                meta.setOwner(m.getOwner());
+                meta.setColorTone(m.getColorTone());
+                meta.setSortOrder(m.getSortOrder());
+                meta.setRemark(m.getRemark());
+                moduleMetas.add(meta);
+            }
+        }
+
         List<MigProject> projects = projectMapper.selectList(
                 new LambdaQueryWrapper<MigProject>()
                         .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()))
                         .orderByDesc(MigProject::getUpdatedAt, MigProject::getId));
 
         if (projects == null || projects.isEmpty()) {
-            return buildEmptyPayload();
+            return buildEmptyPayload(moduleMetas);
         }
 
         List<Long> activeProjectIds = new ArrayList<Long>(projects.size());
@@ -113,7 +150,7 @@ public class OverviewController {
             }
         }
         if (activeProjectIds.isEmpty()) {
-            return buildEmptyPayload();
+            return buildEmptyPayload(moduleMetas);
         }
 
         List<MigDatasource> datasources = datasourceMapper.selectList(
@@ -248,8 +285,12 @@ public class OverviewController {
 
         OverviewSummary summary = new OverviewSummary();
         summary.setTotalBatches(projects.size());
+        summary.setTotalModules(moduleMetas.size());
         summary.setTotalRunCount(totalRunCount);
         summary.setServerTime(LocalDateTime.now());
+
+        // [0] = total batches in module, [1] = completed batches in module
+        Map<Long, int[]> moduleBatchCounts = new HashMap<Long, int[]>();
 
         List<BatchProgressItem> items = new ArrayList<BatchProgressItem>(projects.size());
         int totalJobsSum = 0;
@@ -274,6 +315,17 @@ public class OverviewController {
             item.setSourceSchema(p.getSourceSchema());
             item.setTargetSchema(p.getTargetSchema());
             item.setUpdatedAt(p.getUpdatedAt());
+            item.setSortOrder(p.getSortOrder() != null ? p.getSortOrder() : 0);
+
+            MigBusinessModule mod = p.getModuleId() != null ? moduleMap.get(p.getModuleId()) : null;
+            if (mod != null) {
+                item.setModuleId(mod.getId());
+                item.setModuleCode(mod.getModuleCode());
+                item.setModuleName(mod.getName());
+                item.setModuleOwner(mod.getOwner());
+                item.setModuleColorTone(mod.getColorTone());
+                item.setModuleSortOrder(mod.getSortOrder() != null ? mod.getSortOrder() : 0);
+            }
 
             MigDatasource srcDs = p.getSourceDsId() != null ? dsMap.get(p.getSourceDsId()) : null;
             MigDatasource tgtDs = p.getTargetDsId() != null ? dsMap.get(p.getTargetDsId()) : null;
@@ -383,8 +435,28 @@ public class OverviewController {
                     warningCnt++;
                 }
             }
+            if (mod != null) {
+                int[] mc = moduleBatchCounts.get(mod.getId());
+                if (mc == null) {
+                    mc = new int[]{0, 0};
+                    moduleBatchCounts.put(mod.getId(), mc);
+                }
+                mc[0]++;
+                if ("SUCCESS".equalsIgnoreCase(item.getStatus())) {
+                    mc[1]++;
+                }
+            }
             items.add(item);
         }
+
+        int completedModulesCnt = 0;
+        for (OverviewModuleMeta meta : moduleMetas) {
+            int[] mc = moduleBatchCounts.get(meta.getId());
+            if (mc != null && mc[0] > 0 && mc[1] == mc[0]) {
+                completedModulesCnt++;
+            }
+        }
+        summary.setCompletedModules(completedModulesCnt);
 
         // Priority sort: RUNNING -> FAILED/PARTIAL_FAIL/FUSED/PAUSED -> SUCCESS -> CANCELLED/NOT_STARTED
         Collections.sort(items, new Comparator<BatchProgressItem>() {
@@ -427,15 +499,19 @@ public class OverviewController {
 
         OverviewProgressPayload payload = new OverviewProgressPayload();
         payload.setSummary(summary);
+        payload.setModules(moduleMetas);
         payload.setItems(items);
         return payload;
     }
 
-    private static OverviewProgressPayload buildEmptyPayload() {
+    private static OverviewProgressPayload buildEmptyPayload(List<OverviewModuleMeta> moduleMetas) {
         OverviewSummary summary = new OverviewSummary();
+        summary.setTotalModules(moduleMetas != null ? moduleMetas.size() : 0);
+        summary.setCompletedModules(0);
         summary.setServerTime(LocalDateTime.now());
         OverviewProgressPayload payload = new OverviewProgressPayload();
         payload.setSummary(summary);
+        payload.setModules(moduleMetas != null ? moduleMetas : Collections.<OverviewModuleMeta>emptyList());
         payload.setItems(Collections.<BatchProgressItem>emptyList());
         return payload;
     }
@@ -516,11 +592,25 @@ public class OverviewController {
     @Data
     public static class OverviewProgressPayload {
         private OverviewSummary summary;
+        private List<OverviewModuleMeta> modules;
         private List<BatchProgressItem> items;
     }
 
     @Data
+    public static class OverviewModuleMeta {
+        private Long id;
+        private String moduleCode;
+        private String name;
+        private String owner;
+        private String colorTone;
+        private Integer sortOrder;
+        private String remark;
+    }
+
+    @Data
     public static class OverviewSummary {
+        private int totalModules;
+        private int completedModules;
         private int totalBatches;
         private int runningBatches;
         private int completedBatches;
@@ -545,6 +635,13 @@ public class OverviewController {
         private Long projectId;
         private String projectCode;
         private String projectName;
+        private Long moduleId;
+        private String moduleCode;
+        private String moduleName;
+        private String moduleOwner;
+        private String moduleColorTone;
+        private Integer moduleSortOrder;
+        private Integer sortOrder;
         private String remark;
         private String sourceDsName;
         private String sourceDbType;

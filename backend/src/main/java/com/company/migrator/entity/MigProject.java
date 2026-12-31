@@ -1,6 +1,7 @@
 package com.company.migrator.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableLogic;
 import com.baomidou.mybatisplus.annotation.TableName;
@@ -14,6 +15,8 @@ public class MigProject {
     private Long id;
     private String projectCode;
     private String name;
+    private Long moduleId;
+    private Integer sortOrder;
     private Long sourceDsId;
     private String sourceSchema;
     private Long targetDsId;
@@ -26,4 +29,6 @@ public class MigProject {
     private LocalDateTime updatedAt;
     @TableLogic
     private Integer deleted;
+    @TableField(exist = false)
+    private Boolean clearModule;
 }

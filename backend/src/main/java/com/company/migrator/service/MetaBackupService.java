@@ -91,9 +91,10 @@ public class MetaBackupService {
     private static final DateTimeFormatter ROW_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
     private static final Pattern SAFE_BACKUP_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{4,140}$");
 
-    /** 核心层全量 9 张表（按父子依赖正序排列） */
+    /** 核心层全量 10 张表（按父子依赖正序排列） */
     public static final List<String> CORE_TABLES = Collections.unmodifiableList(Arrays.asList(
             "migzyz_datasource",
+            "migzyz_business_module",
             "migzyz_project",
             "migzyz_dict_group",
             "migzyz_dict_item",
@@ -108,6 +109,7 @@ public class MetaBackupService {
     static {
         Map<String, String> m = new LinkedHashMap<String, String>();
         m.put("migzyz_datasource", "数据源配置");
+        m.put("migzyz_business_module", "业务模块");
         m.put("migzyz_project", "迁移项目");
         m.put("migzyz_dict_group", "业务字典分组");
         m.put("migzyz_dict_item", "业务字典明细");
@@ -839,14 +841,27 @@ public class MetaBackupService {
 
         List<Map<String, Object>> restoredProjects = new ArrayList<Map<String, Object>>();
         Set<Long> neededDsIds = new LinkedHashSet<Long>();
+        Set<Long> neededModuleIds = new LinkedHashSet<Long>();
         for (Map<String, Object> p : safeRows(allTables, "migzyz_project")) {
             Long pid = asLong(p.get("id"));
             if (pid != null && neededProjectIds.contains(pid)) {
                 restoredProjects.add(p);
                 Long sds = asLong(p.get("source_ds_id"));
                 Long tds = asLong(p.get("target_ds_id"));
+                Long mid = asLong(p.get("module_id"));
                 if (sds != null) neededDsIds.add(sds);
                 if (tds != null) neededDsIds.add(tds);
+                if (mid != null) neededModuleIds.add(mid);
+            }
+        }
+
+        List<Map<String, Object>> restoredModules = new ArrayList<Map<String, Object>>();
+        if (!neededModuleIds.isEmpty()) {
+            for (Map<String, Object> mod : safeRows(allTables, "migzyz_business_module")) {
+                Long mid = asLong(mod.get("id"));
+                if (mid != null && neededModuleIds.contains(mid)) {
+                    restoredModules.add(mod);
+                }
             }
         }
 
@@ -922,6 +937,7 @@ public class MetaBackupService {
 
         Map<String, List<Map<String, Object>>> subset = new LinkedHashMap<String, List<Map<String, Object>>>();
         subset.put("migzyz_datasource", restoredDatasources);
+        subset.put("migzyz_business_module", restoredModules);
         subset.put("migzyz_project", restoredProjects);
         subset.put("migzyz_dict_group", restoredDictGroups);
         subset.put("migzyz_dict_item", restoredDictItems);
@@ -1217,6 +1233,9 @@ public class MetaBackupService {
     }
 
     private static String buildNaturalUniqueKey(String tableName, Map<String, Object> row) {
+        if ("migzyz_business_module".equalsIgnoreCase(tableName)) {
+            return "M|" + row.get("module_code") + "|" + asInt(row.get("deleted"), 0);
+        }
         if ("migzyz_project".equalsIgnoreCase(tableName)) {
             return "P|" + row.get("project_code") + "|" + asInt(row.get("deleted"), 0);
         }
@@ -1239,7 +1258,15 @@ public class MetaBackupService {
     private void resolveNaturalUniqueConflict(Connection conn, String tableName, String qualifiedTable, String dbType,
                                               Map<String, Integer> tgtCols, Map<String, Object> row, Object targetId)
             throws SQLException {
-        if ("migzyz_project".equalsIgnoreCase(tableName) && row.get("project_code") != null) {
+        if ("migzyz_business_module".equalsIgnoreCase(tableName) && row.get("module_code") != null) {
+            String sql = "DELETE FROM " + qualifiedTable + " WHERE module_code = ? AND deleted = ? AND id <> ?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                bindTypedParam(ps, 1, row.get("module_code"), tgtCols.get("module_code"), dbType);
+                bindTypedParam(ps, 2, asInt(row.get("deleted"), 0), tgtCols.get("deleted"), dbType);
+                bindTypedParam(ps, 3, targetId, tgtCols.get("id"), dbType);
+                ps.executeUpdate();
+            }
+        } else if ("migzyz_project".equalsIgnoreCase(tableName) && row.get("project_code") != null) {
             String sql = "DELETE FROM " + qualifiedTable + " WHERE project_code = ? AND deleted = ? AND id <> ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 bindTypedParam(ps, 1, row.get("project_code"), tgtCols.get("project_code"), dbType);
@@ -1703,6 +1730,7 @@ public class MetaBackupService {
 
     private static void populateSummary(BackupSummary s, Map<String, List<Map<String, Object>>> tables) {
         s.setDatasourceCount(safeRows(tables, "migzyz_datasource").size());
+        s.setBusinessModuleCount(safeRows(tables, "migzyz_business_module").size());
         s.setProjectCount(safeRows(tables, "migzyz_project").size());
         s.setDictGroupCount(safeRows(tables, "migzyz_dict_group").size());
         s.setDictItemCount(safeRows(tables, "migzyz_dict_item").size());
@@ -1711,7 +1739,7 @@ public class MetaBackupService {
         s.setWatermarkCount(safeRows(tables, "migzyz_job_watermark").size());
         s.setBatchCount(safeRows(tables, "migzyz_exec_batch").size());
         s.setJobRunCount(safeRows(tables, "migzyz_exec_job_run").size());
-        s.setTotalRows(s.getDatasourceCount() + s.getProjectCount() + s.getDictGroupCount()
+        s.setTotalRows(s.getDatasourceCount() + s.getBusinessModuleCount() + s.getProjectCount() + s.getDictGroupCount()
                 + s.getDictItemCount() + s.getMappingJobCount() + s.getSnapshotCount()
                 + s.getWatermarkCount() + s.getBatchCount() + s.getJobRunCount());
     }
@@ -1893,6 +1921,7 @@ public class MetaBackupService {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class BackupSummary {
         private int datasourceCount;
+        private int businessModuleCount;
         private int projectCount;
         private int dictGroupCount;
         private int dictItemCount;

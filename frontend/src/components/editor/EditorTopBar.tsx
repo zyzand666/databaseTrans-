@@ -26,14 +26,16 @@ import {
   Upload as UploadIcon,
   X,
 } from 'lucide-react';
-import type { ColumnMeta, MappingJobDsl, MigMappingJob, MigProject, ServerLintResult } from '../../types/migrator';
+import type { ColumnMeta, MappingJobDsl, MigBusinessModule, MigMappingJob, MigProject, ServerLintResult } from '../../types/migrator';
 import { FontScaleSwitcher, useFontScale } from '../../theme/FontScaleContext';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
+import { getModuleColorMeta } from '../modules/moduleColors';
 import type { MappingValidationIssue, MappingValidationSummary } from './mappingValidator';
 import ValidationStatusPopover from './ValidationStatusPopover';
 
 export interface EditorTopBarProps {
   project: MigProject;
+  businessModule?: MigBusinessModule | null;
   job: MigMappingJob;
   allJobs: MigMappingJob[];
   dsl: MappingJobDsl;
@@ -58,6 +60,7 @@ export interface EditorTopBarProps {
   mappingProgress: { mapped: number; total: number; missingRequired: number; percent: number };
   buildAutoChangeNote: (d: MappingJobDsl) => string;
   onBack: () => void;
+  onNavigateModule?: (moduleId: string) => void;
   onSwitchJob: (targetJobId: string) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -93,6 +96,7 @@ export interface EditorTopBarProps {
 
 const EditorTopBar = React.memo(function EditorTopBar({
   project,
+  businessModule,
   job,
   allJobs,
   dsl,
@@ -117,6 +121,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   mappingProgress,
   buildAutoChangeNote,
   onBack,
+  onNavigateModule,
   onSwitchJob,
   onUndo,
   onRedo,
@@ -176,6 +181,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   const isCompactTopbar = effectiveWidth <= 1460;
   const hideTopologyPill = effectiveWidth <= 1360;
   const hideCoveragePill = effectiveWidth <= 1160;
+  const businessModuleColor = businessModule ? getModuleColorMeta(businessModule.colorTone) : null;
 
   useEffect(() => {
     if (!shortcutsOpen) return;
@@ -318,6 +324,50 @@ const EditorTopBar = React.memo(function EditorTopBar({
         )}
 
         <div className="editor-topbar-meta">
+          {businessModule && businessModuleColor && !hideTopologyPill && (
+            <Tooltip
+              title={`所属业务模块：${businessModule.name}${
+                businessModule.owner ? ` (${businessModule.owner})` : ''
+              } · 批次：${project.name}${project.sortOrder ? ` (#${project.sortOrder})` : ''}${
+                onNavigateModule ? ' · 点击查看该模块批次' : ''
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onNavigateModule?.(businessModule.id)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 8px',
+                  height: 22,
+                  borderRadius: 999,
+                  border: `1px solid ${businessModuleColor.border}`,
+                  background: businessModuleColor.soft,
+                  color: businessModuleColor.text,
+                  fontSize: 11.5,
+                  fontWeight: 550,
+                  maxWidth: 116,
+                  flexShrink: 0,
+                  cursor: onNavigateModule ? 'pointer' : 'default',
+                  lineHeight: 1,
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: businessModuleColor.hex,
+                    flexShrink: 0,
+                  }}
+                />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {businessModule.name}
+                </span>
+              </button>
+            </Tooltip>
+          )}
           {renaming ? (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Input
@@ -377,7 +427,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                 <button
                   type="button"
                   className="editor-job-switcher-btn"
-                  title={`${project.name} · ${liveMappingTopology.label}${
+                  title={`${businessModule ? `${businessModule.name} / ` : ''}${project.name} · ${liveMappingTopology.label}${
                     mappingProgress.total > 0
                       ? ` · 覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)`
                       : ''
@@ -485,7 +535,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
 
           {!hideCoveragePill && mappingProgress.total > 0 && (
             <Tooltip
-              title={`所属批次：${project.name} · 目标列覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
+              title={`${businessModule ? `所属模块：${businessModule.name} · ` : ''}所属批次：${project.name} · 目标列覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
                 mappingProgress.missingRequired > 0 ? ` · 尚缺 ${mappingProgress.missingRequired} 个必填列` : ' · 全部必填列已覆盖'
               }`}
             >

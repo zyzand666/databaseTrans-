@@ -101,10 +101,52 @@ export interface PrecheckReport {
   risks: RiskItem[];
 }
 
+export type ModuleColorTone = 'indigo' | 'blue' | 'green' | 'amber' | 'violet' | 'rose';
+
+export interface MigBusinessModule {
+  id: string;
+  moduleCode: string;
+  name: string;
+  owner?: string;
+  colorTone?: ModuleColorTone | string;
+  sortOrder?: number;
+  defaultSourceDsId?: string | null;
+  defaultSourceSchema?: string | null;
+  defaultTargetDsId?: string | null;
+  defaultTargetSchema?: string | null;
+  remark?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  // aggregated stats from GET /api/modules
+  batchCount?: number;
+  completedBatchCount?: number;
+  runningBatchCount?: number;
+  warningBatchCount?: number;
+  totalJobs?: number;
+  completedJobs?: number;
+  progressPct?: number;
+  defaultSourceDsName?: string;
+  defaultSourceDbType?: string;
+  defaultTargetDsName?: string;
+  defaultTargetDbType?: string;
+}
+
+export interface OverviewModuleMeta {
+  id: string;
+  moduleCode: string;
+  name: string;
+  owner?: string;
+  colorTone?: string;
+  sortOrder?: number;
+  remark?: string;
+}
+
 export interface MigProject {
   id: string;
   projectCode: string;
   name: string;
+  moduleId?: string | null;
+  sortOrder?: number;
   sourceDsId: string;
   sourceSchema: string;
   targetDsId: string;
@@ -1553,6 +1595,8 @@ export interface ProjectLineageGraph {
 }
 
 export interface OverviewSummary {
+  totalModules?: number;
+  completedModules?: number;
   totalBatches: number;
   runningBatches: number;
   completedBatches: number;
@@ -1576,6 +1620,13 @@ export interface BatchProgressItem {
   projectId: string;
   projectCode: string;
   projectName: string;
+  moduleId?: string | null;
+  moduleCode?: string;
+  moduleName?: string;
+  moduleOwner?: string;
+  moduleColorTone?: string;
+  moduleSortOrder?: number;
+  sortOrder?: number;
   remark?: string;
   sourceDsName?: string;
   sourceDbType?: string;
@@ -1605,6 +1656,7 @@ export interface BatchProgressItem {
 
 export interface OverviewProgressPayload {
   summary: OverviewSummary;
+  modules?: OverviewModuleMeta[];
   items: BatchProgressItem[];
 }
 
@@ -1690,6 +1742,7 @@ export interface BatchLintResult {
 export interface CloneProjectRequest {
   projectCode: string;
   projectName: string;
+  moduleId?: string | null;
   sourceDsId?: string;
   targetDsId?: string;
   sourceSchema?: string;

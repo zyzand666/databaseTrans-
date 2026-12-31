@@ -52,9 +52,11 @@ public class ProjectController {
             @RequestParam(required = false) String keyword,
             @RequestParam(required = false) String status,
             @RequestParam(required = false) String statusGroup,
+            @RequestParam(required = false) Long moduleId,
+            @RequestParam(required = false) Boolean ungrouped,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "10") int pageSize) {
-        return Result.ok(projectService.pageProjects(keyword, status, statusGroup, page, pageSize));
+        return Result.ok(projectService.pageProjects(keyword, status, statusGroup, moduleId, ungrouped, page, pageSize));
     }
 
     @GetMapping("/{id}")
@@ -145,6 +147,29 @@ public class ProjectController {
         auditLogService.recordSuccess("PROJECT", "CLONE", cloned.getProjectCode(), cloned.getId(),
                 String.format("克隆迁移批次 project#%d -> %s (%s)", id, cloned.getName(), cloned.getProjectCode()));
         return Result.ok(cloned);
+    }
+
+    @PostMapping("/batch-move-module")
+    public Result<Map<String, Object>> batchMoveModule(@RequestBody ProjectService.BatchMoveModuleReq req) {
+        List<Long> projectIds = req != null ? req.getProjectIds() : null;
+        Long targetModuleId = req != null ? req.getTargetModuleId() : null;
+        int movedCount = projectService.batchMoveModule(projectIds, targetModuleId);
+        String targetLabel = targetModuleId != null ? ("module#" + targetModuleId) : "未分组";
+        auditLogService.recordSuccess("PROJECT", "MOVE_MODULE", targetLabel, null,
+                String.format("批量调整 %d 个迁移批次所属业务模块 -> %s", movedCount, targetLabel));
+        return Result.ok(Collections.<String, Object>singletonMap("movedCount", movedCount));
+    }
+
+    @PostMapping("/reorder")
+    public Result<Void> reorderProjects(@RequestBody ProjectService.ReorderProjectsReq req) {
+        Long moduleId = req != null ? req.getModuleId() : null;
+        List<Long> orderedProjectIds = req != null ? req.getOrderedProjectIds() : null;
+        projectService.reorderProjects(moduleId, orderedProjectIds);
+        String scopeLabel = moduleId != null ? ("module#" + moduleId) : "未分组";
+        auditLogService.recordSuccess("PROJECT", "REORDER", scopeLabel, null,
+                String.format("调整 %s 下 %d 个迁移批次的展示顺序", scopeLabel,
+                        orderedProjectIds != null ? orderedProjectIds.size() : 0));
+        return Result.ok();
     }
 
     @GetMapping("/{id}/table-sequence")

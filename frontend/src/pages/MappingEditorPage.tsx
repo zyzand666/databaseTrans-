@@ -69,6 +69,7 @@ import type {
   FieldMappingSpec,
   FieldReviewStatus,
   MappingJobDsl,
+  MigBusinessModule,
   MigJobWatermark,
   MigMappingJob,
   MigMappingSnapshot,
@@ -962,6 +963,7 @@ export default function MappingEditorPage() {
   const navigate = useNavigate();
 
   const [project, setProject] = useState<MigProject | null>(null);
+  const [businessModule, setBusinessModule] = useState<MigBusinessModule | null>(null);
   const [job, setJob] = useState<MigMappingJob | null>(null);
   const [allJobs, setAllJobs] = useState<MigMappingJob[]>([]);
   const [projectIdDomains, setProjectIdDomains] = useState<string[]>([]);
@@ -1636,8 +1638,9 @@ export default function MappingEditorPage() {
       api.listDicts(projectId),
       api.listDatasources().catch(() => []),
       api.listIdMapProviders(projectId).catch(() => []),
+      api.listModules().catch(() => [] as MigBusinessModule[]),
     ])
-      .then(([p, j, jobsList, dList, dsList, providerList]) => {
+      .then(([p, j, jobsList, dList, dsList, providerList, modList]) => {
         const domainList = Array.from(
           new Set(
             providerList
@@ -1646,6 +1649,7 @@ export default function MappingEditorPage() {
           )
         );
         setProject(p);
+        setBusinessModule(p.moduleId ? modList.find((m) => m.id === p.moduleId) || null : null);
         setJob(j);
         setAllJobs(jobsList);
         setProjectIdDomains(domainList);
@@ -4750,6 +4754,11 @@ export default function MappingEditorPage() {
     await navigateWithUnsavedGuard(`/projects/${project.id}/workspace?tab=dag`);
   };
 
+  const handleNavigateModule = async (moduleId: string) => {
+    if (!moduleId) return;
+    await navigateWithUnsavedGuard(`/projects?moduleId=${encodeURIComponent(moduleId)}`);
+  };
+
   const handleSwitchJob = async (targetJobId: string) => {
     if (!project || !targetJobId || targetJobId === job?.id) return;
     await navigateWithUnsavedGuard(`/projects/${project.id}/jobs/${targetJobId}/editor`);
@@ -7075,6 +7084,7 @@ export default function MappingEditorPage() {
   // Stable callbacks for EditorTopBar (prevents React.memo invalidation on every render)
   const topBarRef = useRef({
     handleBackToWorkspace,
+    handleNavigateModule,
     handleSwitchJob,
     handleRefreshMetadata,
     handleLocateIssue,
@@ -7094,6 +7104,7 @@ export default function MappingEditorPage() {
   });
   topBarRef.current = {
     handleBackToWorkspace,
+    handleNavigateModule,
     handleSwitchJob,
     handleRefreshMetadata,
     handleLocateIssue,
@@ -7114,6 +7125,9 @@ export default function MappingEditorPage() {
 
   const handleTopBarBack = useCallback(() => {
     void topBarRef.current.handleBackToWorkspace();
+  }, []);
+  const handleTopBarNavigateModule = useCallback((moduleId: string) => {
+    void topBarRef.current.handleNavigateModule(moduleId);
   }, []);
   const handleTopBarSwitchJob = useCallback((tid: string) => {
     void topBarRef.current.handleSwitchJob(tid);
@@ -7266,6 +7280,7 @@ export default function MappingEditorPage() {
       {/* Streamlined Modular Top Toolbar with Job Switcher & 2px Progress Hairline */}
       <EditorTopBar
         project={project}
+        businessModule={businessModule}
         job={job}
         allJobs={allJobs}
         dsl={dsl}
@@ -7290,6 +7305,7 @@ export default function MappingEditorPage() {
         mappingProgress={mappingProgress}
         buildAutoChangeNote={buildAutoChangeNote}
         onBack={handleTopBarBack}
+        onNavigateModule={handleTopBarNavigateModule}
         onSwitchJob={handleTopBarSwitchJob}
         onUndo={handleUndo}
         onRedo={handleRedo}
