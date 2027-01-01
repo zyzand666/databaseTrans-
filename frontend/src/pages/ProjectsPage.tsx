@@ -1522,42 +1522,54 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 borderColor: color.border,
               }}
             >
-              整体进度 {pct}% · {doneBatches}/{totalBatches} 批完成
+              进度 {pct}% · {doneBatches}/{totalBatches} 批
             </span>
             {(mod.runningBatchCount ?? 0) > 0 && (
               <StatusPill tone="blue" dot pulse mono>
-                {mod.runningBatchCount} 批运行中
+                {mod.runningBatchCount} 运行中
               </StatusPill>
             )}
             {(mod.warningBatchCount ?? 0) > 0 && (
               <StatusPill tone="red" dot mono>
-                {mod.warningBatchCount} 批待处理异常
+                {mod.warningBatchCount} 异常
               </StatusPill>
             )}
-          </div>
-          {mod.remark && <p className="module-context-remark">{mod.remark}</p>}
-          <div className="module-context-template">
-            <span className="module-context-template-label">默认库模板：</span>
             {hasTemplate ? (
-              <span className="module-context-template-pill mono">
-                <span>
-                  {srcDsLabel
+              <Tooltip
+                title={`默认库模板：${
+                  srcDsLabel
                     ? `${srcDsLabel}${mod.defaultSourceSchema ? ` (${mod.defaultSourceSchema})` : ''}`
-                    : '未指定源库'}
-                </span>
-                <ArrowRight size={12} color="var(--text-subtle)" />
-                <span>
-                  {tgtDsLabel
+                    : '未指定源库'
+                } → ${
+                  tgtDsLabel
                     ? `${tgtDsLabel}${mod.defaultTargetSchema ? ` (${mod.defaultTargetSchema})` : ''}`
-                    : '未指定目标库'}
+                    : '未指定目标库'
+                }`}
+              >
+                <span className="module-context-template-pill mono">
+                  <span className="module-context-template-label">默认模板</span>
+                  <span className="module-context-template-part">
+                    {srcDsLabel
+                      ? `${srcDsLabel}${mod.defaultSourceSchema ? ` (${mod.defaultSourceSchema})` : ''}`
+                      : '未指定源库'}
+                  </span>
+                  <ArrowRight size={11} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+                  <span className="module-context-template-part">
+                    {tgtDsLabel
+                      ? `${tgtDsLabel}${mod.defaultTargetSchema ? ` (${mod.defaultTargetSchema})` : ''}`
+                      : '未指定目标库'}
+                  </span>
                 </span>
-              </span>
+              </Tooltip>
             ) : (
-              <span style={{ color: 'var(--text-subtle)' }}>
-                未配置默认模板（新建批次时手动选择数据源）
-              </span>
+              <span className="module-context-template-empty">未配置默认库模板</span>
             )}
           </div>
+          {mod.remark && (
+            <Tooltip title={mod.remark} placement="bottomLeft">
+              <p className="module-context-remark">{mod.remark}</p>
+            </Tooltip>
+          )}
         </div>
         <div className="module-context-actions">
           <Button
@@ -1723,7 +1735,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 </Tooltip>
               </div>
             ) : (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+              <div className="projects-batch-name-row">
                 <a
                   href={workspaceUrl}
                   onClick={(e) => {
@@ -1732,12 +1744,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       navigate(workspaceUrl);
                     }
                   }}
-                  style={{
-                    fontWeight: 600,
-                    fontSize: 'var(--fs-base)',
-                    color: 'var(--text-primary)',
-                    wordBreak: 'break-word',
-                  }}
+                  className="projects-batch-name-link"
                 >
                   {v}
                 </a>
@@ -1754,36 +1761,15 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                     <Pencil size={12} strokeWidth={1.9} />
                   </button>
                 </Tooltip>
-              </div>
-            )}
-            {r.projectCode && (
-              <div
-                className="mono"
-                style={{
-                  marginTop: 2,
-                  fontSize: 'var(--fs-xs)',
-                  color: 'var(--text-subtle)',
-                }}
-              >
-                {r.projectCode}
+                {r.projectCode && (
+                  <span className="projects-batch-code mono">{r.projectCode}</span>
+                )}
               </div>
             )}
             {r.remark && (
-              <div
-                style={{
-                  marginTop: 4,
-                  fontSize: 'var(--fs-xs)',
-                  color: 'var(--text-muted)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  display: '-webkit-box',
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: 'vertical',
-                }}
-                title={r.remark}
-              >
-                {r.remark}
-              </div>
+              <Tooltip title={r.remark} placement="bottomLeft">
+                <div className="projects-batch-remark">{r.remark}</div>
+              </Tooltip>
             )}
           </div>
         );
@@ -1955,7 +1941,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   );
 
   return (
-    <div>
+    <div className="projects-page-root">
       <PageHeader
         title="迁移批次管理"
         titleExtra={
@@ -2394,6 +2380,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             {activeModule && renderModuleContextBanner(activeModule)}
 
             <Card
+              className="projects-list-card"
               styles={{ body: { padding: 0 } }}
               title={
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -2719,6 +2706,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 </Spin>
               ) : (
                 <Table
+                  className="projects-batch-table"
                   rowKey="id"
                   loading={loading}
                   scroll={{ x: 960 }}

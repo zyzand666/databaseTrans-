@@ -112,7 +112,7 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
 }
 
 /* Sider Header */
@@ -367,12 +367,12 @@
   border-left-width: 4px;
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
-  padding: 14px 16px;
+  padding: 9px 14px;
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 
 .module-context-main {
@@ -380,18 +380,18 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .module-context-header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .module-context-title {
-  font-size: var(--fs-md);
+  font-size: var(--fs-base);
   font-weight: 600;
   color: var(--text-primary);
   letter-spacing: -0.01em;
@@ -402,7 +402,7 @@
 .module-context-code {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border-default);
@@ -415,7 +415,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 9px;
+  padding: 1px 8px;
   border-radius: 999px;
   border: 1px solid transparent;
   font-size: var(--fs-2xs);
@@ -425,36 +425,44 @@
 
 .module-context-remark {
   margin: 0;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-2xs);
   color: var(--text-muted);
-  line-height: 1.55;
-}
-
-.module-context-template {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding-top: 2px;
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .module-context-template-label {
+  font-family: var(--font-sans);
   font-weight: 500;
-  color: var(--text-secondary);
+  color: var(--text-subtle);
+  flex-shrink: 0;
 }
 
 .module-context-template-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 9px;
+  gap: 5px;
+  padding: 1px 8px;
   border-radius: var(--radius-sm);
   background: var(--bg-group);
   border: 1px solid var(--border-default);
   color: var(--text-secondary);
   font-size: var(--fs-2xs);
+  max-width: 100%;
+}
+
+.module-context-template-part {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 210px;
+}
+
+.module-context-template-empty {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
 }
 
 .module-context-actions {
@@ -795,6 +803,91 @@
   font-size: var(--fs-2xs);
   font-weight: 600;
   white-space: nowrap;
+}
+
+/* ==========================================================================
+   Projects Page Compact Density Refinements (Header, List Card & Table)
+   ========================================================================== */
+.projects-page-root .page-header {
+  margin-bottom: 12px;
+}
+
+.projects-page-root .page-subtitle {
+  margin-top: 3px;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+
+.projects-list-card > .ant-card-head {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+.projects-list-card > .ant-card-head .ant-card-head-wrapper {
+  padding-block: 2px;
+}
+
+.projects-list-card > .ant-card-head .ant-card-head-title {
+  padding-block: 4px !important;
+  font-size: var(--fs-base);
+}
+
+.projects-list-card > .ant-card-head .ant-card-extra {
+  padding-block: 2px !important;
+}
+
+.projects-batch-table .ant-table-thead > tr > th {
+  padding: 9px 12px !important;
+}
+
+.projects-batch-table .ant-table-tbody > tr > td {
+  padding: 9px 12px !important;
+}
+
+.projects-batch-table .ant-table-pagination.ant-pagination {
+  margin: 10px 14px !important;
+}
+
+.projects-batch-table .geist-pill {
+  padding: 1px 8px;
+  line-height: 1.45;
+}
+
+.projects-batch-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.projects-batch-name-link {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.projects-batch-code {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-muted);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+
+.projects-batch-remark {
+  margin-top: 2px;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 316px;
 }
 
 /* ==========================================================================
