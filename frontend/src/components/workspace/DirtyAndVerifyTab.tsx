@@ -67,6 +67,7 @@ import type {
   MigVerifyReport,
 } from '../../types/migrator';
 import { KpiCard, StatusPill } from '../ui/GeistUI';
+import '../../styles/workspace-ux.css';
 
 const { Text } = Typography;
 const BucketVerifyDrawer = lazy(() => import('./BucketVerifyDrawer'));
@@ -157,6 +158,7 @@ interface Props {
   selectedBatchId?: string;
   onSelectBatch: (batchId: string) => void;
   initialTableFilter?: string;
+  openDirtyNonce?: number;
   onConsumeInitialTableFilter?: () => void;
   onOpenRowXRay?: (targetTable?: string, pkValue?: string, lookupBy?: 'SOURCE_PK' | 'TARGET_PK') => void;
 }
@@ -323,10 +325,16 @@ export default function DirtyAndVerifyTab({
   selectedBatchId,
   onSelectBatch,
   initialTableFilter,
+  openDirtyNonce = 0,
   onConsumeInitialTableFilter,
   onOpenRowXRay,
 }: Props) {
   const navigate = useNavigate();
+  const [activeSection, setActiveSection] = useState<'dirty' | 'verify' | 'fullVerify'>(() =>
+    initialTableFilter || openDirtyNonce > 0 ? 'dirty' : 'verify'
+  );
+  const userSelectedSectionRef = useRef(false);
+  const lastDirtyOpenNonceRef = useRef(openDirtyNonce);
   const [bucketVerifyOpen, setBucketVerifyOpen] = useState(false);
   const [bucketVerifyResult, setBucketVerifyResult] = useState<BucketVerifyBatchResult | null>(null);
   const [bucketDrawerTableKey, setBucketDrawerTableKey] = useState<string | undefined>(undefined);
@@ -582,14 +590,27 @@ export default function DirtyAndVerifyTab({
   );
 
   useEffect(() => {
+    if (openDirtyNonce > 0 && openDirtyNonce !== lastDirtyOpenNonceRef.current) {
+      lastDirtyOpenNonceRef.current = openDirtyNonce;
+      setActiveSection('dirty');
+    }
+  }, [openDirtyNonce]);
+
+  useEffect(() => {
     const projectChanged = loadedProjectIdRef.current !== project.id;
-    if (!projectChanged && selectedBatchId && selectedBatchId === loadedBatchIdRef.current) {
+    if (
+      !projectChanged &&
+      !initialTableFilter &&
+      selectedBatchId &&
+      selectedBatchId === loadedBatchIdRef.current
+    ) {
       return;
     }
 
     if (projectChanged) {
       loadedProjectIdRef.current = project.id;
       loadedBatchIdRef.current = undefined;
+      userSelectedSectionRef.current = false;
       setKnownTables([]);
       setKnownErrorTypes([]);
       setSelectedDirtyIds([]);
@@ -602,6 +623,7 @@ export default function DirtyAndVerifyTab({
       setBucketVerifyResult(null);
       setBucketDrawerTableKey(undefined);
       if (initialTableFilter) {
+        setActiveSection('dirty');
         onConsumeInitialTableFilter?.();
       }
       api
@@ -609,6 +631,14 @@ export default function DirtyAndVerifyTab({
         .then((list) => {
           setBatches(list);
           const target = selectedBatchId || list[0]?.id;
+          const targetMeta = list.find((b) => b.id === target);
+          if (!userSelectedSectionRef.current) {
+            if (initialTableFilter || (targetMeta && targetMeta.totalDirty > 0)) {
+              setActiveSection('dirty');
+            } else {
+              setActiveSection('verify');
+            }
+          }
           if (target) {
             loadedBatchIdRef.current = target;
             setBatchId(target);
@@ -634,25 +664,18 @@ export default function DirtyAndVerifyTab({
       return;
     }
 
-    if (initialTableFilter && batchId) {
-      setTargetTableFilter(initialTableFilter);
-      setDirtyPage(1);
-      setSelectedDirtyIds([]);
-      onConsumeInitialTableFilter?.();
-      loadForBatch(batchId, {
-        targetTable: initialTableFilter,
-        page: 1,
-        pageSize: dirtyPageSize,
-        skipVerify: true,
-      });
-    }
-
     if (selectedBatchId && selectedBatchId !== loadedBatchIdRef.current) {
       loadedBatchIdRef.current = selectedBatchId;
       setBatchId(selectedBatchId);
       setSelectedDirtyIds([]);
       setKnownTables([]);
       setKnownErrorTypes([]);
+      const effectiveTableFilter = initialTableFilter || targetTableFilter;
+      if (initialTableFilter) {
+        setTargetTableFilter(initialTableFilter);
+        setActiveSection('dirty');
+        onConsumeInitialTableFilter?.();
+      }
       if (!batches.some((b) => b.id === selectedBatchId)) {
         api
           .listBatches(project.id)
@@ -663,10 +686,25 @@ export default function DirtyAndVerifyTab({
       }
       loadForBatch(selectedBatchId, {
         fixStatus: statusFilter,
-        targetTable: targetTableFilter,
+        targetTable: effectiveTableFilter,
         errorType: errorTypeFilter,
         page: 1,
         pageSize: dirtyPageSize,
+      });
+      return;
+    }
+
+    if (initialTableFilter && batchId) {
+      setTargetTableFilter(initialTableFilter);
+      setActiveSection('dirty');
+      setDirtyPage(1);
+      setSelectedDirtyIds([]);
+      onConsumeInitialTableFilter?.();
+      loadForBatch(batchId, {
+        targetTable: initialTableFilter,
+        page: 1,
+        pageSize: dirtyPageSize,
+        skipVerify: true,
       });
     }
   }, [
@@ -772,11 +810,22 @@ export default function DirtyAndVerifyTab({
 
   const submitFixInternal = async (advanceNext: boolean) => {
     if (!fixingRecord || !batchId) return;
+    const hasFieldDiff = Object.keys(editFields).some((col) => {
+      const origRaw = originalRow[col];
+      const origIsNull = origRaw === null || origRaw === undefined;
+      const isNull = Boolean(nullFlags[col]);
+      return origIsNull !== isNull || (!origIsNull && String(origRaw) !== editFields[col]);
+    });
+    if (!hasFieldDiff) {
+      message.info('当前未修改任何字段，将按现有字段快照直接重试入库');
+    }
     setRetrying(true);
     try {
       const payload = buildPayloadFromRow(editFields, nullFlags, originalRow);
       await api.fixRetryDirty(fixingRecord.id, payload);
-      message.success('异常记录已修改并重新写入目标库！');
+      message.success(
+        hasFieldDiff ? '异常记录已修改并重新写入目标库！' : '已按原值快照重试并成功写入目标库！'
+      );
       setSelectedDirtyIds((prev) => prev.filter((id) => id !== fixingRecord.id));
 
       const currentIdx = dirtyRecords.findIndex((r) => r.id === fixingRecord.id);
@@ -1289,15 +1338,17 @@ export default function DirtyAndVerifyTab({
     return `/api/batches/${batchId}/dirty-records/export${qs ? `?${qs}` : ''}`;
   }, [batchId, statusFilter, targetTableFilter, errorTypeFilter]);
 
+  const totalDirtyCount = Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal);
+
   return (
-    <div>
+    <div className={selectedDirtyIds.length > 0 && activeSection === 'dirty' ? 'ws-has-floating-bar' : undefined}>
       <div
         className="geist-card"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          marginBottom: 16,
+          marginBottom: 12,
           padding: '10px 14px',
           flexWrap: 'wrap',
           gap: 10,
@@ -1357,7 +1408,7 @@ export default function DirtyAndVerifyTab({
                   batchId && triggerDownloadUrl(api.getVerifyCsvExportUrl(batchId))
                 }
               >
-                导出 CSV
+                导出核验 CSV
               </Button>
             </span>
           </Tooltip>
@@ -1416,7 +1467,11 @@ export default function DirtyAndVerifyTab({
             <Button
               disabled={!batchId}
               icon={<FileCheck2 size={14} strokeWidth={1.8} />}
-              onClick={() => setFullVerifyStartOpen(true)}
+              onClick={() => {
+                userSelectedSectionRef.current = true;
+                setActiveSection('fullVerify');
+                setFullVerifyStartOpen(true);
+              }}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <span>全量逐行精校</span>
@@ -1425,7 +1480,7 @@ export default function DirtyAndVerifyTab({
                     tone={activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? 'amber' : 'blue'}
                     dot
                     pulse
-                    style={{ padding: '0 6px', fontSize: 11, lineHeight: '18px' }}
+                    style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)', lineHeight: '18px' }}
                   >
                     {activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? '礼让暂停' : '运行中'}
                   </StatusPill>
@@ -1439,14 +1494,18 @@ export default function DirtyAndVerifyTab({
               icon={<ShieldCheck size={14} strokeWidth={1.8} />}
               loading={verifying}
               disabled={!batchId}
-              onClick={() => void handleRunVerify()}
+              onClick={() => {
+                userSelectedSectionRef.current = true;
+                setActiveSection('verify');
+                void handleRunVerify();
+              }}
             >
               一键深度核验
             </Button>
             <Tooltip
               placement="bottomRight"
               title={
-                <div style={{ fontSize: 12, lineHeight: 1.65 }}>
+                <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.65 }}>
                   <div style={{ fontWeight: 600, marginBottom: 4 }}>一键深度核验包含以下 4 项全面体检：</div>
                   <div>• <b>行数核对</b>：比对源表与目标表总迁入行数（自动扣除已重放修复的脏数据）</div>
                   <div>• <b>数值汇总</b>：比对金额/数量等数值列的合计值（SUM）、极值与空值数</div>
@@ -1481,8 +1540,8 @@ export default function DirtyAndVerifyTab({
           <Empty description="请先在「配置表映射 & 执行顺序」中启动一次迁移" />
         </Card>
       ) : (
-        <Space direction="vertical" style={{ width: '100%' }} size={16}>
-          <div className="geist-kpi-grid" style={{ marginBottom: 0 }}>
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <div className="geist-kpi-grid is-compact" style={{ marginBottom: 0 }}>
             <KpiCard
               label="深度核验通过项"
               value={verifyReports.length > 0 ? `${passedVerifyCount}/${verifyReports.length}` : '未核验'}
@@ -1531,10 +1590,10 @@ export default function DirtyAndVerifyTab({
             />
             <KpiCard
               label="本次执行失败记录总数"
-              value={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal).toLocaleString()}
+              value={totalDirtyCount.toLocaleString()}
               sub={`当前筛选命中 ${dirtyTotal.toLocaleString()} 条`}
-              dotTone={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal) > 0 ? 'red' : 'green'}
-              valueTone={Math.max(activeBatchMeta?.totalDirty ?? 0, unfilteredDirtyTotal ?? dirtyTotal) > 0 ? 'red' : 'green'}
+              dotTone={totalDirtyCount > 0 ? 'red' : 'green'}
+              valueTone={totalDirtyCount > 0 ? 'red' : 'green'}
             />
             <KpiCard
               label="本次执行成功写入行数"
@@ -1544,9 +1603,85 @@ export default function DirtyAndVerifyTab({
             />
           </div>
 
+          <div className="ws-verify-segment-bar">
+            <Segmented
+              value={activeSection}
+              onChange={(val) => {
+                userSelectedSectionRef.current = true;
+                setActiveSection(val as 'dirty' | 'verify' | 'fullVerify');
+              }}
+              options={[
+                {
+                  value: 'dirty',
+                  label: (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span>失败记录修复</span>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 'var(--fs-xs)',
+                          fontWeight: 600,
+                          color: totalDirtyCount > 0 ? 'var(--status-red-text)' : 'var(--text-subtle)',
+                        }}
+                      >
+                        ({totalDirtyCount.toLocaleString()})
+                      </span>
+                    </span>
+                  ),
+                },
+                {
+                  value: 'verify',
+                  label: (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span>深度核验与分桶指纹</span>
+                      {verifyReports.length > 0 && (
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 'var(--fs-xs)',
+                            fontWeight: 600,
+                            color: failedVerifyCount > 0 ? 'var(--status-amber-text)' : 'var(--status-green-text)',
+                          }}
+                        >
+                          ({passedVerifyCount}/{verifyReports.length})
+                        </span>
+                      )}
+                    </span>
+                  ),
+                },
+                {
+                  value: 'fullVerify',
+                  label: (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span>全量逐行精校</span>
+                      {activeFullVerify && isFullVerifyActiveStatus(activeFullVerify.status) && (
+                        <StatusPill
+                          tone={activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? 'amber' : 'blue'}
+                          dot
+                          pulse
+                          style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)', lineHeight: '16px' }}
+                        >
+                          {activeFullVerify.status === 'PAUSED_FOR_MIGRATION' ? '礼让中' : '运行中'}
+                        </StatusPill>
+                      )}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+              {activeSection === 'dirty'
+                ? '在线修改单条字段并重试，或批量下发列补丁 / 按最新规则重算重放'
+                : activeSection === 'verify'
+                  ? 'L1 行数 · L2 数值汇总 · L3 主键抽样 · 分桶指纹二分定位差异行'
+                  : '4000 万级异步流式逐行全字段精校，支持迁移优先自动暂停礼让'}
+            </span>
+          </div>
+
+          {activeSection === 'verify' && (
           <Card
             size="small"
-            title="1. 深度数据核验报告"
+            title="深度数据核验报告与分桶指纹"
             extra={
               (verifyReports.length > 0 || bucketVerifyResult) && (
                 <Space size={6} wrap>
@@ -1702,7 +1837,7 @@ export default function DirtyAndVerifyTab({
                               border: `1px solid ${isAlert ? 'var(--status-red-border)' : 'var(--border-default)'}`,
                               borderRadius: 8,
                               padding: '10px 12px',
-                              background: isAlert ? 'rgba(254, 242, 242, 0.35)' : 'var(--bg-surface)',
+                              background: isAlert ? 'var(--status-red-soft)' : 'var(--bg-surface)',
                             }}
                           >
                             <div
@@ -1780,7 +1915,7 @@ export default function DirtyAndVerifyTab({
                                     <Tooltip
                                       key={b.bucketIndex}
                                       title={
-                                        <div className="mono" style={{ fontSize: 12 }}>
+                                        <div className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
                                           <div>分桶 #{b.bucketIndex + 1}（{isEmpty ? '空桶' : isMatch ? '指纹一致' : '存在差异'}）</div>
                                           <div>区间：{b.rangeLabel || `${b.minPk} ~ ${b.maxPk}`}</div>
                                           <div>行数：源 {b.sourceCount.toLocaleString()} / 目 {b.targetCount.toLocaleString()}</div>
@@ -2094,23 +2229,27 @@ export default function DirtyAndVerifyTab({
               </>
             )}
           </Card>
+          )}
 
-          <FullRowVerifyPanel
-            batchId={batchId}
-            batchNo={activeBatchMeta?.batchNo}
-            startModalOpen={fullVerifyStartOpen}
-            onOpenStartModal={() => setFullVerifyStartOpen(true)}
-            onCloseStartModal={() => setFullVerifyStartOpen(false)}
-            onActiveSummaryChange={setActiveFullVerify}
-            onOpenRowXRay={onOpenRowXRay}
-          />
+          <div style={{ display: activeSection === 'fullVerify' ? 'block' : 'none' }}>
+            <FullRowVerifyPanel
+              batchId={batchId}
+              batchNo={activeBatchMeta?.batchNo}
+              startModalOpen={fullVerifyStartOpen}
+              onOpenStartModal={() => setFullVerifyStartOpen(true)}
+              onCloseStartModal={() => setFullVerifyStartOpen(false)}
+              onActiveSummaryChange={setActiveFullVerify}
+              onOpenRowXRay={onOpenRowXRay}
+            />
+          </div>
 
+          {activeSection === 'dirty' && (
           <Card
             size="small"
             styles={{ body: { padding: 0 } }}
             title={
               <Space size={8} wrap>
-                <span>3. 迁移失败记录处理（可在线修改并重试）</span>
+                <span>迁移失败记录处理（可在线修改并重试）</span>
                 <StatusPill tone={dirtyTotal > 0 ? 'amber' : 'neutral'} mono>
                   {dirtyTotal.toLocaleString()} 条
                 </StatusPill>
@@ -2184,7 +2323,7 @@ export default function DirtyAndVerifyTab({
                       icon={<Download size={12} strokeWidth={1.8} />}
                       onClick={() => csvExportUrl && triggerDownloadUrl(csvExportUrl)}
                     >
-                      导出 CSV
+                      导出失败记录 CSV
                     </Button>
                   </span>
                 </Tooltip>
@@ -2524,7 +2663,7 @@ export default function DirtyAndVerifyTab({
                             style={{
                               padding: '4px 8px',
                               borderRadius: 4,
-                              background: 'rgba(255, 255, 255, 0.1)',
+                              background: 'var(--terminal-border)',
                               fontSize: 'var(--fs-xs)',
                               wordBreak: 'break-all',
                               whiteSpace: 'pre-wrap',
@@ -2539,7 +2678,7 @@ export default function DirtyAndVerifyTab({
                       </div>
                     );
                     return (
-                      <Tooltip title={tooltipContent} placement="topLeft" overlayStyle={{ maxWidth: 500 }}>
+                      <Tooltip title={tooltipContent} placement="topLeft" styles={{ root: { maxWidth: 500 } }}>
                         <div
                           style={{
                             display: 'flex',
@@ -2700,10 +2839,11 @@ export default function DirtyAndVerifyTab({
               ]}
             />
           </Card>
+          )}
         </Space>
       )}
 
-      {selectedDirtyIds.length > 0 && (
+      {selectedDirtyIds.length > 0 && activeSection === 'dirty' && (
         <div className="floating-batch-bar" role="region" aria-label="脏数据批量操作栏">
           <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
             已选 {selectedDirtyIds.length} 条待修复记录
@@ -2722,7 +2862,7 @@ export default function DirtyAndVerifyTab({
               disabled={batchDirtyOpLoading !== null}
             >
               <RotateCw size={12} strokeWidth={2} />
-              批量重试 ({selectedDirtyIds.length})
+              批量重试 (<span className="mono">{selectedDirtyIds.length}</span>)
             </button>
           </Popconfirm>
           <Popconfirm
@@ -2764,7 +2904,7 @@ export default function DirtyAndVerifyTab({
               disabled={batchDirtyOpLoading !== null}
             >
               <Ban size={12} strokeWidth={1.9} />
-              批量忽略 ({selectedDirtyIds.length})
+              批量忽略 (<span className="mono">{selectedDirtyIds.length}</span>)
             </button>
           </Popconfirm>
           <button
@@ -2793,19 +2933,25 @@ export default function DirtyAndVerifyTab({
           )
         }
         open={!!fixingRecord}
+        destroyOnHidden
         onClose={closeFixModal}
         width="min(920px, 94vw)"
         extra={
           <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-            快捷键 <span className="code-inline">Ctrl+Enter</span> 直接提交
+            快捷键 <span className="code-inline">Ctrl+Enter</span>{' '}
+            {hasAnotherUnfixed ? '提交并修复下一条' : '提交修正并入库'}
           </span>
         }
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-              {modifiedFields.length > 0
-                ? `已修改 ${modifiedFields.length} 个字段`
-                : '尚未修改任何字段'}
+              {modifiedFields.length > 0 ? (
+                <>
+                  已修改 <span className="mono">{modifiedFields.length}</span> 个字段
+                </>
+              ) : (
+                '尚未修改任何字段（直接提交将按当前快照重试入库）'
+              )}
             </span>
             <Space size={8} wrap>
               <Button onClick={closeFixModal} disabled={retrying}>
@@ -3221,12 +3367,15 @@ export default function DirtyAndVerifyTab({
       {/* Batch Column Patch & Replay Modal */}
       <Modal
         open={patchModalOpen}
+        centered
+        destroyOnHidden
         onCancel={() => !patchSubmitting && setPatchModalOpen(false)}
         onOk={() => void handleSubmitBatchPatch()}
         confirmLoading={patchSubmitting}
         okText="执行列补丁并重放入库"
         cancelText="取消"
-        width="min(560px, 92vw)"
+        width="min(560px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         title={
           <Space size={8}>
             <Wrench size={15} strokeWidth={1.9} />
@@ -3247,81 +3396,97 @@ export default function DirtyAndVerifyTab({
           <Form form={patchForm} layout="vertical">
             <div className="form-section-group" style={{ marginBottom: 0 }}>
               <div className="form-section-title">补丁目标列与执行规则</div>
-              <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="targetColumn"
-                  label="目标列名"
-                  tooltip="需要批量修改的目标表字段名（区分大小写取决于目标库方言，支持从下拉建议选择或手填）"
-                  rules={[{ required: true, whitespace: true, message: '请输入或选择目标列名' }]}
-                >
-                  <AutoComplete
-                    options={suggestedPatchColumns}
-                    filterOption={(input, opt) =>
-                      String(opt?.value || '')
-                        .toLowerCase()
-                        .includes(input.trim().toLowerCase())
-                    }
-                  >
-                    <Input className="mono" placeholder="如 REMARK / ADDRESS" />
-                  </AutoComplete>
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="operation"
-                  label="补丁操作"
-                  rules={[{ required: true, message: '请选择补丁操作' }]}
-                >
-                  <Select
-                    options={[
-                      { value: 'TRUNCATE', label: '截断超长 (TRUNCATE)' },
-                      { value: 'TRIM', label: '去除首尾空白 (TRIM)' },
-                      { value: 'SET_VALUE', label: '统一赋固定值 (SET_VALUE)' },
-                      { value: 'SET_NULL', label: '统一置空 (SET_NULL)' },
-                    ]}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
+              {(() => {
+                const hasSecondRow =
+                  watchedPatchOp === 'TRUNCATE' ||
+                  watchedPatchOp === 'SET_VALUE' ||
+                  selectedDirtyIds.length === 0;
+                return (
+                  <>
+                    <Row gutter={16}>
+                      <Col span={12}>
+                        <Form.Item
+                          name="targetColumn"
+                          label="目标列名"
+                          tooltip="需要批量修改的目标表字段名（区分大小写取决于目标库方言，支持从下拉建议选择或手填）"
+                          rules={[{ required: true, whitespace: true, message: '请输入或选择目标列名' }]}
+                          style={hasSecondRow ? undefined : { marginBottom: 0 }}
+                        >
+                          <AutoComplete
+                            options={suggestedPatchColumns}
+                            filterOption={(input, opt) =>
+                              String(opt?.value || '')
+                                .toLowerCase()
+                                .includes(input.trim().toLowerCase())
+                            }
+                          >
+                            <Input className="mono" placeholder="如 REMARK / ADDRESS" />
+                          </AutoComplete>
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item
+                          name="operation"
+                          label="补丁操作"
+                          rules={[{ required: true, message: '请选择补丁操作' }]}
+                          style={hasSecondRow ? undefined : { marginBottom: 0 }}
+                        >
+                          <Select
+                            options={[
+                              { value: 'TRUNCATE', label: '截断超长 (TRUNCATE)' },
+                              { value: 'TRIM', label: '去除首尾空白 (TRIM)' },
+                              { value: 'SET_VALUE', label: '统一赋固定值 (SET_VALUE)' },
+                              { value: 'SET_NULL', label: '统一置空 (SET_NULL)' },
+                            ]}
+                          />
+                        </Form.Item>
+                      </Col>
+                    </Row>
 
-            <Row gutter={16}>
-              {watchedPatchOp === 'TRUNCATE' && (
-                <Col span={12}>
-                  <Form.Item
-                    name="maxLength"
-                    label="最大保留长度"
-                    tooltip="按字符数截断目标列的值（例如目标列为 VARCHAR(64) 可填 64）"
-                    rules={[{ required: true, message: '请输入截断长度' }]}
-                  >
-                    <InputNumber min={1} max={65535} className="mono" style={{ width: '100%' }} placeholder="如 64" />
-                  </Form.Item>
-                </Col>
-              )}
-              {watchedPatchOp === 'SET_VALUE' && (
-                <Col span={12}>
-                  <Form.Item
-                    name="value"
-                    label="替换目标值"
-                    tooltip="将目标列统一赋值为该字符串（留空表示空字符串）"
-                  >
-                    <Input className="mono" placeholder="如 UNKNOWN 或 0" />
-                  </Form.Item>
-                </Col>
-              )}
-              {selectedDirtyIds.length === 0 && (
-                <Col span={watchedPatchOp === 'TRUNCATE' || watchedPatchOp === 'SET_VALUE' ? 12 : 24}>
-                  <Form.Item
-                    name="limit"
-                    label="单次处理上限"
-                    tooltip="按筛选范围执行时单次最多处理的待修复记录条数"
-                    style={{ marginBottom: 0 }}
-                  >
-                    <InputNumber min={1} max={20000} step={500} className="mono" style={{ width: '100%' }} />
-                  </Form.Item>
-                </Col>
-              )}
-            </Row>
+                    {hasSecondRow && (
+                      <Row gutter={16}>
+                        {watchedPatchOp === 'TRUNCATE' && (
+                          <Col span={selectedDirtyIds.length === 0 ? 12 : 24}>
+                            <Form.Item
+                              name="maxLength"
+                              label="最大保留长度"
+                              tooltip="按字符数截断目标列的值（例如目标列为 VARCHAR(64) 可填 64）"
+                              rules={[{ required: true, message: '请输入截断长度' }]}
+                              style={{ marginBottom: 0 }}
+                            >
+                              <InputNumber min={1} max={65535} className="mono" style={{ width: '100%' }} placeholder="如 64" />
+                            </Form.Item>
+                          </Col>
+                        )}
+                        {watchedPatchOp === 'SET_VALUE' && (
+                          <Col span={selectedDirtyIds.length === 0 ? 12 : 24}>
+                            <Form.Item
+                              name="value"
+                              label="替换目标值"
+                              tooltip="将目标列统一赋值为该字符串（留空表示空字符串）"
+                              style={{ marginBottom: 0 }}
+                            >
+                              <Input className="mono" placeholder="如 UNKNOWN 或 0" />
+                            </Form.Item>
+                          </Col>
+                        )}
+                        {selectedDirtyIds.length === 0 && (
+                          <Col span={watchedPatchOp === 'TRUNCATE' || watchedPatchOp === 'SET_VALUE' ? 12 : 24}>
+                            <Form.Item
+                              name="limit"
+                              label="单次处理上限"
+                              tooltip="按筛选范围执行时单次最多处理的待修复记录条数"
+                              style={{ marginBottom: 0 }}
+                            >
+                              <InputNumber min={1} max={20000} step={500} className="mono" style={{ width: '100%' }} />
+                            </Form.Item>
+                          </Col>
+                        )}
+                      </Row>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </Form>
         </Space>

@@ -67,6 +67,7 @@ import {
   LayoutGrid,
   Link2,
   MessageSquareText,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -98,6 +99,7 @@ import type {
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
 import { ModeSelectionGuideContent } from '../ui/ModeSelectionGuide';
 import { downloadJsonFile, sanitizeDownloadFileName } from '../../utils/jobPortability';
+import '../../styles/workspace-ux.css';
 
 const BatchGenerateModal = lazy(() => import('./BatchGenerateModal'));
 const CoverageAuditDrawer = lazy(() => import('./CoverageAuditDrawer'));
@@ -2605,6 +2607,24 @@ export default function DagOrchestrationTab({
     }
   };
 
+  const confirmDeleteJob = (r: MigMappingJob) => {
+    const dependentJobs = dependentsByJobCode.get(r.jobCode) || [];
+    Modal.confirm({
+      title: `确认将任务「${r.jobName}」移入回收站？`,
+      content:
+        dependentJobs.length > 0
+          ? `提示：任务「${dependentJobs
+              .slice(0, 3)
+              .map((d) => d.jobName)
+              .join('、')}${dependentJobs.length > 3 ? ` 等 ${dependentJobs.length} 个` : ''}」依赖本任务；移入回收站后可随时一键恢复。`
+          : '移入回收站后将保留全部字段映射与历史快照，随时可在「回收站」一键恢复。',
+      okText: '移入回收站',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: () => handleDeleteJob(r),
+    });
+  };
+
   const handleRestoreJob = async (r: MigMappingJob) => {
     setRestoringJobId(r.id);
     try {
@@ -2882,115 +2902,65 @@ export default function DagOrchestrationTab({
               gap: 6,
             }}
           >
-            <Space.Compact size="small">
-              <Tooltip title="刷新任务列表">
+            <Tooltip title="刷新任务列表">
+              <Button
+                size="small"
+                loading={loading}
+                aria-label="刷新任务列表"
+                icon={<RefreshCw size={13} strokeWidth={1.8} />}
+                onClick={loadJobs}
+              />
+            </Tooltip>
+
+            {jobs.length > 0 && (
+              <Tooltip
+                title={
+                  totalPendingReviewFields > 0
+                    ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 列处于「待确认 / AI待核」状态，点击集中核对与批量消标`
+                    : '查看全项目字段映射「待确认 / AI待核」标旗与批注清单'
+                }
+              >
                 <Button
                   size="small"
-                  loading={loading}
-                  aria-label="刷新任务列表"
-                  icon={<RefreshCw size={13} strokeWidth={1.8} />}
-                  onClick={loadJobs}
-                />
-              </Tooltip>
-              <Tooltip title="映射任务回收站：查看当前批次下已删除的映射任务并一键恢复">
-                <Button
-                  size="small"
-                  aria-label="映射任务回收站"
-                  icon={<Trash2 size={13} strokeWidth={1.8} />}
-                  onClick={() => {
-                    setToolsMenuOpen(false);
-                    setJobRecycleOpen(true);
-                    setSelectedDeletedJobIds([]);
-                    void loadDeletedJobs(false);
-                  }}
+                  icon={
+                    <Flag
+                      size={13}
+                      strokeWidth={1.9}
+                      color={totalPendingReviewFields > 0 ? 'var(--status-amber-text)' : undefined}
+                    />
+                  }
+                  onClick={() => handleOpenReviewTracker(null)}
                 >
-                  {deletedJobs.length > 0 && (
-                    <span className="mono">{deletedJobs.length}</span>
+                  审阅清单
+                  {totalPendingReviewFields > 0 && (
+                    <span
+                      className="mono"
+                      style={{
+                        marginLeft: 4,
+                        color: 'var(--status-amber-text)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      ({totalPendingReviewFields} 列)
+                    </span>
                   )}
                 </Button>
               </Tooltip>
-            </Space.Compact>
+            )}
 
-            <Tooltip title="隐式外键嗅探：无物理外键也能自动嗅探隐藏逻辑主外键与历史孤儿数据，支持防环一键补齐 DAG 依赖">
+            <Tooltip title="打开全屏任务执行流程图 (DAG 依赖编排与拖拽连线)">
               <Button
                 size="small"
-                icon={<Link2 size={13} strokeWidth={1.9} />}
+                disabled={jobs.length === 0}
+                icon={<GitBranch size={13} strokeWidth={1.8} />}
                 onClick={() => {
                   setToolsMenuOpen(false);
-                  setImplicitFkOpen(true);
-                }}
-                style={{
-                  borderColor: 'var(--status-violet-border)',
-                  background: 'var(--status-violet-soft)',
-                  color: 'var(--status-violet-text)',
-                  fontWeight: 550,
+                  if (!isDagCanvasVisible) {
+                    toggleDagCanvas();
+                  }
                 }}
               >
-                隐式外键
-              </Button>
-            </Tooltip>
-
-            <Tooltip title="全链路字段血缘 X-Ray：可视化追踪本批次老表→任务→新表及跨任务 idLookup/targetLookup 依赖">
-              <Button
-                size="small"
-                icon={<ScanEye size={13} strokeWidth={1.9} />}
-                disabled={jobs.length === 0}
-                onClick={() => {
-                  setToolsMenuOpen(false);
-                  setLineageOpen(true);
-                }}
-                style={{
-                  borderColor: 'var(--accent-blue-border)',
-                  background: 'var(--accent-blue-soft)',
-                  color: 'var(--accent-blue-text)',
-                  fontWeight: 550,
-                }}
-              >
-                血缘 X-Ray
-              </Button>
-            </Tooltip>
-
-            <Tooltip
-              title={
-                totalPendingReviewFields > 0
-                  ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 个字段处于「待确认 / AI待核」状态，点击集中核对与批量消标`
-                  : '查看全项目字段映射「待确认 / AI待核」标旗与批注清单'
-              }
-            >
-              <Button
-                size="small"
-                icon={<Flag size={13} strokeWidth={1.9} />}
-                disabled={jobs.length === 0}
-                onClick={() => handleOpenReviewTracker(null)}
-                style={
-                  totalPendingReviewFields > 0
-                    ? {
-                        borderColor: 'var(--status-amber-border)',
-                        background: 'var(--status-amber-soft)',
-                        color: 'var(--status-amber-text)',
-                        fontWeight: 550,
-                      }
-                    : undefined
-                }
-              >
-                待确认 / AI待核
-                {totalPendingReviewFields > 0 && (
-                  <span
-                    className="mono"
-                    style={{
-                      marginLeft: 5,
-                      padding: '0 6px',
-                      borderRadius: 999,
-                      fontSize: 'var(--fs-2xs)',
-                      background: 'var(--bg-surface)',
-                      border: '1px solid var(--status-amber-border)',
-                      color: 'var(--status-amber-text)',
-                      fontWeight: 650,
-                    }}
-                  >
-                    {totalPendingReviewFields}
-                  </span>
-                )}
+                DAG 流程图
               </Button>
             </Tooltip>
 
@@ -3021,41 +2991,31 @@ export default function DagOrchestrationTab({
                     },
                   },
                   {
+                    key: 'implicit-fk',
+                    icon: <Link2 size={14} strokeWidth={1.8} />,
+                    label: '隐式外键嗅探',
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setImplicitFkOpen(true);
+                    },
+                  },
+                  {
+                    key: 'lineage',
+                    icon: <ScanEye size={14} strokeWidth={1.8} />,
+                    label: '全链路血缘 X-Ray',
+                    disabled: jobs.length === 0,
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setLineageOpen(true);
+                    },
+                  },
+                  {
                     key: 'ddl',
                     icon: <Database size={14} strokeWidth={1.8} />,
-                    label: '结构迁移 DDL（建表与索引）',
+                    label: 'DDL 结构迁移（建表与索引）',
                     onClick: () => {
                       setToolsMenuOpen(false);
                       setDdlOpen(true);
-                    },
-                  },
-                  {
-                    key: 'excel-import',
-                    icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
-                    label: 'Excel 批量导入映射',
-                    onClick: () => {
-                      setToolsMenuOpen(false);
-                      setExcelModalTab('import');
-                      setExcelModalOpen(true);
-                    },
-                  },
-                  {
-                    key: 'excel-template',
-                    icon: <Sparkles size={14} strokeWidth={1.8} />,
-                    label: '下载 Excel 模板 / 生成 AI 提示词',
-                    onClick: () => {
-                      setToolsMenuOpen(false);
-                      setExcelModalTab('template');
-                      setExcelModalOpen(true);
-                    },
-                  },
-                  {
-                    key: 'import',
-                    icon: <UploadIcon size={14} strokeWidth={1.8} />,
-                    label: '导入任务 JSON',
-                    onClick: () => {
-                      setToolsMenuOpen(false);
-                      setImportModalOpen(true);
                     },
                   },
                   {
@@ -3070,109 +3030,124 @@ export default function DagOrchestrationTab({
                   },
                   { type: 'divider' },
                   {
-                    key: 'dag-drawer',
-                    icon: <GitBranch size={14} strokeWidth={1.8} />,
-                    label: '任务执行流程图 (DAG 编排)',
-                    disabled: jobs.length === 0,
+                    key: 'recycle',
+                    icon: <Trash2 size={14} strokeWidth={1.8} />,
+                    label: (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
+                        <span>映射任务回收站</span>
+                        {deletedJobs.length > 0 && (
+                          <StatusPill tone="neutral" mono>
+                            {deletedJobs.length}
+                          </StatusPill>
+                        )}
+                      </div>
+                    ),
                     onClick: () => {
                       setToolsMenuOpen(false);
-                      if (!isDagCanvasVisible) {
-                        toggleDagCanvas();
-                      }
+                      setJobRecycleOpen(true);
+                      setSelectedDeletedJobIds([]);
+                      void loadDeletedJobs(false);
                     },
                   },
                 ],
               }}
             >
-              <Tooltip title="准备工具：覆盖盘点、结构 DDL、Excel/AI 模板、JSON 导入、批量体检与 DAG 编排">
-                <Button size="small" icon={<ClipboardCheck size={13} strokeWidth={1.8} />}>
-                  工具
-                  {coverageSummary && (
-                    <span
-                      className="mono"
-                      style={{
-                        marginLeft: 4,
-                        padding: '0 5px',
-                        borderRadius: 999,
-                        fontSize: 'var(--fs-2xs)',
-                        background:
-                          coverageSummary.unmappedNonEmptyCount > 0
-                            ? 'var(--status-amber-soft)'
-                            : 'var(--bg-subtle)',
-                        color:
-                          coverageSummary.unmappedNonEmptyCount > 0
-                            ? 'var(--status-amber-text)'
-                            : 'var(--text-primary)',
-                      }}
-                    >
-                      {coverageSummary.mappedCount}/
-                      {Math.max(0, coverageSummary.totalSourceTables - coverageSummary.ignoredCount)}
-                    </span>
-                  )}
-                  <ChevronDown size={12} strokeWidth={1.8} style={{ marginLeft: 3 }} />
-                </Button>
-              </Tooltip>
-            </Dropdown>
-
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap', flexShrink: 0 }}>
-              <Space.Compact size="small">
-                <Tooltip title="新建单表 / 多表合并 (JOIN/UNION) / 一表拆分映射任务">
-                  <Button
-                    size="small"
-                    icon={<Plus size={14} strokeWidth={2} />}
-                    onClick={handleOpenCreate}
-                  >
-                    新建
-                  </Button>
-                </Tooltip>
-                <Tooltip title="按表名与字段相似度一键批量生成 1:1 映射任务">
-                  <Button
-                    size="small"
-                    icon={<Layers size={13} strokeWidth={1.8} />}
-                    onClick={() => {
-                      setToolsMenuOpen(false);
-                      setBatchGenOpen(true);
+              <Button size="small" icon={<ClipboardCheck size={13} strokeWidth={1.8} />}>
+                盘点与诊断
+                {coverageSummary && (
+                  <span
+                    className="mono"
+                    style={{
+                      marginLeft: 4,
+                      padding: '0 5px',
+                      borderRadius: 999,
+                      fontSize: 'var(--fs-2xs)',
+                      background:
+                        coverageSummary.unmappedNonEmptyCount > 0
+                          ? 'var(--status-amber-soft)'
+                          : 'var(--bg-subtle)',
+                      color:
+                        coverageSummary.unmappedNonEmptyCount > 0
+                          ? 'var(--status-amber-text)'
+                          : 'var(--text-primary)',
                     }}
                   >
-                    批量建
-                  </Button>
-                </Tooltip>
-                <Tooltip title="上传标准 Excel (.xlsx) 批量导入映射，或下载模板与外网 AI 脱敏 Prompt">
-                  <Button
-                    size="small"
-                    icon={<FileSpreadsheet size={13} strokeWidth={1.8} />}
-                    onClick={() => {
+                    {coverageSummary.mappedCount}/
+                    {Math.max(0, coverageSummary.totalSourceTables - coverageSummary.ignoredCount)}
+                  </span>
+                )}
+                <ChevronDown size={12} strokeWidth={1.8} style={{ marginLeft: 3 }} />
+              </Button>
+            </Dropdown>
+
+            <Dropdown
+              trigger={['click']}
+              placement="bottomRight"
+              menu={{
+                items: [
+                  {
+                    key: 'create-single',
+                    icon: <Plus size={14} strokeWidth={2} />,
+                    label: '新建单表 / 多表合并 / 拆分任务',
+                    onClick: handleOpenCreate,
+                  },
+                  {
+                    key: 'batch-gen',
+                    icon: <Layers size={14} strokeWidth={1.8} />,
+                    label: '整库批量建 1:1 映射任务',
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setBatchGenOpen(true);
+                    },
+                  },
+                  {
+                    key: 'excel-import',
+                    icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                    label: 'Excel 批量导入与 AI 提示词模板',
+                    onClick: () => {
                       setToolsMenuOpen(false);
                       setExcelModalTab('import');
                       setExcelModalOpen(true);
-                    }}
-                  >
-                    Excel
-                  </Button>
-                </Tooltip>
-              </Space.Compact>
+                    },
+                  },
+                  {
+                    key: 'import-json',
+                    icon: <UploadIcon size={14} strokeWidth={1.8} />,
+                    label: '导入任务 JSON',
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      setImportModalOpen(true);
+                    },
+                  },
+                ],
+              }}
+            >
+              <Button size="small" icon={<Plus size={14} strokeWidth={2} />}>
+                新建任务
+                <ChevronDown size={12} strokeWidth={1.8} style={{ marginLeft: 3 }} />
+              </Button>
+            </Dropdown>
 
-              <Tooltip
-                title={
-                  enabledCount === 0
-                    ? '当前没有已启用的迁移任务，请先创建或启用至少 1 个任务'
-                    : undefined
-                }
-              >
-                <span>
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<Play size={13} strokeWidth={2} />}
-                    loading={startingBatch}
-                    disabled={enabledCount === 0}
-                    onClick={handleStartFullBatch}
-                  >
-                    开始全量迁移
-                  </Button>
-                </span>
-              </Tooltip>
-            </div>
+            <Tooltip
+              title={
+                enabledCount === 0
+                  ? '当前没有已启用的迁移任务，请先创建或启用至少 1 个任务'
+                  : undefined
+              }
+            >
+              <span>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<Play size={13} strokeWidth={2} />}
+                  loading={startingBatch}
+                  disabled={enabledCount === 0}
+                  onClick={handleStartFullBatch}
+                >
+                  开始全量迁移
+                </Button>
+              </span>
+            </Tooltip>
           </div>
         }
       >
@@ -3330,7 +3305,7 @@ export default function DagOrchestrationTab({
                   </Tooltip>
                 )}
                 {(jobsWithPendingReviewCount > 0 || onlyPendingReview) && (
-                  <Tooltip title="筛选存在「待确认 / AI待核」字段标旗的任务，快速定位映射疑点">
+                  <Tooltip title="在任务列表中仅展示存在待审阅字段的任务，快速定位映射疑点">
                     <Button
                       size="small"
                       icon={<Flag size={12} strokeWidth={1.9} />}
@@ -3353,27 +3328,143 @@ export default function DagOrchestrationTab({
                             }
                       }
                     >
-                      仅看待确认 / AI待核 <span className="mono">({jobsWithPendingReviewCount})</span>
+                      筛选待审任务 <span className="mono">({jobsWithPendingReviewCount} 任务)</span>
                     </Button>
                   </Tooltip>
                 )}
               </Space>
               <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
-                {selectedJobIds.length > 0 ? (
-                  <>
-                    已勾选 <span className="mono">{selectedJobIds.length}</span> 项，可在底部悬浮栏批量操作
-                  </>
-                ) : (
-                  '点击「前置依赖任务」列可直接编辑执行顺序'
-                )}
+                点击「前置依赖任务」列可直接编辑执行顺序
               </span>
             </div>
+
+            {selectedJobIds.length > 0 && (
+              <div className="ws-inline-batch-bar" role="region" aria-label="批量任务操作栏">
+                <Space size={8} wrap>
+                  <StatusPill tone="blue" mono>
+                    已选 {selectedJobIds.length} 项任务
+                  </StatusPill>
+                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--brand-text)' }}>
+                    其中 <span className="mono">{selectedEnabledIds.length}</span> 项已启用可执行
+                  </span>
+                </Space>
+                <div className="ws-inline-batch-actions">
+                  <Button
+                    size="small"
+                    disabled={batchOpLoading !== null}
+                    icon={<CheckCircle2 size={13} strokeWidth={1.9} />}
+                    onClick={() => handleBatchSetEnabled(true)}
+                  >
+                    批量启用
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={batchOpLoading !== null}
+                    icon={<PowerOff size={13} strokeWidth={1.9} />}
+                    onClick={() => handleBatchSetEnabled(false)}
+                  >
+                    批量停用
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={batchOpLoading !== null}
+                    icon={<SlidersHorizontal size={13} strokeWidth={1.9} />}
+                    onClick={handleOpenBatchConfig}
+                  >
+                    批量改配置
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={batchOpLoading !== null}
+                    icon={<ShieldCheck size={13} strokeWidth={1.9} />}
+                    onClick={() => void handleRunBatchLint(selectedJobIds)}
+                  >
+                    批量体检
+                  </Button>
+                  <Dropdown
+                    trigger={['click']}
+                    placement="bottomRight"
+                    disabled={batchOpLoading !== null}
+                    menu={{
+                      items: [
+                        {
+                          key: 'excel',
+                          icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
+                          label: '导出 Excel 映射表 (.xlsx)',
+                          onClick: () => void handleBatchExportJobsExcel(),
+                        },
+                        {
+                          key: 'json',
+                          icon: <Download size={14} strokeWidth={1.8} />,
+                          label: '导出原生 JSON',
+                          onClick: () => void handleBatchExportJobs(),
+                        },
+                      ],
+                    }}
+                  >
+                    <Button
+                      size="small"
+                      loading={batchOpLoading === 'export'}
+                      disabled={batchOpLoading !== null}
+                      icon={<Download size={13} strokeWidth={1.9} />}
+                    >
+                      导出所选
+                      <ChevronDown size={11} strokeWidth={2} style={{ marginLeft: 3 }} />
+                    </Button>
+                  </Dropdown>
+                  <Popconfirm
+                    title={`确认将已选的 ${selectedJobIds.length} 个映射任务移入回收站？`}
+                    description="移入回收站后将保留全部字段映射与版本快照，可随时在「回收站」批量一键恢复。"
+                    okText="移入回收站"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={handleBatchDelete}
+                  >
+                    <Button
+                      size="small"
+                      danger
+                      disabled={batchOpLoading !== null}
+                      icon={<Trash2 size={13} strokeWidth={1.9} />}
+                    >
+                      批量删除
+                    </Button>
+                  </Popconfirm>
+                  <Tooltip
+                    title={
+                      selectedEnabledIds.length === 0
+                        ? '所选任务均已停用，请先启用后再执行'
+                        : undefined
+                    }
+                  >
+                    <span>
+                      <Button
+                        size="small"
+                        type="primary"
+                        disabled={selectedEnabledIds.length === 0 || startingBatch}
+                        loading={startingBatch}
+                        icon={<Play size={13} strokeWidth={2} />}
+                        onClick={() => requestRunJobs(selectedEnabledIds)}
+                      >
+                        执行所选 <span className="mono">({selectedEnabledIds.length})</span>
+                      </Button>
+                    </span>
+                  </Tooltip>
+                  <Button
+                    size="small"
+                    icon={<X size={13} strokeWidth={2} />}
+                    onClick={() => setSelectedJobIds([])}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <Table
           size="small"
           rowKey="id"
           loading={loading}
-          scroll={{ x: 1380 }}
+          scroll={{ x: 1240 }}
           pagination={{
             current: effectivePage,
             pageSize,
@@ -3746,11 +3837,12 @@ export default function DagOrchestrationTab({
             },
             {
               title: '操作',
-              width: 224,
+              width: 152,
               fixed: 'right',
               align: 'right',
               render: (_: unknown, r: MigMappingJob) => {
-                const dependentJobs = dependentsByJobCode.get(r.jobCode) || [];
+                const isExporting = exportingJobIds.has(r.id);
+                const isBusy = cloningJobId === r.id || deletingJobId === r.id || isExporting;
                 return (
                   <Space size={4}>
                     <Tooltip
@@ -3779,71 +3871,53 @@ export default function DagOrchestrationTab({
                         映射
                       </Button>
                     </Tooltip>
-                    <Tooltip title="克隆该任务（完整复制字段映射与运行时配置）">
-                      <Button
-                        size="small"
-                        loading={cloningJobId === r.id}
-                        aria-label="克隆任务"
-                        icon={<Copy size={12} strokeWidth={1.8} />}
-                        onClick={() => void handleCloneJob(r)}
-                      />
-                    </Tooltip>
                     <Dropdown
                       trigger={['click']}
                       placement="bottomRight"
-                      disabled={exportingJobIds.has(r.id)}
                       menu={{
                         items: [
                           {
-                            key: 'excel',
+                            key: 'clone',
+                            icon: <Copy size={14} strokeWidth={1.8} />,
+                            label: '克隆任务',
+                            disabled: cloningJobId === r.id,
+                            onClick: () => void handleCloneJob(r),
+                          },
+                          {
+                            key: 'export-excel',
                             icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
                             label: '导出 Excel 映射表 (.xlsx)',
-                            disabled: exportingJobIds.has(r.id),
+                            disabled: isExporting,
                             onClick: () => void handleExportSingleJobExcel(r),
                           },
                           {
-                            key: 'json',
+                            key: 'export-json',
                             icon: <Download size={14} strokeWidth={1.8} />,
                             label: '导出原生 JSON',
-                            disabled: exportingJobIds.has(r.id),
+                            disabled: isExporting,
                             onClick: () => void handleExportSingleJob(r),
+                          },
+                          { type: 'divider' },
+                          {
+                            key: 'delete',
+                            danger: true,
+                            icon: <Trash2 size={14} strokeWidth={1.8} />,
+                            label: '移入回收站',
+                            disabled: deletingJobId === r.id,
+                            onClick: () => confirmDeleteJob(r),
                           },
                         ],
                       }}
                     >
-                      <Tooltip title="导出该映射任务（Excel / JSON）">
+                      <Tooltip title="更多操作：克隆、导出、删除">
                         <Button
                           size="small"
-                          loading={exportingJobIds.has(r.id)}
-                          disabled={exportingJobIds.has(r.id)}
-                          aria-label="导出映射任务"
-                          icon={<Download size={12} strokeWidth={1.8} />}
+                          loading={isBusy}
+                          aria-label="更多任务操作"
+                          icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
                         />
                       </Tooltip>
                     </Dropdown>
-                    <Popconfirm
-                      title={`确认将任务「${r.jobName}」移入回收站？`}
-                      description={
-                        dependentJobs.length > 0
-                          ? `提示：任务「${dependentJobs
-                              .slice(0, 3)
-                              .map((d) => d.jobName)
-                              .join('、')}${dependentJobs.length > 3 ? ` 等 ${dependentJobs.length} 个` : ''}」依赖本任务；移入回收站后可随时一键恢复。`
-                          : '移入回收站后将保留全部字段映射与历史快照，随时可在「回收站」一键恢复。'
-                      }
-                      okText="移入回收站"
-                      cancelText="取消"
-                      okButtonProps={{ danger: true }}
-                      onConfirm={() => handleDeleteJob(r)}
-                    >
-                      <Button
-                        size="small"
-                        danger
-                        loading={deletingJobId === r.id}
-                        aria-label="删除任务"
-                        icon={<Trash2 size={12} strokeWidth={1.8} />}
-                      />
-                    </Popconfirm>
                   </Space>
                 );
               },
@@ -3854,13 +3928,22 @@ export default function DagOrchestrationTab({
         )}
       </Card>
 
-      {/* On-demand DAG Canvas Drawer (completely hidden from task list page unless explicitly opened from tools menu) */}
+      {/* On-demand DAG Canvas Drawer (completely hidden from task list page unless explicitly opened from toolbar) */}
       <Drawer
         open={isDagCanvasVisible}
         onClose={toggleDagCanvas}
-        width="92vw"
+        width="min(1440px, 94vw)"
         destroyOnHidden
-        styles={{ body: { padding: 14, display: 'flex', flexDirection: 'column', gap: 10 } }}
+        styles={{
+          body: {
+            padding: 12,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            height: '100%',
+            overflow: 'hidden',
+          },
+        }}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <GitBranch size={16} strokeWidth={1.8} />
@@ -3875,7 +3958,8 @@ export default function DagOrchestrationTab({
             )}
           </div>
         }
-        extra={
+      >
+        <div className="ws-dag-toolbar">
           <Space size={8} wrap>
             <label
               style={{
@@ -3895,12 +3979,14 @@ export default function DagOrchestrationTab({
               showSearch
               allowClear
               filterOption={(input, opt) => matchesFuzzyFields([opt?.label, opt?.value], input)}
-              style={{ width: 200 }}
+              style={{ width: 210 }}
               placeholder="搜索并定位节点..."
               value={searchNodeCode}
               onChange={handleLocateNode}
               options={nodeSearchOptions}
             />
+          </Space>
+          <Space size={6} wrap>
             <Tooltip title="扫描项目血缘中的 idLookup (ID_MAP) 与 targetLookup 跨任务关联，自动建议并补全缺失的 dependsOn 执行顺序">
               <Button
                 size="small"
@@ -3942,12 +4028,11 @@ export default function DagOrchestrationTab({
               执行所选 <span className="mono">({selectedEnabledIds.length})</span>
             </Button>
           </Space>
-        }
-      >
-        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+        </div>
+        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
           执行方向：从左到右按波次推进（从前置任务右侧绿点拖线到下游任务左侧黑点）；点击卡片勾选框或 Ctrl/Shift 点选可局部执行。
         </div>
-        <div className="dag-canvas-wrapper" style={{ flex: 1, height: 'calc(100vh - 140px)' }}>
+        <div className="dag-canvas-wrapper ws-dag-drawer-canvas" style={{ flex: 1, minHeight: 0 }}>
           {isDagCanvasVisible && onlyDepsInDag && nodes.length === 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: 12 }}>
               <Empty
@@ -4013,10 +4098,13 @@ export default function DagOrchestrationTab({
       <Modal
         title="新建数据迁移任务（支持单表 / 多表合并 / 一表拆分）"
         open={createOpen}
+        centered
+        destroyOnHidden
         onCancel={() => setCreateOpen(false)}
         onOk={handleCreateJob}
         confirmLoading={creatingJob}
-        width={720}
+        width="min(720px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
       >
         <Form form={form} layout="vertical">
           <div className="form-section-group">
@@ -4311,8 +4399,11 @@ export default function DagOrchestrationTab({
       <Modal
         title="检测到未选中的前置依赖任务"
         open={!!depConfirm}
+        centered
+        destroyOnHidden
         onCancel={() => setDepConfirm(null)}
-        width={560}
+        width="min(560px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         footer={
           depConfirm && (
             <Space size={8} wrap style={{ justifyContent: 'flex-end', width: '100%' }}>
@@ -4658,127 +4749,11 @@ export default function DagOrchestrationTab({
         </Suspense>
       )}
 
-      {selectedJobIds.length > 0 && (
-        <div className="floating-batch-bar" role="region" aria-label="批量任务操作栏">
-          <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
-            已选 {selectedJobIds.length} 项任务
-          </span>
-          <span className="floating-batch-sep" />
-          <button
-            type="button"
-            className="floating-batch-btn"
-            disabled={batchOpLoading !== null}
-            onClick={() => handleBatchSetEnabled(true)}
-          >
-            <CheckCircle2 size={13} strokeWidth={1.9} />
-            批量启用
-          </button>
-          <button
-            type="button"
-            className="floating-batch-btn"
-            disabled={batchOpLoading !== null}
-            onClick={() => handleBatchSetEnabled(false)}
-          >
-            <PowerOff size={13} strokeWidth={1.9} />
-            批量停用
-          </button>
-          <button
-            type="button"
-            className="floating-batch-btn"
-            disabled={batchOpLoading !== null}
-            onClick={handleOpenBatchConfig}
-          >
-            <SlidersHorizontal size={13} strokeWidth={1.9} />
-            批量改配置
-          </button>
-          <button
-            type="button"
-            className="floating-batch-btn"
-            disabled={batchOpLoading !== null}
-            onClick={() => void handleRunBatchLint(selectedJobIds)}
-          >
-            <ShieldCheck size={13} strokeWidth={1.9} />
-            批量体检
-          </button>
-          <Dropdown
-            trigger={['click']}
-            placement="top"
-            disabled={batchOpLoading !== null}
-            menu={{
-              items: [
-                {
-                  key: 'excel',
-                  icon: <FileSpreadsheet size={14} strokeWidth={1.8} />,
-                  label: '导出 Excel 映射表 (.xlsx)',
-                  onClick: () => void handleBatchExportJobsExcel(),
-                },
-                {
-                  key: 'json',
-                  icon: <Download size={14} strokeWidth={1.8} />,
-                  label: '导出原生 JSON',
-                  onClick: () => void handleBatchExportJobs(),
-                },
-              ],
-            }}
-          >
-            <button
-              type="button"
-              className="floating-batch-btn"
-              disabled={batchOpLoading !== null}
-            >
-              <Download size={13} strokeWidth={1.9} />
-              {batchOpLoading === 'export' ? '导出中...' : '导出所选'}
-              <ChevronDown size={11} strokeWidth={2} />
-            </button>
-          </Dropdown>
-          <Popconfirm
-            title={`确认将已选的 ${selectedJobIds.length} 个映射任务移入回收站？`}
-            description="移入回收站后将保留全部字段映射与版本快照，可随时在「回收站」批量一键恢复。"
-            okText="移入回收站"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            onConfirm={handleBatchDelete}
-          >
-            <button
-              type="button"
-              className="floating-batch-btn is-danger"
-              disabled={batchOpLoading !== null}
-            >
-              <Trash2 size={13} strokeWidth={1.9} />
-              批量删除
-            </button>
-          </Popconfirm>
-          <Tooltip
-            title={
-              selectedEnabledIds.length === 0
-                ? '所选任务均已停用，请先启用后再执行'
-                : undefined
-            }
-          >
-            <button
-              type="button"
-              className="floating-batch-btn is-primary"
-              disabled={selectedEnabledIds.length === 0 || startingBatch}
-              onClick={() => requestRunJobs(selectedEnabledIds)}
-            >
-              <Play size={13} strokeWidth={2} />
-              执行所选 <span className="mono">({selectedEnabledIds.length})</span>
-            </button>
-          </Tooltip>
-          <button
-            type="button"
-            className="floating-batch-btn"
-            onClick={() => setSelectedJobIds([])}
-          >
-            <X size={13} strokeWidth={2} />
-            取消
-          </button>
-        </div>
-      )}
       <Drawer
         open={jobRecycleOpen}
+        destroyOnHidden
         onClose={() => setJobRecycleOpen(false)}
-        width={780}
+        width="min(780px, 92vw)"
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Trash2 size={16} strokeWidth={1.8} />
@@ -4916,12 +4891,15 @@ export default function DagOrchestrationTab({
       {/* Batch Update Job Config Modal */}
       <Modal
         open={batchConfigOpen}
+        centered
+        destroyOnHidden
         onCancel={() => !batchConfigSubmitting && setBatchConfigOpen(false)}
         onOk={() => void handleSubmitBatchConfig()}
         confirmLoading={batchConfigSubmitting}
         okText={`应用到已选 ${selectedJobIds.length} 个任务`}
         cancelText="取消"
         width="min(660px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         title={
           <Space size={8}>
             <SlidersHorizontal size={15} strokeWidth={1.9} />
@@ -5081,7 +5059,7 @@ export default function DagOrchestrationTab({
           <Empty description="暂无体检结果" />
         ) : (
           <Space direction="vertical" style={{ width: '100%' }} size={14}>
-            <div className="geist-kpi-grid">
+            <div className="geist-kpi-grid is-compact">
               <KpiCard label="已体检任务数" value={batchLintResult.totalJobs} dotTone="neutral" />
               <KpiCard label="体检通过" value={batchLintResult.passedJobs} dotTone="green" valueTone="green" />
               <KpiCard
@@ -5230,6 +5208,8 @@ export default function DagOrchestrationTab({
       {/* Auto-Infer Lineage Dependencies Confirmation Modal */}
       <Modal
         open={inferredDepCandidates.length > 0}
+        centered
+        destroyOnHidden
         onCancel={() => !applyingInferredDeps && setInferredDepCandidates([])}
         onOk={() => void handleApplyInferredDeps()}
         confirmLoading={applyingInferredDeps}
@@ -5237,6 +5217,7 @@ export default function DagOrchestrationTab({
         okButtonProps={{ disabled: selectedInferredKeys.length === 0 }}
         cancelText="取消"
         width="min(680px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         title={
           <Space size={8}>
             <Sparkles size={15} strokeWidth={1.9} />

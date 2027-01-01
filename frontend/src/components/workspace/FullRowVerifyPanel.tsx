@@ -870,13 +870,13 @@ export default function FullRowVerifyPanel({
               <span className="code-inline mono">{name}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 {row.jobCode && (
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                  <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                     {row.jobCode}
                   </span>
                 )}
                 {skipped.length > 0 && (
                   <Tooltip title={`已自动忽略 ${skipped.length} 个非确定性列：${skipped.join(', ')}`}>
-                    <span style={{ fontSize: 11, color: 'var(--status-amber-text)', cursor: 'help' }}>
+                    <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-amber-text)', cursor: 'help' }}>
                       跳过 {skipped.length} 动态列
                     </span>
                   </Tooltip>
@@ -922,12 +922,12 @@ export default function FullRowVerifyPanel({
           const pct = calcPercent(row.checkedRows, row.sourceRows, row.status);
           const isPaused = row.status === 'PAUSED_FOR_MIGRATION';
           const strokeColor = isPaused
-            ? '#f59e0b'
+            ? 'var(--status-amber)'
             : isPassedStatus(row.status)
-              ? '#10b981'
+              ? 'var(--status-green)'
               : row.status === 'FAILED' || isDiffStatus(row.status)
-                ? '#ef4444'
-                : '#4f46e5';
+                ? 'var(--status-red)'
+                : 'var(--brand-primary)';
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               <Progress
@@ -949,7 +949,7 @@ export default function FullRowVerifyPanel({
                   display: 'flex',
                   justifyContent: 'space-between',
                   gap: 8,
-                  fontSize: 11,
+                  fontSize: 'var(--fs-2xs)',
                   color: isPaused ? 'var(--status-amber-text)' : 'var(--text-muted)',
                 }}
               >
@@ -977,7 +977,7 @@ export default function FullRowVerifyPanel({
           const total = m + e + v;
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-xs)' }}>
                 <Tooltip title="目标缺失行数（可安全补录）">
                   <span style={{ color: m > 0 ? 'var(--status-red-text)' : 'var(--text-subtle)', fontWeight: m > 0 ? 650 : 400 }}>
                     缺 {m.toLocaleString()}
@@ -997,12 +997,12 @@ export default function FullRowVerifyPanel({
                 </Tooltip>
               </div>
               {row.diffTruncated && (
-                <span style={{ fontSize: 11, color: 'var(--status-amber-text)' }}>
+                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-amber-text)' }}>
                   明细达上限，已截断落库（总数精确）
                 </span>
               )}
               {total === 0 && isPassedStatus(row.status) && (
-                <span style={{ fontSize: 11, color: 'var(--status-green-text)' }}>
+                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-green-text)' }}>
                   0 差异 · 全字段匹配
                 </span>
               )}
@@ -1057,7 +1057,7 @@ export default function FullRowVerifyPanel({
         render: (tbl: string, c: FullVerifyCandidate) => (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <span className="code-inline mono">{tbl}</span>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
               <span className="mono">{c.jobCode}</span>
               {c.jobName ? ` · ${c.jobName}` : ''}
             </span>
@@ -1081,11 +1081,11 @@ export default function FullRowVerifyPanel({
         width: 150,
         render: (cols?: string[]) =>
           cols && cols.length > 0 ? (
-            <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
               {cols.join(', ')}
             </span>
           ) : (
-            <span style={{ fontSize: 12, color: 'var(--text-subtle)' }}>无主键</span>
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>无主键</span>
           ),
       },
       {
@@ -1115,7 +1115,7 @@ export default function FullRowVerifyPanel({
               </span>
             </Tooltip>
           ) : (
-            <span style={{ fontSize: 12, color: 'var(--text-subtle)' }}>全确定</span>
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>全确定</span>
           ),
       },
     ],
@@ -1177,9 +1177,9 @@ export default function FullRowVerifyPanel({
                     gap: 8,
                     padding: '4px 8px',
                     borderRadius: 6,
-                    background: 'var(--bg-group, #f7f8fb)',
+                    background: 'var(--bg-group)',
                     border: '1px solid var(--border-muted)',
-                    fontSize: 12,
+                    fontSize: 'var(--fs-xs)',
                   }}
                 >
                   <span
@@ -1307,7 +1307,7 @@ export default function FullRowVerifyPanel({
                   </Popconfirm>
                 )
               ) : (
-                <span style={{ fontSize: 12, color: 'var(--text-subtle)' }}>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
                   {row.fixStatus === 'FIXED' ? '已处理' : '受保护'}
                 </span>
               )}
@@ -1333,7 +1333,7 @@ export default function FullRowVerifyPanel({
         id="full-row-verify-panel"
         title={
           <Space size={8} wrap>
-            <span>2. 全量逐行精校（4000万级异步）</span>
+            <span>全量逐行精校（4000万级异步）</span>
             {currentStatusMeta && (
               <StatusPill
                 tone={currentStatusMeta.tone}
@@ -1385,10 +1385,10 @@ export default function FullRowVerifyPanel({
                           maxWidth: '100%',
                         }}
                       >
-                        <span className="mono" style={{ fontSize: 12 }}>
+                        <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
                           {formatTimeShort(r.startTime || r.createdAt)}
                         </span>
-                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>· {scopeText}</span>
+                        <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>· {scopeText}</span>
                         <StatusPill tone={st.tone} dot={st.dot} pulse={st.pulse}>
                           {st.label}
                           {r.diffRows > 0 ? ` (${r.diffRows.toLocaleString()}异)` : ''}
@@ -1595,7 +1595,7 @@ export default function FullRowVerifyPanel({
               style={{
                 padding: '18px 16px',
                 borderRadius: 8,
-                background: 'var(--bg-group, #f7f8fb)',
+                background: 'var(--bg-group)',
                 border: '1px dashed var(--border-default)',
                 display: 'flex',
                 alignItems: 'center',
@@ -1639,7 +1639,7 @@ export default function FullRowVerifyPanel({
                   borderRadius: 8,
                   background: currentRunIsPausedForMigration
                     ? 'var(--status-amber-soft)'
-                    : 'var(--bg-group, #f7f8fb)',
+                    : 'var(--bg-group)',
                   border: `1px solid ${
                     currentRunIsPausedForMigration
                       ? 'var(--status-amber-border)'
@@ -1712,12 +1712,12 @@ export default function FullRowVerifyPanel({
                   percent={overallPercent}
                   strokeColor={
                     currentRunIsPausedForMigration
-                      ? '#f59e0b'
+                      ? 'var(--status-amber)'
                       : isPassedStatus(runDetail.status)
-                        ? '#10b981'
+                        ? 'var(--status-green)'
                         : runDetail.status === 'FAILED' || isDiffStatus(runDetail.status)
-                          ? '#ef4444'
-                          : '#4f46e5'
+                          ? 'var(--status-red)'
+                          : 'var(--brand-primary)'
                   }
                   status={
                     runDetail.status === 'RUNNING'
@@ -1740,11 +1740,11 @@ export default function FullRowVerifyPanel({
                         padding: '8px 10px',
                       }}
                     >
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>已精校表数</div>
-                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
+                      <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>已精校表数</div>
+                      <div className="mono" style={{ fontSize: 'var(--fs-md)', fontWeight: 700, marginTop: 2 }}>
                         {runDetail.tableDone} / {runDetail.tableTotal}
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                         一致 {runDetail.tablePassed} · 差异 {runDetail.tableDiff} · 失败 {runDetail.tableFailed}
                       </div>
                     </div>
@@ -1758,11 +1758,11 @@ export default function FullRowVerifyPanel({
                         padding: '8px 10px',
                       }}
                     >
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>已比对总行数</div>
-                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
+                      <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>已比对总行数</div>
+                      <div className="mono" style={{ fontSize: 'var(--fs-md)', fontWeight: 700, marginTop: 2 }}>
                         {(runDetail.checkedRows || 0).toLocaleString()}
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                         源 {(runDetail.totalSourceRows || 0).toLocaleString()} / 目{' '}
                         {(runDetail.totalTargetRows || 0).toLocaleString()}
                       </div>
@@ -1777,11 +1777,11 @@ export default function FullRowVerifyPanel({
                         padding: '8px 10px',
                       }}
                     >
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>差异总行数</div>
+                      <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>差异总行数</div>
                       <div
                         className="mono"
                         style={{
-                          fontSize: 16,
+                          fontSize: 'var(--fs-md)',
                           fontWeight: 700,
                           marginTop: 2,
                           color:
@@ -1792,7 +1792,7 @@ export default function FullRowVerifyPanel({
                       >
                         {(runDetail.diffRows || 0).toLocaleString()}
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                         缺 {runDiffBreakdown.missing.toLocaleString()} · 多{' '}
                         {runDiffBreakdown.extra.toLocaleString()} · 异{' '}
                         {runDiffBreakdown.mismatch.toLocaleString()}
@@ -1808,11 +1808,11 @@ export default function FullRowVerifyPanel({
                         padding: '8px 10px',
                       }}
                     >
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>礼让迁移记录</div>
+                      <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>礼让迁移记录</div>
                       <div
                         className="mono"
                         style={{
-                          fontSize: 16,
+                          fontSize: 'var(--fs-md)',
                           fontWeight: 700,
                           marginTop: 2,
                           color:
@@ -1823,7 +1823,7 @@ export default function FullRowVerifyPanel({
                       >
                         {runDetail.pauseCount || 0} 次
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                         累计让路 {formatDuration(runDetail.pausedDurationMs || 0)}
                       </div>
                     </div>
@@ -1905,9 +1905,11 @@ export default function FullRowVerifyPanel({
       {/* Start Full-Row Verify Configuration Modal */}
       <Modal
         open={startModalOpen}
+        centered
+        destroyOnHidden
         onCancel={onCloseStartModal}
-        width={940}
-        destroyOnClose={false}
+        width="min(940px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         title={
           <Space size={8} wrap>
             <ShieldCheck size={17} color="var(--brand-primary)" strokeWidth={2} />
@@ -2226,8 +2228,8 @@ export default function FullRowVerifyPanel({
           setLoadingDiffs(false);
           setSelectedDiffIds([]);
         }}
-        width={1080}
-        destroyOnClose={false}
+        width="min(1080px, 94vw)"
+        destroyOnHidden
         title={
           diffDrawerTable && (
             <Space size={8} wrap>

@@ -33,6 +33,8 @@ import {
   Copy,
   ExternalLink,
   Flag,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Play,
   RefreshCw,
@@ -56,6 +58,7 @@ import type {
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import TruncateConfirmModal from './TruncateConfirmModal';
+import '../../styles/workspace-ux.css';
 
 interface Props {
   project: MigProject;
@@ -66,6 +69,7 @@ interface Props {
 }
 
 const SHARD_COLLAPSE_LIMIT = 16;
+const MONITOR_SIDEBAR_COLLAPSED_KEY = 'db_migrator_monitor_sidebar_collapsed';
 
 const renderStatusPill = (
   status?: string,
@@ -283,6 +287,25 @@ export default function ExecutionMonitorTab({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [sseConnected, setSseConnected] = useState(false);
   const pollingInFlightRef = useRef(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(MONITOR_SIDEBAR_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MONITOR_SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   // Guard refs to prevent redundant double-fetch when clicking a batch in sidebar
   const loadedProjectIdRef = useRef<string | undefined>(undefined);
@@ -865,13 +888,54 @@ export default function ExecutionMonitorTab({
 
   return (
     <div className="monitor-split">
-      <div className="monitor-split-sidebar">
+      <div className={`monitor-split-sidebar ws-monitor-sidebar${sidebarCollapsed ? ' is-collapsed' : ''}`}>
+        {sidebarCollapsed ? (
+          <div className="ws-monitor-collapsed-rail">
+            <Tooltip title="展开执行记录历史栏" placement="right">
+              <Button
+                size="small"
+                aria-label="展开执行记录历史栏"
+                icon={<PanelLeftOpen size={14} strokeWidth={1.9} />}
+                onClick={toggleSidebarCollapsed}
+              />
+            </Tooltip>
+            <span className="ws-monitor-collapsed-label">执行历史</span>
+            <StatusPill tone="neutral" mono style={{ padding: '0 6px' }}>
+              {batches.length}
+            </StatusPill>
+            <Tooltip title="发起全量迁移执行" placement="right">
+              <Button
+                size="small"
+                type="primary"
+                loading={startingNew}
+                aria-label="发起全量迁移执行"
+                icon={<Play size={12} strokeWidth={2} />}
+                onClick={handleStartNew}
+              />
+            </Tooltip>
+          </div>
+        ) : (
         <Card
-          title="执行记录历史"
+          title={
+            <Space size={6}>
+              <span>执行记录历史</span>
+              <StatusPill tone="neutral" mono>
+                {batches.length}
+              </StatusPill>
+            </Space>
+          }
           size="small"
           styles={{ body: { padding: 0 } }}
           extra={
             <Space size={6}>
+              <Tooltip title="收起执行历史栏，展开右侧全宽视图">
+                <Button
+                  size="small"
+                  aria-label="收起执行历史栏"
+                  icon={<PanelLeftClose size={13} strokeWidth={1.8} />}
+                  onClick={toggleSidebarCollapsed}
+                />
+              </Tooltip>
               <Tooltip title="刷新执行记录与详情">
                 <Button
                   size="small"
@@ -928,10 +992,10 @@ export default function ExecutionMonitorTab({
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', minWidth: 0 }}>
-                          <span className="code-inline" style={{ fontSize: 11.5 }}>
+                          <span className="code-inline" style={{ fontSize: 'var(--fs-2xs)' }}>
                             {v}
                           </span>
-                          <StatusPill tone={r.triggerType === 'SELECTED' ? 'blue' : 'neutral'} style={{ fontSize: 11, padding: '0 6px' }}>
+                          <StatusPill tone={r.triggerType === 'SELECTED' ? 'blue' : 'neutral'} style={{ fontSize: 'var(--fs-2xs)', padding: '0 6px' }}>
                             {r.triggerType === 'SELECTED' ? `自选·${r.totalJobs}` : '全量'}
                           </StatusPill>
                         </div>
@@ -947,7 +1011,7 @@ export default function ExecutionMonitorTab({
                           display: 'flex',
                           flexWrap: 'wrap',
                           gap: '2px 8px',
-                          fontSize: 11.5,
+                          fontSize: 'var(--fs-2xs)',
                           color: 'var(--text-muted)',
                           marginTop: 4,
                           lineHeight: 1.4,
@@ -968,6 +1032,7 @@ export default function ExecutionMonitorTab({
             ]}
           />
         </Card>
+        )}
       </div>
 
       <div className="monitor-split-main">
@@ -982,52 +1047,87 @@ export default function ExecutionMonitorTab({
               loading={detailLoading}
               className="monitor-wrap-header-card"
               title={
-                <Space size={8} wrap>
-                  <span className="mono" style={{ fontWeight: 650 }}>
-                    {batch.batchNo}
-                  </span>
-                  <StatusPill tone={batch.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
-                    {batch.triggerType === 'SELECTED' ? `自选 (${batch.totalJobs}个任务)` : '全量'}
-                  </StatusPill>
-                  {renderStatusPill(effectiveStatus, {
-                    readRows: totalRead,
-                    writeRows: totalWrite,
-                    dirtyRows: totalDirty,
-                  })}
-                  {isRunning && (
-                    <Tooltip
-                      title={
-                        autoRefresh
-                          ? '仅控制当前页面画面实时刷新，不影响后台迁移任务运行；点击可冻结画面便于排查'
-                          : '当前画面已冻结（后台任务仍在正常运行），点击恢复实时推送'
-                      }
-                    >
-                      <button
-                        type="button"
-                        className={`live-stream-btn${autoRefresh ? '' : ' is-paused'}`}
-                        onClick={() => setAutoRefresh((v) => !v)}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <Space size={8} wrap>
+                    <span className="mono" style={{ fontWeight: 650 }}>
+                      {batch.batchNo}
+                    </span>
+                    <StatusPill tone={batch.triggerType === 'SELECTED' ? 'blue' : 'neutral'}>
+                      {batch.triggerType === 'SELECTED' ? `自选 (${batch.totalJobs}个任务)` : '全量'}
+                    </StatusPill>
+                    {renderStatusPill(effectiveStatus, {
+                      readRows: totalRead,
+                      writeRows: totalWrite,
+                      dirtyRows: totalDirty,
+                    })}
+                    {isRunning && (
+                      <Tooltip
+                        title={
+                          autoRefresh
+                            ? '仅控制当前页面画面实时刷新，不影响后台迁移任务运行；点击可冻结画面便于排查'
+                            : '当前画面已冻结（后台任务仍在正常运行），点击恢复实时推送'
+                        }
                       >
-                        <span
-                          className={`geist-pill-dot${autoRefresh ? ' is-pulse' : ''}`}
-                          style={{
-                            color: autoRefresh
-                              ? sseConnected
-                                ? 'var(--status-green)'
-                                : 'var(--accent-blue)'
-                              : 'var(--text-subtle)',
-                          }}
-                        />
-                        <span>
-                          {!autoRefresh
-                            ? '画面已冻结 · 点击恢复'
-                            : sseConnected
-                              ? 'LIVE 实时推送 · 点击冻结'
-                              : '自动轮询中 · 点击冻结'}
+                        <button
+                          type="button"
+                          className={`live-stream-btn${autoRefresh ? '' : ' is-paused'}`}
+                          onClick={() => setAutoRefresh((v) => !v)}
+                        >
+                          <span
+                            className={`geist-pill-dot${autoRefresh ? ' is-pulse' : ''}`}
+                            style={{
+                              color: autoRefresh
+                                ? sseConnected
+                                  ? 'var(--status-green)'
+                                  : 'var(--accent-blue)'
+                                : 'var(--text-subtle)',
+                            }}
+                          />
+                          <span>
+                            {!autoRefresh
+                              ? '画面已冻结 · 点击恢复'
+                              : sseConnected
+                                ? 'LIVE 实时推送 · 点击冻结'
+                                : '自动轮询中 · 点击冻结'}
+                          </span>
+                        </button>
+                      </Tooltip>
+                    )}
+                  </Space>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: '2px 14px',
+                      fontSize: 'var(--fs-xs)',
+                      fontWeight: 400,
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Clock size={12} />
+                      起：
+                      <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                        {formatTimestamp(batch.startTime || batch.createdAt)}
+                      </span>
+                    </span>
+                    {batch.endTime && (
+                      <span>
+                        止：
+                        <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                          {formatTimestamp(batch.endTime)}
                         </span>
-                      </button>
-                    </Tooltip>
-                  )}
-                </Space>
+                      </span>
+                    )}
+                    <span>
+                      {isRunning ? '已耗时' : '总耗时'}：
+                      <b className="mono" style={{ color: 'var(--text-primary)' }}>
+                        <ElapsedTimer startTime={batch.startTime} endTime={batch.endTime} running={isRunning} />
+                      </b>
+                    </span>
+                  </div>
+                </div>
               }
               extra={
                 <Space size={6} wrap>
@@ -1138,45 +1238,7 @@ export default function ExecutionMonitorTab({
                 </Space>
               }
             >
-              {/* Timing metadata strip */}
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  marginBottom: 12,
-                  fontSize: 'var(--fs-xs)',
-                  color: 'var(--text-muted)',
-                }}
-              >
-                <Space size={14} wrap>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <Clock size={12} />
-                    开始时间：
-                    <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                      {formatTimestamp(batch.startTime || batch.createdAt)}
-                    </span>
-                  </span>
-                  {batch.endTime && (
-                    <span>
-                      结束时间：
-                      <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-                        {formatTimestamp(batch.endTime)}
-                      </span>
-                    </span>
-                  )}
-                  <span>
-                    {isRunning ? '已耗时' : '总耗时'}：
-                    <b className="mono" style={{ color: 'var(--text-primary)' }}>
-                      <ElapsedTimer startTime={batch.startTime} endTime={batch.endTime} running={isRunning} />
-                    </b>
-                  </span>
-                </Space>
-              </div>
-
-              <div className="geist-kpi-grid monitor-kpi-grid" style={{ marginBottom: 12 }}>
+              <div className="geist-kpi-grid monitor-kpi-grid is-compact" style={{ marginBottom: 12 }}>
                 <KpiCard
                   label="已读取老库行数"
                   value={totalRead.toLocaleString()}
@@ -1862,7 +1924,7 @@ export default function ExecutionMonitorTab({
         {inspectShard && (
           <Spin spinning={shardDetailLoading}>
             <Space direction="vertical" style={{ width: '100%' }} size={12}>
-              <Descriptions size="small" bordered column={2} labelStyle={{ whiteSpace: 'nowrap' }}>
+              <Descriptions size="small" bordered column={2} styles={{ label: { whiteSpace: 'nowrap' } }}>
                 <Descriptions.Item label="拆分策略">
                   <span className="mono">{inspectShard.shard.splitStrategy || '-'}</span>
                 </Descriptions.Item>
@@ -2300,7 +2362,7 @@ export default function ExecutionMonitorTab({
                                       padding: '7px 10px',
                                       maxHeight: 150,
                                       overflow: 'auto',
-                                      fontSize: 11.5,
+                                      fontSize: 'var(--fs-2xs)',
                                     }}
                                   >
                                     {item.sqlPreview}

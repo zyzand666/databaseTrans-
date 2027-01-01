@@ -25,7 +25,7 @@ import {
   Tooltip,
   message,
 } from 'antd';
-import type { MenuProps } from 'antd';
+import type { InputRef, MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   AlertCircle,
@@ -75,6 +75,7 @@ import BusinessModuleModal from '../components/modules/BusinessModuleModal';
 import MoveModuleModal from '../components/modules/MoveModuleModal';
 import { getModuleColorMeta } from '../components/modules/moduleColors';
 import '../styles/modules.css';
+import '../styles/workspace-ux.css';
 
 interface Props {
   onInitDemo: () => Promise<void>;
@@ -232,6 +233,9 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null);
   const [purgingProjectId, setPurgingProjectId] = useState<string | null>(null);
   const [clearingRecycleBin, setClearingRecycleBin] = useState(false);
+  const [clearRecycleModalOpen, setClearRecycleModalOpen] = useState(false);
+  const [clearRecycleConfirmText, setClearRecycleConfirmText] = useState('');
+  const clearRecycleInputRef = useRef<InputRef>(null);
   const [recycleKeyword, setRecycleKeyword] = useState('');
   const keywordDebounceInitRef = useRef(true);
 
@@ -1417,6 +1421,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     try {
       await api.clearRecycleBin();
       message.success('已清空回收站');
+      setClearRecycleModalOpen(false);
+      setClearRecycleConfirmText('');
       await Promise.all([loadDeletedProjects(false), refreshSystemInfoOnly()]);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '清空回收站失败');
@@ -2709,7 +2715,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                   className="projects-batch-table"
                   rowKey="id"
                   loading={loading}
-                  scroll={{ x: 960 }}
+                  scroll={{ x: 1120 }}
                   dataSource={projects}
                   rowSelection={{
                     selectedRowKeys,
@@ -3059,8 +3065,10 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           </div>
         }
         open={Boolean(cloneSource)}
+        centered
         destroyOnHidden
-        width={640}
+        width="min(640px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         onCancel={() => {
           if (!cloning) setCloneSource(null);
         }}
@@ -3421,7 +3429,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         open={recycleOpen}
         destroyOnHidden
         onClose={() => setRecycleOpen(false)}
-        width={780}
+        width="min(780px, 92vw)"
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Trash2 size={16} strokeWidth={1.8} />
@@ -3450,25 +3458,19 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
             >
               刷新
             </Button>
-            <Popconfirm
-              title="确认清空回收站？"
-              description={`将永久物理删除回收站内全部 ${deletedProjects.length} 个已软删批次及其历史配置与执行记录，操作不可恢复！`}
-              okText="确认清空"
-              cancelText="取消"
-              okButtonProps={{ danger: true }}
+            <Button
+              size="small"
+              danger
+              icon={<Trash2 size={13} strokeWidth={1.8} />}
+              loading={clearingRecycleBin}
               disabled={deletedProjects.length === 0 || recycleLoading}
-              onConfirm={() => void handleClearRecycleBin()}
+              onClick={() => {
+                setClearRecycleConfirmText('');
+                setClearRecycleModalOpen(true);
+              }}
             >
-              <Button
-                size="small"
-                danger
-                icon={<Trash2 size={13} strokeWidth={1.8} />}
-                loading={clearingRecycleBin}
-                disabled={deletedProjects.length === 0 || recycleLoading}
-              >
-                清空回收站
-              </Button>
-            </Popconfirm>
+              清空回收站
+            </Button>
           </Space>
         }
       >
@@ -3575,6 +3577,137 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           />
         )}
       </Drawer>
+
+      {/* High-Risk Confirm Modal for Clearing Recycle Bin */}
+      {(() => {
+        const normalizedClear = clearRecycleConfirmText.trim().toUpperCase();
+        const clearConfirmed = normalizedClear === 'CLEAR';
+        const clearMismatch = normalizedClear.length > 0 && !'CLEAR'.startsWith(normalizedClear);
+        return (
+          <Modal
+            open={clearRecycleModalOpen}
+            centered
+            destroyOnHidden
+            zIndex={1120}
+            width="min(540px, 94vw)"
+            maskClosable={false}
+            closable={!clearingRecycleBin}
+            keyboard={!clearingRecycleBin}
+            styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
+            afterOpenChange={(opened) => {
+              if (opened) {
+                clearRecycleInputRef.current?.focus();
+              }
+            }}
+            onCancel={() => {
+              if (!clearingRecycleBin) {
+                setClearRecycleModalOpen(false);
+                setClearRecycleConfirmText('');
+              }
+            }}
+            title={
+              <Space size={8} style={{ color: 'var(--status-red-text)' }}>
+                <AlertTriangle size={17} strokeWidth={2} />
+                <span>高危操作二次确认：永久清空批次回收站</span>
+              </Space>
+            }
+            footer={
+              <Space size={8}>
+                <Button
+                  disabled={clearingRecycleBin}
+                  onClick={() => {
+                    setClearRecycleModalOpen(false);
+                    setClearRecycleConfirmText('');
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  danger
+                  type="primary"
+                  disabled={!clearConfirmed || deletedProjects.length === 0}
+                  loading={clearingRecycleBin}
+                  onClick={() => void handleClearRecycleBin()}
+                >
+                  确认永久清除全部 {deletedProjects.length} 个批次
+                </Button>
+              </Space>
+            }
+          >
+            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+              <Alert
+                type="error"
+                showIcon
+                message={`即将永久物理删除回收站内全部 ${deletedProjects.length} 个迁移批次及其关联的映射任务、历史版本快照与执行记录，操作不可回滚！`}
+              />
+
+              {deletedProjects.length > 0 && (
+                <div className="ws-confirm-preview-list">
+                  <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                    {deletedProjects.slice(0, 12).map((item) => (
+                      <div
+                        key={item.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          fontSize: 'var(--fs-xs)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontWeight: 550,
+                            color: 'var(--text-primary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {item.name}
+                        </span>
+                        <span className="mono" style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
+                          {item.projectCode} · {item.jobCount} 任务
+                        </span>
+                      </div>
+                    ))}
+                    {deletedProjects.length > 12 && (
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
+                        ... 以及其余 <span className="mono">{deletedProjects.length - 12}</span> 个已删除批次
+                      </div>
+                    )}
+                  </Space>
+                </div>
+              )}
+
+              <div>
+                <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', marginBottom: 6 }}>
+                  请输入确认词 <span className="code-inline">CLEAR</span> 以解锁清空按钮：
+                </div>
+                <Input
+                  ref={clearRecycleInputRef}
+                  className="mono"
+                  value={clearRecycleConfirmText}
+                  disabled={clearingRecycleBin}
+                  status={clearMismatch ? 'error' : undefined}
+                  placeholder="输入 CLEAR 确认永久清空回收站"
+                  onChange={(e) => setClearRecycleConfirmText(e.target.value)}
+                  onPressEnter={() => {
+                    if (clearConfirmed && deletedProjects.length > 0 && !clearingRecycleBin) {
+                      void handleClearRecycleBin();
+                    }
+                  }}
+                />
+                {clearMismatch && (
+                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)', marginTop: 4 }}>
+                    确认词不匹配，请准确输入 CLEAR（不区分大小写）
+                  </div>
+                )}
+              </div>
+            </Space>
+          </Modal>
+        );
+      })()}
     </div>
   );
 }

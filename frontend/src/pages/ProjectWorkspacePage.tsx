@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Drawer, Dropdown, Empty, Input, Popconfirm, Result, Space, Spin, Table, Tooltip, message } from 'antd';
-import { ArrowLeft, ArrowRight, Check, ChevronDown, Gauge, Hash, Layers, Pencil, RefreshCw, RotateCcw, ScanSearch, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, Gauge, Hash, Pencil, RefreshCw, RotateCcw, ScanSearch, Wrench, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   MigBusinessModule,
@@ -15,6 +15,7 @@ import type {
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { getModuleColorMeta } from '../components/modules/moduleColors';
 import '../styles/modules.css';
+import '../styles/workspace-ux.css';
 
 const PreImportTab = lazy(() => import('../components/workspace/PreImportTab'));
 const DagOrchestrationTab = lazy(() => import('../components/workspace/DagOrchestrationTab'));
@@ -58,17 +59,6 @@ function sortSiblingBatches(list: MigProject[]): MigProject[] {
   });
 }
 
-function formatShortSiblingLabel(name: string): string {
-  const trimmed = (name || '').trim();
-  if (trimmed.length <= 18) return trimmed;
-  const splitIdx = trimmed.indexOf('·');
-  if (splitIdx > 1) {
-    const head = trimmed.slice(0, splitIdx).trim();
-    if (head.length >= 2) return head;
-  }
-  return trimmed;
-}
-
 export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const { projectId } = useParams<{ projectId: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -100,6 +90,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const [projectNameDraft, setProjectNameDraft] = useState('');
   const [savingProjectName, setSavingProjectName] = useState(false);
   const [dirtyTargetTableHint, setDirtyTargetTableHint] = useState<string | undefined>(undefined);
+  const [dirtyOpenNonce, setDirtyOpenNonce] = useState(0);
   const [telemetry, setTelemetry] = useState<{
     loaded: boolean;
     totalJobs: number;
@@ -144,11 +135,33 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
 
   const handleOpenRowXRay = useCallback(
     (targetTable?: string, pkValue?: string, lookupBy?: 'SOURCE_PK' | 'TARGET_PK') => {
+      setWatermarkOpen(false);
       setRowXRayInit({ targetTable, pkValue, lookupBy });
       setRowXRayOpen(true);
     },
     []
   );
+
+  // Add stepped elevation class when RowXRayDrawer opens above another active drawer (e.g., DirtyAndVerifyTab fix/bucket/diff drawers)
+  useEffect(() => {
+    if (!rowXRayOpen) {
+      document.body.classList.remove('ws-xray-stacked');
+      return;
+    }
+    const checkStacked = () => {
+      const openDrawers = document.querySelectorAll('.ant-drawer-open');
+      if (openDrawers.length > 1) {
+        document.body.classList.add('ws-xray-stacked');
+      } else {
+        document.body.classList.remove('ws-xray-stacked');
+      }
+    };
+    const timer = window.setTimeout(checkStacked, 40);
+    return () => {
+      window.clearTimeout(timer);
+      document.body.classList.remove('ws-xray-stacked');
+    };
+  }, [rowXRayOpen]);
 
   const loadWatermarks = useCallback(async () => {
     if (!projectId) return;
@@ -275,6 +288,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     setWatermarks([]);
     setRenamingProject(false);
     setDirtyTargetTableHint(undefined);
+    setDirtyOpenNonce(0);
     setActiveBatchId(urlBatchId);
     setVisitedTabs({
       prepare: resolvedTab === 'prepare',
@@ -332,6 +346,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
   const handleOpenDirtyAndVerify = useCallback(
     (bid: string, targetTable?: string) => {
       setDirtyTargetTableHint(targetTable);
+      setDirtyOpenNonce((n) => n + 1);
       switchTab('verify', bid);
     },
     [switchTab]
@@ -409,7 +424,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
                 <span
                   className="mono"
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--fs-2xs)',
                     fontWeight: 600,
                     color: isCurrent ? 'var(--brand-text)' : 'var(--text-subtle)',
                     flexShrink: 0,
@@ -480,6 +495,11 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     ? `/projects?moduleId=${encodeURIComponent(currentModule.id)}`
     : '/projects?moduleId=UNGROUPED';
   const currentSiblingIdx = siblings.findIndex((s) => s.id === project.id);
+  const prevSibling = currentSiblingIdx > 0 ? siblings[currentSiblingIdx - 1] : null;
+  const nextSibling =
+    currentSiblingIdx >= 0 && currentSiblingIdx < siblings.length - 1
+      ? siblings[currentSiblingIdx + 1]
+      : null;
   const currentBatchOrder =
     project.sortOrder && project.sortOrder > 0
       ? project.sortOrder
@@ -487,20 +507,37 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
         ? currentSiblingIdx + 1
         : null;
 
+  const batchToolMenuItems = [
+    {
+      key: 'table-seq',
+      icon: <Hash size={14} strokeWidth={1.9} />,
+      label: (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, minWidth: 210 }}>
+          <span>业务序列表配置</span>
+          {tableSeqEnabled ? (
+            <StatusPill tone="green" mono>
+              {tableSeqTableName || '已启用'}
+            </StatusPill>
+          ) : (
+            <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>未启用</span>
+          )}
+        </div>
+      ),
+      onClick: () => setTableSeqOpen(true),
+    },
+    {
+      key: 'watermarks',
+      icon: <Gauge size={14} strokeWidth={1.8} />,
+      label: '增量同步水位线管理',
+      onClick: handleOpenWatermarks,
+    },
+  ];
+
   return (
     <div>
       {/* Workspace Header */}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: siblings.length > 1 ? 12 : 16,
-          flexWrap: 'wrap',
-          gap: 12,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+      <div className="ws-header-bar">
+        <div className="ws-header-left">
           <Button
             size="small"
             icon={<ArrowLeft size={14} strokeWidth={1.8} />}
@@ -610,24 +647,75 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               </StatusPill>
             )}
             {siblings.length > 1 && (
-              <Dropdown trigger={['click']} menu={{ items: siblingMenuItems }}>
-                <Button size="small" icon={<Layers size={12} strokeWidth={1.9} />}>
-                  <span>切换批次 ({siblings.length})</span>
-                  <ChevronDown size={12} strokeWidth={2} style={{ marginLeft: 2, verticalAlign: '-1px' }} />
-                </Button>
-              </Dropdown>
+              <div className="ws-batch-switcher" role="group" aria-label="同模块批次快切">
+                <Tooltip
+                  title={
+                    prevSibling
+                      ? `上一批：${prevSibling.name}`
+                      : '已是当前分组第一批'
+                  }
+                >
+                  <button
+                    type="button"
+                    className="ws-batch-switcher-nav"
+                    aria-label="切换至上一批"
+                    disabled={!prevSibling}
+                    onClick={() => prevSibling && handleSwitchSibling(prevSibling.id)}
+                  >
+                    <ChevronLeft size={14} strokeWidth={2} />
+                  </button>
+                </Tooltip>
+                <Dropdown trigger={['click']} menu={{ items: siblingMenuItems }}>
+                  <button
+                    type="button"
+                    className="ws-batch-switcher-trigger"
+                    title={`当前为同模块第 ${currentSiblingIdx + 1} / ${siblings.length} 批，点击展开切换`}
+                  >
+                    <span className="ws-batch-switcher-idx mono">
+                      #{currentBatchOrder ?? currentSiblingIdx + 1}/{siblings.length}
+                    </span>
+                    <span className="ws-batch-switcher-name">切换批次</span>
+                    <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, color: 'var(--text-subtle)' }} />
+                  </button>
+                </Dropdown>
+                <Tooltip
+                  title={
+                    nextSibling
+                      ? `下一批：${nextSibling.name}`
+                      : '已是当前分组最后一批'
+                  }
+                >
+                  <button
+                    type="button"
+                    className="ws-batch-switcher-nav"
+                    aria-label="切换至下一批"
+                    disabled={!nextSibling}
+                    onClick={() => nextSibling && handleSwitchSibling(nextSibling.id)}
+                  >
+                    <ChevronRight size={14} strokeWidth={2} />
+                  </button>
+                </Tooltip>
+              </div>
             )}
           </div>
         </div>
 
-        <Space size={6} wrap>
-          <StatusPill tone="neutral" mono>
-            来源库 · {srcMetaLabel}
-          </StatusPill>
-          <ArrowRight size={13} color="var(--text-subtle)" />
-          <StatusPill tone="green" mono>
-            目标库 · {tgtMetaLabel}
-          </StatusPill>
+        <div className="ws-header-right">
+          <Tooltip title={`来源库：${srcMetaLabel}`}>
+            <span style={{ display: 'inline-flex' }}>
+              <StatusPill tone="neutral" mono className="ws-ds-pill">
+                <span className="ws-ds-pill-text">源 · {srcMetaLabel}</span>
+              </StatusPill>
+            </span>
+          </Tooltip>
+          <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+          <Tooltip title={`目标库：${tgtMetaLabel}`}>
+            <span style={{ display: 'inline-flex' }}>
+              <StatusPill tone="green" mono className="ws-ds-pill">
+                <span className="ws-ds-pill-text">目 · {tgtMetaLabel}</span>
+              </StatusPill>
+            </span>
+          </Tooltip>
           <Tooltip title="输入任意老表或新表主键，毫秒级点查全链路清洗/字典/公式变换轨迹与理论值/实际值 Diff">
             <Button
               size="small"
@@ -643,91 +731,35 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               单条数据 X 光
             </Button>
           </Tooltip>
-          <Tooltip
-            title={
-              tableSeqEnabled
-                ? `已启用业务序列表「${tableSeqTableName}」，可在映射表达式中直接使用 tableSeq('CODE') 自动带前缀与补零，迁完自动回写`
-                : '配置新库公共序列表（支持前缀列与编码位数列自动补零），迁完后自动回写序列表'
-            }
-          >
-            <Button
-              size="small"
-              icon={<Hash size={13} strokeWidth={1.9} />}
-              onClick={() => setTableSeqOpen(true)}
-              style={
+          <Dropdown trigger={['click']} placement="bottomRight" menu={{ items: batchToolMenuItems }}>
+            <Tooltip
+              title={
                 tableSeqEnabled
-                  ? {
-                      borderColor: 'var(--status-green-border, #a7f3d0)',
-                      background: 'var(--status-green-soft, #ecfdf5)',
-                      color: 'var(--status-green-text, #047857)',
-                      fontWeight: 550,
-                    }
-                  : undefined
+                  ? `批次工具（已启用业务序列表：${tableSeqTableName}；含增量水位线管理）`
+                  : '批次工具：配置业务序列表与管理增量同步水位线'
               }
             >
-              {tableSeqEnabled ? (
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <span>业务序列表 ·</span>
-                  <span
-                    className="mono"
-                    style={{
-                      maxWidth: 140,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      display: 'inline-block',
-                      verticalAlign: 'bottom',
-                    }}
-                  >
-                    {tableSeqTableName}
-                  </span>
+              <Button size="small" icon={<Wrench size={13} strokeWidth={1.8} />}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span>批次工具</span>
+                  {tableSeqEnabled && (
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        background: 'var(--status-green)',
+                        display: 'inline-block',
+                      }}
+                    />
+                  )}
+                  <ChevronDown size={12} strokeWidth={2} />
                 </span>
-              ) : (
-                '业务序列表'
-              )}
-            </Button>
-          </Tooltip>
-          <Tooltip title="查看并管理当前批次下所有任务的增量同步水位线，支持一键重置重跑">
-            <Button
-              size="small"
-              icon={<Gauge size={13} strokeWidth={1.8} />}
-              onClick={handleOpenWatermarks}
-            >
-              增量水位线
-            </Button>
-          </Tooltip>
-        </Space>
-      </div>
-
-      {/* Sibling Batches Quick Switch Strip (when module has multiple batches) */}
-      {siblings.length > 1 && (
-        <div className="workspace-siblings-strip" aria-label="同模块批次快切">
-          <span className="workspace-siblings-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            {moduleColor && <span className="mod-color-dot" style={{ background: moduleColor.hex }} />}
-            <span>{currentModule ? `${currentModule.name} · 同模块快切：` : '未分组批次快切：'}</span>
-          </span>
-          {siblings.map((s, idx) => {
-            const order = s.sortOrder && s.sortOrder > 0 ? s.sortOrder : idx + 1;
-            const isCurrent = s.id === project.id;
-            return (
-              <Tooltip key={s.id} title={`#${order} ${s.name}${s.projectCode ? ` (${s.projectCode})` : ''}`}>
-                <button
-                  type="button"
-                  className={`workspace-sibling-btn${isCurrent ? ' is-active' : ''}`}
-                  onClick={() => handleSwitchSibling(s.id)}
-                >
-                  <span className="mono" style={{ opacity: isCurrent ? 0.92 : 0.72, flexShrink: 0 }}>
-                    #{order}
-                  </span>
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {formatShortSiblingLabel(s.name)}
-                  </span>
-                </button>
-              </Tooltip>
-            );
-          })}
+              </Button>
+            </Tooltip>
+          </Dropdown>
         </div>
-      )}
+      </div>
 
       {/* Unified 4-Stage Pipeline Stepper with Live Telemetry Badges */}
       <div className="geist-stepper" role="tablist" aria-label="迁移工作台阶段导航">
@@ -839,15 +871,18 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               onOpenDirtyAndVerify={handleOpenDirtyAndVerify}
             />
           )}
-          {activeTab === 'verify' && (
-            <DirtyAndVerifyTab
-              project={project}
-              selectedBatchId={activeBatchId}
-              onSelectBatch={handleSelectVerifyBatch}
-              initialTableFilter={dirtyTargetTableHint}
-              onConsumeInitialTableFilter={() => setDirtyTargetTableHint(undefined)}
-              onOpenRowXRay={handleOpenRowXRay}
-            />
+          {visitedTabs.verify && (
+            <div style={{ display: activeTab === 'verify' ? 'block' : 'none' }}>
+              <DirtyAndVerifyTab
+                project={project}
+                selectedBatchId={activeBatchId}
+                onSelectBatch={handleSelectVerifyBatch}
+                initialTableFilter={dirtyTargetTableHint}
+                openDirtyNonce={dirtyOpenNonce}
+                onConsumeInitialTableFilter={() => setDirtyTargetTableHint(undefined)}
+                onOpenRowXRay={handleOpenRowXRay}
+              />
+            </div>
           )}
         </Suspense>
       </div>

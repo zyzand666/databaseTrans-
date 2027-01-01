@@ -21,7 +21,9 @@ import {
   Typography,
   message,
 } from 'antd';
+import type { InputRef } from 'antd';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowRight,
   Check,
@@ -55,6 +57,7 @@ import type {
   RiskItem,
 } from '../../types/migrator';
 import { KpiCard, StatusPill } from '../ui/GeistUI';
+import '../../styles/workspace-ux.css';
 
 const DdlMigrationModal = lazy(() => import('./DdlMigrationModal'));
 const ChaosScannerDrawer = lazy(() => import('./ChaosScannerDrawer'));
@@ -167,6 +170,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const [importType, setImportType] = useState<'BYPASS' | 'ORACLE_IMPDP_LOCAL' | 'ORACLE_IMPDP_SSH'>(
     'BYPASS'
   );
+  const [importConfigExpanded, setImportConfigExpanded] = useState(false);
   const [schemas, setSchemas] = useState<string[]>([]);
   const [schemasLoading, setSchemasLoading] = useState(false);
   const schemasLoadedDsIdRef = useRef<string | null>(null);
@@ -201,6 +205,8 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const [cleanupSchemaTables, setCleanupSchemaTables] = useState<string[]>([]);
   const [cleanupSchemaLoading, setCleanupSchemaLoading] = useState(false);
   const [cleanupSelectedTables, setCleanupSelectedTables] = useState<string[]>([]);
+  const [cleanupDropConfirmText, setCleanupDropConfirmText] = useState('');
+  const cleanupDropInputRef = useRef<InputRef>(null);
   const [cleaningTables, setCleaningTables] = useState(false);
 
   const activeLogJobIdRef = useRef<string | null>(null);
@@ -271,6 +277,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     setLogLines([]);
     setShowAllJobs(false);
     setImportType('BYPASS');
+    setImportConfigExpanded(false);
     setSchemas([]);
     setPrecheck(readPersistedPrecheck(project.id));
     setChaosReport(readPersistedChaos(project.id));
@@ -281,6 +288,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
     setIgnoredSourceTables(parseIgnoredTablesFromConfig(project.globalConfigJson));
     setCleanupTargetJob(null);
     setCleanupSelectedTables([]);
+    setCleanupDropConfirmText('');
     schemasLoadedDsIdRef.current = null;
     form.setFieldsValue({
       importType: 'BYPASS',
@@ -421,6 +429,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
   const handleOpenCleanupModal = async (job: MigPreimportJob) => {
     setCleanupTargetJob(job);
     setCleanupSelectedTables([]);
+    setCleanupDropConfirmText('');
     setCleanupSchemaTables([]);
     setCleanupSchemaLoading(true);
     try {
@@ -438,6 +447,10 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
       message.warning('请至少选择或输入一张需要清理的临时表');
       return;
     }
+    if (cleanupDropConfirmText.trim().toUpperCase() !== 'DROP') {
+      message.warning('请输入确认词 DROP 后再执行清理');
+      return;
+    }
     setCleaningTables(true);
     try {
       const res = await api.cleanupPreimportTables(cleanupTargetJob.id, cleanupSelectedTables);
@@ -450,6 +463,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
       }
       setCleanupTargetJob(null);
       setCleanupSelectedTables([]);
+      setCleanupDropConfirmText('');
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '清理前置导入临时表失败');
     } finally {
@@ -626,18 +640,97 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
 
   const displayedJobs = showAllJobs ? jobs : jobs.slice(0, 5);
   const isLiveStreaming = activeJobStatus === 'RUNNING' || activeJobStatus === 'PENDING';
+  const isCompactBypass =
+    importType === 'BYPASS' && jobs.length === 0 && !loadingJobs && !importConfigExpanded;
+
+  const normalizedDropConfirm = cleanupDropConfirmText.trim().toUpperCase();
+  const dropConfirmed = normalizedDropConfirm === 'DROP';
+  const dropMismatch =
+    normalizedDropConfirm.length > 0 && !'DROP'.startsWith(normalizedDropConfirm);
 
   return (
-    <Row gutter={16}>
-      <Col xs={24} lg={12}>
+    <div>
+      {isCompactBypass && (
+        <div className="ws-preimport-bypass-bar">
+          <Form form={form} layout="inline" size="small" className="ws-preimport-bypass-left">
+            <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+              1. 老库接入
+            </span>
+            <StatusPill tone="neutral" mono>
+              {sourceDs?.dbType || 'ORACLE'}
+            </StatusPill>
+            <StatusPill tone="green" dot>
+              直连已有库表
+            </StatusPill>
+            <Form.Item
+              name="targetSchema"
+              label="老库模式"
+              style={{ marginBottom: 0 }}
+              rules={[{ required: true, whitespace: true, message: '请选择或输入模式名' }]}
+            >
+              <AutoComplete
+                allowClear
+                style={{ width: 220 }}
+                options={schemas.map((s) => ({ value: s }))}
+                filterOption={(inputValue, option) =>
+                  String(option?.value || '')
+                    .toUpperCase()
+                    .includes(inputValue.trim().toUpperCase())
+                }
+                onFocus={ensureSchemasLoaded}
+              >
+                <Input
+                  className="mono"
+                  placeholder={schemasLoading ? '加载 Schema...' : '老库 Schema 名称'}
+                />
+              </AutoComplete>
+            </Form.Item>
+            <Button
+              size="small"
+              icon={<CloudUpload size={13} strokeWidth={1.8} />}
+              loading={starting}
+              onClick={handleStartPreimport}
+            >
+              确认绑定已有 Schema
+            </Button>
+          </Form>
+          <div className="ws-preimport-bypass-right">
+            <Button
+              size="small"
+              icon={<ChevronDown size={13} strokeWidth={1.9} />}
+              onClick={() => {
+                setImportConfigExpanded(true);
+                ensureSchemasLoaded();
+              }}
+            >
+              {isNonOracle ? '展开老库接入配置' : '导入 .dmp 备份 / 展开配置'}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <Row gutter={16}>
+      {!isCompactBypass && (
+      <Col xs={24} lg={importType === 'BYPASS' ? 8 : 10}>
         <Card
           title="1. 准备老库数据（直连或导入 Oracle 备份文件）"
           size="small"
           style={{ marginBottom: 16 }}
           extra={
-            <StatusPill tone="neutral" mono>
-              {sourceDs?.dbType || 'ORACLE'}
-            </StatusPill>
+            <Space size={6}>
+              <StatusPill tone="neutral" mono>
+                {sourceDs?.dbType || 'ORACLE'}
+              </StatusPill>
+              {importType === 'BYPASS' && jobs.length === 0 && (
+                <Button
+                  size="small"
+                  icon={<ChevronUp size={12} strokeWidth={2} />}
+                  onClick={() => setImportConfigExpanded(false)}
+                >
+                  收起
+                </Button>
+              )}
+            </Space>
           }
         >
           <Alert
@@ -1110,8 +1203,9 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
           )}
         </Card>
       </Col>
+      )}
 
-      <Col xs={24} lg={12}>
+      <Col xs={24} lg={isCompactBypass ? 24 : importType === 'BYPASS' ? 16 : 14}>
         <Card
           title="2. 迁移前风险检查（表结构差异 + 数据极值雷区）"
           size="small"
@@ -1138,76 +1232,68 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
         >
           {precheck ? (
             <>
-              <Row gutter={[10, 10]} style={{ marginBottom: 14 }}>
-                <Col xs={12} sm={6}>
+              <div className="geist-kpi-grid is-compact">
+                <KpiCard
+                  label="来源库表数"
+                  value={precheck.sourceTableCount.toLocaleString()}
+                  dotTone="neutral"
+                />
+                <KpiCard
+                  label="目标已建表"
+                  value={precheck.targetTableCount.toLocaleString()}
+                  dotTone="green"
+                />
+                <div
+                  role="button"
+                  tabIndex={0}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setPrecheckViewTab('structure')}
+                  onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('structure')}
+                >
                   <KpiCard
-                    label="来源库表数"
-                    value={precheck.sourceTableCount.toLocaleString()}
-                    dotTone="neutral"
+                    label="表结构风险"
+                    value={precheck.risks.length.toLocaleString()}
+                    dotTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
+                    valueTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
                   />
-                </Col>
-                <Col xs={12} sm={6}>
+                </div>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setPrecheckViewTab('chaos')}
+                  onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('chaos')}
+                >
                   <KpiCard
-                    label="目标已建表"
-                    value={precheck.targetTableCount.toLocaleString()}
-                    dotTone="green"
+                    label="数据极值雷区"
+                    value={
+                      chaosReport
+                        ? chaosReport.scannedTables === 0
+                          ? '待建任务'
+                          : chaosReport.totalRisks.toLocaleString()
+                        : '-'
+                    }
+                    dotTone={
+                      !chaosReport || chaosReport.scannedTables === 0
+                        ? 'neutral'
+                        : chaosReport.highRiskCount > 0
+                          ? 'red'
+                          : chaosReport.totalRisks > 0
+                            ? 'amber'
+                            : 'green'
+                    }
+                    valueTone={
+                      !chaosReport || chaosReport.scannedTables === 0
+                        ? 'default'
+                        : chaosReport.highRiskCount > 0
+                          ? 'red'
+                          : chaosReport.totalRisks > 0
+                            ? 'amber'
+                            : 'green'
+                    }
                   />
-                </Col>
-                <Col xs={12} sm={6}>
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setPrecheckViewTab('structure')}
-                    onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('structure')}
-                  >
-                    <KpiCard
-                      label="表结构风险"
-                      value={precheck.risks.length.toLocaleString()}
-                      dotTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
-                      valueTone={riskCounts.error > 0 ? 'red' : precheck.risks.length > 0 ? 'amber' : 'green'}
-                    />
-                  </div>
-                </Col>
-                <Col xs={12} sm={6}>
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setPrecheckViewTab('chaos')}
-                    onKeyDown={(e) => e.key === 'Enter' && setPrecheckViewTab('chaos')}
-                  >
-                    <KpiCard
-                      label="数据极值雷区"
-                      value={
-                        chaosReport
-                          ? chaosReport.scannedTables === 0
-                            ? '待建任务'
-                            : chaosReport.totalRisks.toLocaleString()
-                          : '-'
-                      }
-                      dotTone={
-                        !chaosReport || chaosReport.scannedTables === 0
-                          ? 'neutral'
-                          : chaosReport.highRiskCount > 0
-                            ? 'red'
-                            : chaosReport.totalRisks > 0
-                              ? 'amber'
-                              : 'green'
-                      }
-                      valueTone={
-                        !chaosReport || chaosReport.scannedTables === 0
-                          ? 'default'
-                          : chaosReport.highRiskCount > 0
-                            ? 'red'
-                            : chaosReport.totalRisks > 0
-                              ? 'amber'
-                              : 'green'
-                      }
-                    />
-                  </div>
-                </Col>
-              </Row>
+                </div>
+              </div>
 
               <div
                 style={{
@@ -1482,7 +1568,7 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                             <div className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
                               {r.targetTable}.{r.targetColumn}
                             </div>
-                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                            <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                               源：{r.sourceTable}.{r.sourceColumn}
                             </div>
                           </div>
@@ -1591,29 +1677,44 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
 
       <Modal
         open={!!cleanupTargetJob}
+        centered
+        destroyOnHidden
+        maskClosable={false}
+        closable={!cleaningTables}
+        keyboard={!cleaningTables}
+        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
         onCancel={() => {
           if (!cleaningTables) {
             setCleanupTargetJob(null);
             setCleanupSelectedTables([]);
+            setCleanupDropConfirmText('');
           }
         }}
         onOk={() => void handleConfirmCleanupTables()}
         confirmLoading={cleaningTables}
-        okText="确认 DROP 清理临时表"
-        okButtonProps={{ danger: true, disabled: cleanupSelectedTables.length === 0 }}
+        okText={`确认 DROP 清理${cleanupSelectedTables.length > 0 ? ` (${cleanupSelectedTables.length} 张表)` : ''}`}
+        okButtonProps={{
+          danger: true,
+          disabled: cleanupSelectedTables.length === 0 || !dropConfirmed,
+        }}
         cancelText="取消"
-        width="min(560px, 92vw)"
-        title="清理前置导入临时表 (DROP TABLE)"
+        width="min(560px, 94vw)"
+        title={
+          <Space size={8} style={{ color: 'var(--status-red-text)' }}>
+            <AlertTriangle size={17} strokeWidth={2} />
+            <span>高危操作确认：清理前置导入临时表 (DROP TABLE)</span>
+          </Space>
+        }
       >
         {cleanupTargetJob && (
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
             <Alert
               type="error"
               showIcon
-              message={`高危操作：将在模式「${cleanupTargetJob.targetSchema}」中对所选表执行 DROP TABLE，数据删除后不可恢复，请仅勾选确认不再需要的中转临时表。`}
+              message={`高危操作：将在模式「${cleanupTargetJob.targetSchema}」中对所选表执行 DROP TABLE，表结构与数据删除后不可回滚，请仅勾选确认不再需要的中转临时表。`}
             />
             <div className="form-section-group" style={{ marginBottom: 0 }}>
-              <div className="form-section-title">待清理临时表清单</div>
+              <div className="form-section-title">1. 待清理临时表清单</div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
                 选择要清理的表（支持下拉检索或直接输入表名回车添加）：
               </div>
@@ -1633,9 +1734,34 @@ export default function PreImportTab({ project, sourceDs, active = true, onGoToD
                 options={cleanupSchemaTables.map((t) => ({ value: t, label: t }))}
               />
             </div>
+            <div>
+              <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', marginBottom: 6 }}>
+                2. 请输入确认词 <span className="code-inline">DROP</span> 以解锁清理按钮：
+              </div>
+              <Input
+                ref={cleanupDropInputRef}
+                className="mono"
+                value={cleanupDropConfirmText}
+                disabled={cleaningTables}
+                status={dropMismatch ? 'error' : undefined}
+                placeholder="输入 DROP 确认执行 DROP TABLE"
+                onChange={(e) => setCleanupDropConfirmText(e.target.value)}
+                onPressEnter={() => {
+                  if (cleanupSelectedTables.length > 0 && dropConfirmed && !cleaningTables) {
+                    void handleConfirmCleanupTables();
+                  }
+                }}
+              />
+              {dropMismatch && (
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-red-text)', marginTop: 4 }}>
+                  确认词不匹配，请准确输入 DROP（不区分大小写）
+                </div>
+              )}
+            </div>
           </Space>
         )}
       </Modal>
-    </Row>
+      </Row>
+    </div>
   );
 }
