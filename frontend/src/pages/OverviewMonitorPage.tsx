@@ -1207,6 +1207,15 @@ export default function OverviewMonitorPage() {
     return cols;
   }, [domainColorById, goConfig, goMonitor, goVerify, presentationMode, serverClockOffsetMs]);
 
+  const focusedDomainKey = useMemo(() => {
+    if (batchFocusId) {
+      const target = allItems.find((i) => String(i.projectId) === batchFocusId);
+      if (target) return normalizeId(target.moduleId) ?? UNGROUPED_KEY;
+    }
+    if (moduleFilter !== 'ALL') return moduleFilter;
+    return null;
+  }, [batchFocusId, allItems, moduleFilter]);
+
   if (loading && !data) {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 360 }}>
@@ -1253,15 +1262,6 @@ export default function OverviewMonitorPage() {
     metrics.bBlocked > 0 || totalPendingDirty > 0 || metrics.diffVerifyBatches > 0 || totalPendingReviews > 0;
 
   const hasOverflowDomains = domainBuckets.length > MAX_VISIBLE_DOMAINS;
-  const focusedDomainKey = useMemo(() => {
-    if (batchFocusId) {
-      const target = allItems.find((i) => String(i.projectId) === batchFocusId);
-      if (target) return normalizeId(target.moduleId) ?? UNGROUPED_KEY;
-    }
-    if (moduleFilter !== 'ALL') return moduleFilter;
-    return null;
-  }, [batchFocusId, allItems, moduleFilter]);
-
   const focusedDomainInOverflow =
     hasOverflowDomains &&
     focusedDomainKey !== null &&
