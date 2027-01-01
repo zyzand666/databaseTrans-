@@ -461,7 +461,8 @@ function InlineDepsEditor({
           maxWidth: '100%',
           overflow: 'hidden',
           cursor: 'pointer',
-          padding: '2px 5px',
+          padding: '1px 4px',
+          marginLeft: -4,
           borderRadius: 6,
           background: hovered || open ? 'var(--bg-hover)' : 'transparent',
           outline: focusVisible ? '2px solid var(--accent-blue)' : 'none',
@@ -477,7 +478,7 @@ function InlineDepsEditor({
                 key={d}
                 tone="neutral"
                 style={{
-                  maxWidth: 126,
+                  maxWidth: 112,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
@@ -499,8 +500,8 @@ function InlineDepsEditor({
             );
           })
         ) : (
-          <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>
-            无（波次 <span className="mono">1</span>）
+          <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)', whiteSpace: 'nowrap' }}>
+            无前置依赖
           </span>
         )}
         <Link2
@@ -1389,7 +1390,6 @@ export default function DagOrchestrationTab({
       {
         title: '任务名称 / 编码',
         dataIndex: 'jobName',
-        width: 215,
         render: (v: string, r: MigMappingJob) => {
           const summary = jobSummaryMap.get(r.id);
           const sourceLabel = summary?.sourceLabel || '';
@@ -1473,9 +1473,11 @@ export default function DagOrchestrationTab({
                   alignItems: 'center',
                   gap: 6,
                   marginTop: 2,
+                  minWidth: 0,
+                  overflow: 'hidden',
                 }}
               >
-                <span>{r.jobCode}</span>
+                <span style={{ flexShrink: 0 }}>{r.jobCode}</span>
                 {sourceLabel && targetLabels.length > 0 ? (
                   <Tooltip title={`${sourceLabel} → ${targetLabels.join(', ')}`}>
                     <span
@@ -1484,7 +1486,8 @@ export default function DagOrchestrationTab({
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
-                        maxWidth: 125,
+                        minWidth: 0,
+                        flex: '1 1 auto',
                       }}
                     >
                       · {sourceLabel} → {targetLabels.join(', ')}
@@ -1498,7 +1501,8 @@ export default function DagOrchestrationTab({
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
-                        maxWidth: 135,
+                        minWidth: 0,
+                        flex: '1 1 auto',
                       }}
                     >
                       · {sourceLabel} → 待选目标表
@@ -1513,14 +1517,14 @@ export default function DagOrchestrationTab({
       {
         title: '迁移模式 / 策略',
         dataIndex: 'mappingType',
-        width: 182,
+        width: 146,
         render: (t: string, r: MigMappingJob) => {
           const isTruncate = Boolean(
             r.preCleanModeSummary && r.preCleanModeSummary.toUpperCase().includes('TRUNCATE')
           );
           const { preCount: preSqlCount, postCount: postSqlCount } = getJobCleanSqlCounts(r);
           return (
-            <Space size={4} wrap>
+            <Space size={[4, 4]} wrap>
               <StatusPill tone={MAPPING_TONE[t] || 'neutral'}>
                 {formatMappingType(t)}
               </StatusPill>
@@ -1622,7 +1626,7 @@ export default function DagOrchestrationTab({
       {
         title: '最近执行',
         key: 'lastRun',
-        width: 190,
+        width: 112,
         render: (_: unknown, r: MigMappingJob) => {
           if (!r.lastRunStatus) {
             return <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>未执行</span>;
@@ -1648,75 +1652,83 @@ export default function DagOrchestrationTab({
                   : st === 'PARTIAL_FAIL'
                     ? '部分失败'
                     : st;
-          const fullText = `${label}${
+          const rowsText =
             typeof r.lastWriteRows === 'number'
-              ? ` · ${r.lastWriteRows.toLocaleString()}行`
-              : ''
-          }`;
+              ? `${r.lastWriteRows.toLocaleString()} 行`
+              : null;
+          const fullText = rowsText ? `${label} · ${rowsText}` : label;
           return (
             <Tooltip title={fullText}>
-              <span style={{ display: 'inline-flex', maxWidth: '100%' }}>
-                <StatusPill
-                  tone={tone}
-                  dot
-                  pulse={st === 'RUNNING'}
-                  mono
-                  style={{ maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                >
-                  {fullText}
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 3, minWidth: 0 }}>
+                <StatusPill tone={tone} dot pulse={st === 'RUNNING'} style={{ whiteSpace: 'nowrap' }}>
+                  {label}
                 </StatusPill>
-              </span>
+                {rowsText && (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 'calc(var(--fs-xs) - 1px)',
+                      color: 'var(--text-muted)',
+                      whiteSpace: 'nowrap',
+                      maxWidth: '100%',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {rowsText}
+                  </span>
+                )}
+              </div>
             </Tooltip>
           );
         },
       },
       {
-        title: '波次',
-        key: 'wave',
-        width: 92,
+        title: '波次 / 前置依赖',
+        key: 'waveAndDeps',
+        width: 128,
         render: (_: unknown, r: MigMappingJob) => {
           const w = waveMap.get(r.jobCode) || 1;
           return (
-            <StatusPill tone={w === 1 ? 'green' : 'blue'} mono style={{ whiteSpace: 'nowrap' }}>
-              波次 {w}
-            </StatusPill>
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 3, minWidth: 0 }}>
+              <StatusPill tone={w === 1 ? 'green' : 'blue'} mono style={{ whiteSpace: 'nowrap' }}>
+                波次 {w}
+              </StatusPill>
+              <InlineDepsEditor
+                job={r}
+                allJobs={jobs}
+                parsedDepMap={parsedDepMap}
+                jobCodeToName={jobCodeToName}
+                onSave={handleSaveInlineDeps}
+              />
+            </div>
           );
         },
       },
       {
-        title: '前置依赖任务',
-        dataIndex: 'dependsOnJson',
-        width: 165,
-        render: (_: unknown, r: MigMappingJob) => (
-          <InlineDepsEditor
-            job={r}
-            allJobs={jobs}
-            parsedDepMap={parsedDepMap}
-            jobCodeToName={jobCodeToName}
-            onSave={handleSaveInlineDeps}
-          />
-        ),
-      },
-      {
-        title: '版本',
-        dataIndex: 'version',
-        width: 56,
-        render: (v: number) => <span className="mono">v{v}</span>,
-      },
-      {
-        title: '创建时间',
+        title: '版本 / 创建',
         dataIndex: 'createdAt',
-        width: 148,
-        render: (v?: string) => {
+        width: 108,
+        render: (v: string | undefined, r: MigMappingJob) => {
           const full = v ? v.replace('T', ' ').slice(0, 19) : '-';
+          const datePart = v ? full.slice(0, 10) : '-';
+          const timePart = v ? full.slice(11, 16) : '';
           return (
-            <Tooltip title={v ? full : undefined}>
-              <span
-                className="mono"
-                style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
-              >
-                {v ? full.slice(0, 16) : '-'}
-              </span>
+            <Tooltip title={v ? `版本 v${r.version} · 创建于 ${full}` : `版本 v${r.version}`}>
+              <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.35 }}>
+                <span
+                  className="mono"
+                  style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
+                >
+                  {datePart}
+                </span>
+                <span
+                  className="mono"
+                  style={{ fontSize: 'calc(var(--fs-xs) - 1px)', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}
+                >
+                  {timePart ? `${timePart} · v${r.version}` : `v${r.version}`}
+                </span>
+              </div>
             </Tooltip>
           );
         },
@@ -1724,7 +1736,8 @@ export default function DagOrchestrationTab({
       {
         title: '启用',
         dataIndex: 'enabled',
-        width: 56,
+        width: 54,
+        align: 'center',
         render: (v: number, r: MigMappingJob) => (
           <Tooltip title={v === 1 ? '已启用（点击停用）' : '已停用（点击启用）'}>
             <Switch
@@ -1739,20 +1752,21 @@ export default function DagOrchestrationTab({
       },
       {
         title: '操作',
-        width: 152,
-        fixed: 'right',
+        key: 'actions',
+        width: 192,
         align: 'right',
+        className: 'dag-jobs-action-col',
         render: (_: unknown, r: MigMappingJob) => {
           const isExporting = exportingJobIds.has(r.id);
           const isBusy = cloningJobId === r.id || deletingJobId === r.id || isExporting;
           return (
-            <Space size={4}>
+            <div className="dag-jobs-action-group">
               <Tooltip
                 title={
                   r.enabled === 1 ? '单独执行此任务' : '该任务已停用，请先启用后再执行'
                 }
               >
-                <span>
+                <span style={{ display: 'inline-flex' }}>
                   <Button
                     size="small"
                     disabled={r.enabled !== 1}
@@ -1822,7 +1836,7 @@ export default function DagOrchestrationTab({
                   />
                 </Tooltip>
               </Dropdown>
-            </Space>
+            </div>
           );
         },
       },
@@ -2330,7 +2344,7 @@ export default function DagOrchestrationTab({
                 )}
               </Space>
               <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
-                点击「前置依赖任务」列可直接编辑执行顺序
+                点击「波次 / 前置依赖」列可直接编辑执行顺序
               </span>
             </div>
 
@@ -2457,10 +2471,11 @@ export default function DagOrchestrationTab({
             )}
 
             <Table<MigMappingJob>
+              className="dag-jobs-table"
               size="small"
               rowKey="id"
+              tableLayout="fixed"
               loading={loading}
-              scroll={{ x: 1240 }}
               pagination={{
                 current: effectivePage,
                 pageSize,
@@ -2478,6 +2493,7 @@ export default function DagOrchestrationTab({
               }}
               dataSource={pagedJobs}
               rowSelection={{
+                columnWidth: 36,
                 preserveSelectedRowKeys: true,
                 selectedRowKeys: selectedJobIds,
                 onChange: (keys) => setSelectedJobIds(keys.map(String)),

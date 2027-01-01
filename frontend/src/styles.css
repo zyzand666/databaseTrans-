@@ -8787,6 +8787,38 @@ button.shard-cell {
   box-shadow: 0 0 0 3.5px rgba(79, 70, 229, 0.16);
 }
 
+/* =========================================================
+   DAG Mapping Jobs Table: zero horizontal scroll & aligned actions
+   ========================================================= */
+.dag-jobs-table .ant-table-container,
+.dag-jobs-table .ant-table-content {
+  overflow-x: hidden !important;
+}
+
+.dag-jobs-table .ant-table-thead > tr > th.dag-jobs-action-col,
+.dag-jobs-table .ant-table-tbody > tr > td.dag-jobs-action-col {
+  white-space: nowrap;
+  padding-left: 8px !important;
+  padding-right: 12px !important;
+}
+
+.dag-jobs-action-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.dag-jobs-action-group .ant-btn-sm {
+  padding-inline: 7px;
+  gap: 4px;
+}
+
+.dag-jobs-action-group .ant-btn-sm.ant-btn-icon-only {
+  padding-inline: 0;
+}
+
 @media (max-width: 820px) {
   .ssp-gen-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
