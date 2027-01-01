@@ -26,7 +26,7 @@ import SystemBrandingModal, {
   resolveLogoMarkFontSize,
 } from './components/SystemBrandingModal';
 import ConnectionPoolDrawer from './components/ConnectionPoolDrawer';
-import { CollabProvider, useCollab } from './context/CollabContext';
+import { CollabProvider, useCollabActions } from './context/CollabContext';
 import GlobalPresenceBar, { CollabNudgeListener } from './components/collab/GlobalPresenceBar';
 import './styles/admin-pages.css';
 import './styles/collab.css';
@@ -673,7 +673,7 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
 function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { setPresencePatch } = useCollab();
+  const { setPresencePatch } = useCollabActions();
   const [collapsed, setCollapsed] = useState<boolean>(readInitialSiderCollapsed);
   const [demoLoading, setDemoLoading] = useState(false);
   const [workspaceContext, setWorkspaceContext] = useState<{

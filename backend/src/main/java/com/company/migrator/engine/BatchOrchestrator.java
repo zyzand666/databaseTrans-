@@ -547,11 +547,21 @@ public class BatchOrchestrator {
                 profiles.put(String.valueOf(e.getKey()), e.getValue());
             }
         }
-        for (Map.Entry<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>> e : h.jobRunLiveShardMetrics.entrySet()) {
+        for (Map.Entry<Long, java.util.Collection<ShardPipelineWorker.ShardMetrics>> e : h.jobRunLiveShardMetrics.entrySet()) {
             Long jrId = e.getKey();
-            CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics> list = e.getValue();
-            if (jrId != null && list != null && !list.isEmpty()) {
-                profiles.put(String.valueOf(jrId), PipelineBottleneckAnalyzer.aggregateShards(list));
+            java.util.Collection<ShardPipelineWorker.ShardMetrics> col = e.getValue();
+            List<PipelineBottleneckAnalyzer.PipelineProfileSummary> resumed = h.jobRunResumedShardProfiles.get(jrId);
+            boolean hasLive = col != null && !col.isEmpty();
+            boolean hasResumed = resumed != null && !resumed.isEmpty();
+            if (jrId != null && (hasLive || hasResumed)) {
+                List<ShardPipelineWorker.ShardMetrics> liveList = hasLive
+                        ? new ArrayList<ShardPipelineWorker.ShardMetrics>(col)
+                        : Collections.<ShardPipelineWorker.ShardMetrics>emptyList();
+                PipelineBottleneckAnalyzer.PipelineProfileSummary liveAgg =
+                        buildJobRunProfileSummary(resumed, liveList);
+                if (liveAgg != null) {
+                    profiles.put(String.valueOf(jrId), liveAgg);
+                }
             }
         }
         m.setJobRunProfiles(profiles);
@@ -978,12 +988,13 @@ public class BatchOrchestrator {
                 .setColumnMetaResolver(buildCachedColumnMetaResolver(project.getSourceDsId(), project.getSourceSchema()));
 
         List<PostSqlExecutor.PostSqlExecItem> accumulatedCleanReport = new ArrayList<PostSqlExecutor.PostSqlExecItem>();
-        final CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics> liveJobShardMetrics =
-                new CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>();
+        final java.util.concurrent.ConcurrentLinkedQueue<ShardPipelineWorker.ShardMetrics> liveJobShardMetrics =
+                new java.util.concurrent.ConcurrentLinkedQueue<ShardPipelineWorker.ShardMetrics>();
         final List<PipelineBottleneckAnalyzer.PipelineProfileSummary> resumedShardProfiles =
-                new ArrayList<PipelineBottleneckAnalyzer.PipelineProfileSummary>();
+                new CopyOnWriteArrayList<PipelineBottleneckAnalyzer.PipelineProfileSummary>();
         if (jr.getId() != null) {
             handle.jobRunLiveShardMetrics.put(jr.getId(), liveJobShardMetrics);
+            handle.jobRunResumedShardProfiles.put(jr.getId(), resumedShardProfiles);
         }
 
         try {
@@ -1401,12 +1412,14 @@ public class BatchOrchestrator {
                     final boolean releaseBatchPermit = batchAcquired;
                     Future<Boolean> submitted = shardExecutor.submit(() -> {
                         ShardPipelineWorker.ShardMetrics shardMetrics = new ShardPipelineWorker.ShardMetrics();
-                        liveJobShardMetrics.add(shardMetrics);
                         DirtyRecordSink dirtySink = null;
+                        boolean registeredLiveMetric = false;
                         try {
                             if (handle.cancelled.get() || handle.paused.get()) {
                                 return false;
                             }
+                            liveJobShardMetrics.add(shardMetrics);
+                            registeredLiveMetric = true;
                             sh.setStatus("RUNNING");
                             sh.setStartTime(LocalDateTime.now());
                             sh.setEndTime(null);
@@ -1452,6 +1465,9 @@ public class BatchOrchestrator {
                                         handle.totalRead, handle.totalWrite, handle.totalDirty, pipeOpts);
 
                                 if (m.pausedBeforeCommit) {
+                                    if (registeredLiveMetric) {
+                                        liveJobShardMetrics.remove(shardMetrics);
+                                    }
                                     sh.setStatus("PENDING");
                                     sh.setReadRows(0L);
                                     sh.setWriteRows(0L);
@@ -1729,6 +1745,7 @@ public class BatchOrchestrator {
         } finally {
             if (jr.getId() != null) {
                 handle.jobRunLiveShardMetrics.remove(jr.getId());
+                handle.jobRunResumedShardProfiles.remove(jr.getId());
             }
             logLookupDiagnosticsSummary(jr.getJobCode(), targetLookupCache);
             logLookupDiagnosticsSummary(jr.getJobCode(), sourceLookupCache);
@@ -3305,8 +3322,10 @@ public class BatchOrchestrator {
         final AtomicLong totalDirty = new AtomicLong(0);
         final long startEpochMs = System.currentTimeMillis();
         final Set<Statement> activeStatements = Collections.newSetFromMap(new ConcurrentHashMap<Statement, Boolean>());
-        final ConcurrentHashMap<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>> jobRunLiveShardMetrics =
-                new ConcurrentHashMap<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>>();
+        final ConcurrentHashMap<Long, java.util.Collection<ShardPipelineWorker.ShardMetrics>> jobRunLiveShardMetrics =
+                new ConcurrentHashMap<Long, java.util.Collection<ShardPipelineWorker.ShardMetrics>>();
+        final ConcurrentHashMap<Long, List<PipelineBottleneckAnalyzer.PipelineProfileSummary>> jobRunResumedShardProfiles =
+                new ConcurrentHashMap<Long, List<PipelineBottleneckAnalyzer.PipelineProfileSummary>>();
         final ConcurrentHashMap<Long, PipelineBottleneckAnalyzer.PipelineProfileSummary> completedJobRunProfiles =
                 new ConcurrentHashMap<Long, PipelineBottleneckAnalyzer.PipelineProfileSummary>();
 
@@ -3347,24 +3366,25 @@ public class BatchOrchestrator {
 
     private PipelineBottleneckAnalyzer.PipelineProfileSummary buildJobRunProfileSummary(
             List<PipelineBottleneckAnalyzer.PipelineProfileSummary> resumedProfiles,
-            List<ShardPipelineWorker.ShardMetrics> liveShardMetrics) {
+            java.util.Collection<ShardPipelineWorker.ShardMetrics> liveShardMetrics) {
         boolean hasResumed = resumedProfiles != null && !resumedProfiles.isEmpty();
         boolean hasLive = liveShardMetrics != null && !liveShardMetrics.isEmpty();
         if (!hasResumed && !hasLive) {
             return null;
         }
+        List<ShardPipelineWorker.ShardMetrics> liveList = hasLive
+                ? new ArrayList<ShardPipelineWorker.ShardMetrics>(liveShardMetrics)
+                : Collections.<ShardPipelineWorker.ShardMetrics>emptyList();
         if (!hasResumed) {
-            return PipelineBottleneckAnalyzer.aggregateShards(liveShardMetrics);
+            return PipelineBottleneckAnalyzer.aggregateShards(liveList);
         }
         List<PipelineBottleneckAnalyzer.PipelineProfileSummary> combined =
                 new ArrayList<PipelineBottleneckAnalyzer.PipelineProfileSummary>(
-                        resumedProfiles.size() + (hasLive ? liveShardMetrics.size() : 0));
+                        resumedProfiles.size() + liveList.size());
         combined.addAll(resumedProfiles);
-        if (hasLive) {
-            for (ShardPipelineWorker.ShardMetrics m : liveShardMetrics) {
-                if (m != null) {
-                    combined.add(PipelineBottleneckAnalyzer.fromShard(m));
-                }
+        for (ShardPipelineWorker.ShardMetrics m : liveList) {
+            if (m != null) {
+                combined.add(PipelineBottleneckAnalyzer.fromShard(m));
             }
         }
         return PipelineBottleneckAnalyzer.aggregateSummaries(combined);

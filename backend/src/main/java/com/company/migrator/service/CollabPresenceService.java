@@ -2,6 +2,7 @@ package com.company.migrator.service;
 
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -16,13 +17,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 import javax.annotation.PreDestroy;
@@ -46,10 +51,12 @@ public class CollabPresenceService {
 
     static final long SSE_TIMEOUT_MS = 30L * 60L * 1000L;
     static final int MAX_STREAMS = 200;
+    static final int MAX_SESSIONS = 500;
     static final long SESSION_TTL_MS = 35_000L;
     static final long CLEANUP_INTERVAL_MS = 10_000L;
     static final long KEEPALIVE_INTERVAL_MS = 20_000L;
     static final long BROADCAST_THROTTLE_MS = 300L;
+    static final long NUDGE_COOLDOWN_MS = 3_000L;
 
     private static final String[] AVATAR_TONES = new String[] {
             "indigo", "blue", "green", "amber", "purple", "slate"
@@ -76,11 +83,14 @@ public class CollabPresenceService {
     private final ObjectMapper objectMapper;
     private final LongSupplier clock;
     private final ScheduledExecutorService scheduler;
+    private final ExecutorService fanoutExecutor;
 
     private final ConcurrentHashMap<String, ClientPresence> sessions =
             new ConcurrentHashMap<String, ClientPresence>();
     private final ConcurrentHashMap<String, StreamHolder> streams =
             new ConcurrentHashMap<String, StreamHolder>();
+    private final ConcurrentHashMap<String, Long> nudgeCooldowns =
+            new ConcurrentHashMap<String, Long>();
 
     private final AtomicBoolean presenceBroadcastScheduled = new AtomicBoolean(false);
     private volatile long lastPresenceBroadcastMs = 0L;
@@ -119,6 +129,22 @@ public class CollabPresenceService {
             }
         });
         if (startBackgroundTasks) {
+            final AtomicInteger fanoutSeq = new AtomicInteger(1);
+            this.fanoutExecutor = new ThreadPoolExecutor(
+                    2,
+                    4,
+                    60L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<Runnable>(512),
+                    new ThreadFactory() {
+                        @Override
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "collab-sse-fanout-" + fanoutSeq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    },
+                    new ThreadPoolExecutor.DiscardOldestPolicy());
             this.scheduler.scheduleAtFixedRate(new Runnable() {
                 @Override
                 public void run() {
@@ -139,6 +165,8 @@ public class CollabPresenceService {
                     }
                 }
             }, KEEPALIVE_INTERVAL_MS, KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        } else {
+            this.fanoutExecutor = null;
         }
     }
 
@@ -148,7 +176,10 @@ public class CollabPresenceService {
         List<StreamHolder> holders = new ArrayList<StreamHolder>(streams.values());
         streams.clear();
         for (StreamHolder holder : holders) {
-            completeQuietly(holder.emitter);
+            completeHolderQuietly(holder);
+        }
+        if (fanoutExecutor != null) {
+            fanoutExecutor.shutdownNow();
         }
         scheduler.shutdownNow();
     }
@@ -180,7 +211,7 @@ public class CollabPresenceService {
 
         StreamHolder previous = streams.put(cleanTabId, holder);
         if (previous != null) {
-            completeQuietly(previous.emitter);
+            completeHolderQuietly(previous);
         }
 
         emitter.onCompletion(new Runnable() {
@@ -193,14 +224,14 @@ public class CollabPresenceService {
             @Override
             public void run() {
                 streams.remove(cleanTabId, holder);
-                completeQuietly(emitter);
+                completeHolderQuietly(holder);
             }
         });
         emitter.onError(new java.util.function.Consumer<Throwable>() {
             @Override
             public void accept(Throwable throwable) {
                 streams.remove(cleanTabId, holder);
-                completeQuietly(emitter);
+                completeHolderQuietly(holder);
             }
         });
 
@@ -213,7 +244,7 @@ public class CollabPresenceService {
 
         if (!sendEventToHolder(holder, "init", toJsonQuietly(initPayload))) {
             streams.remove(cleanTabId, holder);
-            completeQuietly(emitter);
+            completeHolderQuietly(holder);
         } else if (newlyAdded) {
             schedulePresenceBroadcast();
         }
@@ -224,43 +255,48 @@ public class CollabPresenceService {
         if (req == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "心跳参数不能为空");
         }
-        String tabId = requireTabId(req.getTabId());
-        OperatorIdentity identity = resolveIdentity(clientIp);
-        long now = nowMs();
+        final String tabId = requireTabId(req.getTabId());
+        final OperatorIdentity identity = resolveIdentity(clientIp);
+        final long now = nowMs();
 
-        ClientPresence next = new ClientPresence();
-        next.setTabId(tabId);
-        next.setClientIp(identity.getIp());
-        next.setOperatorName(identity.getOperatorName());
-        next.setKnownOperator(identity.isKnownOperator());
-        next.setAvatarText(identity.getAvatarText());
-        next.setAvatarTone(identity.getAvatarTone());
-        next.setRoutePath(truncateNullable(req.getRoutePath(), 256));
-        next.setPageLabel(truncateNullable(req.getPageLabel(), 128));
-        next.setProjectId(truncateNullable(req.getProjectId(), 64));
-        next.setProjectName(truncateNullable(req.getProjectName(), 128));
-        next.setJobId(truncateNullable(req.getJobId(), 64));
-        next.setJobCode(truncateNullable(req.getJobCode(), 128));
-        next.setTargetTable(truncateNullable(req.getTargetTable(), 128));
-        next.setFocusCol(truncateNullable(req.getFocusCol(), 128));
-        next.setMode(normalizeMode(req.getMode()));
-        next.setLastSeenMs(now);
-
-        ClientPresence prev = sessions.get(tabId);
-        if (prev != null) {
-            next.setConnectedAtMs(prev.getConnectedAtMs());
-        } else {
-            next.setConnectedAtMs(now);
+        if (!sessions.containsKey(tabId) && sessions.size() >= MAX_SESSIONS) {
+            cleanupExpiredSessions();
+            if (!sessions.containsKey(tabId) && sessions.size() >= MAX_SESSIONS) {
+                evictOldestSession();
+            }
         }
 
-        boolean changed = (prev == null) || hasSubstantiveChange(prev, next);
-        sessions.put(tabId, next);
+        final AtomicBoolean changed = new AtomicBoolean(false);
+        sessions.compute(tabId, (k, prev) -> {
+            ClientPresence next = new ClientPresence();
+            next.setTabId(tabId);
+            next.setClientIp(identity.getIp());
+            next.setOperatorName(identity.getOperatorName());
+            next.setKnownOperator(identity.isKnownOperator());
+            next.setAvatarText(identity.getAvatarText());
+            next.setAvatarTone(identity.getAvatarTone());
+            next.setRoutePath(truncateNullable(req.getRoutePath(), 256));
+            next.setPageLabel(truncateNullable(req.getPageLabel(), 128));
+            next.setProjectId(truncateNullable(req.getProjectId(), 64));
+            next.setProjectName(truncateNullable(req.getProjectName(), 128));
+            next.setJobId(truncateNullable(req.getJobId(), 64));
+            next.setJobCode(truncateNullable(req.getJobCode(), 128));
+            next.setTargetTable(truncateNullable(req.getTargetTable(), 128));
+            next.setFocusCol(truncateNullable(req.getFocusCol(), 128));
+            next.setMode(normalizeMode(req.getMode()));
+            next.setLastSeenMs(now);
+            next.setConnectedAtMs(prev != null ? prev.getConnectedAtMs() : now);
+            if (prev == null || hasSubstantiveChange(prev, next)) {
+                changed.set(true);
+            }
+            return next;
+        });
 
-        if (changed) {
+        if (changed.get()) {
             schedulePresenceBroadcast();
         }
 
-        return new HeartbeatRes(sessions.size(), now);
+        return new HeartbeatRes(countActiveSessions(now), now);
     }
 
     public boolean leave(String tabId) {
@@ -271,7 +307,7 @@ public class CollabPresenceService {
         ClientPresence removedSession = sessions.remove(cleanTabId);
         StreamHolder removedStream = streams.remove(cleanTabId);
         if (removedStream != null) {
-            completeQuietly(removedStream.emitter);
+            completeHolderQuietly(removedStream);
         }
         if (removedSession != null) {
             schedulePresenceBroadcast();
@@ -282,7 +318,7 @@ public class CollabPresenceService {
 
     public void broadcastJobUpdated(Long jobId, Long projectId, String jobCode,
                                     Integer version, String updatedByIp, String changeNote) {
-        if (streams.isEmpty()) {
+        if (shuttingDown || streams.isEmpty()) {
             return;
         }
         OperatorIdentity updater = resolveIdentity(updatedByIp);
@@ -297,10 +333,16 @@ public class CollabPresenceService {
                 .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
         event.setChangeNote(truncateNullable(changeNote, 256));
 
-        String json = toJsonQuietly(event);
-        for (StreamHolder holder : new ArrayList<StreamHolder>(streams.values())) {
-            sendEventToHolder(holder, "job_updated", json);
-        }
+        final String json = toJsonQuietly(event);
+        final List<StreamHolder> targets = new ArrayList<StreamHolder>(streams.values());
+        dispatchFanout(new Runnable() {
+            @Override
+            public void run() {
+                for (StreamHolder holder : targets) {
+                    sendEventToHolder(holder, "job_updated", json);
+                }
+            }
+        });
     }
 
     public NudgeSendResult sendNudge(String fromIp, NudgeReq req) {
@@ -318,8 +360,24 @@ public class CollabPresenceService {
         String fromTabId = StringUtils.hasText(req.getFromTabId()) ? req.getFromTabId().trim() : null;
         long now = nowMs();
 
+        String eventId = UUID.randomUUID().toString();
+        // Prevent self-nudge when targetTabId explicitly matches sender's tabId
+        if (targetTabId != null && fromTabId != null && targetTabId.equals(fromTabId)) {
+            return new NudgeSendResult(0, eventId, now);
+        }
+
+        // Per-sender/target/type cooldown to prevent rapid notification flooding
+        String senderKey = fromTabId != null ? fromTabId : from.getIp();
+        String targetKey = targetTabId != null ? ("tab:" + targetTabId) : ("ip:" + targetIp);
+        String cooldownKey = senderKey + "|" + targetKey + "|" + type;
+        Long prevSent = nudgeCooldowns.get(cooldownKey);
+        if (prevSent != null && (now - prevSent.longValue()) < NUDGE_COOLDOWN_MS) {
+            return new NudgeSendResult(0, eventId, now);
+        }
+        nudgeCooldowns.put(cooldownKey, Long.valueOf(now));
+
         NudgeEvent event = new NudgeEvent();
-        event.setId(UUID.randomUUID().toString());
+        event.setId(eventId);
         event.setType(type);
         event.setFromIp(from.getIp());
         event.setFromName(from.getOperatorName());
@@ -378,17 +436,29 @@ public class CollabPresenceService {
     }
 
     int cleanupExpiredSessions() {
-        long now = nowMs();
+        final long now = nowMs();
         int removed = 0;
         for (Map.Entry<String, ClientPresence> entry : sessions.entrySet()) {
-            ClientPresence p = entry.getValue();
+            final ClientPresence p = entry.getValue();
             if (p != null && (now - p.getLastSeenMs()) > SESSION_TTL_MS) {
                 if (sessions.remove(entry.getKey(), p)) {
                     removed++;
-                    StreamHolder staleStream = streams.remove(entry.getKey());
-                    if (staleStream != null) {
-                        completeQuietly(staleStream.emitter);
-                    }
+                    // Only evict stream if it was NOT freshly reconnected after p.lastSeenMs
+                    streams.computeIfPresent(entry.getKey(), (k, existingStream) -> {
+                        if (existingStream.createdAtMs <= p.getLastSeenMs()) {
+                            completeHolderQuietly(existingStream);
+                            return null;
+                        }
+                        return existingStream;
+                    });
+                }
+            }
+        }
+        if (!nudgeCooldowns.isEmpty()) {
+            for (Map.Entry<String, Long> e : nudgeCooldowns.entrySet()) {
+                Long ts = e.getValue();
+                if (ts == null || (now - ts.longValue()) > NUDGE_COOLDOWN_MS * 4L) {
+                    nudgeCooldowns.remove(e.getKey(), ts);
                 }
             }
         }
@@ -402,14 +472,15 @@ public class CollabPresenceService {
         if (shuttingDown || streams.isEmpty()) {
             return;
         }
-        for (StreamHolder holder : new ArrayList<StreamHolder>(streams.values())) {
-            try {
-                holder.emitter.send(SseEmitter.event().comment("keepalive"));
-            } catch (Throwable ex) {
-                streams.remove(holder.tabId, holder);
-                completeQuietly(holder.emitter);
+        final List<StreamHolder> targets = new ArrayList<StreamHolder>(streams.values());
+        dispatchFanout(new Runnable() {
+            @Override
+            public void run() {
+                for (StreamHolder holder : targets) {
+                    sendKeepaliveToHolder(holder);
+                }
             }
-        }
+        });
     }
 
     int getActiveStreamCount() {
@@ -435,9 +506,62 @@ public class CollabPresenceService {
         Map<String, Object> payload = new LinkedHashMap<String, Object>();
         payload.put("onlineUsers", snapshotOnlineUsers());
         payload.put("serverTimeMs", Long.valueOf(lastPresenceBroadcastMs));
-        String json = toJsonQuietly(payload);
-        for (StreamHolder holder : new ArrayList<StreamHolder>(streams.values())) {
-            sendEventToHolder(holder, "presence", json);
+        final String json = toJsonQuietly(payload);
+        final List<StreamHolder> targets = new ArrayList<StreamHolder>(streams.values());
+        dispatchFanout(new Runnable() {
+            @Override
+            public void run() {
+                for (StreamHolder holder : targets) {
+                    sendEventToHolder(holder, "presence", json);
+                }
+            }
+        });
+    }
+
+    private void dispatchFanout(Runnable task) {
+        if (shuttingDown) {
+            return;
+        }
+        if (fanoutExecutor == null) {
+            task.run();
+            return;
+        }
+        try {
+            fanoutExecutor.execute(task);
+        } catch (RejectedExecutionException rex) {
+            log.debug("Collab SSE fanout task dropped under backpressure: {}", rex.getMessage());
+        }
+    }
+
+    private int countActiveSessions(long now) {
+        int count = 0;
+        for (ClientPresence p : sessions.values()) {
+            if (p != null && (now - p.getLastSeenMs()) <= SESSION_TTL_MS) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void evictOldestSession() {
+        String oldestKey = null;
+        ClientPresence oldestVal = null;
+        long oldestSeen = Long.MAX_VALUE;
+        for (Map.Entry<String, ClientPresence> e : sessions.entrySet()) {
+            ClientPresence p = e.getValue();
+            if (p != null && p.getLastSeenMs() < oldestSeen) {
+                oldestSeen = p.getLastSeenMs();
+                oldestKey = e.getKey();
+                oldestVal = p;
+            }
+        }
+        if (oldestKey != null && oldestVal != null) {
+            if (sessions.remove(oldestKey, oldestVal)) {
+                StreamHolder removedStream = streams.remove(oldestKey);
+                if (removedStream != null) {
+                    completeHolderQuietly(removedStream);
+                }
+            }
         }
     }
 
@@ -466,28 +590,39 @@ public class CollabPresenceService {
         }
     }
 
-    private boolean ensurePresenceOnConnect(String tabId, OperatorIdentity me, long now) {
-        ClientPresence existing = sessions.get(tabId);
-        if (existing != null) {
-            existing.setClientIp(me.getIp());
-            existing.setOperatorName(me.getOperatorName());
-            existing.setKnownOperator(me.isKnownOperator());
-            existing.setAvatarText(me.getAvatarText());
-            existing.setAvatarTone(me.getAvatarTone());
-            existing.setLastSeenMs(now);
-            return false;
+    private boolean ensurePresenceOnConnect(final String tabId, final OperatorIdentity me, final long now) {
+        if (!sessions.containsKey(tabId) && sessions.size() >= MAX_SESSIONS) {
+            cleanupExpiredSessions();
+            if (!sessions.containsKey(tabId) && sessions.size() >= MAX_SESSIONS) {
+                evictOldestSession();
+            }
         }
-        ClientPresence fresh = new ClientPresence();
-        fresh.setTabId(tabId);
-        fresh.setClientIp(me.getIp());
-        fresh.setOperatorName(me.getOperatorName());
-        fresh.setKnownOperator(me.isKnownOperator());
-        fresh.setAvatarText(me.getAvatarText());
-        fresh.setAvatarTone(me.getAvatarTone());
-        fresh.setMode("VIEW");
-        fresh.setConnectedAtMs(now);
-        fresh.setLastSeenMs(now);
-        return sessions.putIfAbsent(tabId, fresh) == null;
+        final AtomicBoolean newlyAdded = new AtomicBoolean(false);
+        sessions.compute(tabId, (k, existing) -> {
+            if (existing != null) {
+                ClientPresence updated = copyPresence(existing);
+                updated.setClientIp(me.getIp());
+                updated.setOperatorName(me.getOperatorName());
+                updated.setKnownOperator(me.isKnownOperator());
+                updated.setAvatarText(me.getAvatarText());
+                updated.setAvatarTone(me.getAvatarTone());
+                updated.setLastSeenMs(now);
+                return updated;
+            }
+            ClientPresence fresh = new ClientPresence();
+            fresh.setTabId(tabId);
+            fresh.setClientIp(me.getIp());
+            fresh.setOperatorName(me.getOperatorName());
+            fresh.setKnownOperator(me.isKnownOperator());
+            fresh.setAvatarText(me.getAvatarText());
+            fresh.setAvatarTone(me.getAvatarTone());
+            fresh.setMode("VIEW");
+            fresh.setConnectedAtMs(now);
+            fresh.setLastSeenMs(now);
+            newlyAdded.set(true);
+            return fresh;
+        });
+        return newlyAdded.get();
     }
 
     private void evictOldestStream() {
@@ -503,25 +638,47 @@ public class CollabPresenceService {
         }
         if (oldest != null) {
             if (streams.remove(oldest.tabId, oldest)) {
-                completeQuietly(oldest.emitter);
+                completeHolderQuietly(oldest);
             }
         }
     }
 
     private boolean sendEventToHolder(StreamHolder holder, String eventName, String jsonData) {
-        try {
-            holder.emitter.send(SseEmitter.event()
-                    .name(eventName)
-                    .data(jsonData, SSE_TEXT_UTF8));
-            return true;
-        } catch (IOException ex) {
-            streams.remove(holder.tabId, holder);
+        synchronized (holder) {
+            try {
+                holder.emitter.send(SseEmitter.event()
+                        .name(eventName)
+                        .data(jsonData, SSE_TEXT_UTF8));
+                return true;
+            } catch (IOException ex) {
+                streams.remove(holder.tabId, holder);
+                completeQuietly(holder.emitter);
+                return false;
+            } catch (Throwable ex) {
+                streams.remove(holder.tabId, holder);
+                completeQuietly(holder.emitter);
+                return false;
+            }
+        }
+    }
+
+    private void sendKeepaliveToHolder(StreamHolder holder) {
+        synchronized (holder) {
+            try {
+                holder.emitter.send(SseEmitter.event().comment("keepalive"));
+            } catch (Throwable ex) {
+                streams.remove(holder.tabId, holder);
+                completeQuietly(holder.emitter);
+            }
+        }
+    }
+
+    private void completeHolderQuietly(StreamHolder holder) {
+        if (holder == null) {
+            return;
+        }
+        synchronized (holder) {
             completeQuietly(holder.emitter);
-            return false;
-        } catch (Throwable ex) {
-            streams.remove(holder.tabId, holder);
-            completeQuietly(holder.emitter);
-            return false;
         }
     }
 
@@ -726,6 +883,7 @@ public class CollabPresenceService {
     }
 
     @Data
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class ClientPresence {
         private String tabId;
         private String clientIp;

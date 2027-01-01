@@ -6,6 +6,7 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import {
   getCollabMe,
@@ -36,7 +37,24 @@ export interface ReceivedNudgeEvent extends CollabNudgeEvent {
 
 export type YieldEditHandler = (nudge: CollabNudgeEvent) => Promise<void> | void;
 
-export interface CollabContextValue {
+export interface CollabActionsValue {
+  tabId: string;
+  setPresencePatch: (patch: PresencePatch, options?: { immediate?: boolean }) => void;
+  sendNudge: (req: Omit<CollabNudgeRequest, 'fromTabId'>) => Promise<{ deliveredCount: number }>;
+  registerYieldEditHandler: (jobId: string, handler: YieldEditHandler) => () => void;
+  invokeYieldEditForJob: (jobId: string | undefined, nudge: CollabNudgeEvent) => Promise<void>;
+}
+
+export interface CollabContextValue extends CollabActionsValue {
+  me: OperatorIdentity | null;
+  onlineUsers: ClientPresence[];
+  hasSyncedPresence: boolean;
+  connectionState: CollabConnectionState;
+  latestJobUpdate: ReceivedJobUpdateEvent | null;
+  lastNudge: ReceivedNudgeEvent | null;
+}
+
+interface CollabStoreState {
   tabId: string;
   me: OperatorIdentity | null;
   onlineUsers: ClientPresence[];
@@ -44,13 +62,16 @@ export interface CollabContextValue {
   connectionState: CollabConnectionState;
   latestJobUpdate: ReceivedJobUpdateEvent | null;
   lastNudge: ReceivedNudgeEvent | null;
-  setPresencePatch: (patch: PresencePatch, options?: { immediate?: boolean }) => void;
-  sendNudge: (req: Omit<CollabNudgeRequest, 'fromTabId'>) => Promise<{ deliveredCount: number }>;
-  registerYieldEditHandler: (jobId: string, handler: YieldEditHandler) => () => void;
-  invokeYieldEditForJob: (jobId: string | undefined, nudge: CollabNudgeEvent) => Promise<void>;
+}
+
+interface CollabExternalStore {
+  getSnapshot: () => CollabStoreState;
+  subscribe: (listener: () => void) => () => void;
 }
 
 const CollabContext = createContext<CollabContextValue | null>(null);
+const CollabActionsContext = createContext<CollabActionsValue | null>(null);
+const CollabStoreContext = createContext<CollabExternalStore | null>(null);
 
 const FOREGROUND_HEARTBEAT_MS = 10000;
 const BACKGROUND_HEARTBEAT_MS = 25000;
@@ -64,6 +85,35 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
   const [connectionState, setConnectionState] = useState<CollabConnectionState>('connecting');
   const [latestJobUpdate, setLatestJobUpdate] = useState<ReceivedJobUpdateEvent | null>(null);
   const [lastNudge, setLastNudge] = useState<ReceivedNudgeEvent | null>(null);
+
+  const storeStateRef = useRef<CollabStoreState>({
+    tabId,
+    me: null,
+    onlineUsers: [],
+    hasSyncedPresence: false,
+    connectionState: 'connecting',
+    latestJobUpdate: null,
+    lastNudge: null,
+  });
+  const storeListenersRef = useRef<Set<() => void>>(new Set());
+
+  const notifyStore = useCallback((partial: Partial<CollabStoreState>) => {
+    storeStateRef.current = { ...storeStateRef.current, ...partial };
+    storeListenersRef.current.forEach((fn) => fn());
+  }, []);
+
+  const externalStore = useMemo<CollabExternalStore>(
+    () => ({
+      getSnapshot: () => storeStateRef.current,
+      subscribe: (listener) => {
+        storeListenersRef.current.add(listener);
+        return () => {
+          storeListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    []
+  );
 
   const presenceStateRef = useRef<Omit<CollabHeartbeatPayload, 'tabId'>>({
     routePath: typeof window !== 'undefined' ? window.location.pathname : '/',
@@ -139,19 +189,21 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
   );
 
   const registerYieldEditHandler = useCallback((jobId: string, handler: YieldEditHandler) => {
-    if (!jobId) return () => {};
-    yieldHandlersRef.current.set(jobId, handler);
+    const normalizedJobId = String(jobId || '');
+    if (!normalizedJobId) return () => {};
+    yieldHandlersRef.current.set(normalizedJobId, handler);
     return () => {
-      if (yieldHandlersRef.current.get(jobId) === handler) {
-        yieldHandlersRef.current.delete(jobId);
+      if (yieldHandlersRef.current.get(normalizedJobId) === handler) {
+        yieldHandlersRef.current.delete(normalizedJobId);
       }
     };
   }, []);
 
   const invokeYieldEditForJob = useCallback(
     async (jobId: string | undefined, nudge: CollabNudgeEvent) => {
-      if (jobId) {
-        const handler = yieldHandlersRef.current.get(jobId);
+      const normalizedJobId = jobId ? String(jobId) : '';
+      if (normalizedJobId) {
+        const handler = yieldHandlersRef.current.get(normalizedJobId);
         if (handler) {
           await handler(nudge);
           return;
@@ -179,6 +231,9 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
       .then((identity) => {
         if (active && identity) {
           setMe((prev) => prev || identity);
+          if (!storeStateRef.current.me) {
+            notifyStore({ me: identity });
+          }
         }
       })
       .catch(() => {});
@@ -187,6 +242,7 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
       onStateChange: (state) => {
         if (!active) return;
         setConnectionState(state);
+        notifyStore({ connectionState: state });
         if (state === 'connected') {
           // Immediately re-assert current presence after (re)connect
           flushHeartbeat();
@@ -194,10 +250,19 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
       },
       onInit: (payload) => {
         if (!active) return;
-        if (payload.me) setMe(payload.me);
+        const partial: Partial<CollabStoreState> = {};
+        if (payload.me) {
+          setMe(payload.me);
+          partial.me = payload.me;
+        }
         if (Array.isArray(payload.onlineUsers)) {
           setOnlineUsers(payload.onlineUsers);
           setHasSyncedPresence(true);
+          partial.onlineUsers = payload.onlineUsers;
+          partial.hasSyncedPresence = true;
+        }
+        if (Object.keys(partial).length > 0) {
+          notifyStore(partial);
         }
       },
       onPresence: (payload) => {
@@ -205,17 +270,22 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(payload.onlineUsers)) {
           setOnlineUsers(payload.onlineUsers);
           setHasSyncedPresence(true);
+          notifyStore({ onlineUsers: payload.onlineUsers, hasSyncedPresence: true });
         }
       },
       onJobUpdated: (payload) => {
         if (!active) return;
-        setLatestJobUpdate({ ...payload, receivedAtMs: Date.now() });
+        const evt: ReceivedJobUpdateEvent = { ...payload, receivedAtMs: Date.now() };
+        setLatestJobUpdate(evt);
+        notifyStore({ latestJobUpdate: evt });
       },
       onNudge: (payload) => {
         if (!active) return;
         // Ignore echoes sent by this exact tab
         if (payload.fromTabId && payload.fromTabId === tabId) return;
-        setLastNudge({ ...payload, receivedAtMs: Date.now() });
+        const evt: ReceivedNudgeEvent = { ...payload, receivedAtMs: Date.now() };
+        setLastNudge(evt);
+        notifyStore({ lastNudge: evt });
       },
     });
 
@@ -230,7 +300,7 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
         patchTimerRef.current = null;
       }
     };
-  }, [tabId, flushHeartbeat]);
+  }, [tabId, flushHeartbeat, notifyStore]);
 
   // Adaptive visibility-based heartbeat (10s foreground / 25s background) + sendBeacon leave
   useEffect(() => {
@@ -284,36 +354,37 @@ export function CollabProvider({ children }: { children: React.ReactNode }) {
     };
   }, [tabId, flushHeartbeat]);
 
-  const value = useMemo<CollabContextValue>(
+  const actionsValue = useMemo<CollabActionsValue>(
     () => ({
       tabId,
-      me,
-      onlineUsers,
-      hasSyncedPresence,
-      connectionState,
-      latestJobUpdate,
-      lastNudge,
       setPresencePatch,
       sendNudge,
       registerYieldEditHandler,
       invokeYieldEditForJob,
     }),
-    [
-      tabId,
+    [tabId, setPresencePatch, sendNudge, registerYieldEditHandler, invokeYieldEditForJob]
+  );
+
+  const value = useMemo<CollabContextValue>(
+    () => ({
+      ...actionsValue,
       me,
       onlineUsers,
       hasSyncedPresence,
       connectionState,
       latestJobUpdate,
       lastNudge,
-      setPresencePatch,
-      sendNudge,
-      registerYieldEditHandler,
-      invokeYieldEditForJob,
-    ]
+    }),
+    [actionsValue, me, onlineUsers, hasSyncedPresence, connectionState, latestJobUpdate, lastNudge]
   );
 
-  return <CollabContext.Provider value={value}>{children}</CollabContext.Provider>;
+  return (
+    <CollabStoreContext.Provider value={externalStore}>
+      <CollabActionsContext.Provider value={actionsValue}>
+        <CollabContext.Provider value={value}>{children}</CollabContext.Provider>
+      </CollabActionsContext.Provider>
+    </CollabStoreContext.Provider>
+  );
 }
 
 export function useCollab(): CollabContextValue {
@@ -322,4 +393,100 @@ export function useCollab(): CollabContextValue {
     throw new Error('useCollab must be used within a CollabProvider');
   }
   return ctx;
+}
+
+/**
+ * Stable actions-only hook: consumers (like AppShell) NEVER re-render on SSE presence ticks.
+ */
+export function useCollabActions(): CollabActionsValue {
+  const ctx = useContext(CollabActionsContext);
+  if (!ctx) {
+    throw new Error('useCollabActions must be used within a CollabProvider');
+  }
+  return ctx;
+}
+
+export interface JobCollabSnapshot {
+  me: OperatorIdentity | null;
+  hasSyncedPresence: boolean;
+  sameJobPeers: ClientPresence[];
+  latestJobUpdate: ReceivedJobUpdateEvent | null;
+  lastNudge: ReceivedNudgeEvent | null;
+}
+
+function sameJobPeersEqual(a: ClientPresence[], b: ClientPresence[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.tabId !== y.tabId ||
+      x.clientIp !== y.clientIp ||
+      x.operatorName !== y.operatorName ||
+      x.avatarTone !== y.avatarTone ||
+      x.mode !== y.mode ||
+      x.focusCol !== y.focusCol ||
+      x.targetTable !== y.targetTable
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Scoped selector hook for MappingEditorPage: only triggers re-render when peers on the SAME job,
+ * job updates for THIS job, or TAKEOVER_GRANTED nudges for THIS job actually change.
+ */
+export function useJobCollabSnapshot(jobId?: string | number | null): JobCollabSnapshot {
+  const store = useContext(CollabStoreContext);
+  if (!store) {
+    throw new Error('useJobCollabSnapshot must be used within a CollabProvider');
+  }
+  const normalizedJobId = jobId != null && String(jobId) !== '' ? String(jobId) : '';
+  const cacheRef = useRef<JobCollabSnapshot | null>(null);
+
+  const getSelected = useCallback((): JobCollabSnapshot => {
+    const state = store.getSnapshot();
+    const peers = normalizedJobId
+      ? state.onlineUsers.filter(
+          (u) => u.tabId !== state.tabId && String(u.jobId ?? '') === normalizedJobId
+        )
+      : [];
+    const jobUpdate =
+      normalizedJobId &&
+      state.latestJobUpdate &&
+      String(state.latestJobUpdate.jobId ?? '') === normalizedJobId
+        ? state.latestJobUpdate
+        : null;
+    const relevantNudge =
+      normalizedJobId &&
+      state.lastNudge &&
+      (!state.lastNudge.jobId || String(state.lastNudge.jobId) === normalizedJobId)
+        ? state.lastNudge
+        : null;
+
+    const prev = cacheRef.current;
+    if (
+      prev &&
+      prev.me === state.me &&
+      prev.hasSyncedPresence === state.hasSyncedPresence &&
+      prev.latestJobUpdate === jobUpdate &&
+      prev.lastNudge === relevantNudge &&
+      sameJobPeersEqual(prev.sameJobPeers, peers)
+    ) {
+      return prev;
+    }
+    const next: JobCollabSnapshot = {
+      me: state.me,
+      hasSyncedPresence: state.hasSyncedPresence,
+      sameJobPeers: peers,
+      latestJobUpdate: jobUpdate,
+      lastNudge: relevantNudge,
+    };
+    cacheRef.current = next;
+    return next;
+  }, [store, normalizedJobId]);
+
+  return useSyncExternalStore(store.subscribe, getSelected, getSelected);
 }

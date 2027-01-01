@@ -171,14 +171,22 @@ function toFiniteNumber(val: unknown, fallback = 0): number {
   return fallback;
 }
 
+const PARSED_PROFILE_CACHE = new Map<string, PipelineProfileSummary | null>();
+const MAX_PARSED_PROFILE_CACHE = 400;
+
 export function parsePipelineProfile(
   raw?: string | PipelineProfileSummary | null
 ): PipelineProfileSummary | null {
   if (!raw) return null;
+  let cacheKey: string | null = null;
   let obj: unknown = raw;
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     if (!trimmed) return null;
+    if (PARSED_PROFILE_CACHE.has(trimmed)) {
+      return PARSED_PROFILE_CACHE.get(trimmed) ?? null;
+    }
+    cacheKey = trimmed;
     try {
       obj = JSON.parse(trimmed);
     } catch {
@@ -230,7 +238,7 @@ export function parsePipelineProfile(
         ? Number(rawSkew)
         : null;
 
-  return {
+  const result: PipelineProfileSummary = {
     readMs,
     lookupMs,
     transformMs,
@@ -257,6 +265,13 @@ export function parsePipelineProfile(
     shardCount: Math.max(0, Math.round(toFiniteNumber(rec.shardCount, 1))),
     skewRatio,
   };
+  if (cacheKey) {
+    if (PARSED_PROFILE_CACHE.size >= MAX_PARSED_PROFILE_CACHE) {
+      PARSED_PROFILE_CACHE.clear();
+    }
+    PARSED_PROFILE_CACHE.set(cacheKey, result);
+  }
+  return result;
 }
 
 export function formatPipelineMs(ms?: number | null): string {
@@ -275,6 +290,9 @@ export function formatPipelineMs(ms?: number | null): string {
 export function formatEtaSeconds(seconds?: number | null): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
     return '-';
+  }
+  if (seconds > 0 && seconds < 1) {
+    return seconds < 0.1 ? '< 0.1s' : `${seconds.toFixed(1)}s`;
   }
   const total = Math.round(seconds);
   if (total < 60) return `${total}s`;

@@ -573,6 +573,63 @@ public class CollabPresenceAndOptimisticLockTest {
         assertEquals("99.6.147.56", fallbackData.get("updatedByIp"));
     }
 
+    @Test
+    void regressionGuardsAutoSaveVersionBumpSelfNudgeCooldownAndBlankStreamTabId(@TempDir Path isolatedDir) throws Exception {
+        // 1. Blank/missing tabId on /api/collab/stream with Accept: text/event-stream must return 400 JSON (never HTTP 500)
+        MvcResult blankTabMvc = mockMvc.perform(MockMvcRequestBuilders.get("/api/collab/stream")
+                        .param("tabId", "")
+                        .accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(MockMvcResultMatchers.status().isBadRequest())
+                .andReturn();
+        JsonNode blankTabJson = objectMapper.readTree(
+                blankTabMvc.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(ErrorCode.INVALID_PARAM, blankTabJson.path("code").asInt());
+
+        // 2. Self-nudge blocked & rapid duplicate nudge rate-limited by cooldown
+        AuditOperatorDirectoryService dir = createIsolatedDirectory(isolatedDir);
+        AtomicLong now = new AtomicLong(3_000_000L);
+        TestableCollabPresenceService svc = new TestableCollabPresenceService(dir, objectMapper, now::get);
+        try {
+            svc.openStream("tab-self", "99.6.147.81");
+            svc.openStream("tab-peer", "99.6.147.56");
+
+            CollabPresenceService.NudgeReq selfNudge = new CollabPresenceService.NudgeReq();
+            selfNudge.setType("PING");
+            selfNudge.setFromTabId("tab-self");
+            selfNudge.setTargetTabId("tab-self");
+            assertEquals(0, svc.sendNudge("99.6.147.81", selfNudge).getDeliveredCount());
+
+            CollabPresenceService.NudgeReq first = new CollabPresenceService.NudgeReq();
+            first.setType("PING");
+            first.setFromTabId("tab-self");
+            first.setTargetTabId("tab-peer");
+            first.setMessage("hi");
+            assertEquals(1, svc.sendNudge("99.6.147.81", first).getDeliveredCount());
+            // Immediate second nudge within cooldown -> suppressed
+            assertEquals(0, svc.sendNudge("99.6.147.81", first).getDeliveredCount());
+            // After cooldown elapses -> delivered again
+            now.addAndGet(CollabPresenceService.NUDGE_COOLDOWN_MS + 100L);
+            assertEquals(1, svc.sendNudge("99.6.147.81", first).getDeliveredCount());
+        } finally {
+            svc.shutdown();
+        }
+
+        // 3. Auto-save with changed DSL bumps version so parallel editor cannot silently overwrite
+        MigProject proj = createTestProject("autosavebump");
+        MigMappingJob job = createTestJob(proj.getId(), "JOB_AUTOSAVE_1", "AUTO_T1", "COL_A", "COL_A");
+        assertEquals(Integer.valueOf(1), job.getVersion());
+
+        MigMappingJob autoReq = cloneJobRequest(job, "string.upper(t0.COL_A)");
+        MigMappingJob autoSaved = mappingJobService.save(autoReq, "自动保存", true, false, Integer.valueOf(1));
+        assertEquals(Integer.valueOf(2), autoSaved.getVersion());
+
+        // Stale save with expectedVersion=1 must now fail with 40901 VERSION_CONFLICT
+        MigMappingJob stalePeerReq = cloneJobRequest(job, "string.lower(t0.COL_A)");
+        BizException conflictEx = assertThrows(BizException.class, () ->
+                mappingJobService.save(stalePeerReq, "并行同事保存", false, false, Integer.valueOf(1)));
+        assertEquals(ErrorCode.VERSION_CONFLICT, conflictEx.getCode());
+    }
+
     private void bindClientIp(String ip) {
         MockHttpServletRequest req = new MockHttpServletRequest();
         req.setRemoteAddr(ip);

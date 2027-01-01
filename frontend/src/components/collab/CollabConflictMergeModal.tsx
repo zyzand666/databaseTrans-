@@ -20,9 +20,29 @@ export interface CollabConflictMergeModalProps {
   open: boolean;
   conflict: VersionConflictPayload | null;
   localDsl: MappingJobDsl | null;
+  baseDsl?: MappingJobDsl | null;
   merging?: boolean;
   onCancel: () => void;
   onConfirmMerge: (mergedDsl: MappingJobDsl, latestVersion: number) => Promise<void> | void;
+}
+
+type ThreeWayOrigin = 'server_only' | 'mine_only' | 'both';
+
+function collectChangedKeys(diff: ReturnType<typeof buildSemanticDslDiff> | null): Set<string> {
+  const keys = new Set<string>();
+  if (!diff) return keys;
+  diff.globalChanges.forEach((g) => keys.add(g.key));
+  diff.targetGroups.forEach((tg) => {
+    if (tg.status === 'added' || tg.status === 'removed') {
+      keys.add(tg.key);
+      return;
+    }
+    tg.policyChanges.forEach((p) => keys.add(p.key));
+    tg.fieldDiffs.forEach((f) => {
+      if (f.status !== 'unchanged') keys.add(f.key);
+    });
+  });
+  return keys;
 }
 
 function deepClone<T>(val: T): T {
@@ -59,34 +79,59 @@ function renderTokenInline(tokens: DiffToken[] | undefined, side: 'left' | 'righ
   );
 }
 
-function statusPillFor(status: 'added' | 'removed' | 'modified'): { label: string; tone: 'green' | 'red' | 'amber' } {
-  if (status === 'added') return { label: '我方新增', tone: 'green' };
-  if (status === 'removed') return { label: '同事新增 / 我方删除', tone: 'red' };
-  return { label: '双方差异', tone: 'amber' };
+function originPillFor(
+  origin: ThreeWayOrigin,
+  fallbackStatus: 'added' | 'removed' | 'modified'
+): { label: string; tone: 'blue' | 'indigo' | 'red' | 'green' | 'amber' } {
+  if (origin === 'server_only') return { label: '同事修改 · 自动采纳', tone: 'blue' };
+  if (origin === 'mine_only') return { label: '我方修改 · 自动保留', tone: 'indigo' };
+  if (fallbackStatus === 'added') return { label: '双方冲突 · 我方新增', tone: 'red' };
+  if (fallbackStatus === 'removed') return { label: '双方冲突 · 同事新增/我方删', tone: 'red' };
+  return { label: '双方同时修改 · 请确认', tone: 'red' };
 }
 
 const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
   open,
   conflict,
   localDsl,
+  baseDsl = null,
   merging = false,
   onCancel,
   onConfirmMerge,
 }) => {
   const serverLatestDsl = useMemo<MappingJobDsl | null>(() => {
-    if (!conflict?.latestJob?.dslJson) return null;
+    if (!open || !conflict?.latestJob?.dslJson) return null;
     try {
       return JSON.parse(conflict.latestJob.dslJson) as MappingJobDsl;
     } catch {
       return null;
     }
-  }, [conflict]);
+  }, [open, conflict]);
 
   // left = serverLatestDsl (colleague's latest saved version), right = localDsl (my local draft)
   const diffResult = useMemo(() => {
-    if (!serverLatestDsl || !localDsl) return null;
+    if (!open || !serverLatestDsl || !localDsl) return null;
     return buildSemanticDslDiff(serverLatestDsl, localDsl);
-  }, [serverLatestDsl, localDsl]);
+  }, [open, serverLatestDsl, localDsl]);
+
+  // True 3-way origin classification against common ancestor baseDsl so colleague's unrelated edits default to 'server'
+  const threeWayOrigins = useMemo<Record<string, ThreeWayOrigin>>(() => {
+    if (!open || !diffResult || !baseDsl || !serverLatestDsl || !localDsl) {
+      return {};
+    }
+    const serverChanged = collectChangedKeys(buildSemanticDslDiff(baseDsl, serverLatestDsl));
+    const localChanged = collectChangedKeys(buildSemanticDslDiff(baseDsl, localDsl));
+    const map: Record<string, ThreeWayOrigin> = {};
+    const all = collectChangedKeys(diffResult);
+    all.forEach((k) => {
+      const s = serverChanged.has(k);
+      const l = localChanged.has(k);
+      if (s && !l) map[k] = 'server_only';
+      else if (l && !s) map[k] = 'mine_only';
+      else map[k] = 'both';
+    });
+    return map;
+  }, [open, diffResult, baseDsl, serverLatestDsl, localDsl]);
 
   const allItemKeys = useMemo(() => {
     if (!diffResult) return [] as string[];
@@ -106,17 +151,26 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
   }, [diffResult]);
 
   const [picks, setPicks] = useState<Record<string, MergePickSide>>({});
+  const initSessionKey = open ? `${conflict?.latestVersion ?? ''}|${allItemKeys.join(',')}` : '';
+  const lastInitKeyRef = React.useRef<string>('');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      lastInitKeyRef.current = '';
+      return;
+    }
+    if (!initSessionKey || lastInitKeyRef.current === initSessionKey) return;
+    lastInitKeyRef.current = initSessionKey;
     const init: Record<string, MergePickSide> = {};
     allItemKeys.forEach((k) => {
-      init[k] = 'mine';
+      init[k] = threeWayOrigins[k] === 'server_only' ? 'server' : 'mine';
     });
     setPicks(init);
-  }, [open, allItemKeys]);
+  }, [open, initSessionKey, allItemKeys, threeWayOrigins]);
 
-  const pickOf = (key: string): MergePickSide => picks[key] || 'mine';
+  const originOf = (key: string): ThreeWayOrigin => threeWayOrigins[key] || 'both';
+  const pickOf = (key: string): MergePickSide =>
+    picks[key] || (originOf(key) === 'server_only' ? 'server' : 'mine');
 
   const setPick = (key: string, side: MergePickSide) => {
     setPicks((prev) => (prev[key] === side ? prev : { ...prev, [key]: side }));
@@ -227,7 +281,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
 
   const renderGlobalChange = (g: GlobalSemanticChange) => {
     const picked = pickOf(g.key);
-    const pill = statusPillFor(g.status);
+    const pill = originPillFor(originOf(g.key), g.status);
     return (
       <div key={g.key} className="collab-merge-item">
         <div className="collab-merge-item-head">
@@ -246,7 +300,9 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
             onClick={() => setPick(g.key, 'server')}
           >
             <div className="collab-merge-side-label">
-              <span>同事最新 (v{conflict?.latestVersion})</span>
+              <span>
+                同事最新 (<span className="mono">v{conflict?.latestVersion}</span>)
+              </span>
               {picked === 'server' && <Check size={12} strokeWidth={2.4} color="var(--status-blue)" />}
             </div>
             <div className="collab-merge-value">
@@ -272,6 +328,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
 
   const renderPolicyChange = (p: TargetPolicyChange) => {
     const picked = pickOf(p.key);
+    const pill = originPillFor(originOf(p.key), 'modified');
     return (
       <div key={p.key} className="collab-merge-item">
         <div className="collab-merge-item-head">
@@ -280,6 +337,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
             <span style={{ fontWeight: 600, fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
               {p.label}
             </span>
+            <StatusPill tone={pill.tone}>{pill.label}</StatusPill>
           </Space>
           {renderSideToggle(p.key)}
         </div>
@@ -289,7 +347,9 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
             onClick={() => setPick(p.key, 'server')}
           >
             <div className="collab-merge-side-label">
-              <span>同事最新 (v{conflict?.latestVersion})</span>
+              <span>
+                同事最新 (<span className="mono">v{conflict?.latestVersion}</span>)
+              </span>
               {picked === 'server' && <Check size={12} strokeWidth={2.4} color="var(--status-blue)" />}
             </div>
             <div className="collab-merge-value">
@@ -315,7 +375,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
 
   const renderFieldChange = (f: FieldSemanticDiff) => {
     const picked = pickOf(f.key);
-    const pill = statusPillFor(f.status === 'unchanged' ? 'modified' : f.status);
+    const pill = originPillFor(originOf(f.key), f.status === 'unchanged' ? 'modified' : f.status);
     const includeConfirmed =
       f.status === 'modified' && f.attrChanges.some((a) => a.attr === '审阅状态');
     const serverShort = formatFieldShort(f.leftSpec, { includeConfirmedStatus: includeConfirmed });
@@ -343,7 +403,9 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
             onClick={() => setPick(f.key, 'server')}
           >
             <div className="collab-merge-side-label">
-              <span>同事最新 (v{conflict?.latestVersion})</span>
+              <span>
+                同事最新 (<span className="mono">v{conflict?.latestVersion}</span>)
+              </span>
               {picked === 'server' && <Check size={12} strokeWidth={2.4} color="var(--status-blue)" />}
             </div>
             <div className="collab-merge-value mono">
@@ -386,7 +448,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
 
     if (tg.status === 'added' || tg.status === 'removed') {
       const picked = pickOf(tg.key);
-      const pill = statusPillFor(tg.status);
+      const pill = originPillFor(originOf(tg.key), tg.status);
       return (
         <div key={tg.key} className="collab-merge-section">
           <div className="collab-merge-section-head">
@@ -404,13 +466,19 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
                 onClick={() => setPick(tg.key, 'server')}
               >
                 <div className="collab-merge-side-label">
-                  <span>同事最新 (v{conflict?.latestVersion})</span>
+                  <span>
+                    同事最新 (<span className="mono">v{conflict?.latestVersion}</span>)
+                  </span>
                   {picked === 'server' && <Check size={12} strokeWidth={2.4} color="var(--status-blue)" />}
                 </div>
                 <div className="collab-merge-value">
-                  {tg.leftTarget
-                    ? `包含该目标表（${tg.leftTarget.fieldMappings?.length || 0} 条字段映射）`
-                    : '不包含该目标表'}
+                  {tg.leftTarget ? (
+                    <>
+                      包含该目标表（<span className="mono">{tg.leftTarget.fieldMappings?.length || 0}</span> 条字段映射）
+                    </>
+                  ) : (
+                    '不包含该目标表'
+                  )}
                 </div>
               </div>
               <div
@@ -422,9 +490,13 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
                   {picked === 'mine' && <Check size={12} strokeWidth={2.4} color="var(--brand-primary)" />}
                 </div>
                 <div className="collab-merge-value">
-                  {tg.rightTarget
-                    ? `包含该目标表（${tg.rightTarget.fieldMappings?.length || 0} 条字段映射）`
-                    : '已移除该目标表'}
+                  {tg.rightTarget ? (
+                    <>
+                      包含该目标表（<span className="mono">{tg.rightTarget.fieldMappings?.length || 0}</span> 条字段映射）
+                    </>
+                  ) : (
+                    '已移除该目标表'
+                  )}
                 </div>
               </div>
             </div>
@@ -488,7 +560,7 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
               icon={<GitMerge size={14} strokeWidth={2} />}
               onClick={handleConfirm}
             >
-              合并并保存为 v{(conflict?.latestVersion ?? 0) + 1}
+              合并并保存为 <span className="mono">v{(conflict?.latestVersion ?? 0) + 1}</span>
             </Button>
           </Space>
         </div>
@@ -501,9 +573,13 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
             <span>
               <strong>{conflict.updatedByName || '其他同事'}</strong>
               {conflict.updatedByIp ? <span className="mono"> ({conflict.updatedByIp})</span> : null}{' '}
-              {conflict.updatedAt ? `于 ${conflict.updatedAt} ` : ''}
+              {conflict.updatedAt ? (
+                <>
+                  于 <span className="mono">{conflict.updatedAt}</span>{' '}
+                </>
+              ) : null}
               已将任务更新至 <strong className="mono">v{conflict.latestVersion}</strong>（你当前基于{' '}
-              <strong className="mono">v{conflict.expectedVersion}</strong> 编辑）。请逐项确认保留方式。
+              <strong className="mono">v{conflict.expectedVersion}</strong> 编辑）。系统已按三方基线自动保留同事修改与我方独立修改，请复核确认。
             </span>
           </div>
         </div>
@@ -519,7 +595,11 @@ const CollabConflictMergeModal: React.FC<CollabConflictMergeModalProps> = ({
         <Alert
           type="success"
           showIcon
-          message={`双方配置在语义层面完全一致（最新为 v${conflict?.latestVersion}），点击下方按钮即可直接保存同步。`}
+          message={
+            <>
+              双方配置在语义层面完全一致（最新为 <span className="mono">v{conflict?.latestVersion}</span>），点击下方按钮即可直接保存同步。
+            </>
+          }
         />
       ) : (
         <>

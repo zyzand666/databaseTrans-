@@ -1784,6 +1784,10 @@ public class MappingJobService {
         MigMappingJob saved;
         boolean createSnapshot = !autoSave || existing == null;
         if (existing != null) {
+            boolean contentChanged = !equalsNullSafe(existing.getDslJson(), req.getDslJson())
+                    || !equalsNullSafe(prevJobCode, resolvedCode)
+                    || !equalsNullSafe(prevJobName, trimmedName)
+                    || !normalizeDepsJson(prevDependsOn).equals(normalizeDepsJson(req.getDependsOnJson()));
             existing.setJobCode(resolvedCode);
             existing.setJobName(trimmedName);
             existing.setMappingType(req.getMappingType());
@@ -1791,7 +1795,7 @@ public class MappingJobService {
             existing.setDslJson(req.getDslJson());
             existing.setDependsOnJson(req.getDependsOnJson());
             existing.setUiLayoutJson(req.getUiLayoutJson());
-            if (createSnapshot) {
+            if (createSnapshot || contentChanged) {
                 existing.setVersion((existing.getVersion() != null ? existing.getVersion() : 1) + 1);
             }
             existing.setUpdatedAt(LocalDateTime.now());

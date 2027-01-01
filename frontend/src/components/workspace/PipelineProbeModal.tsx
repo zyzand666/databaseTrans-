@@ -31,9 +31,9 @@ interface PipelineProbeModalProps {
 }
 
 const SAMPLE_ROW_OPTIONS = [
-  { label: '10,000 行', value: 10000 },
-  { label: '20,000 行', value: 20000 },
-  { label: '50,000 行', value: 50000 },
+  { label: <span className="mono">10,000 行</span>, value: 10000 },
+  { label: <span className="mono">20,000 行</span>, value: 20000 },
+  { label: <span className="mono">50,000 行</span>, value: 50000 },
 ];
 
 function getProbeBottleneckTone(phase?: ProbeBottleneckPhase): PillTone {
@@ -128,10 +128,18 @@ export default function PipelineProbeModal({
   return (
     <Modal
       open={open}
+      centered
       onCancel={() => {
         if (!loading) onClose();
       }}
       width="min(840px, 94vw)"
+      styles={{
+        body: {
+          maxHeight: 'calc(100vh - 196px)',
+          overflowY: 'auto',
+          paddingRight: 4,
+        },
+      }}
       destroyOnClose={false}
       footer={
         <div
@@ -238,9 +246,20 @@ export default function PipelineProbeModal({
           />
         )}
 
+        {loading && !result ? (
+          <div className="xray-probe-loading-box">
+            <Spin size="default" />
+            <div style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 'var(--fs-sm)' }}>
+              正在执行 10 秒链路极限探针…
+            </div>
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', maxWidth: 520, lineHeight: 1.55 }}>
+              依次探测 ① 源库 + 网络纯读 → ② 引擎规则纯转换 → ③ 目标库沙盒写入（事务自动回滚）
+            </div>
+          </div>
+        ) : (
         <Spin
           spinning={loading}
-          tip="正在依次探测 ① 源库+网络纯读 → ② 引擎规则纯转换 → ③ 目标库沙盒写入（事务自动回滚）..."
+          tip="正在重新测速探测，请稍候..."
         >
           {!result ? (
             <div className="xray-probe-empty">
@@ -343,7 +362,7 @@ export default function PipelineProbeModal({
                     >
                       <div className="xray-probe-stage-head">
                         <div className="xray-probe-stage-title">
-                          <Database size={15} strokeWidth={2} color="#2563eb" />
+                          <Database size={15} strokeWidth={2} color="var(--status-blue)" />
                           <span>① 源库 + 网络纯读</span>
                           <StatusPill tone={statusMeta.tone}>{statusMeta.label}</StatusPill>
                           {isBottleneck && (
@@ -353,7 +372,7 @@ export default function PipelineProbeModal({
                           )}
                         </div>
                         <div className="xray-probe-stage-tps mono">
-                          <span className="xray-probe-stage-tps-val" style={{ color: '#1d4ed8' }}>
+                          <span className="xray-probe-stage-tps-val" style={{ color: 'var(--status-blue-text)' }}>
                             {st?.status === 'OK'
                               ? Math.round(st.rowsPerSec || 0).toLocaleString()
                               : '-'}
@@ -365,7 +384,7 @@ export default function PipelineProbeModal({
                       <div className="xray-probe-bar-track">
                         <div
                           className="xray-probe-bar-fill"
-                          style={{ width: `${width}%`, background: '#2563eb' }}
+                          style={{ width: `${width}%`, background: 'var(--status-blue)' }}
                         />
                       </div>
 
@@ -395,7 +414,7 @@ export default function PipelineProbeModal({
                     >
                       <div className="xray-probe-stage-head">
                         <div className="xray-probe-stage-title">
-                          <Cpu size={15} strokeWidth={2} color="#f59e0b" />
+                          <Cpu size={15} strokeWidth={2} color="var(--status-amber)" />
                           <span>② 引擎规则纯转换</span>
                           <StatusPill tone={statusMeta.tone}>{statusMeta.label}</StatusPill>
                           {st?.zeroAviatorFastPath ? (
@@ -418,7 +437,7 @@ export default function PipelineProbeModal({
                           )}
                         </div>
                         <div className="xray-probe-stage-tps mono">
-                          <span className="xray-probe-stage-tps-val" style={{ color: '#b45309' }}>
+                          <span className="xray-probe-stage-tps-val" style={{ color: 'var(--status-amber-text)' }}>
                             {st?.status === 'OK'
                               ? Math.round(st.rowsPerSec || 0).toLocaleString()
                               : '-'}
@@ -430,7 +449,7 @@ export default function PipelineProbeModal({
                       <div className="xray-probe-bar-track">
                         <div
                           className="xray-probe-bar-fill"
-                          style={{ width: `${width}%`, background: '#f59e0b' }}
+                          style={{ width: `${width}%`, background: 'var(--status-amber)' }}
                         />
                       </div>
 
@@ -450,6 +469,8 @@ export default function PipelineProbeModal({
                 {/* Stage 3: Target Write */}
                 {(() => {
                   const st = result.targetWrite;
+                  const stageStatus = (st?.status || '').toUpperCase();
+                  const isSkipped = stageStatus === 'SKIPPED';
                   const statusMeta = getStageStatusMeta(st?.status);
                   const isBottleneck = (result.bottleneckPhase || '').toUpperCase() === 'TARGET_WRITE';
                   const width = barWidthPct(st?.rowsPerSec || 0, st?.status);
@@ -459,11 +480,11 @@ export default function PipelineProbeModal({
                     >
                       <div className="xray-probe-stage-head">
                         <div className="xray-probe-stage-title">
-                          <HardDriveUpload size={15} strokeWidth={2} color="#10b981" />
+                          <HardDriveUpload size={15} strokeWidth={2} color="var(--status-green)" />
                           <span>③ 目标库沙盒写入</span>
                           <StatusPill tone={statusMeta.tone}>{statusMeta.label}</StatusPill>
-                          {st?.rolledBack && (
-                            <StatusPill tone="green" dot>
+                          {st?.rolledBack && (stageStatus === 'OK' || stageStatus === 'FALLBACK') && (
+                            <StatusPill tone="green">
                               <ShieldCheck size={11} strokeWidth={2} />
                               已事务回滚 · 零落库
                             </StatusPill>
@@ -480,9 +501,9 @@ export default function PipelineProbeModal({
                           )}
                         </div>
                         <div className="xray-probe-stage-tps mono">
-                          <span className="xray-probe-stage-tps-val" style={{ color: '#047857' }}>
-                            {st?.status === 'OK'
-                              ? Math.round(st.rowsPerSec || 0).toLocaleString()
+                          <span className="xray-probe-stage-tps-val" style={{ color: 'var(--status-green-text)' }}>
+                            {stageStatus === 'OK'
+                              ? Math.round(st?.rowsPerSec || 0).toLocaleString()
                               : '-'}
                           </span>
                           <span className="xray-probe-stage-tps-unit">行/秒</span>
@@ -492,14 +513,20 @@ export default function PipelineProbeModal({
                       <div className="xray-probe-bar-track">
                         <div
                           className="xray-probe-bar-fill"
-                          style={{ width: `${width}%`, background: '#10b981' }}
+                          style={{ width: `${width}%`, background: 'var(--status-green)' }}
                         />
                       </div>
 
                       <div className="xray-probe-stage-meta mono">
-                        <span>写入样本 {(st?.sampleRows ?? 0).toLocaleString()} 行</span>
-                        <span>目标库网络 RTT {formatPipelineMs(st?.rttMs)}</span>
-                        <span>耗时 {formatPipelineMs(st?.elapsedMs)}</span>
+                        {isSkipped ? (
+                          <span>目标库写入探测已关闭或无写入样本（未连接目标库）</span>
+                        ) : (
+                          <>
+                            <span>写入样本 {(st?.sampleRows ?? 0).toLocaleString()} 行</span>
+                            <span>目标库网络 RTT {formatPipelineMs(st?.rttMs)}</span>
+                            <span>耗时 {formatPipelineMs(st?.elapsedMs)}</span>
+                          </>
+                        )}
                       </div>
 
                       {st?.message && <div className="xray-probe-stage-msg">{st.message}</div>}
@@ -537,6 +564,7 @@ export default function PipelineProbeModal({
             </Space>
           )}
         </Spin>
+        )}
       </Space>
     </Modal>
   );

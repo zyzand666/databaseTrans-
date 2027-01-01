@@ -109,7 +109,7 @@ export const PipelineFlameMicroStrip = React.memo(function PipelineFlameMicroStr
   );
 });
 
-export default function PipelineFlameBar({
+const PipelineFlameBar = React.memo(function PipelineFlameBar({
   profile,
   mode = 'compact',
   onClick,
@@ -429,4 +429,6 @@ export default function PipelineFlameBar({
       </div>
     </Popover>
   );
-}
+});
+
+export default PipelineFlameBar;

@@ -482,16 +482,17 @@ public class ShardPipelineWorker {
                 }
                 long pollStartNs = System.nanoTime();
                 List<RowData> chunk = queue.poll(500, TimeUnit.MILLISECONDS);
-                metrics.readStarveNs.addAndGet(Math.max(0L, System.nanoTime() - pollStartNs));
                 if (chunk == null) {
                     if (readerFuture.isDone() && queue.isEmpty()) {
                         break;
                     }
+                    metrics.readStarveNs.addAndGet(Math.max(0L, System.nanoTime() - pollStartNs));
                     continue;
                 }
                 if (chunk == POISON_PILL) {
                     break;
                 }
+                metrics.readStarveNs.addAndGet(Math.max(0L, System.nanoTime() - pollStartNs));
                 RowSchema rowSchema = schemaRef.get();
                 if (preparedPlan == null && rowSchema != null) {
                     preparedPlan = transformEngine.preparePlan(

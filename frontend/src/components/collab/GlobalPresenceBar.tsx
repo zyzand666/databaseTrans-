@@ -220,11 +220,15 @@ const GlobalPresenceBar = React.memo(function GlobalPresenceBar({
   const [open, setOpen] = useState(false);
   const [pingingTabId, setPingingTabId] = useState<string | null>(null);
 
+  const normCurrentJobId = currentJobId != null && String(currentJobId) !== '' ? String(currentJobId) : '';
+  const normCurrentProjectId =
+    currentProjectId != null && String(currentProjectId) !== '' ? String(currentProjectId) : '';
+
   const peers = useMemo(() => {
     const others = onlineUsers.filter((u) => u.tabId !== tabId);
     const score = (u: ClientPresence) => {
-      if (currentJobId && u.jobId === currentJobId) return 0;
-      if (currentProjectId && u.projectId === currentProjectId) return 1;
+      if (normCurrentJobId && String(u.jobId ?? '') === normCurrentJobId) return 0;
+      if (normCurrentProjectId && String(u.projectId ?? '') === normCurrentProjectId) return 1;
       return 2;
     };
     return [...others].sort((a, b) => {
@@ -232,7 +236,7 @@ const GlobalPresenceBar = React.memo(function GlobalPresenceBar({
       if (diff !== 0) return diff;
       return (b.lastSeenMs || 0) - (a.lastSeenMs || 0);
     });
-  }, [onlineUsers, tabId, currentJobId, currentProjectId]);
+  }, [onlineUsers, tabId, normCurrentJobId, normCurrentProjectId]);
 
   const groupedPeers = useMemo(() => {
     const sameJob: ClientPresence[] = [];
@@ -240,16 +244,16 @@ const GlobalPresenceBar = React.memo(function GlobalPresenceBar({
     const others: ClientPresence[] = [];
 
     for (const p of peers) {
-      if (currentJobId && p.jobId === currentJobId) {
+      if (normCurrentJobId && String(p.jobId ?? '') === normCurrentJobId) {
         sameJob.push(p);
-      } else if (currentProjectId && p.projectId === currentProjectId) {
+      } else if (normCurrentProjectId && String(p.projectId ?? '') === normCurrentProjectId) {
         sameProject.push(p);
       } else {
         others.push(p);
       }
     }
     return { sameJob, sameProject, others };
-  }, [peers, currentJobId, currentProjectId]);
+  }, [peers, normCurrentJobId, normCurrentProjectId]);
 
   const visibleAvatars = peers.slice(0, 4);
   const overflowCount = Math.max(0, peers.length - visibleAvatars.length);

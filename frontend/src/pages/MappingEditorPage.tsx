@@ -69,7 +69,7 @@ import {
 } from 'lucide-react';
 import { api, isVersionConflictError } from '../api/client';
 import type { CollabJobUpdatedEvent, VersionConflictPayload } from '../api/collabApi';
-import { useCollab } from '../context/CollabContext';
+import { useCollabActions, useJobCollabSnapshot } from '../context/CollabContext';
 import CollabConflictMergeModal from '../components/collab/CollabConflictMergeModal';
 import type {
   ColumnMeta,
@@ -973,16 +973,10 @@ export default function MappingEditorPage() {
   const navigate = useNavigate();
 
   const {
-    tabId: collabTabId,
-    me: collabMe,
-    onlineUsers: collabOnlineUsers,
-    hasSyncedPresence,
     setPresencePatch,
     sendNudge,
-    latestJobUpdate,
-    lastNudge,
     registerYieldEditHandler,
-  } = useCollab();
+  } = useCollabActions();
   const [collabMode, setCollabMode] = useState<'EDIT' | 'READONLY_WATCH'>('EDIT');
   const collabModeRef = useRef<'EDIT' | 'READONLY_WATCH'>('EDIT');
   collabModeRef.current = collabMode;
@@ -1003,6 +997,13 @@ export default function MappingEditorPage() {
   const [project, setProject] = useState<MigProject | null>(null);
   const [businessModule, setBusinessModule] = useState<MigBusinessModule | null>(null);
   const [job, setJob] = useState<MigMappingJob | null>(null);
+  const {
+    me: collabMe,
+    hasSyncedPresence,
+    sameJobPeers,
+    latestJobUpdate,
+    lastNudge,
+  } = useJobCollabSnapshot(job?.id ?? jobId);
   const [allJobs, setAllJobs] = useState<MigMappingJob[]>([]);
   const [projectIdDomains, setProjectIdDomains] = useState<string[]>([]);
   const [idMapProviders, setIdMapProviders] = useState<IdMapProviderVo[]>([]);
@@ -4226,7 +4227,7 @@ export default function MappingEditorPage() {
             okButtonProps: { danger: true },
             cancelText: '去定位修正',
             onOk: async () => {
-              const ok = await performSave(false, { force: true, changeNote: options?.changeNote });
+              const ok = await performSaveRef.current(false, { ...options, force: true });
               resolve(ok);
             },
             onCancel: () => {
@@ -4457,6 +4458,9 @@ export default function MappingEditorPage() {
     }
     return false;
   };
+
+  const performSaveRef = useRef(performSave);
+  performSaveRef.current = performSave;
 
   const handleSwitchSourceMode = (
     nextMode: MappingJobDsl['source']['mode'],
@@ -7474,10 +7478,8 @@ export default function MappingEditorPage() {
   // Real-time Collaboration: Presence, Soft Lock (Option 1 Readonly Watch),
   // Takeover Handshake, Peer Focus Dots & Semantic Conflict Merge
   // =========================================================================
-  const sameJobPeers = useMemo(() => {
-    if (!job?.id) return [];
-    return collabOnlineUsers.filter((u) => u.tabId !== collabTabId && u.jobId === job.id);
-  }, [collabOnlineUsers, collabTabId, job?.id]);
+  const activeTargetIdxRef = useRef(activeTargetIdx);
+  activeTargetIdxRef.current = activeTargetIdx;
 
   const sameJobEditPeers = useMemo(
     () => sameJobPeers.filter((u) => (u.mode || '').toUpperCase() === 'EDIT'),
@@ -7503,6 +7505,15 @@ export default function MappingEditorPage() {
     }
     return map;
   }, [sameJobPeers, collabMe?.ip]);
+
+  const baseDslForConflict = useMemo<MappingJobDsl | null>(() => {
+    if (!conflictModalOpen || !lastSavedPayloadRef.current) return null;
+    try {
+      return normalizeJobDsl(JSON.parse(lastSavedPayloadRef.current));
+    } catch {
+      return null;
+    }
+  }, [conflictModalOpen]);
 
   const syncLatestJobFromServer = useCallback(
     async (successToast?: string) => {
@@ -7546,8 +7557,9 @@ export default function MappingEditorPage() {
   // Default to READONLY_WATCH when opening a job that another session is already EDITing
   useEffect(() => {
     if (loading || !job?.id || !hasSyncedPresence) return;
-    if (initialCollabLockCheckedJobRef.current === job.id) return;
-    initialCollabLockCheckedJobRef.current = job.id;
+    const normJobId = String(job.id);
+    if (initialCollabLockCheckedJobRef.current === normJobId) return;
+    initialCollabLockCheckedJobRef.current = normJobId;
 
     if (sameJobEditPeers.length > 0 && !userOverrideParallelRef.current && !userTouchedRef.current) {
       const firstPeer = sameJobEditPeers[0];
@@ -7564,19 +7576,21 @@ export default function MappingEditorPage() {
   }, [loading, job?.id, hasSyncedPresence, sameJobEditPeers, collabMe?.ip]);
 
   // Continuously report current editor presence (job / targetTable / focusCol / mode)
+  // Report VIEW until initial presence sync completes so cold loads never flash a false parallel-edit alert
   const collabTargetTableName = currentTargetTableName || '';
+  const reportedCollabMode: 'EDIT' | 'READONLY_WATCH' | 'VIEW' = hasSyncedPresence ? collabMode : 'VIEW';
   useEffect(() => {
     if (loading || !project?.id || !job?.id) return;
     setPresencePatch({
       routePath: `/projects/${project.id}/jobs/${job.id}/editor`,
       pageLabel: dsl?.jobName || job.jobName || '映射编辑器',
-      projectId: project.id,
+      projectId: String(project.id),
       projectName: project.name,
-      jobId: job.id,
+      jobId: String(job.id),
       jobCode: job.jobCode,
       targetTable: collabTargetTableName,
       focusCol: focusCol || '',
-      mode: collabMode,
+      mode: reportedCollabMode,
     });
   }, [
     loading,
@@ -7588,7 +7602,7 @@ export default function MappingEditorPage() {
     dsl?.jobName,
     collabTargetTableName,
     focusCol,
-    collabMode,
+    reportedCollabMode,
     setPresencePatch,
   ]);
 
@@ -7610,7 +7624,7 @@ export default function MappingEditorPage() {
 
   // Auto-sync when a peer saves a newer version of this job
   useEffect(() => {
-    if (!latestJobUpdate || !job?.id || latestJobUpdate.jobId !== job.id) return;
+    if (!latestJobUpdate || !job?.id || String(latestJobUpdate.jobId ?? '') !== String(job.id)) return;
     const key = `${latestJobUpdate.jobId}:${latestJobUpdate.version}:${latestJobUpdate.receivedAtMs}`;
     if (handledCollabUpdateKeyRef.current === key) return;
     handledCollabUpdateKeyRef.current = key;
@@ -7642,7 +7656,7 @@ export default function MappingEditorPage() {
   useEffect(() => {
     if (!lastNudge || !job?.id) return;
     if ((lastNudge.type || '').toUpperCase() !== 'TAKEOVER_GRANTED') return;
-    if (lastNudge.jobId && lastNudge.jobId !== job.id) return;
+    if (lastNudge.jobId && String(lastNudge.jobId) !== String(job.id)) return;
 
     const key = lastNudge.id || `grant_${lastNudge.receivedAtMs}`;
     if (handledCollabGrantKeyRef.current === key) return;
@@ -7671,13 +7685,21 @@ export default function MappingEditorPage() {
   // Register handler so clicking "同意让出" in global notification yields our edit lock cleanly
   useEffect(() => {
     if (!job?.id) return;
-    return registerYieldEditHandler(job.id, async (nudge) => {
+    return registerYieldEditHandler(String(job.id), async (nudge) => {
       const latestPayload = getLatestPayloadText();
       const currentlyDirty = Boolean(
         dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
       );
       if (currentlyDirty && !versionConflictRef.current && collabModeRef.current === 'EDIT') {
-        await performSave(true, { bypassReadonlyCheck: true });
+        const saved = await performSaveRef.current(false, {
+          force: true,
+          changeNote: '让出编辑权自动保存',
+          bypassReadonlyCheck: true,
+        });
+        if (!saved) {
+          message.warning('当前草稿自动保存未成功，已取消让出编辑权，请先手动保存或处理冲突');
+          return;
+        }
       }
       userOverrideParallelRef.current = false;
       setCollabMode('READONLY_WATCH');
@@ -7686,15 +7708,15 @@ export default function MappingEditorPage() {
         type: 'TAKEOVER_GRANTED',
         targetTabId: nudge.fromTabId,
         targetIp: nudge.fromIp,
-        projectId: projectRef.current?.id,
-        jobId: jobRef.current?.id,
+        projectId: projectRef.current?.id != null ? String(projectRef.current.id) : undefined,
+        jobId: jobRef.current?.id != null ? String(jobRef.current.id) : undefined,
         jobCode: jobRef.current?.jobCode,
-        targetTable: dslRef.current?.targets?.[activeTargetIdx]?.table || '',
+        targetTable: dslRef.current?.targets?.[activeTargetIdxRef.current]?.table || '',
         message: '已同意让出编辑权',
       });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.id, registerYieldEditHandler, setPresencePatch, sendNudge, activeTargetIdx]);
+  }, [job?.id, registerYieldEditHandler, setPresencePatch, sendNudge]);
 
   const handleRequestTakeover = useCallback(async () => {
     if (!primaryEditPeer || !job || !project) return;
@@ -7781,18 +7803,18 @@ export default function MappingEditorPage() {
       const canonical = JSON.stringify(normalized, null, 2);
       setConflictMerging(true);
       try {
-        dslRef.current = normalized;
-        setDsl(normalized);
-        setDebouncedDsl(normalized);
-        setRawDslText(canonical);
-        setSerializedPayload(canonical);
-        const ok = await performSave(false, {
+        const ok = await performSaveRef.current(false, {
           dslOverride: normalized,
           expectedVersionOverride: latestVersion,
           changeNote: `语义合并冲突（基于 v${latestVersion}）`,
           bypassReadonlyCheck: true,
         });
         if (ok) {
+          dslRef.current = normalized;
+          setDsl(normalized);
+          setDebouncedDsl(normalized);
+          setRawDslText(canonical);
+          setSerializedPayload(canonical);
           setConflictModalOpen(false);
           setVersionConflict(null);
           setPendingRemoteUpdate(null);
@@ -7801,7 +7823,6 @@ export default function MappingEditorPage() {
         setConflictMerging(false);
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   );
 
@@ -13540,6 +13561,7 @@ export default function MappingEditorPage() {
         open={conflictModalOpen}
         conflict={versionConflict}
         localDsl={dsl}
+        baseDsl={baseDslForConflict}
         merging={conflictMerging}
         onCancel={() => setConflictModalOpen(false)}
         onConfirmMerge={handleConfirmConflictMerge}

@@ -143,6 +143,7 @@ public class MappingJobController {
                 MigMappingJob summary = mappingJobService.getSummaryById(jobId);
                 auditLogService.recordSuccess("JOB", "ENABLE_ID_MAPPING", summary.getJobCode(), summary.getProjectId(),
                         "一键开启跨任务主键对照（分组 " + res.getDomain() + "：" + res.getOldKeyExpr() + " → " + res.getNewKeyExpr() + "）");
+                broadcastJobUpdatedQuietly(summary, "一键开启跨任务主键对照");
             } catch (Exception ignored) {
             }
         }
@@ -172,6 +173,7 @@ public class MappingJobController {
                 MigMappingJob summary = mappingJobService.getSummaryById(jobId);
                 auditLogService.recordSuccess("JOB", "FIELD_REVIEW", summary.getJobCode(), summary.getProjectId(),
                         "字段审阅更新 " + res.getUpdatedCount() + " 列（剩余待确认 " + res.getPendingReviewFieldCount() + " 列）");
+                broadcastJobUpdatedQuietly(summary, "字段审阅更新 " + res.getUpdatedCount() + " 列");
             } catch (Exception ignored) {
             }
         }
@@ -282,19 +284,24 @@ public class MappingJobController {
             auditLogService.recordSuccess("JOB", "UPDATE", saved.getJobCode(), saved.getProjectId(),
                     prefix + saved.getVersion() + (changeNote != null ? (" - " + changeNote) : ""));
         }
-        if (collabPresenceService != null) {
-            try {
-                collabPresenceService.broadcastJobUpdated(
-                        saved.getId(),
-                        saved.getProjectId(),
-                        saved.getJobCode(),
-                        saved.getVersion(),
-                        ClientIpUtil.getCurrentClientIp(),
-                        changeNote);
-            } catch (Exception ignored) {
-            }
-        }
+        broadcastJobUpdatedQuietly(saved, changeNote);
         return Result.ok(saved);
+    }
+
+    private void broadcastJobUpdatedQuietly(MigMappingJob job, String changeNote) {
+        if (collabPresenceService == null || job == null) {
+            return;
+        }
+        try {
+            collabPresenceService.broadcastJobUpdated(
+                    job.getId(),
+                    job.getProjectId(),
+                    job.getJobCode(),
+                    job.getVersion(),
+                    ClientIpUtil.getCurrentClientIp(),
+                    changeNote);
+        } catch (Exception ignored) {
+        }
     }
 
     @GetMapping("/api/projects/{projectId}/jobs/recycle-bin")
@@ -1192,6 +1199,7 @@ public class MappingJobController {
         MigMappingJob rolled = mappingJobService.rollbackSnapshot(id, snapshotId);
         auditLogService.recordSuccess("JOB", "ROLLBACK", rolled.getJobCode(), rolled.getProjectId(),
                 "回滚映射任务至快照 ID=" + snapshotId + "，当前版本 v" + rolled.getVersion());
+        broadcastJobUpdatedQuietly(rolled, "回滚映射任务至历史快照");
         return Result.ok(rolled);
     }
 

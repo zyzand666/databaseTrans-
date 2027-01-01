@@ -46,6 +46,8 @@ import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,7 +56,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Data;
@@ -77,10 +81,17 @@ public class PipelineProbeService {
     public static final int MAX_SAMPLE_ROWS = 50_000;
     public static final int DEFAULT_TARGET_WRITE_ROWS = 5_000;
     public static final int MAX_TARGET_WRITE_ROWS = 10_000;
-    private static final long PHASE_MAX_DURATION_NS = 10_000_000_000L;
+    private static final long TOTAL_PROBE_BUDGET_NS = 10_000_000_000L;
+    private static final long PHASE_READ_MAX_NS = 5_000_000_000L;
+    private static final long PHASE_TRANSFORM_MAX_NS = 3_000_000_000L;
+    private static final long PHASE_WRITE_MAX_NS = 3_000_000_000L;
+    private static final int MAX_CONCURRENT_PROBES = 2;
     private static final long PROBE_SEQ_SEED = 900_000_001L;
     private static final int BYTE_ESTIMATE_SAMPLE_ROWS = 500;
     private static final DateTimeFormatter PROBE_TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private final Semaphore globalProbeSemaphore = new Semaphore(MAX_CONCURRENT_PROBES, true);
+    private final Set<Long> inflightJobProbes = ConcurrentHashMap.newKeySet();
 
     private final MigMappingJobMapper mappingJobMapper;
     private final MigProjectMapper projectMapper;
@@ -182,7 +193,28 @@ public class PipelineProbeService {
     }
 
     public PipelineProbeResult probeJob(Long jobId, PipelineProbeRequest req) {
+        if (jobId == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "jobId 不能为空");
+        }
+        if (!inflightJobProbes.add(jobId)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "当前任务已有正在执行的链路探针，请等待完成（约数秒）后再试");
+        }
+        boolean permitAcquired = globalProbeSemaphore.tryAcquire();
+        if (!permitAcquired) {
+            inflightJobProbes.remove(jobId);
+            throw new BizException(ErrorCode.INVALID_PARAM, "系统当前同时运行的链路探针已达上限（" + MAX_CONCURRENT_PROBES + "），请稍候重试");
+        }
+        try {
+            return doProbeJob(jobId, req);
+        } finally {
+            globalProbeSemaphore.release();
+            inflightJobProbes.remove(jobId);
+        }
+    }
+
+    private PipelineProbeResult doProbeJob(Long jobId, PipelineProbeRequest req) {
         long totalStartNs = System.nanoTime();
+        long totalDeadlineNs = totalStartNs + TOTAL_PROBE_BUDGET_NS;
         MigMappingJob job = mappingJobMapper.selectById(jobId);
         if (job == null || (job.getDeleted() != null && job.getDeleted().intValue() != 0)) {
             throw new BizException(ErrorCode.NOT_FOUND, "映射任务不存在: " + jobId);
@@ -238,8 +270,9 @@ public class PipelineProbeService {
                     dsl, project.getSourceSchema(), srcConn, cachedSrcInspector,
                     srcDialect.sqlQuoter(), transformEngine, enablePruning, enablePushdown);
 
+            long readDeadlineNs = Math.min(totalDeadlineNs, System.nanoTime() + PHASE_READ_MAX_NS);
             rowSchema = runSourceReadPhase(srcConn, srcDialect, dsl, compiledSource,
-                    sampleRowsLimit, sampledRows, sourceRead);
+                    sampleRowsLimit, sampledRows, sourceRead, readDeadlineNs);
 
             estimatedTotalRows = estimateSourceTotalRowsFast(
                     project.getSourceDsId(), project.getSourceSchema(), srcConn, srcDialect, dsl);
@@ -260,6 +293,7 @@ public class PipelineProbeService {
         List<TargetRow> primaryTargetSamples = new ArrayList<TargetRow>();
         MappingJobDsl.TargetTableSpec primaryTargetSpec =
                 (dsl.getTargets() != null && !dsl.getTargets().isEmpty()) ? dsl.getTargets().get(0) : null;
+        double fanoutRatio = 1.0;
 
         if (!"OK".equals(sourceRead.getStatus()) || sampledRows.isEmpty() || rowSchema == null) {
             transformProbe.setStatus("SKIPPED");
@@ -267,9 +301,10 @@ public class PipelineProbeService {
                     ? "源查询返回 0 行样本，跳过转换阶段测速"
                     : "源库读取阶段未成功，跳过转换阶段测速");
         } else {
-            runTransformPhase(project, sourceDs, targetDs, srcDialect, tgtDialect, dsl,
+            long transDeadlineNs = Math.min(totalDeadlineNs, System.nanoTime() + PHASE_TRANSFORM_MAX_NS);
+            fanoutRatio = runTransformPhase(project, sourceDs, targetDs, srcDialect, tgtDialect, dsl,
                     compiledSource, rowSchema, sampledRows, targetColMetas,
-                    primaryTargetSpec, targetWriteLimit, primaryTargetSamples, transformProbe);
+                    primaryTargetSpec, targetWriteLimit, primaryTargetSamples, transformProbe, transDeadlineNs);
         }
 
         // Phase 3: Target Write Probe (strictly zero-commit with unconditional ROLLBACK)
@@ -286,12 +321,13 @@ public class PipelineProbeService {
             targetWriteProbe.setWriteModeTested("SKIPPED");
             targetWriteProbe.setMessage("无可写入的目标转换样本行，跳过目标写入探测");
         } else {
+            long writeDeadlineNs = Math.min(totalDeadlineNs, System.nanoTime() + PHASE_WRITE_MAX_NS);
             runTargetWritePhase(project, targetDs, tgtDialect, primaryTargetSpec,
-                    targetColMetas, primaryTargetSamples, targetWriteProbe);
+                    targetColMetas, primaryTargetSamples, targetWriteProbe, writeDeadlineNs);
         }
 
         // Synthesize diagnosis, bottleneck phase, ETA & recommended shards
-        finalizeProbeDiagnosis(result);
+        finalizeProbeDiagnosis(result, fanoutRatio);
         result.setTotalElapsedMs(Math.max(1L, nsToMs(System.nanoTime() - totalStartNs)));
 
         if (auditLogService != null) {
@@ -321,16 +357,17 @@ public class PipelineProbeService {
             SourceSqlBuilder.CompiledSourceSql compiledSource,
             int sampleRowsLimit,
             List<RowData> outRows,
-            SourceReadProbe probe) throws Exception {
+            SourceReadProbe probe,
+            long phaseDeadlineNs) throws Exception {
         String baseSql = compiledSource.getSql();
         String limitedSql = srcDialect.sqlQuoter().wrapLimit(baseSql, sampleRowsLimit);
         boolean isCustomSql = dsl.getSource() != null && "CUSTOM_SQL".equalsIgnoreCase(dsl.getSource().getMode());
         try {
-            return executeSourceSampleQuery(srcConn, srcDialect, limitedSql, sampleRowsLimit, compiledSource, outRows, probe);
+            return executeSourceSampleQuery(srcConn, srcDialect, limitedSql, sampleRowsLimit, compiledSource, outRows, probe, phaseDeadlineNs);
         } catch (Exception ex) {
             if (isCustomSql && SourceSqlBuilder.shouldFallbackUnwrappedCustomSql(ex, baseSql)) {
                 outRows.clear();
-                return executeSourceSampleQuery(srcConn, srcDialect, baseSql, sampleRowsLimit, compiledSource, outRows, probe);
+                return executeSourceSampleQuery(srcConn, srcDialect, baseSql, sampleRowsLimit, compiledSource, outRows, probe, phaseDeadlineNs);
             }
             throw ex;
         }
@@ -343,7 +380,8 @@ public class PipelineProbeService {
             int sampleRowsLimit,
             SourceSqlBuilder.CompiledSourceSql compiledSource,
             List<RowData> outRows,
-            SourceReadProbe probe) throws SQLException {
+            SourceReadProbe probe,
+            long phaseDeadlineNs) throws SQLException {
         boolean needCursorTxn = isPostgresFamily(srcDialect);
         boolean changedAutoCommit = false;
         boolean origReadOnly = false;
@@ -365,7 +403,8 @@ public class PipelineProbeService {
             try (PreparedStatement ps = srcConn.prepareStatement(
                     sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                 try {
-                    ps.setQueryTimeout(10);
+                    int remainingSec = Math.max(2, (int) Math.ceil((phaseDeadlineNs - System.nanoTime()) / 1_000_000_000.0));
+                    ps.setQueryTimeout(Math.min(6, remainingSec));
                 } catch (Throwable ignored) {
                 }
                 try {
@@ -415,8 +454,8 @@ public class PipelineProbeService {
                         }
                         outRows.add(row);
                         count++;
-                        // Check 10s wall-clock cap every 256 rows (zero per-row nanoTime overhead)
-                        if ((count & 0xFF) == 0 && (System.nanoTime() - startNs) >= PHASE_MAX_DURATION_NS) {
+                        // Check shared wall-clock budget every 256 rows (zero per-row nanoTime overhead)
+                        if ((count & 0xFF) == 0 && System.nanoTime() >= phaseDeadlineNs) {
                             truncatedByTimeout = true;
                             break;
                         }
@@ -471,7 +510,7 @@ public class PipelineProbeService {
         }
     }
 
-    private void runTransformPhase(
+    private double runTransformPhase(
             MigProject project,
             MigDatasource sourceDs,
             MigDatasource targetDs,
@@ -485,7 +524,8 @@ public class PipelineProbeService {
             MappingJobDsl.TargetTableSpec primaryTargetSpec,
             int targetWriteLimit,
             List<TargetRow> outPrimaryRows,
-            TransformProbe probe) {
+            TransformProbe probe,
+            long phaseDeadlineNs) {
         TargetLookupCache targetLookupCache = null;
         TargetLookupCache sourceLookupCache = null;
         try {
@@ -584,13 +624,15 @@ public class PipelineProbeService {
                     }
                     processed++;
                 }
-                if ((System.nanoTime() - startNs) >= PHASE_MAX_DURATION_NS) {
+                if (System.nanoTime() >= phaseDeadlineNs) {
                     break;
                 }
             }
             long elapsedNs = Math.max(1L, System.nanoTime() - startNs);
             double elapsedSec = (double) elapsedNs / 1_000_000_000.0;
             double tps = processed > 0 ? round1((double) processed / elapsedSec) : 0.0;
+            double fanoutRatio = (processed > 0 && producedCount[0] > 0)
+                    ? ((double) producedCount[0] / (double) processed) : 1.0;
 
             probe.setStatus("OK");
             probe.setSampleRows(processed);
@@ -605,10 +647,12 @@ public class PipelineProbeService {
                 msg.append("，其中 ").append(failedRows).append(" 行规则校验异常（已跳过）");
             }
             probe.setMessage(msg.toString());
+            return fanoutRatio;
         } catch (Exception ex) {
             log.warn("Pipeline probe Phase 2 (transform) failed: {}", ex.getMessage());
             probe.setStatus("FAILED");
             probe.setMessage("规则转换测速失败: " + safeMsg(ex));
+            return 1.0;
         } finally {
             if (targetLookupCache != null) {
                 try { targetLookupCache.clearChunkPrefetchScope(); } catch (Exception ignored) {}
@@ -628,7 +672,8 @@ public class PipelineProbeService {
             MappingJobDsl.TargetTableSpec targetSpec,
             Map<String, List<ColumnMeta>> targetColMetas,
             List<TargetRow> sampleRows,
-            TargetWriteProbe probe) {
+            TargetWriteProbe probe,
+            long phaseDeadlineNs) {
         String tKey = targetSpec.getTargetId() != null ? targetSpec.getTargetId() : targetSpec.getTable();
         List<MappingJobDsl.FieldMappingSpec> fms = MappingJobDsl.effectiveFieldMappings(targetSpec);
         if (fms.isEmpty()) {
@@ -658,8 +703,12 @@ public class PipelineProbeService {
         StringBuilder phSql = new StringBuilder();
         List<ColumnMeta> orderedMetas = new ArrayList<ColumnMeta>(fms.size());
         for (int i = 0; i < fms.size(); i++) {
-            String colName = fms.get(i).getTargetCol().trim();
-            if (i > 0) {
+            String rawCol = fms.get(i) != null ? fms.get(i).getTargetCol() : null;
+            if (rawCol == null || rawCol.trim().isEmpty()) {
+                continue;
+            }
+            String colName = rawCol.trim();
+            if (orderedMetas.size() > 0) {
                 colsSql.append(", ");
                 phSql.append(", ");
             }
@@ -667,12 +716,22 @@ public class PipelineProbeService {
             phSql.append("?");
             orderedMetas.add(colByLower.get(colName.toLowerCase(Locale.ROOT)));
         }
+        if (orderedMetas.isEmpty()) {
+            probe.setStatus("SKIPPED");
+            probe.setRolledBack(true);
+            probe.setWriteModeTested("SKIPPED");
+            probe.setMessage("主目标表未配置有效目标列，跳过目标写入探测");
+            return;
+        }
         String insertSql = "INSERT INTO " + qualifiedTarget + " (" + colsSql + ") VALUES (" + phSql + ")";
 
         Connection tgtConn = null;
         boolean origAutoCommit = true;
         boolean rolledBack = false;
         boolean identityInsertEnabled = false;
+        boolean writeSucceeded = false;
+        int written = 0;
+        boolean truncatedByTimeout = false;
         long measuredRttMs = 0L;
 
         try {
@@ -706,11 +765,10 @@ public class PipelineProbeService {
             int subBatchSize = Math.min(Math.max(100, configuredBs), 1000);
 
             long writeStartNs = System.nanoTime();
-            int written = 0;
-            boolean truncatedByTimeout = false;
             try (PreparedStatement ps = tgtConn.prepareStatement(insertSql)) {
                 try {
-                    ps.setQueryTimeout(10);
+                    int remainingSec = Math.max(2, (int) Math.ceil((phaseDeadlineNs - System.nanoTime()) / 1_000_000_000.0));
+                    ps.setQueryTimeout(Math.min(5, remainingSec));
                 } catch (Throwable ignored) {
                 }
                 int pending = 0;
@@ -722,7 +780,7 @@ public class PipelineProbeService {
                         ps.executeBatch();
                         written += pending;
                         pending = 0;
-                        if ((System.nanoTime() - writeStartNs) >= PHASE_MAX_DURATION_NS) {
+                        if (System.nanoTime() >= phaseDeadlineNs) {
                             truncatedByTimeout = true;
                             break;
                         }
@@ -737,14 +795,12 @@ public class PipelineProbeService {
             double elapsedSec = (double) elapsedNs / 1_000_000_000.0;
             double tps = written > 0 ? round1((double) written / elapsedSec) : 0.0;
 
+            writeSucceeded = true;
             probe.setStatus("OK");
             probe.setSampleRows(written);
             probe.setElapsedMs(Math.max(1L, nsToMs(elapsedNs)));
             probe.setRowsPerSec(tps);
             probe.setWriteModeTested("JDBC_BATCH_TX");
-            probe.setMessage(truncatedByTimeout
-                    ? ("事务沙盒批量写入 " + written + " 行（达到 10s 上限截断），已强制 ROLLBACK 零落库")
-                    : ("事务沙盒批量写入 " + written + " 行，已强制 ROLLBACK 零落库"));
         } catch (Exception ex) {
             if (tgtConn != null) {
                 try {
@@ -768,17 +824,18 @@ public class PipelineProbeService {
                     + "），已安全回滚并降级为目标库网络 RTT 探测（RTT=" + measuredRttMs + " ms）");
         } finally {
             if (tgtConn != null) {
+                // ALWAYS rollback FIRST before issuing SET IDENTITY_INSERT OFF (prevents DM8 implicit commit!)
+                try {
+                    tgtConn.rollback();
+                    rolledBack = true;
+                } catch (SQLException rbEx) {
+                    log.error("Pipeline probe rollback failed on {}: {}", qualifiedTarget, rbEx.getMessage());
+                }
                 if (identityInsertEnabled) {
                     try (Statement idSt = tgtConn.createStatement()) {
                         idSt.execute("SET IDENTITY_INSERT " + qualifiedTarget + " OFF");
                     } catch (SQLException ignored) {
                     }
-                }
-                try {
-                    tgtConn.rollback();
-                    rolledBack = true;
-                } catch (SQLException rbEx) {
-                    log.warn("Pipeline probe rollback warning on {}: {}", qualifiedTarget, rbEx.getMessage());
                 }
                 try {
                     tgtConn.setAutoCommit(origAutoCommit);
@@ -790,17 +847,30 @@ public class PipelineProbeService {
                 }
             }
             probe.setRolledBack(rolledBack);
+            if (writeSucceeded) {
+                if (rolledBack) {
+                    probe.setMessage(truncatedByTimeout
+                            ? ("事务沙盒批量写入 " + written + " 行（达到时间上限截断），已强制 ROLLBACK 零落库")
+                            : ("事务沙盒批量写入 " + written + " 行，已强制 ROLLBACK 零落库"));
+                } else {
+                    probe.setStatus("FAILED");
+                    probe.setMessage("事务沙盒写入 " + written + " 行后回滚确认失败，请检查目标库连接与事务状态");
+                }
+            }
         }
     }
 
-    private void finalizeProbeDiagnosis(PipelineProbeResult result) {
+    private void finalizeProbeDiagnosis(PipelineProbeResult result, double fanoutRatio) {
         SourceReadProbe sr = result.getSourceRead();
         TransformProbe tr = result.getTransform();
         TargetWriteProbe tw = result.getTargetWrite();
 
+        double effectiveFanout = (Double.isFinite(fanoutRatio) && fanoutRatio > 1.0) ? fanoutRatio : 1.0;
         double readTps = (sr != null && "OK".equals(sr.getStatus())) ? sr.getRowsPerSec() : -1.0;
         double transTps = (tr != null && "OK".equals(tr.getStatus())) ? tr.getRowsPerSec() : -1.0;
-        double writeTps = (tw != null && "OK".equals(tw.getStatus())) ? tw.getRowsPerSec() : -1.0;
+        // Normalize target write TPS back to source-row-equivalent TPS for fair comparison on 1:N / M:N jobs
+        double rawWriteTps = (tw != null && "OK".equals(tw.getStatus())) ? tw.getRowsPerSec() : -1.0;
+        double writeTps = rawWriteTps > 0.0 ? round1(rawWriteTps / effectiveFanout) : -1.0;
 
         String minPhase = "BALANCED";
         double minTps = Double.MAX_VALUE;
@@ -858,8 +928,14 @@ public class PipelineProbeService {
             diag.append("单分片规则转换天花板最低（").append(formatTps(transTps)).append(" 行/秒），")
                     .append(tr.isHasLookups() ? "跨库反查或复杂脚本成为主要耗时点。" : "表达式脚本计算成为 CPU 瓶颈。");
         } else if ("TARGET_WRITE".equals(minPhase)) {
-            diag.append("单分片目标写入天花板最低（").append(formatTps(writeTps)).append(" 行/秒，RTT ")
-                    .append(tw.getRttMs()).append(" ms），目标库写入与索引/约束开销为主短板。");
+            diag.append("单分片目标写入天花板最低（");
+            if (effectiveFanout > 1.05) {
+                diag.append("折算源端 ").append(formatTps(writeTps)).append(" 行/秒，写入放大 ")
+                        .append(String.format(Locale.ROOT, "%.2fx", effectiveFanout)).append("，");
+            } else {
+                diag.append(formatTps(rawWriteTps)).append(" 行/秒，");
+            }
+            diag.append("RTT ").append(tw.getRttMs()).append(" ms），目标库写入与索引/约束开销为主短板。");
         } else {
             diag.append("各可测阶段单分片吞吐较为接近（最低 ").append(formatTps(minTps))
                     .append(" 行/秒），链路无明显单点短板。");
@@ -871,7 +947,11 @@ public class PipelineProbeService {
 
         List<String> rx = new ArrayList<String>(3);
         if ("SOURCE_READ".equals(minPhase)) {
-            rx.add("建议开启 " + recShards + " 路并行分片（parallelShards=" + recShards + "）并检查分片列/WHERE 条件索引，成倍放大读端带宽。");
+            if (recShards <= 1) {
+                rx.add("当前源表数据量较小（< 1 万行），保持单分片顺序读取即可（parallelShards=1），避免多分片调度开销；可检查 WHERE 过滤条件索引。");
+            } else {
+                rx.add("建议开启 " + recShards + " 路并行分片（parallelShards=" + recShards + "）并检查分片列/WHERE 条件索引，成倍放大读端带宽。");
+            }
             rx.add("保持列裁剪开启避免读取未映射大字段，如网络 RTT 偏高可适当调大 JDBC fetchSize。");
         } else if ("TRANSFORM".equals(minPhase)) {
             if (tr != null && tr.isHasLookups()) {
@@ -880,12 +960,24 @@ public class PipelineProbeService {
             if (tr != null && !tr.isZeroAviatorFastPath()) {
                 rx.add("当前任务未命中零脚本快路径，建议将简单表达式简化为直连/内置转换以释放数倍 CPU 吞吐。");
             }
-            rx.add("建议配置 " + recShards + " 路并行分片充分利用多核 CPU 并发转换。");
+            if (recShards <= 1) {
+                rx.add("当前表体量较小（< 1 万行），保持单分片即可快速完成；大表场景可开启多路分片利用多核 CPU 并发转换。");
+            } else {
+                rx.add("建议配置 " + recShards + " 路并行分片充分利用多核 CPU 并发转换。");
+            }
         } else if ("TARGET_WRITE".equals(minPhase)) {
             rx.add("建议优先使用原生高速写模式（如 openGauss CopyIn）并开启异步双缓冲写线程 + 适当调大 commitBatchCount。");
-            rx.add("建议并行分片设为 " + recShards + " 路；大表全量迁移前可评估暂缓非唯一二级索引以加速写入。");
+            if (recShards <= 1) {
+                rx.add("当前表体量较小，保持单分片（parallelShards=1）即可；大表全量迁移前可评估暂缓非唯一二级索引以加速写入。");
+            } else {
+                rx.add("建议并行分片设为 " + recShards + " 路；大表全量迁移前可评估暂缓非唯一二级索引以加速写入。");
+            }
         } else {
-            rx.add("链路整体较均衡，建议按预估规模配置 " + recShards + " 路并行分片（parallelShards=" + recShards + "）执行正式迁移。");
+            if (recShards <= 1) {
+                rx.add("链路整体较均衡且表体量较小，保持单分片（parallelShards=1）即可高速完成正式迁移。");
+            } else {
+                rx.add("链路整体较均衡，建议按预估规模配置 " + recShards + " 路并行分片（parallelShards=" + recShards + "）执行正式迁移。");
+            }
         }
         result.setPrescriptions(rx);
     }
@@ -971,6 +1063,10 @@ public class PipelineProbeService {
         }
         String mode = dsl.getSource().getMode() != null ? dsl.getSource().getMode().trim().toUpperCase(Locale.ROOT) : "SINGLE";
         if ("UNION".equals(mode) || "CUSTOM_SQL".equals(mode)) {
+            return null;
+        }
+        // Skip unfiltered table row estimates when a custom WHERE clause filters the source
+        if (dsl.getSource().getWhereClause() != null && !dsl.getSource().getWhereClause().trim().isEmpty()) {
             return null;
         }
         MappingJobDsl.TableRef base = dsl.getSource().getBaseTable();
@@ -1086,10 +1182,16 @@ public class PipelineProbeService {
                 ps.setNull(i + 1, GenericJdbcBulkWriter.JdbcBatchSession.resolveJdbcNullType(cm));
             } else if (v instanceof LocalDateTime) {
                 ps.setTimestamp(i + 1, Timestamp.valueOf((LocalDateTime) v));
+            } else if (v instanceof OffsetDateTime) {
+                ps.setTimestamp(i + 1, Timestamp.from(((OffsetDateTime) v).toInstant()));
+            } else if (v instanceof ZonedDateTime) {
+                ps.setTimestamp(i + 1, Timestamp.from(((ZonedDateTime) v).toInstant()));
             } else if (v instanceof LocalDate) {
                 ps.setDate(i + 1, Date.valueOf((LocalDate) v));
             } else if (v instanceof LocalTime) {
                 ps.setTime(i + 1, Time.valueOf((LocalTime) v));
+            } else if (v instanceof java.util.Date && !(v instanceof Date) && !(v instanceof Time) && !(v instanceof Timestamp)) {
+                ps.setTimestamp(i + 1, new Timestamp(((java.util.Date) v).getTime()));
             } else {
                 ps.setObject(i + 1, v);
             }

@@ -356,21 +356,15 @@ export default function ExecutionMonitorTab({
 
   const getJobRunProfile = useCallback(
     (jr: MigExecJobRun): PipelineProfileSummary | null => {
-      const liveProfiles = (
-        live as
-          | (LiveBatchMetrics & {
-              jobRunProfiles?: Record<string, PipelineProfileSummary | string>;
-            })
-          | null
-      )?.jobRunProfiles;
+      const liveProfiles = live?.jobRunProfiles as
+        | Record<string, PipelineProfileSummary | string>
+        | undefined;
       const liveRaw = liveProfiles?.[jr.id] ?? liveProfiles?.[String(jr.id)];
       if (liveRaw) {
         const parsedLive = parsePipelineProfile(liveRaw);
         if (parsedLive) return parsedLive;
       }
-      return parsePipelineProfile(
-        (jr as MigExecJobRun & { profileJson?: string | PipelineProfileSummary }).profileJson
-      );
+      return parsePipelineProfile(jr.profileJson);
     },
     [live]
   );
@@ -404,7 +398,7 @@ export default function ExecutionMonitorTab({
     const byId = new Map<string, MigMappingJob>();
     const byCode = new Map<string, MigMappingJob>();
     projectJobs.forEach((j) => {
-      byId.set(j.id, j);
+      byId.set(String(j.id), j);
       byCode.set(j.jobCode, j);
     });
     return { byId, byCode };
@@ -412,18 +406,14 @@ export default function ExecutionMonitorTab({
 
   const activeXrayContext = useMemo(() => {
     if (!xrayJobRunId || !detail) return null;
-    const jr = detail.jobRuns.find((item) => item.id === xrayJobRunId);
+    const jr = detail.jobRuns.find((item) => String(item.id) === String(xrayJobRunId));
     if (!jr) return null;
     const shards: MigExecShard[] = detail.shardsByJobRun[jr.id] || [];
-    const matchedJob = jobByIdOrCode.byId.get(jr.jobId) || jobByIdOrCode.byCode.get(jr.jobCode);
+    const matchedJob = jobByIdOrCode.byId.get(String(jr.jobId)) || jobByIdOrCode.byCode.get(jr.jobCode);
     const jobDisplayName = matchedJob?.jobName || jobNameMap[jr.jobCode] || jr.jobCode;
     const primaryTargetTable = getPrimaryTargetTable(matchedJob);
     const aggregateProfile = getJobRunProfile(jr);
-    const shardProfiles = shards.map((sh) =>
-      parsePipelineProfile(
-        (sh as MigExecShard & { profileJson?: string | PipelineProfileSummary }).profileJson
-      )
-    );
+    const shardProfiles = shards.map((sh) => parsePipelineProfile(sh.profileJson));
     const wallTimes = shardProfiles
       .map((p) => p?.wallClockMs ?? 0)
       .filter((ms) => ms > 0);
@@ -1842,6 +1832,7 @@ export default function ExecutionMonitorTab({
                       status={progressStatus}
                     />
                   )}
+                  {(jobProfile != null || shards.length > 0) && (
                   <div className="xray-jobrun-strip">
                     <div className="xray-jobrun-strip-left">
                       <span className="xray-jobrun-strip-label">
@@ -1875,9 +1866,10 @@ export default function ExecutionMonitorTab({
                       style={{ padding: '0 4px', fontSize: 'var(--fs-xs)' }}
                       onClick={() => setXrayJobRunId(jr.id)}
                     >
-                      分片 X 光对比 ({shards.length}) ›
+                      分片 X 光对比 (<span className="mono">{shards.length}</span>) ›
                     </Button>
                   </div>
+                  )}
                   {jr.errorMsg && jr.status !== 'SUCCESS' && (
                     <Alert type="error" message={jr.errorMsg} style={{ marginTop: 10 }} showIcon />
                   )}
@@ -2719,15 +2711,15 @@ export default function ExecutionMonitorTab({
 
             <div>
               <div
-                className="form-section-title"
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
+                  gap: 8,
                   marginBottom: 8,
                 }}
               >
-                <span>
+                <span className="form-section-title" style={{ marginBottom: 0 }}>
                   分片火焰对比列表（共{' '}
                   <span className="mono">{activeXrayContext.shards.length}</span> 段）
                 </span>

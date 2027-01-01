@@ -696,6 +696,7 @@ export interface MigExecJobRun {
   seqSyncStatus?: string;
   postSqlStatus?: string;
   postSqlReportJson?: string;
+  profileJson?: string | null;
   errorMsg?: string;
   startTime?: string;
   endTime?: string;
@@ -713,6 +714,7 @@ export interface MigExecShard {
   writeRows: number;
   dirtyRows: number;
   retryCount: number;
+  profileJson?: string | null;
   errorMsg?: string;
   startTime?: string;
   endTime?: string;
@@ -730,6 +732,7 @@ export interface LiveBatchMetrics {
   currentTps: number;
   heapUsedMb: number;
   heapMaxMb: number;
+  jobRunProfiles?: Record<string, unknown>;
 }
 
 export interface BatchDetailPayload {

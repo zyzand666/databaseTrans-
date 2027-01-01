@@ -1,10 +1,12 @@
 package com.company.migrator.controller;
 
 import com.company.migrator.common.ClientIpUtil;
+import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.Result;
 import com.company.migrator.service.CollabPresenceService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -40,9 +42,18 @@ public class CollabController {
     }
 
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter stream(@RequestParam String tabId,
+    public SseEmitter stream(@RequestParam(required = false) String tabId,
                              HttpServletRequest request,
-                             HttpServletResponse response) {
+                             HttpServletResponse response) throws IOException {
+        if (!StringUtils.hasText(tabId)) {
+            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+            response.getWriter().write(objectMapper.writeValueAsString(
+                    Result.fail(ErrorCode.INVALID_PARAM, "tabId 不能为空")));
+            response.flushBuffer();
+            return null;
+        }
         response.setHeader("Cache-Control", "no-cache, no-transform");
         response.setHeader("X-Accel-Buffering", "no");
         String ip = ClientIpUtil.resolve(request);
