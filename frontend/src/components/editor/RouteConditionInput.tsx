@@ -268,7 +268,7 @@ export default function RouteConditionInput({
   const popoverContent = (
     <div className="route-cond-popover">
       <div className="route-cond-popover-head">
-        <div className="route-cond-popover-title">条件写入表达式样例（AviatorScript）</div>
+        <div className="route-cond-popover-title">条件写入表达式样例</div>
         <div className="route-cond-popover-sub">
           返回 <span className="code-inline">true</span> 写入当前目标表，返回{' '}
           <span className="code-inline">false</span> 跳过该行；支持输入自动补全（空框聚焦即提示，也可输入{' '}

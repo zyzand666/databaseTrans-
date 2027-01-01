@@ -18,44 +18,44 @@ export interface ContextVarTemplate {
 const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
   {
     key: 'cross_db_target_row',
-    scene: '跨老库/新库关联查询新库表，一次取回多列（如按日期倒序取最新一条评级或主档）',
-    why: '无需 DBLink 或手写 ROW_NUMBER()；参数化只读查目标库第 1 行并缓存 5 万条结果，多个目标字段共享同一行 Map',
+    scene: '按条件查新库表，一次取回多列（如按日期倒序取最新一条评级或主档）',
+    why: '一次查询取回新库表的多个字段，供当前行多个新表列共享，避免重复查库，也无需手写复杂子查询',
     varName: 'targetRec',
     buildExpr: ({ targetSchema, keyColRef }) =>
       `${keyColRef} != nil ? targetRow("SELECT COL_A, COL_B FROM ${targetSchema}.新库表名 WHERE KEY_COL = ? ORDER BY ENDDATE DESC", ${keyColRef}) : nil`,
     usageExample:
-      '目标字段切「表达式」写 $ctx.targetRec != nil ? $ctx.targetRec.COL_A : nil（请在任务前置依赖中先勾上该新库表的迁移任务）',
+      '新表字段切「表达式」写 $ctx.targetRec != nil ? $ctx.targetRec.COL_A : nil（记得在前置依赖中先勾上该新库表的迁移任务）',
     tone: 'green',
     badge: '跨库查新库 · 多列',
   },
   {
     key: 'cross_db_target_sql',
-    scene: '跨库按条件查新库单列标量值（如查新库编码、状态或最新一条单值）',
-    why: '支持 ? 占位符参数化查询与 5 万条 LRU 缓存，仅允许只读 SELECT / WITH，避免每行重复查库',
+    scene: '按条件查新库单个值（如查新库编码、状态或最新一条单值）',
+    why: '按条件去新库查出单个值，后续多个新表字段或写入条件可直接复用',
     varName: 'targetVal',
     buildExpr: ({ targetSchema, keyColRef }) =>
       `${keyColRef} != nil ? targetSql("SELECT COL_A FROM ${targetSchema}.新库表名 WHERE KEY_COL = ? ORDER BY ID DESC", ${keyColRef}) : nil`,
     usageExample:
-      "目标字段或写入条件直接写 $ctx.targetVal（未命中返回 nil，可配 coalesce($ctx.targetVal, '默认值')）",
+      "新表字段或写入条件直接写 $ctx.targetVal（查不到时返回 nil，可配 coalesce($ctx.targetVal, '默认值')）",
     tone: 'blue',
     badge: '跨库查新库 · 单值',
   },
   {
     key: 'source_lookup_row',
-    scene: '查询与主宽表无直接 JOIN 关系的老库独立表，一次取回多列（如参数表、汇率表、机构配置表）',
-    why: '无需强行拼入主表 LEFT JOIN；只读查询老库第 1 行并自带 5 万条 LRU 缓存，无参或低基数查询全程仅查一次老库',
+    scene: '查询与主表无直接关联的老库独立表，一次取回多列（如参数表、汇率表、机构配置表）',
+    why: '无需把参数表/汇率表硬拼进主表关联，查出第 1 条记录后可供多个新表字段共同取值',
     varName: 'srcCfg',
     buildExpr: ({ sourceSchema }) =>
       `sourceRow("SELECT COL_A, COL_B FROM ${sourceSchema}.老库表名 WHERE PARAM_CODE = ?", 'DEFAULT_CODE')`,
     usageExample:
-      '目标字段切「表达式」写 $ctx.srcCfg != nil ? $ctx.srcCfg.COL_A : nil（支持输入 . 自动提示列名）',
+      '新表字段切「表达式」写 $ctx.srcCfg != nil ? $ctx.srcCfg.COL_A : nil（支持输入 . 自动提示列名）',
     tone: 'amber',
     badge: '查老库独立表 · 多列',
   },
   {
     key: 'source_lookup_sql',
-    scene: '单独一条 SQL 查老库无关联表的单个字段/配置值（支持无参或带 ? 参数）',
-    why: '也可直接写在具体字段的表达式中；自带 5 万条 LRU 缓存，仅允许只读 SELECT / WITH，零写库风险',
+    scene: '单独一条 SQL 查老库独立表的单个字段或配置值（支持无参或带 ? 参数）',
+    why: '适合查与主表无直接关联的老库配置项或汇总值，算一次即可供多处字段复用',
     varName: 'srcVal',
     buildExpr: ({ sourceSchema }) =>
       `sourceSql("SELECT COL_A FROM ${sourceSchema}.老库表名 WHERE PARAM_CODE = ?", 'DEFAULT_CODE')`,
@@ -77,7 +77,7 @@ const CONTEXT_VAR_TEMPLATES: ContextVarTemplate[] = [
   {
     key: 'table_seq_pk',
     scene: '从新库公共序列表取号（自动前缀+补零，迁完自动回写）',
-    why: '启动仅查 1 次新库序列表基准值、内存无锁连续递增，支持自动拼接表内前缀与按位数左补零，迁完自动回写数字序号；放 $ctx 可供主表/子表/ID 对照复用',
+    why: '自动按新库序列表规则生成带前缀补零的业务单号，迁完自动更新序列表；放 $ctx 可供主表、子表与新旧主键对照共同引用',
     varName: 'newBizPk',
     buildExpr: () => "tableSeq('BIZ_ORDER')",
     usageExample: '先在工作台配置「业务序列表」，主键及子表外键列直接填 $ctx.newBizPk',

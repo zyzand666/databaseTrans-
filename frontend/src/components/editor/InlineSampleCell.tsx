@@ -694,7 +694,7 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
           </div>
           {flashCandidates.length === 0 ? (
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)', padding: '6px 0' }}>
-              改写上方期望结果（或补充一组对比样例）即可自动推断清洗规则、分隔提取、补零脱敏、JSON 或 Aviator 公式…
+              改写上方期望结果（或补充一组对比样例）即可自动推断清洗规则、分隔提取、补零脱敏、JSON 提取或自定义公式…
             </div>
           ) : (
             flashCandidates.map((cand) => {

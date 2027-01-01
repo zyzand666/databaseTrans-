@@ -465,7 +465,7 @@ export function ChaosScannerDrawer({
                 全库长尾雷区极值预体检
               </div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 400, marginTop: 2 }}>
-                单表合并聚合下推扫描（O(1) 内存），迁移前精准拦截中文膨胀超长、NUL 空字符、非空 NULL、首尾空格与数值溢出
+                全表快速扫描，迁移前提前拦截中文超长、空字符、非空列为空、首尾空格与数值溢出等风险
               </div>
             </div>
           </div>

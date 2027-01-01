@@ -479,7 +479,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
         variables: res.variables || [],
       };
     }
-    return { status: 'ok', message: 'Aviator 语法校验通过', variables: res.variables || [] };
+    return { status: 'ok', message: '公式语法校验通过', variables: res.variables || [] };
   };
 
   // Preserve existing validation report across unmount (cell blur in FieldMappingGrid should not wipe out errors)
@@ -1126,8 +1126,8 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
           <Space size={8}>
             <span>
               {contextData.mode === 'condition'
-                ? '条件写入表达式 · CodeMirror 多行实验室'
-                : 'Aviator 公式 · CodeMirror 多行实验室'}
+                ? '条件写入表达式 · 多行编辑与试算'
+                : '自定义公式 · 多行编辑与试算'}
             </span>
             <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-muted)' }}>
               （支持语法高亮、输入 @ 或点 fx 补全与真实样本沙盒试算）
@@ -1234,7 +1234,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
               <Space size={8}>
                 <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
-                  实时公式沙盒试算（真实 Aviator 引擎）
+                  实时公式试算预览
                 </span>
                 {sandboxSampleCount > 1 && (
                   <Space size={4}>

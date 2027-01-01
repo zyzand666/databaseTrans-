@@ -983,7 +983,7 @@ export default function SnapshotHistoryDrawer({
                                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                                               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                                                 {f.attrChanges
-                                                  .filter((a) => a.attr !== 'Aviator 表达式')
+                                                  .filter((a) => a.attr !== '自定义公式')
                                                   .map((a, idx) => (
                                                     <div key={idx} className="sem-attr-chip">
                                                       <span className="sem-attr-name">{a.attr}</span>
@@ -996,7 +996,7 @@ export default function SnapshotHistoryDrawer({
                                               {f.exprTokenDiff && (
                                                 <div>
                                                   <div style={{ fontSize: 11, color: 'var(--text-subtle)', marginBottom: 3 }}>
-                                                    Aviator 表达式词级对比：
+                                                    自定义公式词级对比：
                                                   </div>
                                                   <InlineTokenDiff tokens={f.exprTokenDiff} />
                                                 </div>

@@ -798,7 +798,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                     ? fm.expr?.trim()
                       ? `${fm.expr}（点击打开取值来源配置弹窗，或点右侧图标行内编辑/展开 IDE）`
                       : '点击打开取值来源配置弹窗（编写公式、选老列、查表或生成ID）'
-                    : fm.expr || '点击编辑 Aviator 公式'
+                    : fm.expr || '点击编辑自定义公式'
                 }
               >
                 <Code2 size={12} strokeWidth={1.9} className="fm-light-icon" />

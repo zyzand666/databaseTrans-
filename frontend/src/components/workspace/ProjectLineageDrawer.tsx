@@ -1221,7 +1221,7 @@ export default function ProjectLineageDrawer({
                       点击任意表、任务或展开后的字段
                     </div>
                     <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', lineHeight: 1.6 }}>
-                      系统将自动淡出无关链路，精准透视该字段的上游来源、Aviator 表达式、字典转换、跨任务
+                      系统将自动淡出无关链路，精准透视该字段的上游来源、自定义公式、字典转换、跨任务
                       <span className="mono"> idLookup / targetLookup </span>
                       依赖与下游影响表。
                     </div>

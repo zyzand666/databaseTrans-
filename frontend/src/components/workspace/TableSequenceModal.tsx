@@ -592,9 +592,9 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
             message="一次登记，全项目复用：支持静态前缀 + 编码位数自动补零 + 迁完自动回写"
             description={
               <div style={{ fontSize: 'var(--fs-xs)', lineHeight: 1.65 }}>
-                选定新库公共序列表并配置可选的「前缀列」「编码位数列」后，映射表达式直接写{' '}
+                选定新库公共序列表并配置可选的「前缀列」「编码位数列」后，映射公式直接写{' '}
                 <span className="code-inline">tableSeq(&apos;BIZ_ORDER&apos;)</span>{' '}
-                即可自动输出如 <span className="mono">ORD000001</span>（无需再外包 <span className="code-inline">concat</span>）：启动时仅查 1 次基准值、内存无锁高速递增，迁完自动回写最新数字序号；Dry-Run 试跑只读不回写。
+                即可自动输出如 <span className="mono">ORD000001</span>（无需再外包 <span className="code-inline">concat</span>）：迁移时自动连续取号，迁完自动回写最新数字序号；试跑预览只读不改动序列表。
               </div>
             }
           />

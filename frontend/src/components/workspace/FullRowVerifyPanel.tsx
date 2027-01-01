@@ -1609,7 +1609,7 @@ export default function FullRowVerifyPanel({
                   本批次尚未发起 4000 万级全量逐行全字段精校
                 </div>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                  支持单主键/联合主键双指针流式归并、IdMap 点查与无主键堆外哈希频次比对；默认开启「迁移优先自动暂停让路」，绝不阻塞同事的迁移任务。
+                  支持有主键表与无主键表的全量逐行比对；默认开启「迁移优先自动暂停让路」，绝不阻塞同事的迁移任务。
                 </div>
               </div>
               <Button

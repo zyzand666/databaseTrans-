@@ -118,7 +118,7 @@ const SHEET_GUIDE_CARDS = [
     name: '填写说明与函数速查',
     badge: '只读参考',
     tone: 'neutral' as PillTone,
-    desc: '内置全部字段枚举规范、Aviator 常用函数清单与高频踩坑提示，方便离线评审核对。',
+    desc: '内置全部字段枚举规范、常用公式函数清单与高频踩坑提示，方便离线评审核对。',
   },
 ];
 

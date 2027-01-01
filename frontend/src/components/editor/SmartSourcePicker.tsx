@@ -266,7 +266,7 @@ const GEN_MODE_CARDS: Array<{ id: IdGenType; title: string; desc: string; badge?
   { id: 'TABLE_SEQ', title: '业务序列表', desc: '带前缀补零，迁完自动更新' },
   { id: 'SEQ_NEXT', title: '纯数字自增', desc: '按表连续递增' },
   { id: 'SNOWFLAKE', title: '雪花 ID', desc: '全局唯一长数字' },
-  { id: 'UUID7_32', title: '32位有序 UUIDv7', desc: '按时间递增，百万行写主键不裂页', badge: '推荐' },
+  { id: 'UUID7_32', title: '32位有序 UUIDv7', desc: '按时间递增，大表写入更快', badge: '推荐' },
   { id: 'UUID32', title: '32位 UUID', desc: '无连字符紧凑随机ID' },
   { id: 'UUID', title: '36位 UUID', desc: '标准带连字符随机ID' },
 ];
@@ -2161,15 +2161,16 @@ export default function SmartSourcePicker({
           />
           <span>
             <strong style={{ color: !isTgt && dsl.source?.mode === 'SINGLE' ? 'var(--brand-text)' : 'var(--text-primary)' }}>
-              {isTgt ? '百万行查表加速：' : '百万行关联加速：'}
+              {isTgt ? '查新库说明：' : '查老库建议：'}
             </strong>
-            {!isTgt && (
+            {!isTgt ? (
               <>
-                按主键等值查老库表在正式批次中会自动下推为原生 <span className="mono">LEFT JOIN</span>（零额外查库）
-                {dsl.source?.mode === 'SINGLE' ? '，非主键固定 1:1/N:1 关联也可在顶部用「多表合并 (JOIN)」；' : '；'}
+                系统会自动缓存并批量优化查询，大表也可放心使用
+                {dsl.source?.mode === 'SINGLE' ? '；若与另一张老表是固定一对一关联，优先在顶部使用「多表合并 (JOIN)」。' : '。'}
               </>
+            ) : (
+              '系统会自动缓存并批量优化查询，大表也可放心使用；若被查新表也是本批次迁入，记得勾选底部自动前置依赖。'
             )}
-            静态表 <span className="mono">≤5万行</span> 自动内存预热，<span className="mono">5万–150万行</span> 自动溢写本地堆外哈希索引，更大表或多列组合自动走元组批量 <span className="mono">IN</span> 预取。
           </span>
         </div>
         {sharedPeerCount > 0 && (
@@ -2502,7 +2503,7 @@ export default function SmartSourcePicker({
                 <div className="ssp-derive-lkp-hint">
                   <GitBranch size={13} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>
-                    条件引用新表字段时按新表当前行计算结果查询（自动走 5 万条 LRU 缓存与小表全量预热，不走老库 SQL 下推）
+                    条件引用新表字段时，系统会先算出该字段的最终值，再按计算结果动态查表（支持自动缓存加速）。
                   </span>
                 </div>
               )}
@@ -2591,7 +2592,7 @@ export default function SmartSourcePicker({
                     )}
                     <span style={{ color: 'var(--text-muted)' }}>
                       {' '}
-                      注：引擎会自动对齐参数类型，按表规模分层加速（≤5万行内存预热 / 5万–150万行堆外哈希索引 / 更大表与多列条件走元组批量 IN 预取）。
+                      注：引擎会自动对齐参数类型并缓存优化查询，不影响正常执行。
                     </span>
                   </span>
                 }
@@ -3461,7 +3462,7 @@ export default function SmartSourcePicker({
               </Col>
             </Row>
             <div style={{ marginTop: 8, fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-              将以 <span className="mono">{deriveTargetCol || '所选列'}</span> 转换后的最终值作为源码查字典，底层编译为零 Aviator 极速直达路径（<span className="mono">O(1)</span>）。
+              将以 <span className="mono">{deriveTargetCol || '所选列'}</span> 转换后的最终值作为源值查字典，并写入当前列。
             </div>
           </div>
         )}
@@ -4380,7 +4381,7 @@ export default function SmartSourcePicker({
                     }}
                   >
                     <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                      RFC-9562 毫秒级时间递增有序 UUIDv7
+                      按时间递增的有序 UUIDv7（推荐）
                     </span>
                     <Segmented
                       size="small"
@@ -4393,7 +4394,7 @@ export default function SmartSourcePicker({
                     />
                   </div>
                   <div style={{ lineHeight: 1.55 }}>
-                    前 48 位编码毫秒时间戳并在同毫秒内单调递增，百万行批量写入字符主键时保持顺序插入，大幅消除数据库 B-Tree 索引页分裂与写放大。
+                    按时间先后顺序递增生成的字符主键；相比普通随机 UUID，大表批量写入速度更快、索引更紧凑。
                     {genType === 'UUID7' ? (
                       <>
                         {' '}

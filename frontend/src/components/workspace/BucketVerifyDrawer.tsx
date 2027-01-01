@@ -547,7 +547,7 @@ export function BucketVerifyDrawer({
         body: { background: 'var(--bg-canvas)', padding: '18px 20px' },
       }}
     >
-      <Spin spinning={loading} tip="正在执行 DB 端全下推 O(1) 分桶指纹聚合…">
+      <Spin spinning={loading} tip="正在执行数据库端快速分桶对账…">
         {!result ? (
           <div className="geist-empty-hero">
             <Empty description="暂无分桶核对数据，请点击右上角开始核对" />
@@ -564,7 +564,7 @@ export function BucketVerifyDrawer({
                 sub={
                   result.skippedTableCount > 0
                     ? `异常 ${result.mismatchTableCount} 表 · 跳过 ${result.skippedTableCount} 表（非同源单主键）`
-                    : `全部 ${result.verifiedTableCount} 张表均参与全下推对账`
+                    : `全部 ${result.verifiedTableCount} 张表均参与快速对账`
                 }
               />
               <KpiCard
@@ -572,7 +572,7 @@ export function BucketVerifyDrawer({
                 value={`${result.mismatchBucketCount} / ${result.totalBucketCount}`}
                 valueTone={result.mismatchBucketCount > 0 ? 'red' : 'green'}
                 icon={<AlertTriangle size={15} />}
-                sub="点击任意红色分桶触发 O(log N) Merkle 二分下钻"
+                sub="点击任意红色分桶下钻定位差异范围"
               />
               <KpiCard
                 label="源 / 目标总行数"
@@ -584,11 +584,11 @@ export function BucketVerifyDrawer({
                 }`}
               />
               <KpiCard
-                label="全下推核对耗时"
+                label="快速对账耗时"
                 value={`${result.elapsedMs} ms`}
                 valueTone="blue"
                 icon={<Clock size={15} />}
-                sub={`O(1) JVM 内存 · ${result.sourceDbType || 'SRC'} → ${result.targetDbType || 'TGT'}`}
+                sub={`数据库端聚合 · ${result.sourceDbType || 'SRC'} → ${result.targetDbType || 'TGT'}`}
               />
             </div>
 
@@ -706,8 +706,8 @@ export function BucketVerifyDrawer({
                       {activeTable.executionMode && (
                         <StatusPill tone="blue" mono>
                           {activeTable.executionMode === 'SINGLE_SCAN_GROUP_BY'
-                            ? '单扫描 GROUP BY 下推'
-                            : '并行区间下推'}
+                            ? '单次扫描聚合'
+                            : '并行区间核对'}
                         </StatusPill>
                       )}
                     </div>

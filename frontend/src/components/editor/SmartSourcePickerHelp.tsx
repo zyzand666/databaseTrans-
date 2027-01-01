@@ -95,7 +95,7 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     tips: [
       '只换主表新主键请用「关联主表 ID」，速度更快。',
       '如果被查的新表也是本项目迁入的，记得勾选「自动先跑它再跑当前任务」。',
-      '百万行自动加速：静态新库表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
+      '系统会自动缓存和批量优化查询，大表也可放心使用。',
     ],
   },
   TAB_SOURCE_LOOKUP: {
@@ -106,8 +106,8 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     when: '要查老库参数表、汇率表，或从 1:N 历史明细里按时间取最新一条（用 JOIN 会让主表行数翻倍）时使用。',
     example: '按币种去老库汇率表按日期倒序取最新汇率。',
     tips: [
-      '按主键等值查老库表在正式批次中会自动下推为原生 LEFT JOIN；非主键 1:1 大表关联建议使用顶部「多表合并 (JOIN)」。',
-      '静态维表 ≤5万行 自动内存预热，5万–150万行 自动溢写本地堆外哈希索引，更大表/多列组合自动走元组批量 IN 预取。',
+      '如果与另一张老表是固定的一对一关联，建议优先在顶部使用「多表合并 (JOIN)」。',
+      '系统会自动缓存和批量优化查询，查参数表、汇率表或大表维表都无需担心性能。',
     ],
   },
   TAB_TARGET_DERIVE: {
@@ -118,8 +118,8 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     when: '新表列 A 经过字典翻译、查新库或清洗才得到新值，而列 B 需要按列 A 的不同新值呈现不同结果时使用。',
     example: '先算出新表 CUST_TYPE（01/02）→ 当前列按 CUST_TYPE="01" 输出"个人"、"02" 输出"企业"，其余输出"其他"',
     tips: [
-      '引擎自动按字段依赖拓扑排序计算，不受表格上下行顺序影响，支持 A → B → C 链式推导。',
-      '分支规则 / 字典翻译 / 直接复用均走编译期零 Aviator 快路径，百万行迁移几乎无额外开销。',
+      '系统会自动按字段依赖先后顺序计算，无需在意表格上下行排列顺序，支持 A → B → C 连续推导。',
+      '分支规则、字典翻译与直接复用均经过内置高速优化，大表迁移同样流畅。',
       '禁止循环依赖（如 A 依赖 B 且 B 依赖 A），下拉框会自动置灰会形成闭环的列。',
     ],
   },
@@ -136,15 +136,15 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
     ],
   },
   TARGET_DERIVE_PERF: {
-    title: '同表联动计算与性能说明',
-    badge: '百万行快路径',
+    title: '新表字段联动顺序与规则说明',
+    badge: '自动按序计算',
     tone: 'green',
-    what: '同表联动按依赖拓扑顺序逐列求值，读取的始终是上游目标列经过清洗与类型转换后的最终值。',
-    when: '在百万级大表场景下做链式推导或反查条件引用新表字段（$tgt.A）时了解性能与限制。',
+    what: '联动字段会按依赖先后顺序逐列求值，读取的始终是上游新表字段经过清洗与转换后的最终值。',
+    when: '需要了解多个字段连续推导，或在查表条件中引用新表字段（$tgt.A）时的执行顺序与限制。',
     tips: [
-      '直接复用、字典翻译、decode 及分支规则链均为纯 Java 编译快路径（无 Aviator 反射与 per-row Map 分配）。',
-      '「查新库/查老库」条件选用「新表字段」时，不走老库 SQL 下推，但仍自动启用 5 万条 LRU 缓存与维表全量预热。',
-      '$tgt. 仅允许用于目标表字段映射公式，禁止在公共临时变量（$ctx）或条件写入（routeCondition）中引用。',
+      '无论被依赖列排在表格上方还是下方，系统都会自动先算上游列、再算当前列。',
+      '「查新库/查老库」条件选用「新表字段」时，会先算出该字段值再去动态查表，同样支持自动缓存加速。',
+      '$tgt. 仅允许用于新表字段映射公式，禁止在公共临时变量（$ctx）或条件写入（routeCondition）中引用。',
     ],
   },
   TAB_ID_GEN: {
@@ -294,10 +294,10 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
   },
   GEN_UUID7_32: {
     title: '32 位有序 UUIDv7',
-    badge: '时间递增 · 防裂页',
+    badge: '时间递增 · 写入更快',
     tone: 'violet',
-    what: '按 RFC-9562 标准生成毫秒级时间递增的 32 位无连字符有序 UUID（uuid7_32()）。',
-    when: '百万级大表采用字符型主键、希望顺序写入避免数据库 B-Tree 索引页分裂与写放大时优先选用。',
+    what: '按时间先后顺序递增生成 32 位无连字符的有序 UUID（uuid7_32()）。',
+    when: '大表使用字符型主键、希望写入更快且主键大致按时间排序时优先选用。',
     example: '0195a3f28c107a4b9e12f08c4d3e2a1b',
     tips: [
       '相比随机 UUIDv4（uuid32），按时间单调递增，批量落盘吞吐更稳定、索引碎片更少。',
@@ -306,10 +306,10 @@ export const PICKER_HELP_DOCS: Record<PickerHelpKey, HelpDoc> = {
   },
   GEN_UUID7: {
     title: '36 位有序 UUIDv7',
-    badge: 'RFC-9562 标准',
+    badge: '标准 36 位有序',
     tone: 'violet',
-    what: '按 RFC-9562 标准生成毫秒级时间递增的 36 位带连字符有序 UUID（uuid7()）。',
-    when: '新表主键要求标准 36 位 UUID 格式，同时希望百万行写入保持顺序插入、避免 B-Tree 页分裂时使用。',
+    what: '按时间先后顺序递增生成 36 位带连字符的标准有序 UUID（uuid7()）。',
+    when: '新表主键要求标准 36 位 UUID 格式，同时希望大表写入速度更快、按时间有序时使用。',
     example: '0195a3f2-8c10-7a4b-9e12-f08c4d3e2a1b',
   },
   GEN_UUID32: {
@@ -515,7 +515,7 @@ const SELECTION_GUIDE_ROWS: SelectionGuideRow[] = [
     tab: 'TARGET_DERIVE',
     tabLabel: '联动新表字段',
     tone: 'violet',
-    highlight: '拓扑排序 · 百万行零开销快路径',
+    highlight: '自动按序推导 · 零代码分支规则',
   },
   {
     key: 'id_gen',
@@ -639,7 +639,7 @@ export function PickerSelectionGuideTrigger({ activeTab, onPickTab }: PickerSele
                 <b>「关联主表ID」 vs 「查新库表」</b>：换主表新主键选「关联主表ID」（最快）；查新表其他业务字段、多条件或按时间取最新一条选「查新库表」。
               </li>
               <li>
-                <b>「业务序列表」 vs 「纯数字自增」 vs 「雪花 ID / 有序 UUIDv7」</b>：带前缀补零且新系统继续发号选「业务序列表」；连续数字自增选「纯数字自增」；长数字唯一 ID 选「雪花 ID」；百万行字符主键优先选「32位有序 UUIDv7」（避免 B-Tree 裂页）。
+                <b>「业务序列表」 vs 「纯数字自增」 vs 「雪花 ID / 有序 UUIDv7」</b>：带前缀补零且新系统继续发号选「业务序列表」；连续数字自增选「纯数字自增」；长数字唯一 ID 选「雪花 ID」；大表字符主键优先选「32位有序 UUIDv7」（按时间递增、写入更快）。
               </li>
               <li>
                 <b>「字典翻译」怎么选？</b>：先在「老表字段」里选中源列，点上方「字典翻译」即可切换。

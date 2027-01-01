@@ -320,7 +320,7 @@ function compareFieldSpecs(left: FieldMappingSpec, right: FieldMappingSpec): {
   if ((lm === 'EXPR' || rm === 'EXPR') && lExpr !== rExpr) {
     exprTokenDiff = computeTokenDiff(lExpr, rExpr);
     attrs.push({
-      attr: 'Aviator 表达式',
+      attr: '自定义公式',
       leftVal: lExpr || '(空)',
       rightVal: rExpr || '(空)',
     });

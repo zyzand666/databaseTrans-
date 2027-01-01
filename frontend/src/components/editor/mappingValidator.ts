@@ -225,7 +225,7 @@ function quickCheckAviatorSyntax(expr: string, mode: 'condition' | 'expr'): stri
 
   const scrubbed = stripQuotedStrings(trimmed);
   if (/\bIS\s+(NOT\s+)?NULL\b/i.test(scrubbed)) {
-    return 'Aviator 表达式不支持 SQL 的 IS [NOT] NULL，请改用 != nil 或 == nil';
+    return '公式不支持 SQL 的 IS [NOT] NULL，请改用 != nil 或 == nil';
   }
   if (/\b(AND|OR)\b/i.test(scrubbed)) {
     return '逻辑运算请使用 &&（且）和 ||（或），而非 SQL 的 AND / OR';
@@ -549,7 +549,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       seenCtxVars.add(name.toLowerCase());
     }
     if (!cv.expr?.trim()) {
-      push('error', 'CTX_VAR_EXPR_EMPTY', label, `变量「$ctx.${name || idx + 1}」未填写计算公式`, '请填写 Aviator 表达式，例如 seqNext(\'表名\')。', {
+      push('error', 'CTX_VAR_EXPR_EMPTY', label, `变量「$ctx.${name || idx + 1}」未填写计算公式`, '请填写计算公式，例如 seqNext(\'表名\')。', {
         area: 'source_advanced',
         field: 'contextVars',
         index: idx,
@@ -1066,7 +1066,7 @@ export function validateMappingDsl(input: ValidateMappingInput): MappingValidati
       } else if (mode === 'EXPR') {
         const exprStr = (fm.expr || '').trim();
         if (!exprStr) {
-          push(rowSeverity, 'FIELD_EXPR_EMPTY', rowScope, `${rowLabel}自定义公式为空`, '请填写 Aviator 公式，或切换其他取值方式。', {
+          push(rowSeverity, 'FIELD_EXPR_EMPTY', rowScope, `${rowLabel}自定义公式为空`, '请填写自定义公式，或切换其他取值方式。', {
             area: 'field_mapping',
             targetIdx: tIdx,
             rowIdx: rIdx,

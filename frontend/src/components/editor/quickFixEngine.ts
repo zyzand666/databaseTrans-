@@ -150,7 +150,7 @@ export function getQuickFixForIssue(
     const fixed = autoFixSqlHabitsToAviator(rawExpr, 'expr');
     if (fixed !== rawExpr) {
       return {
-        label: '转译为 Aviator 语法',
+        label: '自动转为标准公式语法',
         description: `自动替换为：${fixed}`,
         safeForBatch: true,
         apply: (draft) => {
@@ -170,7 +170,7 @@ export function getQuickFixForIssue(
     const fixed = autoFixSqlHabitsToAviator(rawRc, 'condition');
     if (fixed !== rawRc) {
       return {
-        label: '转译为 Aviator 语法',
+        label: '自动转为标准公式语法',
         description: `自动替换为：${fixed}`,
         safeForBatch: true,
         apply: (draft) => {
@@ -192,7 +192,7 @@ export function getQuickFixForIssue(
     const fixed = autoFixSqlHabitsToAviator(rawExpr, 'expr');
     if (fixed !== rawExpr) {
       return {
-        label: '转译为 Aviator 语法',
+        label: '自动转为标准公式语法',
         description: `自动替换为：${fixed}`,
         safeForBatch: true,
         apply: (draft) => {
