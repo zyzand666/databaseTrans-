@@ -3789,7 +3789,7 @@ export default function MappingEditorPage() {
     const rc = (currentTarget.routeCondition || '').trim();
     if (rc && rc.toLowerCase() !== 'true') cnt += 1;
     if (currentTarget.rowExplode?.enabled) cnt += 1;
-    if (currentTarget.pkStrategy?.sequenceName?.trim() || currentTarget.pkStrategy?.autoSyncSeq === false) {
+    if (currentTarget.pkStrategy?.autoSyncSeq !== false && currentTarget.pkStrategy?.sequenceName?.trim()) {
       cnt += 1;
     }
     cnt += currentTargetEnabledCleanSqlTotal;
