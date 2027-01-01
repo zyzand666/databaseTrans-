@@ -10,7 +10,7 @@ import React, {
   useState,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Button, Checkbox, Empty, Input, Popconfirm, Select, Tooltip, Typography } from 'antd';
+import { Button, Checkbox, Empty, Input, Popconfirm, Select, Tooltip, Typography, message } from 'antd';
 import {
   AlertCircle,
   AlertTriangle,
@@ -41,6 +41,7 @@ import type {
   TableSequenceEntry,
 } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
+import { getCollabToneStyle } from '../../api/collabApi';
 import {
   filterDualOption,
   formatColumnType,
@@ -178,9 +179,13 @@ export interface FieldMappingGridProps {
   onClearFilter: () => void;
   onQuickFixIssue?: (issue: MappingValidationIssue) => void;
   resolveQuickFixMeta?: (issue: MappingValidationIssue) => { label: string; description: string } | null;
+  peerFocusMap?: Record<string, { name: string; tone: string }[]>;
+  onFocusTargetCol?: (targetCol?: string) => void;
+  readOnlyWatch?: boolean;
 }
 
 const EMPTY_ISSUES: MappingValidationIssue[] = [];
+const EMPTY_PEERS: { name: string; tone: string }[] = [];
 const UNMAPPED_INTENT: SourceIntent = { kind: 'UNMAPPED' };
 
 function mergeTargetRowValues(
@@ -357,6 +362,8 @@ interface FieldMappingRowProps {
   onDeleteRow: (uid: string) => void;
   onQuickFixIssue?: (issue: MappingValidationIssue) => void;
   resolveQuickFixMeta?: (issue: MappingValidationIssue) => { label: string; description: string } | null;
+  rowPeers?: { name: string; tone: string }[];
+  readOnlyWatch?: boolean;
 }
 
 const FieldMappingRow = React.memo(function FieldMappingRow({
@@ -435,6 +442,8 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   onDeleteRow,
   onQuickFixIssue,
   resolveQuickFixMeta,
+  rowPeers = EMPTY_PEERS,
+  readOnlyWatch = false,
 }: FieldMappingRowProps) {
   const normalizedMode = fm.mode === 'TRANSFORM' ? 'DIRECT' : fm.mode || 'DIRECT';
   const cleanCellRef = useRef<HTMLDivElement | null>(null);
@@ -1071,6 +1080,27 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                     : '点击选择新表目标列'
               }
             >
+              {rowPeers.length > 0 && (
+                <Tooltip
+                  title={`${rowPeers.map((p) => p.name).join('、')} 正在关注此列`}
+                >
+                  <span className="collab-col-dots" aria-label={`${rowPeers.map((p) => p.name).join('、')} 正在关注此列`}>
+                    {rowPeers.slice(0, 3).map((peer, idx) => {
+                      const tone = getCollabToneStyle(peer.tone);
+                      return (
+                        <span
+                          key={`${peer.name}_${idx}`}
+                          className="collab-col-dot"
+                          style={{
+                            background: tone.bg,
+                            boxShadow: `0 0 0 2px ${tone.ring}`,
+                          }}
+                        />
+                      );
+                    })}
+                  </span>
+                </Tooltip>
+              )}
               {isPendingTargetPlaceholder ? (
                 <span className="fm-role-dot is-pending-tgt" />
               ) : (
@@ -1413,7 +1443,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               </button>
             </FieldReviewPopover>
           )}
-          {onDuplicateRow && (
+          {onDuplicateRow && !readOnlyWatch && (
             <Tooltip title="克隆此行规则">
               <Button
                 size="small"
@@ -1425,26 +1455,28 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               />
             </Tooltip>
           )}
-          <Popconfirm
-            title={`确认删除「${fm.targetCol || `第 ${origIdx + 1} 行`}」字段映射？`}
-            description="删除后可通过顶部「撤销」或 Ctrl+Z 恢复。"
-            okText="确认删除"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            placement="topRight"
-            onConfirm={() => onDeleteRow(uid)}
-          >
-            <Tooltip title="删除此行" placement="bottom">
-              <Button
-                size="small"
-                danger
-                type="text"
-                style={{ width: 24, padding: 0 }}
-                aria-label={`删除第 ${origIdx + 1} 行字段映射`}
-                icon={<Trash2 size={13} strokeWidth={1.8} />}
-              />
-            </Tooltip>
-          </Popconfirm>
+          {!readOnlyWatch && (
+            <Popconfirm
+              title={`确认删除「${fm.targetCol || `第 ${origIdx + 1} 行`}」字段映射？`}
+              description="删除后可通过顶部「撤销」或 Ctrl+Z 恢复。"
+              okText="确认删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              placement="topRight"
+              onConfirm={() => onDeleteRow(uid)}
+            >
+              <Tooltip title="删除此行" placement="bottom">
+                <Button
+                  size="small"
+                  danger
+                  type="text"
+                  style={{ width: 24, padding: 0 }}
+                  aria-label={`删除第 ${origIdx + 1} 行字段映射`}
+                  icon={<Trash2 size={13} strokeWidth={1.8} />}
+                />
+              </Tooltip>
+            </Popconfirm>
+          )}
         </div>
       </div>
     </div>
@@ -1536,6 +1568,9 @@ const FieldMappingGrid = React.memo(
     onClearFilter,
     onQuickFixIssue,
     resolveQuickFixMeta,
+    peerFocusMap,
+    onFocusTargetCol,
+    readOnlyWatch = false,
   } = props;
 
   const gridRootRef = useRef<HTMLDivElement | null>(null);
@@ -1723,10 +1758,61 @@ const FieldMappingGrid = React.memo(
     [rows, virtualizer]
   );
 
-  const handleActivateCell = useCallback((uid: string, col: GridEditCol, openModal?: boolean) => {
-    setFocusedCell({ uid, col });
-    setActiveCell({ uid, col, openModal });
+  const normalizedPeerFocusMap = useMemo(() => {
+    if (!peerFocusMap) return null;
+    const map = new Map<string, { name: string; tone: string }[]>();
+    for (const [colKey, list] of Object.entries(peerFocusMap)) {
+      const normalized = colKey.trim().toLowerCase();
+      if (normalized && list && list.length > 0) {
+        map.set(normalized, list);
+      }
+    }
+    return map.size > 0 ? map : null;
+  }, [peerFocusMap]);
+
+  const notifyReadOnlyWatch = useCallback(() => {
+    message.info({
+      key: 'collab-readonly-watch-guard',
+      content: '当前处于只读围观模式，点击顶部协作条「请求接管」或「仍要并行编辑」后可编辑',
+    });
   }, []);
+
+  const handleActivateCell = useCallback(
+    (uid: string, col: GridEditCol, openModal?: boolean) => {
+      const row = rowsRef.current.find((r) => r.uid === uid);
+      if (row && onFocusTargetCol) {
+        onFocusTargetCol(row.fm.targetCol?.trim() || undefined);
+      }
+      if (readOnlyWatch) {
+        notifyReadOnlyWatch();
+        return;
+      }
+      setFocusedCell({ uid, col });
+      setActiveCell({ uid, col, openModal });
+    },
+    [onFocusTargetCol, readOnlyWatch, notifyReadOnlyWatch]
+  );
+
+  const handleSmartSourcePickerClick = useCallback(
+    (uid: string) => {
+      const row = rowsRef.current.find((r) => r.uid === uid);
+      if (row && onFocusTargetCol) {
+        onFocusTargetCol(row.fm.targetCol?.trim() || undefined);
+      }
+      if (readOnlyWatch) {
+        notifyReadOnlyWatch();
+        return;
+      }
+      onOpenSmartSourcePicker?.(uid);
+    },
+    [onOpenSmartSourcePicker, onFocusTargetCol, readOnlyWatch, notifyReadOnlyWatch]
+  );
+
+  useEffect(() => {
+    if (readOnlyWatch) {
+      setActiveCell(null);
+    }
+  }, [readOnlyWatch]);
 
   const handleDeactivateCell = useCallback(() => {
     setActiveCell(null);
@@ -1961,7 +2047,7 @@ const FieldMappingGrid = React.memo(
     <div
       ref={gridRootRef}
       tabIndex={-1}
-      className="fm-vgrid-root"
+      className={`fm-vgrid-root${readOnlyWatch ? ' is-collab-readonly' : ''}`}
       style={{ outline: 'none', minWidth: 0 }}
       onKeyDown={handleGridKeyDown}
     >
@@ -2081,6 +2167,10 @@ const FieldMappingGrid = React.memo(
                 const serverColError = fm.targetCol?.trim()
                   ? activeSampleColErrorMap.get(fm.targetCol.trim().toLowerCase())
                   : undefined;
+                const rowPeers =
+                  normalizedPeerFocusMap && fm.targetCol?.trim()
+                    ? normalizedPeerFocusMap.get(fm.targetCol.trim().toLowerCase()) || EMPTY_PEERS
+                    : EMPTY_PEERS;
 
                 return (
                   <div
@@ -2101,7 +2191,7 @@ const FieldMappingGrid = React.memo(
                       uid={item.uid}
                       decodedIntent={decodedIntentByUid.get(uid) || UNMAPPED_INTENT}
                       tableSeqEntries={tableSeqEntries}
-                      onOpenSmartSourcePicker={onOpenSmartSourcePicker}
+                      onOpenSmartSourcePicker={onOpenSmartSourcePicker ? handleSmartSourcePickerClick : undefined}
                       isSelected={selectedUidSet.has(uid)}
                       isFlashing={flashingRowKey === `${activeTargetIdx}:${uid}`}
                       isNewlyMatched={newlyMatchedUids.has(uid)}
@@ -2110,8 +2200,10 @@ const FieldMappingGrid = React.memo(
                       activeCol={activeCell?.uid === uid ? activeCell.col : null}
                       focusedCol={activeCell === null && focusedCell?.uid === uid ? focusedCell.col : null}
                       activeOpenModal={Boolean(activeCell?.uid === uid && activeCell.openModal)}
-                      canDragReorder={canDragReorder}
+                      canDragReorder={canDragReorder && !readOnlyWatch}
                       rowIssues={rowIssues}
+                      rowPeers={rowPeers}
+                      readOnlyWatch={readOnlyWatch}
                       srcMeta={srcMeta}
                       tgtMeta={tgtMeta}
                       srcProfile={srcProfile}

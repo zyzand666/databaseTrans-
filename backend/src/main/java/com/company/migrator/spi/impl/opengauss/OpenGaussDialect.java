@@ -948,8 +948,10 @@ public class OpenGaussDialect implements DbDialect {
                 try (Statement st = conn.createStatement()) {
                     st.execute(tempMergeSql);
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException ex) {
                 try {
                     conn.rollback();
@@ -987,8 +989,10 @@ public class OpenGaussDialect implements DbDialect {
                         ps.executeUpdate();
                     }
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException ex) {
                 closeMultiValStatementQuietly();
                 try {
@@ -1276,8 +1280,10 @@ public class OpenGaussDialect implements DbDialect {
             }
             try {
                 streamCopyIn(ogCopyMgr, pgCopyMgr, copySql, copyBuf, rows);
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (Exception ex) {
                 try {
                     conn.rollback();
@@ -1306,7 +1312,8 @@ public class OpenGaussDialect implements DbDialect {
                 WriteBatchResult right = copyOrBisect(rows.subList(mid, rows.size()), dirtyHandler);
                 return new WriteBatchResult(
                         left.getWrittenCount() + right.getWrittenCount(),
-                        left.getDirtyCount() + right.getDirtyCount());
+                        left.getDirtyCount() + right.getDirtyCount(),
+                        left.getCommitNanos() + right.getCommitNanos());
             }
         }
 

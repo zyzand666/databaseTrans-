@@ -729,8 +729,10 @@ public class Dm8Dialect implements DbDialect {
                         ps.executeBatch();
                     }
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException ex) {
                 closeStatementsQuietly();
                 try {
@@ -806,8 +808,10 @@ public class Dm8Dialect implements DbDialect {
                         }
                     }
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException ex) {
                 closeStatementsQuietly();
                 try {
@@ -885,8 +889,10 @@ public class Dm8Dialect implements DbDialect {
                 if (pending > 0) {
                     ps.executeBatch();
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - c0);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException batchEx) {
                 closeStatementsQuietly();
                 try {
@@ -907,7 +913,8 @@ public class Dm8Dialect implements DbDialect {
                 WriteBatchResult right = writeOrBisect(rows.subList(mid, rows.size()), dirtyHandler);
                 return new WriteBatchResult(
                         left.getWrittenCount() + right.getWrittenCount(),
-                        left.getDirtyCount() + right.getDirtyCount());
+                        left.getDirtyCount() + right.getDirtyCount(),
+                        left.getCommitNanos() + right.getCommitNanos());
             }
         }
 
@@ -915,6 +922,7 @@ public class Dm8Dialect implements DbDialect {
             int ok = 0;
             int dirty = 0;
             int txOps = 0;
+            long commitNs = 0L;
             final int commitInterval = 100; // Keep well below DM8 512 savepoints/tx hard limit
             final boolean skipDuplicate = "SKIP_DUPLICATE".equals(writeMode);
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
@@ -952,13 +960,17 @@ public class Dm8Dialect implements DbDialect {
                         }
                     }
                     if (++txOps >= commitInterval) {
+                        long c0 = System.nanoTime();
                         conn.commit();
+                        commitNs += Math.max(0L, System.nanoTime() - c0);
                         txOps = 0;
                     }
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
+                commitNs += Math.max(0L, System.nanoTime() - c0);
             }
-            return new WriteBatchResult(ok, dirty);
+            return new WriteBatchResult(ok, dirty, commitNs);
         }
 
         private void bindRow(PreparedStatement ps, TargetRow row, int paramOffset) throws SQLException {

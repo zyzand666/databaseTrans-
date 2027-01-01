@@ -63,6 +63,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -539,6 +540,21 @@ public class BatchOrchestrator {
         m.setTotalDirty(h.totalDirty.get());
         long elapsedSec = Math.max(1L, (System.currentTimeMillis() - h.startEpochMs) / 1000L);
         m.setCurrentTps((double) h.totalWrite.get() / elapsedSec);
+        Map<String, PipelineBottleneckAnalyzer.PipelineProfileSummary> profiles =
+                new LinkedHashMap<String, PipelineBottleneckAnalyzer.PipelineProfileSummary>();
+        for (Map.Entry<Long, PipelineBottleneckAnalyzer.PipelineProfileSummary> e : h.completedJobRunProfiles.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) {
+                profiles.put(String.valueOf(e.getKey()), e.getValue());
+            }
+        }
+        for (Map.Entry<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>> e : h.jobRunLiveShardMetrics.entrySet()) {
+            Long jrId = e.getKey();
+            CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics> list = e.getValue();
+            if (jrId != null && list != null && !list.isEmpty()) {
+                profiles.put(String.valueOf(jrId), PipelineBottleneckAnalyzer.aggregateShards(list));
+            }
+        }
+        m.setJobRunProfiles(profiles);
         populateHeapMetrics(m);
         return m;
     }
@@ -555,6 +571,26 @@ public class BatchOrchestrator {
             m.setTotalWrite(batch.getTotalWrite() != null ? batch.getTotalWrite() : Long.valueOf(0L));
             m.setTotalDirty(batch.getTotalDirty() != null ? batch.getTotalDirty() : Long.valueOf(0L));
             m.setCurrentTps(0.0);
+            if (batch.getId() != null) {
+                try {
+                    List<MigExecJobRun> jrs = jobRunMapper.selectList(
+                            new LambdaQueryWrapper<MigExecJobRun>()
+                                    .select(MigExecJobRun::getId, MigExecJobRun::getProfileJson)
+                                    .eq(MigExecJobRun::getBatchId, batch.getId()));
+                    if (jrs != null && !jrs.isEmpty()) {
+                        Map<String, PipelineBottleneckAnalyzer.PipelineProfileSummary> profiles =
+                                new LinkedHashMap<String, PipelineBottleneckAnalyzer.PipelineProfileSummary>();
+                        for (MigExecJobRun jr : jrs) {
+                            PipelineBottleneckAnalyzer.PipelineProfileSummary parsed = parseProfileQuietly(jr.getProfileJson());
+                            if (jr.getId() != null && parsed != null) {
+                                profiles.put(String.valueOf(jr.getId()), parsed);
+                            }
+                        }
+                        m.setJobRunProfiles(profiles);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         } else {
             m.setTotalJobs(Integer.valueOf(0));
             m.setFinishedJobs(Integer.valueOf(0));
@@ -942,6 +978,13 @@ public class BatchOrchestrator {
                 .setColumnMetaResolver(buildCachedColumnMetaResolver(project.getSourceDsId(), project.getSourceSchema()));
 
         List<PostSqlExecutor.PostSqlExecItem> accumulatedCleanReport = new ArrayList<PostSqlExecutor.PostSqlExecItem>();
+        final CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics> liveJobShardMetrics =
+                new CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>();
+        final List<PipelineBottleneckAnalyzer.PipelineProfileSummary> resumedShardProfiles =
+                new ArrayList<PipelineBottleneckAnalyzer.PipelineProfileSummary>();
+        if (jr.getId() != null) {
+            handle.jobRunLiveShardMetrics.put(jr.getId(), liveJobShardMetrics);
+        }
 
         try {
             // 0. Load existing shards (for RESUME detection) and pre-check incremental watermark window
@@ -1264,6 +1307,10 @@ public class BatchOrchestrator {
                     handle.totalRead.addAndGet(sRead);
                     handle.totalWrite.addAndGet(sWrite);
                     handle.totalDirty.addAndGet(sDirty);
+                    PipelineBottleneckAnalyzer.PipelineProfileSummary prevProf = parseProfileQuietly(sh.getProfileJson());
+                    if (prevProf != null) {
+                        resumedShardProfiles.add(prevProf);
+                    }
                 } else {
                     pendingShards.add(sh);
                 }
@@ -1354,6 +1401,7 @@ public class BatchOrchestrator {
                     final boolean releaseBatchPermit = batchAcquired;
                     Future<Boolean> submitted = shardExecutor.submit(() -> {
                         ShardPipelineWorker.ShardMetrics shardMetrics = new ShardPipelineWorker.ShardMetrics();
+                        liveJobShardMetrics.add(shardMetrics);
                         DirtyRecordSink dirtySink = null;
                         try {
                             if (handle.cancelled.get() || handle.paused.get()) {
@@ -1419,6 +1467,7 @@ public class BatchOrchestrator {
                                 sh.setReadRows(rRows);
                                 sh.setWriteRows(wRows);
                                 sh.setDirtyRows(dRows);
+                                sh.setProfileJson(serializeProfileQuietly(PipelineBottleneckAnalyzer.fromShard(m)));
                                 sh.setEndTime(LocalDateTime.now());
                                 jobRead.addAndGet(rRows);
                                 jobWrite.addAndGet(wRows);
@@ -1449,6 +1498,7 @@ public class BatchOrchestrator {
                             sh.setReadRows(rRows);
                             sh.setWriteRows(wRows);
                             sh.setDirtyRows(dRows);
+                            sh.setProfileJson(serializeProfileQuietly(PipelineBottleneckAnalyzer.fromShard(shardMetrics)));
                             jobRead.addAndGet(rRows);
                             jobWrite.addAndGet(wRows);
                             jobDirty.addAndGet(dRows);
@@ -1628,6 +1678,14 @@ public class BatchOrchestrator {
             } else {
                 jr.setStatus(allShardsOk ? "SUCCESS" : "FAILED");
             }
+            PipelineBottleneckAnalyzer.PipelineProfileSummary jobProfile =
+                    buildJobRunProfileSummary(resumedShardProfiles, liveJobShardMetrics);
+            if (jobProfile != null) {
+                jr.setProfileJson(serializeProfileQuietly(jobProfile));
+                if (jr.getId() != null) {
+                    handle.completedJobRunProfiles.put(jr.getId(), jobProfile);
+                }
+            }
             if ("SUCCESS".equals(jr.getStatus())) {
                 jr.setErrorMsg(null);
             }
@@ -1654,6 +1712,14 @@ public class BatchOrchestrator {
                     syncTableSequenceFallback(targetDs, tableSequenceManager, fallbackCodes, jr, errAgg.writeRows);
                 }
             }
+            PipelineBottleneckAnalyzer.PipelineProfileSummary errProfile =
+                    buildJobRunProfileSummary(resumedShardProfiles, liveJobShardMetrics);
+            if (errProfile != null) {
+                jr.setProfileJson(serializeProfileQuietly(errProfile));
+                if (jr.getId() != null) {
+                    handle.completedJobRunProfiles.put(jr.getId(), errProfile);
+                }
+            }
             jr.setStatus(handle.cancelled.get() ? "CANCELLED"
                     : (errAgg != null && errAgg.anyFused ? "FUSED" : "FAILED"));
             jr.setErrorMsg(e.getMessage());
@@ -1661,6 +1727,9 @@ public class BatchOrchestrator {
             jobRunMapper.updateById(jr);
             return false;
         } finally {
+            if (jr.getId() != null) {
+                handle.jobRunLiveShardMetrics.remove(jr.getId());
+            }
             logLookupDiagnosticsSummary(jr.getJobCode(), targetLookupCache);
             logLookupDiagnosticsSummary(jr.getJobCode(), sourceLookupCache);
             closeLookupCacheQuietly(jr.getJobCode(), targetLookupCache);
@@ -3236,6 +3305,10 @@ public class BatchOrchestrator {
         final AtomicLong totalDirty = new AtomicLong(0);
         final long startEpochMs = System.currentTimeMillis();
         final Set<Statement> activeStatements = Collections.newSetFromMap(new ConcurrentHashMap<Statement, Boolean>());
+        final ConcurrentHashMap<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>> jobRunLiveShardMetrics =
+                new ConcurrentHashMap<Long, CopyOnWriteArrayList<ShardPipelineWorker.ShardMetrics>>();
+        final ConcurrentHashMap<Long, PipelineBottleneckAnalyzer.PipelineProfileSummary> completedJobRunProfiles =
+                new ConcurrentHashMap<Long, PipelineBottleneckAnalyzer.PipelineProfileSummary>();
 
         RunningBatchHandle(Long batchId, Long projectId, String batchNo, int totalJobs) {
             this.batchId = batchId;
@@ -3272,6 +3345,55 @@ public class BatchOrchestrator {
         }
     }
 
+    private PipelineBottleneckAnalyzer.PipelineProfileSummary buildJobRunProfileSummary(
+            List<PipelineBottleneckAnalyzer.PipelineProfileSummary> resumedProfiles,
+            List<ShardPipelineWorker.ShardMetrics> liveShardMetrics) {
+        boolean hasResumed = resumedProfiles != null && !resumedProfiles.isEmpty();
+        boolean hasLive = liveShardMetrics != null && !liveShardMetrics.isEmpty();
+        if (!hasResumed && !hasLive) {
+            return null;
+        }
+        if (!hasResumed) {
+            return PipelineBottleneckAnalyzer.aggregateShards(liveShardMetrics);
+        }
+        List<PipelineBottleneckAnalyzer.PipelineProfileSummary> combined =
+                new ArrayList<PipelineBottleneckAnalyzer.PipelineProfileSummary>(
+                        resumedProfiles.size() + (hasLive ? liveShardMetrics.size() : 0));
+        combined.addAll(resumedProfiles);
+        if (hasLive) {
+            for (ShardPipelineWorker.ShardMetrics m : liveShardMetrics) {
+                if (m != null) {
+                    combined.add(PipelineBottleneckAnalyzer.fromShard(m));
+                }
+            }
+        }
+        return PipelineBottleneckAnalyzer.aggregateSummaries(combined);
+    }
+
+    private String serializeProfileQuietly(PipelineBottleneckAnalyzer.PipelineProfileSummary summary) {
+        if (summary == null) {
+            return null;
+        }
+        try {
+            return objectMapper.writeValueAsString(summary);
+        } catch (Exception e) {
+            log.debug("Failed to serialize PipelineProfileSummary: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private PipelineBottleneckAnalyzer.PipelineProfileSummary parseProfileQuietly(String rawJson) {
+        if (rawJson == null || rawJson.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(rawJson, PipelineBottleneckAnalyzer.PipelineProfileSummary.class);
+        } catch (Exception e) {
+            log.debug("Failed to parse PipelineProfileSummary: {}", e.getMessage());
+            return null;
+        }
+    }
+
     @Data
     public static class LiveBatchMetrics {
         private Long batchId;
@@ -3285,5 +3407,7 @@ public class BatchOrchestrator {
         private double currentTps;
         private long heapUsedMb;
         private long heapMaxMb;
+        private Map<String, PipelineBottleneckAnalyzer.PipelineProfileSummary> jobRunProfiles =
+                new LinkedHashMap<String, PipelineBottleneckAnalyzer.PipelineProfileSummary>();
     }
 }

@@ -1,0 +1,605 @@
+/* =========================================================
+   Pipeline 5-Stage Bottleneck X-Ray & 10s Link Limit Probe
+   Linear / Catalyst · Cool Slate + Indigo (#4f46e5)
+   ========================================================= */
+
+/* --- Compact Flame Bar (Job Run Card & Shard Table Cell) --- */
+.xray-flame-compact {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 132px;
+  max-width: 210px;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-muted);
+  background: var(--bg-surface);
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.xray-flame-compact.is-clickable {
+  cursor: pointer;
+}
+
+.xray-flame-compact:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  box-shadow: var(--shadow-xs);
+}
+
+.xray-flame-compact-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.xray-flame-pill {
+  font-size: var(--fs-2xs) !important;
+  padding: 0 6px !important;
+  line-height: 1.55 !important;
+}
+
+/* --- Segmented Flame Track --- */
+.xray-flame-track {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  gap: 1px;
+}
+
+.xray-flame-track.is-detailed {
+  height: 10px;
+  gap: 1.5px;
+  box-shadow: inset 0 1px 1px rgba(15, 23, 42, 0.06);
+}
+
+.xray-flame-track.is-micro {
+  height: 4px;
+  gap: 1px;
+  margin-top: 4px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.xray-flame-seg {
+  height: 100%;
+  min-width: 3px;
+  transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.xray-flame-track:hover .xray-flame-seg {
+  filter: brightness(1.06);
+}
+
+.xray-flame-seg:hover {
+  filter: brightness(1.14) !important;
+}
+
+/* --- Diagnostic Popover --- */
+.xray-popover-content {
+  width: 356px;
+  max-width: calc(100vw - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xray-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.xray-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.xray-stage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+}
+
+.xray-stage-table td {
+  padding: 4px 2px;
+  border-bottom: 1px dashed var(--border-muted);
+  vertical-align: middle;
+}
+
+.xray-stage-table tr:last-child td {
+  border-bottom: none;
+}
+
+.xray-stage-table tr.is-primary td {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.xray-stage-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.xray-stage-name-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.xray-stage-bar-cell {
+  width: 78px;
+  padding-right: 8px !important;
+}
+
+.xray-stage-mini-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.xray-stage-mini-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.xray-stage-num-cell {
+  text-align: right;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.xray-stage-pct-cell {
+  text-align: right;
+  white-space: nowrap;
+  width: 52px;
+  color: var(--text-primary);
+}
+
+/* --- Queue Backpressure Referee Strip --- */
+.xray-bp-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.xray-bp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.xray-bp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.xray-bp-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-muted);
+}
+
+.xray-bp-item.is-hot {
+  border-color: var(--status-amber-border);
+  background: var(--status-amber-soft);
+}
+
+.xray-bp-label {
+  font-size: 11px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.xray-bp-val {
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.xray-bp-item.is-hot .xray-bp-val {
+  color: var(--status-amber-text);
+}
+
+/* --- Summary & Prescriptions --- */
+.xray-summary-line {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+}
+
+.xray-rx-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.xray-rx-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.xray-rx-idx {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-text);
+  font-size: 10.5px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+/* --- Detailed Flame Panel (X-Ray Drawer & Shard Modal) --- */
+.xray-detailed-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-xs);
+}
+
+.xray-detailed-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.xray-detailed-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.xray-detailed-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.xray-legend-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 760px) {
+  .xray-legend-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.xray-legend-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+  transition: border-color 0.15s ease;
+}
+
+.xray-legend-cell.is-primary {
+  background: var(--bg-surface);
+  border-color: var(--brand-border);
+  box-shadow: var(--shadow-xs);
+}
+
+.xray-legend-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+  font-weight: 550;
+}
+
+.xray-legend-pct {
+  font-size: var(--fs-base);
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.xray-legend-ms {
+  font-size: var(--fs-2xs);
+  color: var(--text-subtle);
+}
+
+.xray-skew-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--status-amber-soft);
+  border: 1px solid var(--status-amber-border);
+  color: var(--status-amber-text);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+
+/* --- JobRun Inline Strip inside ExecutionMonitorTab --- */
+.xray-jobrun-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+}
+
+.xray-jobrun-strip-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.xray-jobrun-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* --- 10s Link Limit Probe Modal --- */
+.xray-probe-config {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-group);
+  border: 1px solid var(--border-default);
+}
+
+.xray-probe-config-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.xray-probe-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.xray-probe-verdict {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-xs);
+}
+
+.xray-probe-verdict-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.xray-probe-diagnosis {
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.xray-probe-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 8px;
+}
+
+.xray-probe-metric-tile {
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.xray-probe-metric-label {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+.xray-probe-metric-value {
+  font-size: var(--fs-md);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* --- 3-Stage Ceiling Comparison Bars --- */
+.xray-probe-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xray-probe-stage-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease;
+}
+
+.xray-probe-stage-card.is-bottleneck {
+  border-color: var(--brand-border);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.08);
+}
+
+.xray-probe-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.xray-probe-stage-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.xray-probe-stage-tps {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.xray-probe-stage-tps-val {
+  font-size: var(--fs-md);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.xray-probe-stage-tps-unit {
+  font-size: var(--fs-2xs);
+  color: var(--text-muted);
+}
+
+.xray-probe-bar-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.xray-probe-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.xray-probe-stage-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.xray-probe-stage-msg {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-group);
+  border: 1px solid var(--border-muted);
+  line-height: 1.48;
+}
+
+.xray-probe-rx-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-group);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.xray-probe-empty {
+  padding: 28px 18px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}

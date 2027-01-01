@@ -25,6 +25,7 @@ public class MigExecJobRun {
     private String seqSyncStatus;
     private String postSqlStatus;
     private String postSqlReportJson;
+    private String profileJson;
     private String errorMsg;
     private LocalDateTime startTime;
     private LocalDateTime endTime;

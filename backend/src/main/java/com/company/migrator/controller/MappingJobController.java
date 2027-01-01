@@ -2,6 +2,7 @@ package com.company.migrator.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.company.migrator.common.BizException;
+import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.Result;
 import com.company.migrator.common.SnowflakeIdGenerator;
@@ -21,6 +22,7 @@ import com.company.migrator.entity.MigProject;
 import com.company.migrator.mapper.MigJobWatermarkMapper;
 import com.company.migrator.mcp.McpSemanticAnalyzer;
 import com.company.migrator.service.AuditLogService;
+import com.company.migrator.service.CollabPresenceService;
 import com.company.migrator.service.DatasourceService;
 import com.company.migrator.service.MappingJobService;
 import com.company.migrator.service.MetadataService;
@@ -48,6 +50,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -72,6 +75,8 @@ public class MappingJobController {
     private final McpSemanticAnalyzer semanticAnalyzer;
     private final MetadataService metadataService;
     private final PostSqlExecutor postSqlExecutor;
+    @Autowired(required = false)
+    private CollabPresenceService collabPresenceService;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(1L));
     private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -268,13 +273,26 @@ public class MappingJobController {
                                         @RequestBody MigMappingJob req,
                                         @RequestParam(required = false) String changeNote,
                                         @RequestParam(required = false, defaultValue = "false") boolean autoSave,
-                                        @RequestParam(required = false, defaultValue = "false") boolean forceSave) {
+                                        @RequestParam(required = false, defaultValue = "false") boolean forceSave,
+                                        @RequestParam(required = false) Integer expectedVersion) {
         req.setId(id);
-        MigMappingJob saved = mappingJobService.save(req, changeNote, autoSave, forceSave);
+        MigMappingJob saved = mappingJobService.save(req, changeNote, autoSave, forceSave, expectedVersion);
         if (!autoSave) {
             String prefix = forceSave ? "强制保存映射任务 v" : "保存映射任务 v";
             auditLogService.recordSuccess("JOB", "UPDATE", saved.getJobCode(), saved.getProjectId(),
                     prefix + saved.getVersion() + (changeNote != null ? (" - " + changeNote) : ""));
+        }
+        if (collabPresenceService != null) {
+            try {
+                collabPresenceService.broadcastJobUpdated(
+                        saved.getId(),
+                        saved.getProjectId(),
+                        saved.getJobCode(),
+                        saved.getVersion(),
+                        ClientIpUtil.getCurrentClientIp(),
+                        changeNote);
+            } catch (Exception ignored) {
+            }
         }
         return Result.ok(saved);
     }

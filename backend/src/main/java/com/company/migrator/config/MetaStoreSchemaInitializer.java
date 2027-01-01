@@ -531,7 +531,13 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_COLUMN, "migzyz_project", "sort_order", "{INT} DEFAULT 0"),
             new IncrementalChange(
                     "V7", "2026-12-31", "业务模块三层架构：为迁移项目表补充 (deleted, module_id, sort_order, id) 复合索引",
-                    MigrationKind.ADD_INDEX, "migzyz_project", "idx_migzyz_prj_mod_sort", "(deleted, module_id, sort_order, id)")
+                    MigrationKind.ADD_INDEX, "migzyz_project", "idx_migzyz_prj_mod_sort", "(deleted, module_id, sort_order, id)"),
+            new IncrementalChange(
+                    "V8", "2027-01-01", "流水线 X 光剖析：为批次任务运行态表新增 5 段耗时剖析结果列 profile_json",
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "profile_json", "{TEXT}"),
+            new IncrementalChange(
+                    "V8", "2027-01-01", "流水线 X 光剖析：为分片断点续传表新增单分片 5 段耗时剖析结果列 profile_json",
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_shard", "profile_json", "{TEXT}")
     ));
 
     private static final List<TableDef> ALL_MANAGED_TABLES = buildAllManagedTables();

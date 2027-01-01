@@ -22,6 +22,7 @@ public class MigExecShard {
     private Long writeRows;
     private Long dirtyRows;
     private Integer retryCount;
+    private String profileJson;
     private String errorMsg;
     private LocalDateTime startTime;
     private LocalDateTime endTime;

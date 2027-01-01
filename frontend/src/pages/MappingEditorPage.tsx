@@ -45,9 +45,11 @@ import {
   Flag,
   GitMerge,
   GripVertical,
+  Hand,
   Hash,
   HelpCircle,
   Loader2,
+  Lock,
   Pin,
   Play,
   Plus,
@@ -58,12 +60,17 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  Unlock,
   Upload as UploadIcon,
+  Users,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, isVersionConflictError } from '../api/client';
+import type { CollabJobUpdatedEvent, VersionConflictPayload } from '../api/collabApi';
+import { useCollab } from '../context/CollabContext';
+import CollabConflictMergeModal from '../components/collab/CollabConflictMergeModal';
 import type {
   ColumnMeta,
   DictGroupVo,
@@ -965,6 +972,34 @@ export default function MappingEditorPage() {
   const deepLinkConsumedRef = useRef(false);
   const navigate = useNavigate();
 
+  const {
+    tabId: collabTabId,
+    me: collabMe,
+    onlineUsers: collabOnlineUsers,
+    hasSyncedPresence,
+    setPresencePatch,
+    sendNudge,
+    latestJobUpdate,
+    lastNudge,
+    registerYieldEditHandler,
+  } = useCollab();
+  const [collabMode, setCollabMode] = useState<'EDIT' | 'READONLY_WATCH'>('EDIT');
+  const collabModeRef = useRef<'EDIT' | 'READONLY_WATCH'>('EDIT');
+  collabModeRef.current = collabMode;
+  const userOverrideParallelRef = useRef(false);
+  const initialCollabLockCheckedJobRef = useRef<string | null>(null);
+  const [focusCol, setFocusCol] = useState<string>('');
+  const [versionConflict, setVersionConflict] = useState<VersionConflictPayload | null>(null);
+  const versionConflictRef = useRef<VersionConflictPayload | null>(null);
+  versionConflictRef.current = versionConflict;
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [conflictMerging, setConflictMerging] = useState(false);
+  const [pendingRemoteUpdate, setPendingRemoteUpdate] = useState<CollabJobUpdatedEvent | null>(null);
+  const [takeoverRequesting, setTakeoverRequesting] = useState(false);
+  const [takeoverSentToName, setTakeoverSentToName] = useState<string | null>(null);
+  const handledCollabUpdateKeyRef = useRef<string>('');
+  const handledCollabGrantKeyRef = useRef<string>('');
+
   const [project, setProject] = useState<MigProject | null>(null);
   const [businessModule, setBusinessModule] = useState<MigBusinessModule | null>(null);
   const [job, setJob] = useState<MigMappingJob | null>(null);
@@ -1307,7 +1342,8 @@ export default function MappingEditorPage() {
       unmappedSourceOpen ||
       tableSwitchConfirm ||
       smartPickerUid ||
-      tableSeqOpen
+      tableSeqOpen ||
+      conflictModalOpen
   );
 
   const inspectTablesGrouped = async (
@@ -1648,6 +1684,14 @@ export default function MappingEditorPage() {
     setMetaRefreshVersion((v) => v + 1);
     pendingAutoMatchAfterSwitchRef.current = false;
     deepLinkConsumedRef.current = false;
+    userOverrideParallelRef.current = false;
+    initialCollabLockCheckedJobRef.current = null;
+    setCollabMode('EDIT');
+    setFocusCol('');
+    setVersionConflict(null);
+    setConflictModalOpen(false);
+    setPendingRemoteUpdate(null);
+    setTakeoverSentToName(null);
     setLoading(true);
     Promise.all([
       api.getProject(projectId),
@@ -1774,6 +1818,13 @@ export default function MappingEditorPage() {
       updater: (prev: MappingJobDsl) => MappingJobDsl,
       options?: { groupKey?: string; recordHistory?: boolean }
     ): MappingJobDsl | null => {
+      if (collabModeRef.current === 'READONLY_WATCH') {
+        message.info({
+          key: 'collab-readonly-watch-guard',
+          content: '当前处于只读围观模式，点击顶部协作条「请求接管」或「仍要并行编辑」后可编辑',
+        });
+        return null;
+      }
       const prev = dslRef.current;
       if (!prev) return null;
       userTouchedRef.current = true;
@@ -1822,6 +1873,13 @@ export default function MappingEditorPage() {
       mutator: (row: FieldMappingSpec, rowIdx: number, target: TargetTableSpec) => FieldMappingSpec | null,
       options?: { groupKey?: string; recordHistory?: boolean }
     ): MappingJobDsl | null => {
+      if (collabModeRef.current === 'READONLY_WATCH') {
+        message.info({
+          key: 'collab-readonly-watch-guard',
+          content: '当前处于只读围观模式，点击顶部协作条「请求接管」或「仍要并行编辑」后可编辑',
+        });
+        return null;
+      }
       const prev = dslRef.current;
       if (!prev) return null;
       const tgt = prev.targets[targetIdx];
@@ -4088,11 +4146,27 @@ export default function MappingEditorPage() {
 
   const performSave = async (
     isAuto: boolean,
-    options?: { force?: boolean; changeNote?: string }
+    options?: {
+      force?: boolean;
+      changeNote?: string;
+      expectedVersionOverride?: number;
+      dslOverride?: MappingJobDsl;
+      bypassReadonlyCheck?: boolean;
+    }
   ): Promise<boolean> => {
     const curJob = jobRef.current;
-    const curDsl = dslRef.current;
+    const curDsl = options?.dslOverride || dslRef.current;
     if (!curJob || !curDsl) return false;
+
+    if (collabModeRef.current === 'READONLY_WATCH' && !options?.bypassReadonlyCheck) {
+      if (!isAuto) {
+        message.info({
+          key: 'collab-readonly-watch-guard',
+          content: '当前处于只读围观模式，请先点击顶部协作条「请求接管」或「仍要并行编辑」',
+        });
+      }
+      return false;
+    }
 
     if (inFlightSaveRef.current) {
       if (isAuto) {
@@ -4104,7 +4178,7 @@ export default function MappingEditorPage() {
     }
 
     let finalDsl = curDsl;
-    if (viewModeRef.current === 'json') {
+    if (!options?.dslOverride && viewModeRef.current === 'json') {
       try {
         finalDsl = normalizeJobDsl(JSON.parse(rawDslTextRef.current));
         dslRef.current = finalDsl;
@@ -4190,6 +4264,11 @@ export default function MappingEditorPage() {
       : (options?.changeNote ?? customChangeNote).trim() || buildAutoChangeNote(finalDsl);
 
     let backendRejectMsgForForcePrompt: string | null = null;
+    let encounteredVersionConflict = false;
+    const expectedVersion =
+      options?.expectedVersionOverride !== undefined
+        ? options.expectedVersionOverride
+        : curJob.version;
     try {
       const updated = await api.updateJob(
         curJob.id,
@@ -4201,9 +4280,13 @@ export default function MappingEditorPage() {
         },
         finalChangeNote,
         isAuto,
-        Boolean(options?.force)
+        Boolean(options?.force),
+        expectedVersion
       );
       const syncedUpdated = syncJobStateWithDslReviewCounts(updated, finalDsl);
+      setVersionConflict(null);
+      setPendingRemoteUpdate(null);
+      setConflictModalOpen(false);
       lastSavedPayloadRef.current = payloadText;
       setSerializedPayload(payloadText);
       currentPayloadRef.current = payloadText;
@@ -4287,26 +4370,56 @@ export default function MappingEditorPage() {
       }
       return true;
     } catch (e: unknown) {
-      const errMsg = e instanceof Error ? e.message : '保存失败';
-      writeLocalDraft(curJob.id, getLatestPayloadText() || payloadText, curJob.version);
-      if (isAuto) {
+      if (isVersionConflictError(e)) {
+        encounteredVersionConflict = true;
+        pendingAutoSaveRef.current = false;
+        const conflictData = (e.data as VersionConflictPayload | undefined) || null;
+        writeLocalDraft(curJob.id, getLatestPayloadText() || payloadText, curJob.version);
+        if (conflictData) {
+          setVersionConflict(conflictData);
+        }
         setAutoSaveStatus('draft_only');
-        setAutoSaveReason(`自动保存暂未成功（${errMsg}），已暂存本地草稿`);
-      } else if (!options?.force && !/网络|超时|timeout|Network Error|500|502|503|504/i.test(errMsg)) {
-        backendRejectMsgForForcePrompt = errMsg;
+        setAutoSaveReason(
+          `${conflictData?.updatedByName || '其他同事'} 已将本表保存为 v${conflictData?.latestVersion ?? ''}，自动保存已暂停，请点击合并`
+        );
+        if (isAuto) {
+          message.warning({
+            key: 'collab-autosave-conflict',
+            duration: 6,
+            content: `${conflictData?.updatedByName || '其他同事'} 刚刚保存了 v${conflictData?.latestVersion ?? ''}，自动保存已暂停，请点击顶部「版本已过时 · 点击合并」`,
+          });
+        } else if (conflictData?.latestJob) {
+          setConflictModalOpen(true);
+        } else {
+          message.error(e.message || '版本冲突，请刷新后合并保存');
+        }
       } else {
-        message.error(errMsg);
+        const errMsg = e instanceof Error ? e.message : '保存失败';
+        writeLocalDraft(curJob.id, getLatestPayloadText() || payloadText, curJob.version);
+        if (isAuto) {
+          setAutoSaveStatus('draft_only');
+          setAutoSaveReason(`自动保存暂未成功（${errMsg}），已暂存本地草稿`);
+        } else if (!options?.force && !/网络|超时|timeout|Network Error|500|502|503|504/i.test(errMsg)) {
+          backendRejectMsgForForcePrompt = errMsg;
+        } else {
+          message.error(errMsg);
+        }
       }
     } finally {
       inFlightSaveRef.current = false;
       if (!isAuto) {
         setSaving(false);
       }
-      if (!backendRejectMsgForForcePrompt) {
+      if (!backendRejectMsgForForcePrompt && !encounteredVersionConflict) {
         if (pendingManualSaveRef.current) {
           pendingManualSaveRef.current = false;
           window.setTimeout(() => void performSave(false), 0);
-        } else if (pendingAutoSaveRef.current && autoSaveEnabledRef.current) {
+        } else if (
+          pendingAutoSaveRef.current &&
+          autoSaveEnabledRef.current &&
+          collabModeRef.current !== 'READONLY_WATCH' &&
+          !versionConflictRef.current
+        ) {
           pendingAutoSaveRef.current = false;
           debounceTimerRef.current = window.setTimeout(() => void performSave(true), AUTOSAVE_DEBOUNCE_MS);
         }
@@ -4867,7 +4980,7 @@ export default function MappingEditorPage() {
       setAutoSaveStatus('dirty');
     }
 
-    if (!autoSaveEnabled) return;
+    if (!autoSaveEnabled || collabMode === 'READONLY_WATCH' || Boolean(versionConflict)) return;
 
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current);
@@ -4878,7 +4991,7 @@ export default function MappingEditorPage() {
       void performSave(true);
     }, delay);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPayload, isDirty, autoSaveEnabled, loading]);
+  }, [currentPayload, isDirty, autoSaveEnabled, loading, collabMode, versionConflict]);
 
   // Cleanup timers + flush localStorage draft immediately on unmount if dirty
   useEffect(() => {
@@ -7357,6 +7470,356 @@ export default function MappingEditorPage() {
     [targetColsMap]
   );
 
+  // =========================================================================
+  // Real-time Collaboration: Presence, Soft Lock (Option 1 Readonly Watch),
+  // Takeover Handshake, Peer Focus Dots & Semantic Conflict Merge
+  // =========================================================================
+  const sameJobPeers = useMemo(() => {
+    if (!job?.id) return [];
+    return collabOnlineUsers.filter((u) => u.tabId !== collabTabId && u.jobId === job.id);
+  }, [collabOnlineUsers, collabTabId, job?.id]);
+
+  const sameJobEditPeers = useMemo(
+    () => sameJobPeers.filter((u) => (u.mode || '').toUpperCase() === 'EDIT'),
+    [sameJobPeers]
+  );
+
+  const primaryEditPeer = sameJobEditPeers[0] || null;
+
+  const peerFocusMap = useMemo(() => {
+    const map: Record<string, { name: string; tone: string }[]> = {};
+    for (const peer of sameJobPeers) {
+      const col = (peer.focusCol || '').trim();
+      if (!col) continue;
+      const key = col.toUpperCase();
+      if (!map[key]) map[key] = [];
+      map[key].push({
+        name:
+          collabMe?.ip && peer.clientIp === collabMe.ip
+            ? `${peer.operatorName} (另一标签页)`
+            : peer.operatorName,
+        tone: peer.avatarTone || 'indigo',
+      });
+    }
+    return map;
+  }, [sameJobPeers, collabMe?.ip]);
+
+  const syncLatestJobFromServer = useCallback(
+    async (successToast?: string) => {
+      const curJob = jobRef.current;
+      const curProj = projectRef.current;
+      if (!curJob || !curProj) return;
+      try {
+        const latest = await api.getJob(curJob.id);
+        const parsed = normalizeJobDsl(JSON.parse(latest.dslJson || '{}'));
+        const canonical = JSON.stringify(parsed, null, 2);
+        syncJobStateWithDslReviewCounts(latest, parsed);
+        dslRef.current = parsed;
+        setDsl(parsed);
+        setDebouncedDsl(parsed);
+        setRawDslText(canonical);
+        setSerializedPayload(canonical);
+        lastSavedPayloadRef.current = canonical;
+        currentPayloadRef.current = canonical;
+        userTouchedRef.current = false;
+        firstDirtyAtRef.current = null;
+        clearLocalDraft(curJob.id);
+        setPendingDraft(null);
+        setPendingRemoteUpdate(null);
+        setVersionConflict(null);
+        setConflictModalOpen(false);
+        setAutoSaveStatus('saved');
+        setAutoSaveReason('');
+        setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, parsed.targets.length - 1)));
+        void refreshSourceColumnsRef.current(curProj, parsed);
+        void refreshTargetColumnsRef.current(curProj, parsed.targets);
+        if (successToast) {
+          message.info({ key: 'collab-remote-sync', content: successToast });
+        }
+      } catch (e: unknown) {
+        message.error(e instanceof Error ? e.message : '同步最新版本失败');
+      }
+    },
+    [syncJobStateWithDslReviewCounts]
+  );
+
+  // Default to READONLY_WATCH when opening a job that another session is already EDITing
+  useEffect(() => {
+    if (loading || !job?.id || !hasSyncedPresence) return;
+    if (initialCollabLockCheckedJobRef.current === job.id) return;
+    initialCollabLockCheckedJobRef.current = job.id;
+
+    if (sameJobEditPeers.length > 0 && !userOverrideParallelRef.current && !userTouchedRef.current) {
+      const firstPeer = sameJobEditPeers[0];
+      const isSameIp = Boolean(collabMe?.ip && firstPeer.clientIp === collabMe.ip);
+      setCollabMode('READONLY_WATCH');
+      message.info({
+        key: 'collab-auto-readonly',
+        duration: 5,
+        content: isSameIp
+          ? '检测到你的另一个浏览器标签页正在编辑本表，当前页已自动进入只读围观模式'
+          : `${firstPeer.operatorName} (${firstPeer.clientIp}) 正在编辑本表，当前页已自动进入只读围观模式`,
+      });
+    }
+  }, [loading, job?.id, hasSyncedPresence, sameJobEditPeers, collabMe?.ip]);
+
+  // Continuously report current editor presence (job / targetTable / focusCol / mode)
+  const collabTargetTableName = currentTargetTableName || '';
+  useEffect(() => {
+    if (loading || !project?.id || !job?.id) return;
+    setPresencePatch({
+      routePath: `/projects/${project.id}/jobs/${job.id}/editor`,
+      pageLabel: dsl?.jobName || job.jobName || '映射编辑器',
+      projectId: project.id,
+      projectName: project.name,
+      jobId: job.id,
+      jobCode: job.jobCode,
+      targetTable: collabTargetTableName,
+      focusCol: focusCol || '',
+      mode: collabMode,
+    });
+  }, [
+    loading,
+    project?.id,
+    project?.name,
+    job?.id,
+    job?.jobCode,
+    job?.jobName,
+    dsl?.jobName,
+    collabTargetTableName,
+    focusCol,
+    collabMode,
+    setPresencePatch,
+  ]);
+
+  // Clear job-level presence when leaving the editor
+  useEffect(() => {
+    return () => {
+      setPresencePatch(
+        {
+          jobId: '',
+          jobCode: '',
+          targetTable: '',
+          focusCol: '',
+          mode: 'VIEW',
+        },
+        { immediate: true }
+      );
+    };
+  }, [setPresencePatch]);
+
+  // Auto-sync when a peer saves a newer version of this job
+  useEffect(() => {
+    if (!latestJobUpdate || !job?.id || latestJobUpdate.jobId !== job.id) return;
+    const key = `${latestJobUpdate.jobId}:${latestJobUpdate.version}:${latestJobUpdate.receivedAtMs}`;
+    if (handledCollabUpdateKeyRef.current === key) return;
+    handledCollabUpdateKeyRef.current = key;
+
+    const currentVersion = jobRef.current?.version ?? 0;
+    if (latestJobUpdate.version <= currentVersion) return;
+
+    const latestPayload = getLatestPayloadText();
+    const currentlyDirty = Boolean(
+      dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
+    );
+
+    if (!currentlyDirty) {
+      void syncLatestJobFromServer(
+        `${latestJobUpdate.updatedByName || '同事'} 刚刚保存了 v${latestJobUpdate.version}，已自动同步`
+      );
+    } else {
+      setPendingRemoteUpdate(latestJobUpdate);
+      message.warning({
+        key: 'collab-remote-updated-dirty',
+        duration: 5,
+        content: `${latestJobUpdate.updatedByName || '同事'} 刚刚保存了 v${latestJobUpdate.version}，当前保留了你的未保存草稿，可点击顶部状态条合并或刷新`,
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestJobUpdate, job?.id, syncLatestJobFromServer]);
+
+  // Handle TAKEOVER_GRANTED: auto-unlock from READONLY_WATCH to EDIT and silently sync latest version
+  useEffect(() => {
+    if (!lastNudge || !job?.id) return;
+    if ((lastNudge.type || '').toUpperCase() !== 'TAKEOVER_GRANTED') return;
+    if (lastNudge.jobId && lastNudge.jobId !== job.id) return;
+
+    const key = lastNudge.id || `grant_${lastNudge.receivedAtMs}`;
+    if (handledCollabGrantKeyRef.current === key) return;
+    handledCollabGrantKeyRef.current = key;
+
+    userOverrideParallelRef.current = true;
+    setTakeoverSentToName(null);
+    setCollabMode('EDIT');
+    setPresencePatch({ mode: 'EDIT' }, { immediate: true });
+
+    const latestPayload = getLatestPayloadText();
+    const currentlyDirty = Boolean(
+      dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
+    );
+
+    if (!currentlyDirty) {
+      void syncLatestJobFromServer(
+        `${lastNudge.fromName || '对方'} 已同意让出编辑权，已为你解锁并同步最新版本`
+      );
+    } else {
+      message.success(`${lastNudge.fromName || '对方'} 已同意让出编辑权，当前已解锁为编辑模式`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastNudge, job?.id, setPresencePatch, syncLatestJobFromServer]);
+
+  // Register handler so clicking "同意让出" in global notification yields our edit lock cleanly
+  useEffect(() => {
+    if (!job?.id) return;
+    return registerYieldEditHandler(job.id, async (nudge) => {
+      const latestPayload = getLatestPayloadText();
+      const currentlyDirty = Boolean(
+        dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
+      );
+      if (currentlyDirty && !versionConflictRef.current && collabModeRef.current === 'EDIT') {
+        await performSave(true, { bypassReadonlyCheck: true });
+      }
+      userOverrideParallelRef.current = false;
+      setCollabMode('READONLY_WATCH');
+      setPresencePatch({ mode: 'READONLY_WATCH' }, { immediate: true });
+      await sendNudge({
+        type: 'TAKEOVER_GRANTED',
+        targetTabId: nudge.fromTabId,
+        targetIp: nudge.fromIp,
+        projectId: projectRef.current?.id,
+        jobId: jobRef.current?.id,
+        jobCode: jobRef.current?.jobCode,
+        targetTable: dslRef.current?.targets?.[activeTargetIdx]?.table || '',
+        message: '已同意让出编辑权',
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, registerYieldEditHandler, setPresencePatch, sendNudge, activeTargetIdx]);
+
+  const handleRequestTakeover = useCallback(async () => {
+    if (!primaryEditPeer || !job || !project) return;
+    setTakeoverRequesting(true);
+    try {
+      const res = await sendNudge({
+        type: 'TAKEOVER_REQUEST',
+        targetTabId: primaryEditPeer.tabId,
+        targetIp: primaryEditPeer.clientIp,
+        projectId: project.id,
+        jobId: job.id,
+        jobCode: job.jobCode,
+        targetTable: collabTargetTableName || job.jobName,
+        routePath: `/projects/${project.id}/jobs/${job.id}/editor`,
+        message: '申请接管当前表的编辑权',
+      });
+      if (res.deliveredCount > 0) {
+        setTakeoverSentToName(primaryEditPeer.operatorName);
+        message.success(`已向 ${primaryEditPeer.operatorName} 发送接管请求，等待对方确认`);
+      } else {
+        message.info('对方当前会话已断开，已为你直接切换为编辑模式');
+        userOverrideParallelRef.current = true;
+        setCollabMode('EDIT');
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '发送接管请求失败');
+    } finally {
+      setTakeoverRequesting(false);
+    }
+  }, [primaryEditPeer, job, project, collabTargetTableName, sendNudge]);
+
+  const handleForceParallelEdit = useCallback(() => {
+    userOverrideParallelRef.current = true;
+    setCollabMode('EDIT');
+    setPresencePatch({ mode: 'EDIT' }, { immediate: true });
+    message.info('已切换为并行编辑模式，保存时自动启用乐观锁与语义防覆盖合并');
+  }, [setPresencePatch]);
+
+  const handleSwitchToReadOnlyWatch = useCallback(() => {
+    userOverrideParallelRef.current = false;
+    setCollabMode('READONLY_WATCH');
+    setPresencePatch({ mode: 'READONLY_WATCH' }, { immediate: true });
+    message.info('已切换为只读围观模式');
+  }, [setPresencePatch]);
+
+  const handleEnterEditModeAfterPeerLeft = useCallback(() => {
+    userOverrideParallelRef.current = true;
+    setCollabMode('EDIT');
+    setTakeoverSentToName(null);
+    setPresencePatch({ mode: 'EDIT' }, { immediate: true });
+    const latestPayload = getLatestPayloadText();
+    const currentlyDirty = Boolean(
+      dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current
+    );
+    if (!currentlyDirty) {
+      void syncLatestJobFromServer('已进入编辑模式并同步至最新版本');
+    } else {
+      message.success('已进入编辑模式');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setPresencePatch, syncLatestJobFromServer]);
+
+  const handleOpenMergeForPendingRemote = useCallback(async () => {
+    if (!job?.id) return;
+    try {
+      const latest = await api.getJob(job.id);
+      setVersionConflict({
+        latestJob: latest,
+        latestVersion: latest.version,
+        expectedVersion: job.version,
+        updatedByName: pendingRemoteUpdate?.updatedByName || '其他同事',
+        updatedByIp: pendingRemoteUpdate?.updatedByIp,
+        updatedAt: pendingRemoteUpdate?.updatedAt || latest.updatedAt,
+      });
+      setConflictModalOpen(true);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '拉取最新版本失败');
+    }
+  }, [job?.id, job?.version, pendingRemoteUpdate]);
+
+  const handleConfirmConflictMerge = useCallback(
+    async (mergedDsl: MappingJobDsl, latestVersion: number) => {
+      const normalized = normalizeJobDsl(mergedDsl);
+      const canonical = JSON.stringify(normalized, null, 2);
+      setConflictMerging(true);
+      try {
+        dslRef.current = normalized;
+        setDsl(normalized);
+        setDebouncedDsl(normalized);
+        setRawDslText(canonical);
+        setSerializedPayload(canonical);
+        const ok = await performSave(false, {
+          dslOverride: normalized,
+          expectedVersionOverride: latestVersion,
+          changeNote: `语义合并冲突（基于 v${latestVersion}）`,
+          bypassReadonlyCheck: true,
+        });
+        if (ok) {
+          setConflictModalOpen(false);
+          setVersionConflict(null);
+          setPendingRemoteUpdate(null);
+        }
+      } finally {
+        setConflictMerging(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const handleFocusTargetCol = useCallback((col?: string) => {
+    setFocusCol((prev) => {
+      const next = (col || '').trim();
+      return prev === next ? prev : next;
+    });
+  }, []);
+
+  const handleOpenConflictMerge = useCallback(() => {
+    if (versionConflict?.latestJob) {
+      setConflictModalOpen(true);
+    } else if (pendingRemoteUpdate) {
+      void handleOpenMergeForPendingRemote();
+    }
+  }, [versionConflict, pendingRemoteUpdate, handleOpenMergeForPendingRemote]);
+
   if (loading || !project || !job || !dsl) {
     return (
       <div
@@ -7446,7 +7909,169 @@ export default function MappingEditorPage() {
         onJumpToTargetCol={handleTopBarJumpToTargetCol}
         onLocatePendingField={handleTopBarLocatePendingField}
         onAddDependsOn={handleTopBarAddDependsOn}
+        collabMode={collabMode}
+        versionConflict={versionConflict}
+        onOpenConflictMerge={handleOpenConflictMerge}
+        currentTargetTable={collabTargetTableName}
       />
+
+      {/* Compact Real-time Collaboration / Soft-Lock Banner (0px height when idle) */}
+      {(collabMode === 'READONLY_WATCH' || sameJobEditPeers.length > 0 || pendingRemoteUpdate) && (() => {
+        const peer = primaryEditPeer;
+        const isSameIpPeer = Boolean(peer && collabMe?.ip && peer.clientIp === collabMe.ip);
+        const peerDisplay = peer
+          ? isSameIpPeer
+            ? '你的另一个浏览器标签页'
+            : `${peer.operatorName} (${peer.clientIp})`
+          : '';
+        const extraPeerCount = Math.max(0, sameJobEditPeers.length - 1);
+        const bannerVariantClass =
+          pendingRemoteUpdate && collabMode === 'EDIT'
+            ? ' is-stale'
+            : collabMode === 'READONLY_WATCH' && !peer
+              ? ' is-unlocked'
+              : collabMode === 'EDIT' && peer
+                ? ' is-parallel'
+                : '';
+
+        return (
+          <div className={`collab-lock-banner${bannerVariantClass}`}>
+            <div className="collab-lock-banner-left">
+              {collabMode === 'READONLY_WATCH' ? (
+                peer ? (
+                  <>
+                    <Lock size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
+                    <span>
+                      <strong>{peerDisplay}</strong>
+                      {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 正在编辑本表，当前已自动进入
+                      <strong>只读围观模式</strong>
+                    </span>
+                    {peer.focusCol && (
+                      <Tooltip title={`点击立即定位到 ${peer.focusCol} 字段行`}>
+                        <button
+                          type="button"
+                          className="collab-focus-jump-btn mono"
+                          onClick={() =>
+                            handleJumpToDryRunColumn(peer.targetTable || collabTargetTableName, peer.focusCol || '')
+                          }
+                        >
+                          聚焦字段 {peer.focusCol}
+                        </button>
+                      </Tooltip>
+                    )}
+                    {takeoverSentToName && (
+                      <StatusPill tone="blue">已向 {takeoverSentToName} 发送接管请求…</StatusPill>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <Unlock size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
+                    <span>原编辑者已离开或让出编辑权，当前可切换为编辑模式</span>
+                  </>
+                )
+              ) : peer ? (
+                <>
+                  <Users size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
+                  <span>
+                    并行编辑提醒：<strong>{peerDisplay}</strong>
+                    {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 也在编辑本表（保存时将自动检测版本冲突并支持语义级防覆盖合并）
+                  </span>
+                  {peer.focusCol && (
+                    <Tooltip title={`点击立即定位到 ${peer.focusCol} 字段行`}>
+                      <button
+                        type="button"
+                        className="collab-focus-jump-btn mono"
+                        onClick={() =>
+                          handleJumpToDryRunColumn(peer.targetTable || collabTargetTableName, peer.focusCol || '')
+                        }
+                      >
+                        聚焦字段 {peer.focusCol}
+                      </button>
+                    </Tooltip>
+                  )}
+                </>
+              ) : null}
+
+              {pendingRemoteUpdate && (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <AlertTriangle size={13} strokeWidth={2.1} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>{pendingRemoteUpdate.updatedByName || '同事'}</strong> 刚刚保存了{' '}
+                    <span className="mono">v{pendingRemoteUpdate.version}</span>（当前保留你的本地草稿）
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="collab-lock-banner-actions">
+              {pendingRemoteUpdate && (
+                <>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<GitMerge size={12} strokeWidth={2} />}
+                    onClick={() => void handleOpenMergeForPendingRemote()}
+                  >
+                    语义对比合并
+                  </Button>
+                  <Popconfirm
+                    title="放弃本地未保存草稿并刷新至最新版？"
+                    okText="确认刷新"
+                    cancelText="取消"
+                    onConfirm={() =>
+                      void syncLatestJobFromServer(
+                        `已刷新同步至 v${pendingRemoteUpdate.version}`
+                      )
+                    }
+                  >
+                    <Button size="small" icon={<RefreshCw size={12} strokeWidth={2} />}>
+                      刷新同步
+                    </Button>
+                  </Popconfirm>
+                </>
+              )}
+
+              {collabMode === 'READONLY_WATCH' && peer && (
+                <>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={takeoverRequesting}
+                    icon={<Hand size={12} strokeWidth={2} />}
+                    onClick={() => void handleRequestTakeover()}
+                  >
+                    请求接管
+                  </Button>
+                  <Button size="small" onClick={handleForceParallelEdit}>
+                    仍要并行编辑
+                  </Button>
+                </>
+              )}
+
+              {collabMode === 'READONLY_WATCH' && !peer && (
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<Unlock size={12} strokeWidth={2} />}
+                  onClick={handleEnterEditModeAfterPeerLeft}
+                >
+                  进入编辑
+                </Button>
+              )}
+
+              {collabMode === 'EDIT' && peer && !pendingRemoteUpdate && (
+                <Button
+                  size="small"
+                  icon={<Eye size={12} strokeWidth={2} />}
+                  onClick={handleSwitchToReadOnlyWatch}
+                >
+                  切为只读围观
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Main 3-Panel Body */}
       <div className="editor-body">
@@ -12206,6 +12831,9 @@ export default function MappingEditorPage() {
                           onClearFilter={handleGridClearFilter}
                           onQuickFixIssue={handleQuickFixIssue}
                           resolveQuickFixMeta={resolveGridQuickFixMeta}
+                          peerFocusMap={peerFocusMap}
+                          onFocusTargetCol={handleFocusTargetCol}
+                          readOnlyWatch={collabMode === 'READONLY_WATCH'}
                         />
                       )}
                     </div>
@@ -12907,6 +13535,14 @@ export default function MappingEditorPage() {
             }
           });
         }}
+      />
+      <CollabConflictMergeModal
+        open={conflictModalOpen}
+        conflict={versionConflict}
+        localDsl={dsl}
+        merging={conflictMerging}
+        onCancel={() => setConflictModalOpen(false)}
+        onConfirmMerge={handleConfirmConflictMerge}
       />
     </div>
   );

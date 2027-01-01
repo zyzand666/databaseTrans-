@@ -122,8 +122,10 @@ public class GenericJdbcBulkWriter implements BulkWriter {
                 if (pending > 0) {
                     ps.executeBatch();
                 }
+                long commitStartNs = System.nanoTime();
                 conn.commit();
-                return new WriteBatchResult(rows.size(), 0);
+                long commitNs = Math.max(0L, System.nanoTime() - commitStartNs);
+                return new WriteBatchResult(rows.size(), 0, commitNs);
             } catch (SQLException batchEx) {
                 closeReusableStatementQuietly();
                 try {
@@ -141,7 +143,8 @@ public class GenericJdbcBulkWriter implements BulkWriter {
                 WriteBatchResult right = writeOrBisect(rows.subList(mid, rows.size()), dirtyHandler);
                 return new WriteBatchResult(
                         left.getWrittenCount() + right.getWrittenCount(),
-                        left.getDirtyCount() + right.getDirtyCount());
+                        left.getDirtyCount() + right.getDirtyCount(),
+                        left.getCommitNanos() + right.getCommitNanos());
             }
         }
 
@@ -149,6 +152,7 @@ public class GenericJdbcBulkWriter implements BulkWriter {
             int ok = 0;
             int dirty = 0;
             int txOps = 0;
+            long commitNs = 0L;
             boolean skipDuplicate = "SKIP_DUPLICATE".equalsIgnoreCase(spec.getWriteMode());
             try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
                 for (TargetRow row : rows) {
@@ -189,13 +193,17 @@ public class GenericJdbcBulkWriter implements BulkWriter {
                         }
                     }
                     if (++txOps >= FALLBACK_COMMIT_INTERVAL) {
+                        long c0 = System.nanoTime();
                         conn.commit();
+                        commitNs += Math.max(0L, System.nanoTime() - c0);
                         txOps = 0;
                     }
                 }
+                long c0 = System.nanoTime();
                 conn.commit();
+                commitNs += Math.max(0L, System.nanoTime() - c0);
             }
-            return new WriteBatchResult(ok, dirty);
+            return new WriteBatchResult(ok, dirty, commitNs);
         }
 
         private void bindRow(PreparedStatement ps, TargetRow row) throws SQLException {

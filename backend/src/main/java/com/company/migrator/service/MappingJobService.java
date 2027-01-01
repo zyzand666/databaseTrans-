@@ -9,6 +9,7 @@ import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import com.company.migrator.common.BizException;
+import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.controller.OverviewController;
@@ -22,6 +23,7 @@ import com.company.migrator.engine.SourceDataProfiler;
 import com.company.migrator.engine.SourceSqlBuilder;
 import com.company.migrator.engine.TransformEngine;
 import com.company.migrator.engine.UnionColumnAligner;
+import com.company.migrator.entity.MigAuditLog;
 import com.company.migrator.entity.MigDatasource;
 import com.company.migrator.entity.MigDictItem;
 import com.company.migrator.entity.MigDirtyRecord;
@@ -29,6 +31,7 @@ import com.company.migrator.entity.MigExecJobRun;
 import com.company.migrator.entity.MigMappingJob;
 import com.company.migrator.entity.MigMappingSnapshot;
 import com.company.migrator.entity.MigProject;
+import com.company.migrator.mapper.MigAuditLogMapper;
 import com.company.migrator.mapper.MigDirtyRecordMapper;
 import com.company.migrator.mapper.MigExecJobRunMapper;
 import com.company.migrator.mapper.MigMappingJobMapper;
@@ -127,6 +130,12 @@ public class MappingJobService {
 
     @Autowired(required = false)
     private ObjectProvider<OverviewController> overviewControllerProvider;
+
+    @Autowired(required = false)
+    private MigAuditLogMapper auditLogMapper;
+
+    @Autowired(required = false)
+    private AuditOperatorDirectoryService operatorDirectoryService;
 
     private void invalidateOverviewCache() {
         if (overviewControllerProvider == null) {
@@ -1605,19 +1614,25 @@ public class MappingJobService {
     }
 
     public MigMappingJob save(MigMappingJob req, String changeNote) {
-        return save(req, changeNote, false);
+        return save(req, changeNote, false, false, null);
     }
 
     public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave) {
-        return save(req, changeNote, autoSave, false);
+        return save(req, changeNote, autoSave, false, null);
     }
 
     public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave, boolean forceSave) {
+        return save(req, changeNote, autoSave, forceSave, null);
+    }
+
+    public MigMappingJob save(MigMappingJob req, String changeNote, boolean autoSave, boolean forceSave,
+                              Integer expectedVersion) {
         boolean strictValidate = !autoSave && !forceSave && req != null && req.getId() != null;
         boolean validatePostSqls = !autoSave && !forceSave;
         if (req != null && req.getId() != null) {
             synchronized (getJobWriteLock(req.getId())) {
-                MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate, validatePostSqls));
+                MigMappingJob saved = executeInTx(() -> saveInternal(
+                        req, changeNote, autoSave, strictValidate, validatePostSqls, expectedVersion));
                 if (saved != null && saved.getProjectId() != null) {
                     parsedProjectDslCache.remove(saved.getProjectId());
                 }
@@ -1625,7 +1640,8 @@ public class MappingJobService {
                 return saved;
             }
         }
-        MigMappingJob saved = executeInTx(() -> saveInternal(req, changeNote, autoSave, strictValidate, validatePostSqls));
+        MigMappingJob saved = executeInTx(() -> saveInternal(
+                req, changeNote, autoSave, strictValidate, validatePostSqls, expectedVersion));
         if (saved != null && saved.getProjectId() != null) {
             parsedProjectDslCache.remove(saved.getProjectId());
         }
@@ -1634,11 +1650,17 @@ public class MappingJobService {
     }
 
     protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave, boolean strictValidate) {
-        return saveInternal(req, changeNote, autoSave, strictValidate, strictValidate || !autoSave);
+        return saveInternal(req, changeNote, autoSave, strictValidate, strictValidate || !autoSave, null);
     }
 
     protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave,
                                          boolean strictValidate, boolean validatePostSqls) {
+        return saveInternal(req, changeNote, autoSave, strictValidate, validatePostSqls, null);
+    }
+
+    protected MigMappingJob saveInternal(MigMappingJob req, String changeNote, boolean autoSave,
+                                         boolean strictValidate, boolean validatePostSqls,
+                                         Integer expectedVersion) {
         // Fast-path for pure metadata-only updates (uiLayoutJson / enabled only):
         // zero dsl_json CLOB read/write, zero DSL parse, zero duplicate-name check, zero topo sort
         if (req.getId() != null && isBlank(req.getDslJson())) {
@@ -1670,6 +1692,10 @@ public class MappingJobService {
         }
 
         MigMappingJob existing = req.getId() != null ? getById(req.getId()) : null;
+        if (existing != null && expectedVersion != null && existing.getVersion() != null
+                && !expectedVersion.equals(existing.getVersion())) {
+            throw buildVersionConflictException(existing, expectedVersion);
+        }
         String prevDependsOn = existing != null ? existing.getDependsOnJson() : null;
         String prevJobCode = existing != null ? existing.getJobCode() : null;
         String prevJobName = existing != null ? existing.getJobName() : null;
@@ -1796,7 +1822,7 @@ public class MappingJobService {
             snap.setVersion(saved.getVersion());
             snap.setDslJson(saved.getDslJson());
             snap.setChangeNote(changeNote != null ? changeNote : "保存映射配置");
-            snap.setCreatedBy("admin");
+            snap.setCreatedBy(resolveSnapshotCreator());
             snap.setCreatedAt(LocalDateTime.now());
             snapshotMapper.insert(snap);
             pruneOldSnapshots(saved.getId());
@@ -1806,6 +1832,138 @@ public class MappingJobService {
         }
         invalidateOverviewCache();
         return saved;
+    }
+
+    private String resolveSnapshotCreator() {
+        String ip = ClientIpUtil.getCurrentClientIp();
+        if (ip != null) {
+            String trimmed = ip.trim();
+            if (!trimmed.isEmpty()
+                    && !"SYSTEM".equalsIgnoreCase(trimmed)
+                    && !"UNKNOWN".equalsIgnoreCase(trimmed)) {
+                return trimmed.length() <= 64 ? trimmed : trimmed.substring(0, 64);
+            }
+        }
+        return "admin";
+    }
+
+    private BizException buildVersionConflictException(MigMappingJob existing, Integer expectedVersion) {
+        String updatedByIp = null;
+        String updatedByName = null;
+
+        try {
+            Page<MigMappingSnapshot> snapPage = snapshotMapper.selectPage(
+                    new Page<MigMappingSnapshot>(1, 1, false),
+                    new LambdaQueryWrapper<MigMappingSnapshot>()
+                            .select(MigMappingSnapshot::getId, MigMappingSnapshot::getVersion,
+                                    MigMappingSnapshot::getCreatedBy, MigMappingSnapshot::getCreatedAt)
+                            .eq(MigMappingSnapshot::getJobId, existing.getId())
+                            .orderByDesc(MigMappingSnapshot::getVersion)
+                            .orderByDesc(MigMappingSnapshot::getId));
+            List<MigMappingSnapshot> snaps = snapPage != null ? snapPage.getRecords() : null;
+            if (snaps != null && !snaps.isEmpty() && snaps.get(0) != null) {
+                String cb = snaps.get(0).getCreatedBy();
+                if (!isBlank(cb)) {
+                    String trimmed = cb.trim();
+                    if (!"admin".equalsIgnoreCase(trimmed)
+                            && !"SYSTEM".equalsIgnoreCase(trimmed)
+                            && !"UNKNOWN".equalsIgnoreCase(trimmed)) {
+                        if (looksLikeIp(trimmed)) {
+                            updatedByIp = CollabPresenceService.normalizeIp(trimmed);
+                        } else {
+                            updatedByName = trimmed;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (isBlank(updatedByIp) && auditLogMapper != null && !isBlank(existing.getJobCode())) {
+            try {
+                updatedByIp = findLatestAuditClientIp(existing.getJobCode(), true);
+                if (isBlank(updatedByIp)) {
+                    updatedByIp = findLatestAuditClientIp(existing.getJobCode(), false);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (isBlank(updatedByName) && !isBlank(updatedByIp)) {
+            if (operatorDirectoryService != null) {
+                String resolved = operatorDirectoryService.resolveName(updatedByIp);
+                if (!isBlank(resolved)) {
+                    updatedByName = resolved.trim();
+                }
+            }
+            if (isBlank(updatedByName)) {
+                updatedByName = CollabPresenceService.formatFallbackOperatorName(updatedByIp);
+            }
+        }
+
+        if (isBlank(updatedByName)) {
+            updatedByName = "其他同事";
+        }
+        String safeIp = updatedByIp != null ? updatedByIp : "";
+
+        Map<String, Object> conflictData = new LinkedHashMap<String, Object>();
+        conflictData.put("latestJob", existing);
+        conflictData.put("latestVersion", existing.getVersion());
+        conflictData.put("expectedVersion", expectedVersion);
+        conflictData.put("updatedByName", updatedByName);
+        conflictData.put("updatedByIp", safeIp);
+        conflictData.put("updatedAt", existing.getUpdatedAt());
+
+        return new BizException(
+                ErrorCode.VERSION_CONFLICT,
+                "映射任务已被 " + updatedByName + " 更新至 v" + existing.getVersion() + "，请先合并冲突",
+                conflictData);
+    }
+
+    private String findLatestAuditClientIp(String jobCode, boolean updateActionOnly) {
+        LambdaQueryWrapper<MigAuditLog> qw = new LambdaQueryWrapper<MigAuditLog>()
+                .select(MigAuditLog::getId, MigAuditLog::getClientIp, MigAuditLog::getCreatedAt)
+                .eq(MigAuditLog::getModule, "JOB")
+                .eq(MigAuditLog::getResourceName, jobCode);
+        if (updateActionOnly) {
+            qw.eq(MigAuditLog::getAction, "UPDATE");
+        }
+        qw.orderByDesc(MigAuditLog::getCreatedAt).orderByDesc(MigAuditLog::getId);
+        Page<MigAuditLog> logPage = auditLogMapper.selectPage(new Page<MigAuditLog>(1, 1, false), qw);
+        List<MigAuditLog> rows = logPage != null ? logPage.getRecords() : null;
+        if (rows != null && !rows.isEmpty() && rows.get(0) != null && !isBlank(rows.get(0).getClientIp())) {
+            String ip = rows.get(0).getClientIp().trim();
+            if (!"SYSTEM".equalsIgnoreCase(ip) && !"UNKNOWN".equalsIgnoreCase(ip)) {
+                return CollabPresenceService.normalizeIp(ip);
+            }
+        }
+        return null;
+    }
+
+    private static boolean looksLikeIp(String value) {
+        if (value == null) {
+            return false;
+        }
+        String s = value.trim();
+        if (s.contains(":")) {
+            return true;
+        }
+        String[] parts = s.split("\\.");
+        if (parts.length != 4) {
+            return false;
+        }
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static String normalizeDepsJson(String raw) {

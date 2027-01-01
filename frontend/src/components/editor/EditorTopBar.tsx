@@ -10,9 +10,11 @@ import {
   Download,
   Edit3,
   Eye,
+  GitMerge,
   History,
   Keyboard,
   Loader2,
+  Lock,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
@@ -27,9 +29,11 @@ import {
   X,
 } from 'lucide-react';
 import type { ColumnMeta, MappingJobDsl, MigBusinessModule, MigMappingJob, MigProject, ServerLintResult } from '../../types/migrator';
+import type { VersionConflictPayload } from '../../api/collabApi';
 import { FontScaleSwitcher, useFontScale } from '../../theme/FontScaleContext';
 import { StatusPill, type PillTone } from '../ui/GeistUI';
 import { getModuleColorMeta } from '../modules/moduleColors';
+import GlobalPresenceBar from '../collab/GlobalPresenceBar';
 import type { MappingValidationIssue, MappingValidationSummary } from './mappingValidator';
 import ValidationStatusPopover from './ValidationStatusPopover';
 
@@ -94,6 +98,10 @@ export interface EditorTopBarProps {
   onJumpToTargetCol?: (targetTable?: string, targetCol?: string) => void;
   onLocatePendingField?: (targetIdx: number, rowIdx: number, targetCol?: string) => void;
   onAddDependsOn?: (jobCodeOrId: string) => void;
+  collabMode?: 'EDIT' | 'READONLY_WATCH';
+  versionConflict?: VersionConflictPayload | null;
+  onOpenConflictMerge?: () => void;
+  currentTargetTable?: string;
 }
 
 const EditorTopBar = React.memo(function EditorTopBar({
@@ -157,7 +165,12 @@ const EditorTopBar = React.memo(function EditorTopBar({
   onJumpToTargetCol,
   onLocatePendingField,
   onAddDependsOn,
+  collabMode = 'EDIT',
+  versionConflict = null,
+  onOpenConflictMerge,
+  currentTargetTable,
 }: EditorTopBarProps) {
+  const isReadOnlyWatch = collabMode === 'READONLY_WATCH';
   const [jobSwitcherOpen, setJobSwitcherOpen] = useState(false);
   const [jobSwitchSearch, setJobSwitchSearch] = useState('');
   const [renaming, setRenaming] = useState(false);
@@ -439,7 +452,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                       : ''
                   } · 点击切换同项目其他任务，双击可原地重命名`}
                   onDoubleClick={(e) => {
-                    if (!onRenameJob) return;
+                    if (!onRenameJob || isReadOnlyWatch) return;
                     e.stopPropagation();
                     setJobSwitcherOpen(false);
                     setRenameDraft(dsl.jobName || job.jobName || '');
@@ -463,7 +476,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                   )}
                 </button>
               </Popover>
-              {onRenameJob && (
+              {onRenameJob && !isReadOnlyWatch && (
                 <Tooltip title="修改映射任务名称">
                   <button
                     type="button"
@@ -493,12 +506,20 @@ const EditorTopBar = React.memo(function EditorTopBar({
           </Tooltip>
 
           {onToggleJobEnabled ? (
-            <Tooltip title={job.enabled === 1 ? '当前已启用，点击切换为停用' : '当前已停用，点击切换为启用'}>
+            <Tooltip
+              title={
+                isReadOnlyWatch
+                  ? '只读围观模式下不可切换启停状态'
+                  : job.enabled === 1
+                    ? '当前已启用，点击切换为停用'
+                    : '当前已停用，点击切换为启用'
+              }
+            >
               <button
                 type="button"
                 className="editor-enabled-toggle-btn"
                 aria-pressed={job.enabled === 1}
-                disabled={togglingEnabled}
+                disabled={togglingEnabled || isReadOnlyWatch}
                 onClick={onToggleJobEnabled}
                 onMouseEnter={() => setEnabledHover(true)}
                 onMouseLeave={() => setEnabledHover(false)}
@@ -560,77 +581,113 @@ const EditorTopBar = React.memo(function EditorTopBar({
           )}
         </div>
 
-        {/* Always-visible autosave / dirty indicator OUTSIDE overflow:hidden so it never clips at 1280px–1366px */}
+        {/* Always-visible autosave / dirty / conflict indicator OUTSIDE overflow:hidden so it never clips at 1280px–1366px */}
         <div
           className="editor-topbar-save-slot"
-          style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center' }}
+          style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}
         >
-          {autoSaveStatus === 'saving' && (
-            <span className="editor-save-indicator is-saving">
-              <Loader2 size={12} strokeWidth={2} className="geist-spin" />
-              <span>保存中...</span>
-            </span>
-          )}
-          {autoSaveStatus === 'dirty' && (
+          {versionConflict ? (
             <Tooltip
-              title={
-                autoSaveEnabled
-                  ? '停顿 3 秒或每 30 秒将自动静默保存'
-                  : '自动保存已关闭，请按 Ctrl+S 或点击右侧保存按钮'
-              }
-            >
-              <span className="editor-save-indicator is-dirty">
-                <span
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: '50%',
-                    background: 'var(--status-amber)',
-                    display: 'inline-block',
-                  }}
-                />
-                <span>未保存</span>
-              </span>
-            </Tooltip>
-          )}
-          {autoSaveStatus === 'draft_only' && (
-            <Tooltip
-              title={`${autoSaveReason || '暂未同步到服务端，已自动备份至浏览器本地草稿'}（点击查看校验详情或手动保存）`}
+              title={`${versionConflict.updatedByName || '其他同事'} 已将本表保存至 v${versionConflict.latestVersion}，自动保存已暂停，点击打开语义级防覆盖合并`}
             >
               <button
                 type="button"
-                className="editor-save-indicator is-draft editor-save-indicator-btn"
-                onClick={() => onDraftBadgeClick?.()}
+                className="collab-conflict-pill"
+                onClick={() => onOpenConflictMerge?.()}
               >
-                <CloudOff size={12} strokeWidth={2} />
-                <span>本地草稿</span>
+                <GitMerge size={12} strokeWidth={2.2} />
+                <span>版本已过时 · 点击合并</span>
               </button>
             </Tooltip>
-          )}
-          {autoSaveStatus === 'saved' && lastSavedAt && (
-            <Tooltip title={`${lastSaveKind === 'auto' ? '已自动保存' : '已保存'}于 ${lastSavedAt}`}>
-              <span className="editor-save-indicator is-saved">
-                <Check size={12} strokeWidth={2.2} />
-                <span className="mono">{lastSavedAt}</span>
+          ) : isReadOnlyWatch ? (
+            <Tooltip title="当前处于只读围观模式，可在下方协作栏点击「请求接管」或「仍要并行编辑」">
+              <span style={{ display: 'inline-flex' }}>
+                <StatusPill tone="amber">
+                  <Lock size={11} strokeWidth={2.2} />
+                  <span>只读围观</span>
+                </StatusPill>
               </span>
             </Tooltip>
+          ) : (
+            <>
+              {autoSaveStatus === 'saving' && (
+                <span className="editor-save-indicator is-saving">
+                  <Loader2 size={12} strokeWidth={2} className="geist-spin" />
+                  <span>保存中...</span>
+                </span>
+              )}
+              {autoSaveStatus === 'dirty' && (
+                <Tooltip
+                  title={
+                    autoSaveEnabled
+                      ? '停顿 3 秒或每 30 秒将自动静默保存'
+                      : '自动保存已关闭，请按 Ctrl+S 或点击右侧保存按钮'
+                  }
+                >
+                  <span className="editor-save-indicator is-dirty">
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        background: 'var(--status-amber)',
+                        display: 'inline-block',
+                      }}
+                    />
+                    <span>未保存</span>
+                  </span>
+                </Tooltip>
+              )}
+              {autoSaveStatus === 'draft_only' && (
+                <Tooltip
+                  title={`${autoSaveReason || '暂未同步到服务端，已自动备份至浏览器本地草稿'}（点击查看校验详情或手动保存）`}
+                >
+                  <button
+                    type="button"
+                    className="editor-save-indicator is-draft editor-save-indicator-btn"
+                    onClick={() => onDraftBadgeClick?.()}
+                  >
+                    <CloudOff size={12} strokeWidth={2} />
+                    <span>本地草稿</span>
+                  </button>
+                </Tooltip>
+              )}
+              {autoSaveStatus === 'saved' && lastSavedAt && (
+                <Tooltip title={`${lastSaveKind === 'auto' ? '已自动保存' : '已保存'}于 ${lastSavedAt}`}>
+                  <span className="editor-save-indicator is-saved">
+                    <Check size={12} strokeWidth={2.2} />
+                    <span className="mono">{lastSavedAt}</span>
+                  </span>
+                </Tooltip>
+              )}
+            </>
           )}
         </div>
       </div>
 
       {/* Right Streamlined Action Cluster */}
       <Space size={isCompactTopbar ? 4 : 6} wrap={false} style={{ flexShrink: 0 }}>
+        <GlobalPresenceBar
+          compact
+          currentProjectId={project.id}
+          currentJobId={job.id}
+          currentJobCode={job.jobCode}
+          currentTargetTable={currentTargetTable}
+        />
+
         <Space.Compact size="small">
           <Tooltip
             title={
-              historyMeta.canUndo
-                ? `撤销上一步修改（Ctrl+Z，可撤销 ${historyMeta.undoCount} 步）`
-                : '暂无可撤销的修改'
+              isReadOnlyWatch
+                ? '只读围观模式下不可撤销'
+                : historyMeta.canUndo
+                  ? `撤销上一步修改（Ctrl+Z，可撤销 ${historyMeta.undoCount} 步）`
+                  : '暂无可撤销的修改'
             }
           >
             <Button
               size="small"
-              disabled={!historyMeta.canUndo}
+              disabled={!historyMeta.canUndo || isReadOnlyWatch}
               aria-label="撤销"
               icon={<Undo2 size={13} strokeWidth={1.9} />}
               onClick={onUndo}
@@ -638,14 +695,16 @@ const EditorTopBar = React.memo(function EditorTopBar({
           </Tooltip>
           <Tooltip
             title={
-              historyMeta.canRedo
-                ? `重做修改（Ctrl+Shift+Z，可重做 ${historyMeta.redoCount} 步）`
-                : '暂无可重做的修改'
+              isReadOnlyWatch
+                ? '只读围观模式下不可重做'
+                : historyMeta.canRedo
+                  ? `重做修改（Ctrl+Shift+Z，可重做 ${historyMeta.redoCount} 步）`
+                  : '暂无可重做的修改'
             }
           >
             <Button
               size="small"
-              disabled={!historyMeta.canRedo}
+              disabled={!historyMeta.canRedo || isReadOnlyWatch}
               aria-label="重做"
               icon={<Redo2 size={13} strokeWidth={1.9} />}
               onClick={onRedo}
@@ -776,20 +835,37 @@ const EditorTopBar = React.memo(function EditorTopBar({
         </Space.Compact>
 
         <Space.Compact size="small">
-          <Tooltip title="立即保存并生成新历史版本快照（快捷键 Ctrl+S）">
+          <Tooltip
+            title={
+              isReadOnlyWatch
+                ? '只读围观模式下禁止保存，请在下方协作条点击「请求接管」或「仍要并行编辑」'
+                : versionConflict
+                  ? '服务端版本已更新，点击合并冲突并保存'
+                  : '立即保存并生成新历史版本快照（快捷键 Ctrl+S）'
+            }
+          >
             <Button
               size="small"
               type="primary"
-              icon={<Save size={13} strokeWidth={1.8} />}
+              disabled={isReadOnlyWatch}
+              icon={versionConflict ? <GitMerge size={13} strokeWidth={1.9} /> : <Save size={13} strokeWidth={1.8} />}
               loading={saving}
-              onClick={() => onSave()}
+              onClick={() => {
+                if (versionConflict && onOpenConflictMerge) {
+                  onOpenConflictMerge();
+                } else {
+                  onSave();
+                }
+              }}
             >
-              {isCompactTopbar ? '保存' : '保存版本'}
+              {versionConflict ? '合并保存' : isCompactTopbar ? '保存' : '保存版本'}
             </Button>
           </Tooltip>
           <Popover
-            open={saveNotePopoverOpen}
-            onOpenChange={onSaveNotePopoverChange}
+            open={!isReadOnlyWatch && saveNotePopoverOpen}
+            onOpenChange={(o) => {
+              if (!isReadOnlyWatch) onSaveNotePopoverChange(o);
+            }}
             trigger="click"
             placement="bottomRight"
             content={
@@ -820,10 +896,11 @@ const EditorTopBar = React.memo(function EditorTopBar({
               </div>
             }
           >
-            <Tooltip title="填写自定义变更说明后保存版本">
+            <Tooltip title={isReadOnlyWatch ? '只读围观模式下禁止保存' : '填写自定义变更说明后保存版本'}>
               <Button
                 size="small"
                 type="primary"
+                disabled={isReadOnlyWatch}
                 aria-label="填写版本备注并保存"
                 icon={<Edit3 size={12} strokeWidth={1.9} />}
               />
@@ -884,6 +961,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                 key: 'import-job',
                 label: '导入 JSON 套用到当前任务',
                 icon: <UploadIcon size={13} strokeWidth={1.8} />,
+                disabled: isReadOnlyWatch,
                 onClick: onTriggerImportFile,
               },
               { type: 'divider' },

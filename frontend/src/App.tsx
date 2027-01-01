@@ -26,7 +26,10 @@ import SystemBrandingModal, {
   resolveLogoMarkFontSize,
 } from './components/SystemBrandingModal';
 import ConnectionPoolDrawer from './components/ConnectionPoolDrawer';
+import { CollabProvider, useCollab } from './context/CollabContext';
+import GlobalPresenceBar, { CollabNudgeListener } from './components/collab/GlobalPresenceBar';
 import './styles/admin-pages.css';
+import './styles/collab.css';
 
 const OverviewMonitorPage = lazy(() => import('./pages/OverviewMonitorPage'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -667,9 +670,10 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
   );
 });
 
-export default function App() {
+function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
+  const { setPresencePatch } = useCollab();
   const [collapsed, setCollapsed] = useState<boolean>(readInitialSiderCollapsed);
   const [demoLoading, setDemoLoading] = useState(false);
   const [workspaceContext, setWorkspaceContext] = useState<{
@@ -761,6 +765,29 @@ export default function App() {
   const workspaceModuleColor = workspaceContext?.module
     ? getModuleColorMeta(workspaceContext.module.colorTone)
     : null;
+
+  useEffect(() => {
+    if (isFullscreenEditor) return;
+    setPresencePatch({
+      routePath: location.pathname,
+      pageLabel: currentSectionLabel,
+      projectId: isWorkspaceRoute ? workspaceContext?.project?.id || '' : '',
+      projectName: isWorkspaceRoute ? workspaceContext?.project?.name || '' : '',
+      jobId: '',
+      jobCode: '',
+      targetTable: '',
+      focusCol: '',
+      mode: 'VIEW',
+    });
+  }, [
+    isFullscreenEditor,
+    isWorkspaceRoute,
+    location.pathname,
+    currentSectionLabel,
+    workspaceContext?.project?.id,
+    workspaceContext?.project?.name,
+    setPresencePatch,
+  ]);
 
   if (isFullscreenEditor) {
     return (
@@ -926,6 +953,7 @@ export default function App() {
           </div>
 
           <Space size={10}>
+            <GlobalPresenceBar currentProjectId={workspaceContext?.project?.id} />
             <FontScaleSwitcher />
             {isProjectsListRoute && (
               <Popconfirm
@@ -973,5 +1001,14 @@ export default function App() {
         </Content>
       </Layout>
     </Layout>
+  );
+}
+
+export default function App() {
+  return (
+    <CollabProvider>
+      <CollabNudgeListener />
+      <AppShell />
+    </CollabProvider>
   );
 }

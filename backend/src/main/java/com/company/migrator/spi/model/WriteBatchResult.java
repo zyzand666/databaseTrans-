@@ -10,4 +10,11 @@ import lombok.NoArgsConstructor;
 public class WriteBatchResult {
     private int writtenCount;
     private int dirtyCount;
+    private long commitNanos;
+
+    public WriteBatchResult(int writtenCount, int dirtyCount) {
+        this.writtenCount = writtenCount;
+        this.dirtyCount = dirtyCount;
+        this.commitNanos = 0L;
+    }
 }

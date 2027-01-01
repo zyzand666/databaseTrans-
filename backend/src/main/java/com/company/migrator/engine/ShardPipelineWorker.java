@@ -62,6 +62,16 @@ public class ShardPipelineWorker {
         public final AtomicLong writeRows = new AtomicLong(0);
         public final AtomicLong dirtyRows = new AtomicLong(0);
         public volatile boolean pausedBeforeCommit = false;
+        public volatile long startNanos = 0L;
+        public final AtomicLong readNs = new AtomicLong(0);
+        public final AtomicLong lookupNs = new AtomicLong(0);
+        public final AtomicLong transformNs = new AtomicLong(0);
+        public final AtomicLong writeExecNs = new AtomicLong(0);
+        public final AtomicLong commitNs = new AtomicLong(0);
+        public final AtomicLong readStarveNs = new AtomicLong(0);
+        public final AtomicLong writeBackpressureNs = new AtomicLong(0);
+        public final AtomicLong readerBackpressureNs = new AtomicLong(0);
+        public final AtomicLong wallClockNs = new AtomicLong(0);
     }
 
     public static class PipelineOptions {
@@ -187,6 +197,8 @@ public class ShardPipelineWorker {
 
         final PipelineOptions opts = options != null ? options : new PipelineOptions();
         final ShardMetrics metrics = opts.getMetrics() != null ? opts.getMetrics() : new ShardMetrics();
+        final long shardStartNs = System.nanoTime();
+        metrics.startNanos = shardStartNs;
         if (dirtySink != null) {
             dirtySink.setCancelledFlag(cancelled);
         }
@@ -237,6 +249,7 @@ public class ShardPipelineWorker {
                         for (int i = 0; i < params.size(); i++) {
                             ps.setObject(i + 1, params.get(i));
                         }
+                        long readSegmentStartNs = System.nanoTime();
                         try (ResultSet rs = ps.executeQuery()) {
                             ResultSetMetaData rsmd = rs.getMetaData();
                             int colCount = rsmd.getColumnCount();
@@ -265,13 +278,22 @@ public class ShardPipelineWorker {
                                 }
                                 chunk.add(row);
                                 if (chunk.size() >= chunkLimit) {
+                                    long beforeOfferNs = System.nanoTime();
+                                    metrics.readNs.addAndGet(Math.max(0L, beforeOfferNs - readSegmentStartNs));
                                     offerWithCancel(queue, chunk, cancelled, stopBeforeCommit, writerAborted, dirtySink);
+                                    long afterOfferNs = System.nanoTime();
+                                    metrics.readerBackpressureNs.addAndGet(Math.max(0L, afterOfferNs - beforeOfferNs));
                                     chunk = new ArrayList<RowData>(chunkLimit);
+                                    readSegmentStartNs = afterOfferNs;
                                 }
                             }
+                            long afterLoopNs = System.nanoTime();
+                            metrics.readNs.addAndGet(Math.max(0L, afterLoopNs - readSegmentStartNs));
                             if (!chunk.isEmpty() && !cancelled.get() && !stopBeforeCommit.get()
                                     && !writerAborted.get() && !dirtySink.isFused()) {
+                                long beforeFinalOfferNs = System.nanoTime();
                                 offerWithCancel(queue, chunk, cancelled, stopBeforeCommit, writerAborted, dirtySink);
+                                metrics.readerBackpressureNs.addAndGet(Math.max(0L, System.nanoTime() - beforeFinalOfferNs));
                             }
                         }
                     }
@@ -458,7 +480,9 @@ public class ShardPipelineWorker {
                 if (writerAborted.get() || cancelled.get() || dirtySink.isFused()) {
                     break;
                 }
+                long pollStartNs = System.nanoTime();
                 List<RowData> chunk = queue.poll(500, TimeUnit.MILLISECONDS);
+                metrics.readStarveNs.addAndGet(Math.max(0L, System.nanoTime() - pollStartNs));
                 if (chunk == null) {
                     if (readerFuture.isDone() && queue.isEmpty()) {
                         break;
@@ -503,14 +527,18 @@ public class ShardPipelineWorker {
                             break;
                         }
                         if (!cancelled.get() && !writerAborted.get() && !dirtySink.isFused()) {
+                            long lookupStartNs = System.nanoTime();
                             lookupPrefetcher.prefetchChunk(
                                     chunk, rowSchema, targetLookupCache, sourceLookupCache,
                                     lookupBatchSize, lookupCompositeBatchSize, cancelled);
+                            metrics.lookupNs.addAndGet(Math.max(0L, System.nanoTime() - lookupStartNs));
                         }
                     }
 
                     long chunkRead = 0L;
                     long lastReadFlushMs = hasAnyLookups ? System.currentTimeMillis() : 0L;
+                    final long chunkTransformStartNs = System.nanoTime();
+                    long chunkFlushWaitNs = 0L;
                     for (int rIdx = 0; rIdx < chunk.size(); rIdx++) {
                         RowData row = chunk.get(rIdx);
                         chunk.set(rIdx, null);
@@ -558,14 +586,21 @@ public class ShardPipelineWorker {
                                         if (useAsyncWriter) {
                                             // Swap ownership for zero-copy double buffering
                                             entry.setValue(new ArrayList<TargetRow>(Math.min(triggerSize, 4096)));
-                                            if (!offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), buf),
-                                                    cancelled, stopBeforeCommit, writerAborted, dirtySink)) {
+                                            long offerStartNs = System.nanoTime();
+                                            boolean offered = offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), buf),
+                                                    cancelled, stopBeforeCommit, writerAborted, dirtySink);
+                                            long offerElapsedNs = Math.max(0L, System.nanoTime() - offerStartNs);
+                                            metrics.writeBackpressureNs.addAndGet(offerElapsedNs);
+                                            chunkFlushWaitNs += offerElapsedNs;
+                                            if (!offered) {
                                                 releaseRowBuffer(buf);
                                                 break;
                                             }
                                         } else {
+                                            long syncFlushStartNs = System.nanoTime();
                                             flushBuffer(tKey, sessions.get(tKey), buf, flushThresholds,
                                                     dirtySink, metrics, liveBatchWrite, liveBatchDirty);
+                                            chunkFlushWaitNs += Math.max(0L, System.nanoTime() - syncFlushStartNs);
                                         }
                                     }
                                 }
@@ -615,6 +650,8 @@ public class ShardPipelineWorker {
                             }
                         }
                     }
+                    long chunkLoopElapsedNs = Math.max(0L, System.nanoTime() - chunkTransformStartNs);
+                    metrics.transformNs.addAndGet(Math.max(0L, chunkLoopElapsedNs - chunkFlushWaitNs));
                     if (chunkRead > 0L) {
                         flushReadCounters(chunkRead, metrics, liveBatchRead, dirtySink);
                     }
@@ -642,8 +679,10 @@ public class ShardPipelineWorker {
                             hasCommitted.set(true);
                             if (useAsyncWriter) {
                                 entry.setValue(Collections.<TargetRow>emptyList());
+                                long offerStartNs = System.nanoTime();
                                 offerWriteTask(writeQueue, new WriteTask(tKey, sessions.get(tKey), rem),
                                         cancelled, stopBeforeCommit, writerAborted, dirtySink);
+                                metrics.writeBackpressureNs.addAndGet(Math.max(0L, System.nanoTime() - offerStartNs));
                             } else {
                                 flushBuffer(tKey, sessions.get(tKey), rem, flushThresholds,
                                         dirtySink, metrics, liveBatchWrite, liveBatchDirty);
@@ -761,6 +800,7 @@ public class ShardPipelineWorker {
                 } catch (Exception ignored) {
                 }
             }
+            metrics.wallClockNs.set(Math.max(0L, System.nanoTime() - shardStartNs));
         }
     }
 
@@ -788,8 +828,14 @@ public class ShardPipelineWorker {
                              DirtyRecordSink dirtySink, ShardMetrics metrics,
                              AtomicLong liveBatchWrite, AtomicLong liveBatchDirty) throws Exception {
         if (buf == null || buf.isEmpty()) return;
+        long writeStartNs = System.nanoTime();
+        WriteBatchResult res = null;
         try {
-            WriteBatchResult res = session.writeBatch(buf, dirtySink);
+            res = session.writeBatch(buf, dirtySink);
+            long totalWriteNs = Math.max(0L, System.nanoTime() - writeStartNs);
+            long commitNs = Math.max(0L, res.getCommitNanos());
+            metrics.writeExecNs.addAndGet(Math.max(0L, totalWriteNs - commitNs));
+            metrics.commitNs.addAndGet(commitNs);
             metrics.writeRows.addAndGet(res.getWrittenCount());
             metrics.dirtyRows.addAndGet(res.getDirtyCount());
             if (liveBatchWrite != null && res.getWrittenCount() > 0) {
@@ -805,6 +851,11 @@ public class ShardPipelineWorker {
                     flushThresholds.put(targetKey, 500);
                 }
             }
+        } catch (Exception ex) {
+            if (res == null) {
+                metrics.writeExecNs.addAndGet(Math.max(0L, System.nanoTime() - writeStartNs));
+            }
+            throw ex;
         } finally {
             releaseRowBuffer(buf);
         }

@@ -10,6 +10,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
@@ -18,9 +19,19 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(BizException.class)
-    public Result<Void> handleBiz(BizException e) {
+    public Result<Object> handleBiz(BizException e) {
         log.warn("Business error [{}]: {}", e.getCode(), e.getMessage());
-        return Result.fail(e.getCode(), e.getMessage());
+        Result<Object> r = Result.fail(e.getCode(), e.getMessage());
+        if (e.getData() != null) {
+            r.setData(e.getData());
+        }
+        return r;
+    }
+
+    @ExceptionHandler(AsyncRequestTimeoutException.class)
+    public Object handleAsyncTimeout(AsyncRequestTimeoutException e) {
+        log.debug("Async/SSE request timed out: {}", e.getMessage());
+        return null;
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)

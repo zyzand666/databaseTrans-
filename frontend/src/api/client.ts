@@ -131,9 +131,12 @@ http.interceptors.response.use(
           // fall through to status hint
         }
       }
-      const data = rawData as { message?: string; error?: string } | undefined;
+      const data = rawData as { code?: number; message?: string; error?: string; data?: unknown } | undefined;
       if (data && typeof data === 'object') {
         const backendMsg = data.message || data.error;
+        if (typeof data.code === 'number' && data.code !== 0) {
+          return Promise.reject(new ApiBizError(data.code, String(backendMsg || '请求失败'), data.data));
+        }
         if (backendMsg) {
           return Promise.reject(new Error(String(backendMsg)));
         }
@@ -269,10 +272,29 @@ function dedupedGet<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, fo
   return p;
 }
 
+export const VERSION_CONFLICT_CODE = 40901;
+
+export class ApiBizError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message || '请求失败');
+    this.name = 'ApiBizError';
+    this.code = code;
+    this.data = data;
+    Object.setPrototypeOf(this, ApiBizError.prototype);
+  }
+}
+
+export function isVersionConflictError(err: unknown): err is ApiBizError {
+  return err instanceof ApiBizError && err.code === VERSION_CONFLICT_CODE;
+}
+
 export async function unwrap<T>(promise: Promise<{ data: ApiResult<T> }>): Promise<T> {
   const res = await promise;
   if (res.data.code !== 0) {
-    throw new Error(res.data.message || '请求失败');
+    throw new ApiBizError(res.data.code, res.data.message || '请求失败', res.data.data);
   }
   return res.data.data;
 }
@@ -797,7 +819,8 @@ export const api = {
     payload: Partial<MigMappingJob>,
     changeNote?: string,
     autoSave = false,
-    forceSave = false
+    forceSave = false,
+    expectedVersion?: number
   ) => {
     const res = await unwrap<MigMappingJob>(
       http.put(`/jobs/${jobId}`, payload, {
@@ -805,6 +828,7 @@ export const api = {
           ...(changeNote ? { changeNote } : {}),
           ...(autoSave ? { autoSave: true } : {}),
           ...(forceSave ? { forceSave: true } : {}),
+          ...(expectedVersion !== undefined && expectedVersion !== null ? { expectedVersion } : {}),
         },
       })
     );

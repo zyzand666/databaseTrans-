@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   Descriptions,
+  Drawer,
   Dropdown,
   Empty,
   Input,
@@ -22,6 +23,7 @@ import {
   message,
 } from 'antd';
 import {
+  Activity,
   ArrowUpDown,
   Bug,
   Check,
@@ -33,6 +35,7 @@ import {
   Copy,
   ExternalLink,
   Flag,
+  Gauge,
   PanelLeftClose,
   PanelLeftOpen,
   Pause,
@@ -58,7 +61,15 @@ import type {
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import TruncateConfirmModal from './TruncateConfirmModal';
+import PipelineFlameBar, { PipelineFlameMicroStrip } from './PipelineFlameBar';
+import PipelineProbeModal from './PipelineProbeModal';
+import {
+  formatPipelineMs,
+  parsePipelineProfile,
+  type PipelineProfileSummary,
+} from '../../types/pipelineXRay';
 import '../../styles/workspace-ux.css';
+import '../../styles/pipeline-xray.css';
 
 interface Props {
   project: MigProject;
@@ -336,6 +347,33 @@ export default function ExecutionMonitorTab({
     status?: string;
     items: PostSqlExecItem[];
   } | null>(null);
+  const [xrayJobRunId, setXrayJobRunId] = useState<string | null>(null);
+  const [probeTarget, setProbeTarget] = useState<{
+    jobId: string;
+    jobCode: string;
+    jobName: string;
+  } | null>(null);
+
+  const getJobRunProfile = useCallback(
+    (jr: MigExecJobRun): PipelineProfileSummary | null => {
+      const liveProfiles = (
+        live as
+          | (LiveBatchMetrics & {
+              jobRunProfiles?: Record<string, PipelineProfileSummary | string>;
+            })
+          | null
+      )?.jobRunProfiles;
+      const liveRaw = liveProfiles?.[jr.id] ?? liveProfiles?.[String(jr.id)];
+      if (liveRaw) {
+        const parsedLive = parsePipelineProfile(liveRaw);
+        if (parsedLive) return parsedLive;
+      }
+      return parsePipelineProfile(
+        (jr as MigExecJobRun & { profileJson?: string | PipelineProfileSummary }).profileJson
+      );
+    },
+    [live]
+  );
 
   // Cache projectJobs & jobNameMap once per project.id (avoid re-fetching listJobs on every batch refresh / SSE done)
   useEffect(() => {
@@ -371,6 +409,38 @@ export default function ExecutionMonitorTab({
     });
     return { byId, byCode };
   }, [projectJobs]);
+
+  const activeXrayContext = useMemo(() => {
+    if (!xrayJobRunId || !detail) return null;
+    const jr = detail.jobRuns.find((item) => item.id === xrayJobRunId);
+    if (!jr) return null;
+    const shards: MigExecShard[] = detail.shardsByJobRun[jr.id] || [];
+    const matchedJob = jobByIdOrCode.byId.get(jr.jobId) || jobByIdOrCode.byCode.get(jr.jobCode);
+    const jobDisplayName = matchedJob?.jobName || jobNameMap[jr.jobCode] || jr.jobCode;
+    const primaryTargetTable = getPrimaryTargetTable(matchedJob);
+    const aggregateProfile = getJobRunProfile(jr);
+    const shardProfiles = shards.map((sh) =>
+      parsePipelineProfile(
+        (sh as MigExecShard & { profileJson?: string | PipelineProfileSummary }).profileJson
+      )
+    );
+    const wallTimes = shardProfiles
+      .map((p) => p?.wallClockMs ?? 0)
+      .filter((ms) => ms > 0);
+    const avgShardWallMs =
+      wallTimes.length > 0
+        ? wallTimes.reduce((acc, v) => acc + v, 0) / wallTimes.length
+        : 0;
+    return {
+      jr,
+      shards,
+      jobDisplayName,
+      primaryTargetTable,
+      aggregateProfile,
+      shardProfiles,
+      avgShardWallMs,
+    };
+  }, [xrayJobRunId, detail, jobByIdOrCode, jobNameMap, getJobRunProfile]);
 
   const syncBatchRowFromDetail = useCallback((det: BatchDetailPayload) => {
     const b = det.batch;
@@ -1524,6 +1594,7 @@ export default function ExecutionMonitorTab({
                   : isJobRunning
                     ? 'active'
                     : undefined;
+              const jobProfile = getJobRunProfile(jr);
 
               return (
                 <Card
@@ -1706,6 +1777,32 @@ export default function ExecutionMonitorTab({
                           </span>
                         </Tooltip>
                       )}
+                      <Tooltip title="展开该任务 5 段流水线瓶颈 X 光与分片火焰对比抽屉">
+                        <Button
+                          size="small"
+                          icon={<Activity size={12} strokeWidth={1.9} />}
+                          onClick={() => setXrayJobRunId(jr.id)}
+                        >
+                          瓶颈 X 光
+                        </Button>
+                      </Tooltip>
+                      {jr.jobId && (
+                        <Tooltip title="发起 10 秒链路极限探针，定位源读 / 转换 / 目标写硬件短板（目标写强制回滚零落库）">
+                          <Button
+                            size="small"
+                            icon={<Gauge size={12} strokeWidth={1.9} />}
+                            onClick={() =>
+                              setProbeTarget({
+                                jobId: jr.jobId,
+                                jobCode: jr.jobCode,
+                                jobName: jobDisplayName,
+                              })
+                            }
+                          >
+                            链路探针
+                          </Button>
+                        </Tooltip>
+                      )}
                       {jr.jobId && (
                         <Tooltip title="直达该任务的字段映射编辑器调整规则">
                           <Button
@@ -1745,6 +1842,42 @@ export default function ExecutionMonitorTab({
                       status={progressStatus}
                     />
                   )}
+                  <div className="xray-jobrun-strip">
+                    <div className="xray-jobrun-strip-left">
+                      <span className="xray-jobrun-strip-label">
+                        <Activity size={13} strokeWidth={2} color="var(--brand-primary)" />
+                        <span>瓶颈 X 光</span>
+                      </span>
+                      <PipelineFlameBar
+                        profile={jobProfile}
+                        mode="compact"
+                        onClick={() => setXrayJobRunId(jr.id)}
+                      />
+                      {jobProfile?.summary && (
+                        <span
+                          style={{
+                            fontSize: 'var(--fs-xs)',
+                            color: 'var(--text-muted)',
+                            maxWidth: 460,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={jobProfile.summary}
+                        >
+                          {jobProfile.summary}
+                        </span>
+                      )}
+                    </div>
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ padding: '0 4px', fontSize: 'var(--fs-xs)' }}
+                      onClick={() => setXrayJobRunId(jr.id)}
+                    >
+                      分片 X 光对比 ({shards.length}) ›
+                    </Button>
+                  </div>
                   {jr.errorMsg && jr.status !== 'SUCCESS' && (
                     <Alert type="error" message={jr.errorMsg} style={{ marginTop: 10 }} showIcon />
                   )}
@@ -1788,32 +1921,39 @@ export default function ExecutionMonitorTab({
                     </Space>
                   </div>
                   <div className="shard-matrix">
-                    {displayedShards.map((sh) => (
-                      <Tooltip
-                        key={sh.id}
-                        title={`点击查看详情 · 拆分: ${sh.splitStrategy} | 读 ${sh.readRows.toLocaleString()} / 写 ${sh.writeRows.toLocaleString()} / 失败 ${sh.dirtyRows.toLocaleString()}${sh.errorMsg ? ' | 错误: ' + sh.errorMsg : ''}`}
-                      >
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          className={`shard-cell shard-${sh.status}`}
-                          style={{ cursor: 'pointer' }}
-                          onClick={() => openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable);
-                            }
-                          }}
+                    {displayedShards.map((sh) => {
+                      const shardProfile = parsePipelineProfile(
+                        (sh as MigExecShard & { profileJson?: string | PipelineProfileSummary })
+                          .profileJson
+                      );
+                      return (
+                        <Tooltip
+                          key={sh.id}
+                          title={`点击查看详情 · 拆分: ${sh.splitStrategy} | 读 ${sh.readRows.toLocaleString()} / 写 ${sh.writeRows.toLocaleString()} / 失败 ${sh.dirtyRows.toLocaleString()}${shardProfile ? ` | 瓶颈: ${shardProfile.bottleneckLabel} (${formatPipelineMs(shardProfile.wallClockMs)})` : ''}${sh.errorMsg ? ' | 错误: ' + sh.errorMsg : ''}`}
                         >
-                          <span>第{sh.shardIndex + 1}段</span>
-                          <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 450, opacity: 0.9 }}>
-                            {sh.writeRows.toLocaleString()}行
-                            {sh.dirtyRows > 0 ? `/${sh.dirtyRows.toLocaleString()}失败` : ''}
-                          </span>
-                        </div>
-                      </Tooltip>
-                    ))}
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            className={`shard-cell shard-${sh.status}`}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openShardModal(sh, jobDisplayName, visibleShardPool, primaryTargetTable);
+                              }
+                            }}
+                          >
+                            <span>第{sh.shardIndex + 1}段</span>
+                            <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 450, opacity: 0.9 }}>
+                              {sh.writeRows.toLocaleString()}行
+                              {sh.dirtyRows > 0 ? `/${sh.dirtyRows.toLocaleString()}失败` : ''}
+                            </span>
+                            {shardProfile && <PipelineFlameMicroStrip profile={shardProfile} />}
+                          </div>
+                        </Tooltip>
+                      );
+                    })}
                   </div>
                   {visibleShardPool.length > SHARD_COLLAPSE_LIMIT && (
                     <div style={{ marginTop: 8, textAlign: 'center' }}>
@@ -1967,6 +2107,18 @@ export default function ExecutionMonitorTab({
                   </span>
                 </Descriptions.Item>
               </Descriptions>
+
+              {(() => {
+                const singleShardProfile = parsePipelineProfile(
+                  (
+                    inspectShard.shard as MigExecShard & {
+                      profileJson?: string | PipelineProfileSummary;
+                    }
+                  ).profileJson
+                );
+                if (!singleShardProfile) return null;
+                return <PipelineFlameBar profile={singleShardProfile} mode="detailed" />;
+              })()}
 
               <div>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
@@ -2473,6 +2625,262 @@ export default function ExecutionMonitorTab({
           </Space>
         )}
       </Modal>
+
+      {/* Pipeline Bottleneck X-Ray & Shard Flame Comparison Drawer */}
+      <Drawer
+        open={!!activeXrayContext}
+        onClose={() => setXrayJobRunId(null)}
+        width="min(860px, 92vw)"
+        title={
+          activeXrayContext ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <Activity size={16} strokeWidth={2} color="var(--brand-primary)" />
+                <span>流水线瓶颈 X 光</span>
+                <span className="code-inline">{activeXrayContext.jr.jobCode}</span>
+                {renderStatusPill(activeXrayContext.jr.status, {
+                  readRows: activeXrayContext.jr.readRows,
+                  writeRows: activeXrayContext.jr.writeRows,
+                  dirtyRows: activeXrayContext.jr.dirtyRows,
+                })}
+              </div>
+              <span
+                style={{
+                  fontSize: 'var(--fs-xs)',
+                  fontWeight: 400,
+                  color: 'var(--text-muted)',
+                }}
+              >
+                {activeXrayContext.jobDisplayName}
+              </span>
+            </div>
+          ) : (
+            '流水线瓶颈 X 光'
+          )
+        }
+      >
+        {activeXrayContext && (
+          <Space direction="vertical" style={{ width: '100%' }} size={14}>
+            {activeXrayContext.aggregateProfile ? (
+              <PipelineFlameBar
+                profile={activeXrayContext.aggregateProfile}
+                mode="detailed"
+                extraActions={
+                  activeXrayContext.jr.jobId ? (
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<Gauge size={13} strokeWidth={2} />}
+                      onClick={() =>
+                        setProbeTarget({
+                          jobId: activeXrayContext.jr.jobId,
+                          jobCode: activeXrayContext.jr.jobCode,
+                          jobName: activeXrayContext.jobDisplayName,
+                        })
+                      }
+                    >
+                      10 秒链路探针
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="xray-detailed-card">
+                <div className="xray-detailed-head">
+                  <div>
+                    <div className="xray-detailed-title-row">
+                      <Activity size={15} strokeWidth={2} color="var(--brand-primary)" />
+                      <span style={{ fontWeight: 650 }}>5 段流水线瓶颈 X 光</span>
+                      <StatusPill tone="neutral">暂无剖析数据</StatusPill>
+                    </div>
+                    <div className="xray-detailed-meta">
+                      当前任务尚未产生 5 段剖析数据（可能是历史版本执行记录或刚启动尚未完成首个分片），您可直接发起 10 秒链路极限探针提前摸底。
+                    </div>
+                  </div>
+                  {activeXrayContext.jr.jobId && (
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<Gauge size={13} strokeWidth={2} />}
+                      onClick={() =>
+                        setProbeTarget({
+                          jobId: activeXrayContext.jr.jobId,
+                          jobCode: activeXrayContext.jr.jobCode,
+                          jobName: activeXrayContext.jobDisplayName,
+                        })
+                      }
+                    >
+                      10 秒链路探针
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div
+                className="form-section-title"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 8,
+                }}
+              >
+                <span>
+                  分片火焰对比列表（共{' '}
+                  <span className="mono">{activeXrayContext.shards.length}</span> 段）
+                </span>
+                {activeXrayContext.avgShardWallMs > 0 && (
+                  <span
+                    className="mono"
+                    style={{ fontSize: 'var(--fs-xs)', fontWeight: 450, color: 'var(--text-muted)' }}
+                  >
+                    分片平均耗时 {formatPipelineMs(activeXrayContext.avgShardWallMs)}
+                  </span>
+                )}
+              </div>
+
+              <Table
+                size="small"
+                rowKey="id"
+                pagination={
+                  activeXrayContext.shards.length > 20 ? { pageSize: 20, size: 'small' } : false
+                }
+                dataSource={activeXrayContext.shards}
+                columns={[
+                  {
+                    title: '分片',
+                    dataIndex: 'shardIndex',
+                    width: 82,
+                    render: (idx: number) => (
+                      <span className="code-inline">第 {idx + 1} 段</span>
+                    ),
+                  },
+                  {
+                    title: '状态',
+                    dataIndex: 'status',
+                    width: 96,
+                    render: (st: string, sh: MigExecShard) =>
+                      renderStatusPill(st, {
+                        readRows: sh.readRows,
+                        writeRows: sh.writeRows,
+                        dirtyRows: sh.dirtyRows,
+                      }),
+                  },
+                  {
+                    title: '读 / 写 / 失败',
+                    key: 'rows',
+                    width: 160,
+                    render: (_: unknown, sh: MigExecShard) => (
+                      <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                        {sh.readRows.toLocaleString()} /{' '}
+                        <span style={{ color: 'var(--status-green-text)' }}>
+                          {sh.writeRows.toLocaleString()}
+                        </span>
+                        {sh.dirtyRows > 0 ? (
+                          <span style={{ color: 'var(--status-red-text)' }}>
+                            {' '}
+                            / {sh.dirtyRows.toLocaleString()}
+                          </span>
+                        ) : null}
+                      </span>
+                    ),
+                  },
+                  {
+                    title: '挂钟耗时',
+                    key: 'wallClock',
+                    width: 128,
+                    render: (_: unknown, sh: MigExecShard) => {
+                      const sp = parsePipelineProfile(
+                        (sh as MigExecShard & { profileJson?: string | PipelineProfileSummary })
+                          .profileJson
+                      );
+                      const wallMs = sp?.wallClockMs ?? 0;
+                      const isSlow =
+                        activeXrayContext.avgShardWallMs > 0 &&
+                        wallMs >= activeXrayContext.avgShardWallMs * 1.8 &&
+                        wallMs >= 200;
+                      return (
+                        <Space size={4} wrap>
+                          <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                            {sp ? (
+                              formatPipelineMs(sp.wallClockMs)
+                            ) : (
+                              <ElapsedTimer
+                                startTime={sh.startTime}
+                                endTime={sh.endTime}
+                                running={sh.status === 'RUNNING'}
+                              />
+                            )}
+                          </span>
+                          {isSlow && (
+                            <StatusPill tone="amber" style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px' }}>
+                              慢分片
+                            </StatusPill>
+                          )}
+                        </Space>
+                      );
+                    },
+                  },
+                  {
+                    title: '5 段瓶颈 X 光',
+                    key: 'profile',
+                    width: 196,
+                    render: (_: unknown, sh: MigExecShard) => (
+                      <PipelineFlameBar
+                        profile={
+                          (sh as MigExecShard & { profileJson?: string | PipelineProfileSummary })
+                            .profileJson
+                        }
+                        mode="compact"
+                        onClick={() =>
+                          openShardModal(
+                            sh,
+                            activeXrayContext.jobDisplayName,
+                            activeXrayContext.shards,
+                            activeXrayContext.primaryTargetTable
+                          )
+                        }
+                      />
+                    ),
+                  },
+                  {
+                    title: '操作',
+                    key: 'action',
+                    width: 68,
+                    render: (_: unknown, sh: MigExecShard) => (
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: 0 }}
+                        onClick={() =>
+                          openShardModal(
+                            sh,
+                            activeXrayContext.jobDisplayName,
+                            activeXrayContext.shards,
+                            activeXrayContext.primaryTargetTable
+                          )
+                        }
+                      >
+                        详情
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            </div>
+          </Space>
+        )}
+      </Drawer>
+
+      <PipelineProbeModal
+        open={!!probeTarget}
+        jobId={probeTarget?.jobId}
+        jobCode={probeTarget?.jobCode}
+        jobName={probeTarget?.jobName}
+        onClose={() => setProbeTarget(null)}
+      />
 
       <TruncateConfirmModal
         open={truncateHits.length > 0}
