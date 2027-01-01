@@ -23,12 +23,20 @@ import com.company.migrator.mapper.MigFullVerifyRunMapper;
 import com.company.migrator.mapper.MigMappingJobMapper;
 import com.company.migrator.mapper.MigProjectMapper;
 import com.company.migrator.mapper.MigVerifyReportMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -38,6 +46,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
@@ -56,10 +65,14 @@ public class OverviewController {
     private static final int IN_CLAUSE_CHUNK_SIZE = 500;
     private static final List<String> ACTIVE_RUN_STATUSES = Collections.unmodifiableList(
             Arrays.asList("RUNNING", "PENDING"));
+    private static final List<String> TERMINAL_FULL_VERIFY_STATUSES = Collections.unmodifiableList(
+            Arrays.asList("PASSED", "DIFF", "FAILED", "SUCCESS", "COMPLETED"));
     private static final Pattern SQL_TABLE_REF_PATTERN = Pattern.compile(
-            "(?i)\\b(?:from|join)\\s+([\"`\\[]?[a-zA-Z0-9_$.]+[\"`\\]]?)");
+            "(?i)\\b(?:from|join)\\s+((?:[\"`\\[]?[a-zA-Z0-9_$]+[\"`\\]]?\\s*\\.\\s*){0,2}[\"`\\[]?[a-zA-Z0-9_$]+[\"`\\]]?)");
     private static final Pattern CTE_ALIAS_PATTERN = Pattern.compile(
-            "(?i)(?:\\bwith\\s+|,\\s*)([a-zA-Z_][a-zA-Z0-9_]*)\\s+as\\s*\\(");
+            "(?i)(?:\\bwith(?:\\s+recursive)?\\s+|,\\s*)[\"`\\[]?([a-zA-Z_][a-zA-Z0-9_$]*)[\"`\\]]?(?:\\s*\\([^)]*\\))?\\s+as\\s*(?:(?:not\\s+)?materialized\\s+)?\\(");
+    private static final Pattern EXTRACT_OR_TRIM_PATTERN = Pattern.compile(
+            "(?i)\\b(?:extract|trim|substring)\\s*\\(");
 
     private final MigBusinessModuleMapper moduleMapper;
     private final MigProjectMapper projectMapper;
@@ -73,6 +86,7 @@ public class OverviewController {
     private final HotSwappableControlDataSource controlDs;
     private final ObjectMapper objectMapper;
     private final Object overviewCacheLock = new Object();
+    private final AtomicLong cacheEpoch = new AtomicLong(0L);
     private final Map<String, ProjectAssetSummary> assetSummaryCache = new ConcurrentHashMap<String, ProjectAssetSummary>();
     private volatile OverviewCacheSnapshot cachedOverview;
 
@@ -101,12 +115,16 @@ public class OverviewController {
     }
 
     /**
-     * 业务模块或批次归属/排序变更后立即失效总览短缓存，确保前端刷新立即可见最新分组。
+     * 业务模块或批次归属/排序/状态变更后无锁失效总览短缓存与资产摘要缓存，确保写事务不阻塞于 DB/CLOB 加载且刷新立即可见最新数据。
      */
     public void invalidateCache() {
-        synchronized (overviewCacheLock) {
-            cachedOverview = null;
-        }
+        cacheEpoch.incrementAndGet();
+        cachedOverview = null;
+        assetSummaryCache.clear();
+    }
+
+    int getAssetSummaryCacheSize() {
+        return assetSummaryCache.size();
     }
 
     @GetMapping("/batches-progress")
@@ -115,26 +133,31 @@ public class OverviewController {
         String storeKey = buildStoreKey(controlDs != null ? controlDs.getCurrentConfig() : null);
         long now = System.currentTimeMillis();
         if (!refresh) {
+            long curEpoch = cacheEpoch.get();
             OverviewCacheSnapshot snap = cachedOverview;
-            if (snap != null && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+            if (snap != null && snap.epoch == curEpoch && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
                 return Result.ok(snap.payload);
             }
         }
         synchronized (overviewCacheLock) {
             now = System.currentTimeMillis();
+            long startEpoch = cacheEpoch.get();
             if (!refresh) {
                 OverviewCacheSnapshot snap = cachedOverview;
-                if (snap != null && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+                if (snap != null && snap.epoch == startEpoch && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
                     return Result.ok(snap.payload);
                 }
             }
-            OverviewProgressPayload payload = loadOverviewProgressPayload(storeKey);
-            cachedOverview = new OverviewCacheSnapshot(payload, storeKey, System.currentTimeMillis() + OVERVIEW_CACHE_TTL_MS);
+            OverviewProgressPayload payload = loadOverviewProgressPayload(storeKey, startEpoch);
+            if (cacheEpoch.get() == startEpoch) {
+                cachedOverview = new OverviewCacheSnapshot(
+                        payload, storeKey, System.currentTimeMillis() + OVERVIEW_CACHE_TTL_MS, startEpoch);
+            }
             return Result.ok(payload);
         }
     }
 
-    private OverviewProgressPayload loadOverviewProgressPayload(String storeKey) {
+    private OverviewProgressPayload loadOverviewProgressPayload(String storeKey, long startEpoch) {
         List<MigBusinessModule> allModules = moduleMapper.selectList(
                 new LambdaQueryWrapper<MigBusinessModule>()
                         .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId));
@@ -158,33 +181,40 @@ public class OverviewController {
             }
         }
 
-        List<MigProject> projects = projectMapper.selectList(
+        List<MigProject> rawProjects = projectMapper.selectList(
                 new LambdaQueryWrapper<MigProject>()
                         .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()))
                         .orderByDesc(MigProject::getUpdatedAt, MigProject::getId));
 
-        if (projects == null || projects.isEmpty()) {
+        if (rawProjects == null || rawProjects.isEmpty()) {
+            assetSummaryCache.clear();
             return buildEmptyPayload(moduleMetas);
         }
 
-        List<Long> activeProjectIds = new ArrayList<Long>(projects.size());
-        Set<Long> activeProjectIdSet = new HashSet<Long>(projects.size() * 2);
-        for (MigProject p : projects) {
+        List<MigProject> projects = new ArrayList<MigProject>(rawProjects.size());
+        List<Long> activeProjectIds = new ArrayList<Long>(rawProjects.size());
+        Set<Long> activeProjectIdSet = new HashSet<Long>(rawProjects.size() * 2);
+        for (MigProject p : rawProjects) {
             if (p != null && p.getId() != null && activeProjectIdSet.add(p.getId())) {
+                projects.add(p);
                 activeProjectIds.add(p.getId());
             }
         }
-        if (activeProjectIds.isEmpty()) {
+        if (projects.isEmpty()) {
+            assetSummaryCache.clear();
             return buildEmptyPayload(moduleMetas);
         }
 
         List<MigDatasource> datasources = datasourceMapper.selectList(
                 new LambdaQueryWrapper<MigDatasource>()
                         .select(MigDatasource::getId, MigDatasource::getName, MigDatasource::getDbType));
-        Map<Long, MigDatasource> dsMap = new HashMap<Long, MigDatasource>(datasources.size() * 2);
-        for (MigDatasource ds : datasources) {
-            if (ds != null && ds.getId() != null) {
-                dsMap.put(ds.getId(), ds);
+        Map<Long, MigDatasource> dsMap = new HashMap<Long, MigDatasource>(
+                datasources != null ? Math.max(16, datasources.size() * 2) : 16);
+        if (datasources != null) {
+            for (MigDatasource ds : datasources) {
+                if (ds != null && ds.getId() != null) {
+                    dsMap.put(ds.getId(), ds);
+                }
             }
         }
 
@@ -210,14 +240,15 @@ public class OverviewController {
                     long verSum = toLongPrimitive(getIgnoreCase(row, "ver_sum"));
                     Object maxUpd = getIgnoreCase(row, "max_upd");
                     jobCountsByProject.put(pid, new int[]{totalCnt, enabledCnt});
-                    jobFingerprintByProject.put(pid, totalCnt + "|" + enabledCnt + "|" + verSum + "|" + (maxUpd != null ? maxUpd.toString() : ""));
+                    jobFingerprintByProject.put(pid,
+                            totalCnt + "|" + enabledCnt + "|" + verSum + "|" + normalizeTimestampFingerprint(maxUpd));
                 }
             }
         }
 
         // Incremental asset summary cache refresh (only parses CLOB dsl_json for projects whose fingerprint changed)
         Map<Long, ProjectAssetSummary> assetByProject = resolveProjectAssetSummaries(
-                storeKey, projects, jobFingerprintByProject);
+                storeKey, projects, activeProjectIdSet, jobFingerprintByProject, startEpoch);
 
         // 2. Aggregate run count & latest batch ID per active project via GROUP BY (excludes soft-deleted projects)
         Map<Long, Integer> runCountByProject = new HashMap<Long, Integer>();
@@ -342,16 +373,17 @@ public class OverviewController {
                 }
             }
         }
-        Map<Long, MigFullVerifyRun> latestFullVerifyByProject = new HashMap<Long, MigFullVerifyRun>();
-        if (fullVerifyRunMapper != null) {
+        Map<Long, MigFullVerifyRun> latestFullVerifyByBatch = new HashMap<Long, MigFullVerifyRun>();
+        if (!latestRunIds.isEmpty() && fullVerifyRunMapper != null) {
             LinkedHashSet<Long> latestFvIds = new LinkedHashSet<Long>();
-            for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+            for (int i = 0; i < latestRunIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                List<Long> chunk = latestRunIds.subList(i, Math.min(latestRunIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
                 List<Map<String, Object>> fvAgg = fullVerifyRunMapper.selectMaps(
                         new QueryWrapper<MigFullVerifyRun>()
-                                .select("project_id, MAX(id) AS latest_id")
-                                .in("project_id", chunk)
-                                .groupBy("project_id"));
+                                .select("batch_id, MAX(id) AS latest_id")
+                                .in("batch_id", chunk)
+                                .in("status", TERMINAL_FULL_VERIFY_STATUSES)
+                                .groupBy("batch_id"));
                 if (fvAgg != null) {
                     for (Map<String, Object> row : fvAgg) {
                         Long fvId = toLong(getIgnoreCase(row, "latest_id"));
@@ -375,8 +407,8 @@ public class OverviewController {
                                     .in(MigFullVerifyRun::getId, chunk));
                     if (fvRuns != null) {
                         for (MigFullVerifyRun fv : fvRuns) {
-                            if (fv != null && fv.getProjectId() != null) {
-                                latestFullVerifyByProject.put(fv.getProjectId(), fv);
+                            if (fv != null && fv.getBatchId() != null) {
+                                latestFullVerifyByBatch.put(fv.getBatchId(), fv);
                             }
                         }
                     }
@@ -392,6 +424,8 @@ public class OverviewController {
 
         // [0] = total batches in module, [1] = completed batches in module
         Map<Long, int[]> moduleBatchCounts = new HashMap<Long, int[]>();
+        Map<Long, Set<String>> moduleSrcTables = new HashMap<Long, Set<String>>();
+        Map<Long, Set<String>> moduleTgtTables = new HashMap<Long, Set<String>>();
 
         List<BatchProgressItem> items = new ArrayList<BatchProgressItem>(projects.size());
         Set<String> globalSrcTables = new HashSet<String>();
@@ -449,17 +483,33 @@ public class OverviewController {
             if (srcDs != null) {
                 item.setSourceDsName(srcDs.getName());
                 item.setSourceDbType(srcDs.getDbType());
-                String sKey = (srcDs.getDbType() != null ? srcDs.getDbType() : "") + "|" + (p.getSourceSchema() != null ? p.getSourceSchema() : "");
+                String normDb = srcDs.getDbType() != null ? srcDs.getDbType().trim().toUpperCase(Locale.ROOT) : "";
+                String normSch = p.getSourceSchema() != null ? p.getSourceSchema().trim().toUpperCase(Locale.ROOT) : "";
+                String sKey = normDb + "|" + normSch;
                 srcArchFreq.put(sKey, srcArchFreq.getOrDefault(sKey, 0) + 1);
-                srcArchMeta.put(sKey, new String[]{srcDs.getDbType(), p.getSourceSchema(), srcDs.getName()});
+                if (!srcArchMeta.containsKey(sKey)) {
+                    srcArchMeta.put(sKey, new String[]{
+                            srcDs.getDbType() != null ? srcDs.getDbType().trim() : null,
+                            p.getSourceSchema() != null ? p.getSourceSchema().trim() : null,
+                            srcDs.getName()
+                    });
+                }
                 distinctSrcSchemas.add(sKey);
             }
             if (tgtDs != null) {
                 item.setTargetDsName(tgtDs.getName());
                 item.setTargetDbType(tgtDs.getDbType());
-                String tKey = (tgtDs.getDbType() != null ? tgtDs.getDbType() : "") + "|" + (p.getTargetSchema() != null ? p.getTargetSchema() : "");
+                String normDb = tgtDs.getDbType() != null ? tgtDs.getDbType().trim().toUpperCase(Locale.ROOT) : "";
+                String normSch = p.getTargetSchema() != null ? p.getTargetSchema().trim().toUpperCase(Locale.ROOT) : "";
+                String tKey = normDb + "|" + normSch;
                 tgtArchFreq.put(tKey, tgtArchFreq.getOrDefault(tKey, 0) + 1);
-                tgtArchMeta.put(tKey, new String[]{tgtDs.getDbType(), p.getTargetSchema(), tgtDs.getName()});
+                if (!tgtArchMeta.containsKey(tKey)) {
+                    tgtArchMeta.put(tKey, new String[]{
+                            tgtDs.getDbType() != null ? tgtDs.getDbType().trim() : null,
+                            p.getTargetSchema() != null ? p.getTargetSchema().trim() : null,
+                            tgtDs.getName()
+                    });
+                }
                 distinctTgtSchemas.add(tKey);
             }
 
@@ -471,8 +521,29 @@ public class OverviewController {
                 item.setPendingReviewFields(asset.pendingReviewFields);
                 item.setPatterns(asset.patterns);
                 item.setComplexityLevel(asset.complexityLevel);
-                globalSrcTables.addAll(asset.sourceTables);
-                globalTgtTables.addAll(asset.targetTables);
+
+                String srcDsPrefix = (p.getSourceDsId() != null ? p.getSourceDsId().longValue() : 0L) + ":";
+                String tgtDsPrefix = (p.getTargetDsId() != null ? p.getTargetDsId().longValue() : 0L) + ":";
+                Set<String> modSrcSet = mod != null
+                        ? moduleSrcTables.computeIfAbsent(mod.getId(), k -> new HashSet<String>())
+                        : null;
+                Set<String> modTgtSet = mod != null
+                        ? moduleTgtTables.computeIfAbsent(mod.getId(), k -> new HashSet<String>())
+                        : null;
+                for (String tbl : asset.sourceTables) {
+                    String nsKey = srcDsPrefix + tbl;
+                    globalSrcTables.add(nsKey);
+                    if (modSrcSet != null) {
+                        modSrcSet.add(nsKey);
+                    }
+                }
+                for (String tbl : asset.targetTables) {
+                    String nsKey = tgtDsPrefix + tbl;
+                    globalTgtTables.add(nsKey);
+                    if (modTgtSet != null) {
+                        modTgtSet.add(nsKey);
+                    }
+                }
                 totalFieldsSum += asset.totalFields;
                 pendingReviewsSum += asset.pendingReviewFields;
             } else {
@@ -503,30 +574,58 @@ public class OverviewController {
                 item.setCurrentTps(0.0);
                 notStartedCnt++;
             } else {
-                BatchOrchestrator.LiveBatchMetrics live = orchestrator.getLiveMetrics(latest);
+                BatchOrchestrator.LiveBatchMetrics live = orchestrator != null ? orchestrator.getLiveMetrics(latest) : null;
                 String status = (live != null && live.getStatus() != null && !live.getStatus().isEmpty())
                         ? live.getStatus()
                         : (latest.getStatus() != null ? latest.getStatus() : "PENDING");
-                int runTotal = live != null && live.getTotalJobs() > 0
-                        ? live.getTotalJobs()
-                        : (latest.getTotalJobs() != null ? latest.getTotalJobs() : 0);
-                int runFinished = live != null
-                        ? Math.max(live.getFinishedJobs(), latest.getFinishedJobs() != null ? latest.getFinishedJobs() : 0)
-                        : (latest.getFinishedJobs() != null ? latest.getFinishedJobs() : 0);
-                long readRows = live != null ? live.getTotalRead() : (latest.getTotalRead() != null ? latest.getTotalRead() : 0L);
-                long writeRows = live != null ? live.getTotalWrite() : (latest.getTotalWrite() != null ? latest.getTotalWrite() : 0L);
-                long rawDirtyRows = live != null ? live.getTotalDirty() : (latest.getTotalDirty() != null ? latest.getTotalDirty() : 0L);
+                int latestTotal = latest.getTotalJobs() != null ? latest.getTotalJobs().intValue() : 0;
+                int latestFinished = latest.getFinishedJobs() != null ? latest.getFinishedJobs().intValue() : 0;
+                int liveTotal = (live != null && live.getTotalJobs() != null) ? live.getTotalJobs().intValue() : 0;
+                int liveFinished = (live != null && live.getFinishedJobs() != null) ? live.getFinishedJobs().intValue() : 0;
+                int runTotal = liveTotal > 0 ? liveTotal : latestTotal;
+                int runFinished = (live != null && live.getFinishedJobs() != null)
+                        ? Math.max(liveFinished, latestFinished)
+                        : latestFinished;
+                long readRows = (live != null && live.getTotalRead() != null)
+                        ? live.getTotalRead().longValue()
+                        : (latest.getTotalRead() != null ? latest.getTotalRead().longValue() : 0L);
+                long writeRows = (live != null && live.getTotalWrite() != null)
+                        ? live.getTotalWrite().longValue()
+                        : (latest.getTotalWrite() != null ? latest.getTotalWrite().longValue() : 0L);
+                long rawDirtyRows = (live != null && live.getTotalDirty() != null)
+                        ? live.getTotalDirty().longValue()
+                        : (latest.getTotalDirty() != null ? latest.getTotalDirty().longValue() : 0L);
                 double tps = "RUNNING".equalsIgnoreCase(status) && live != null ? live.getCurrentTps() : 0.0;
                 long pendingDirty = pendingDirtyByRun.containsKey(latest.getId()) ? pendingDirtyByRun.get(latest.getId()) : 0L;
                 // Ensure cumulative dirtyRows is never less than current unfixed dirty records
                 long dirtyRows = Math.max(rawDirtyRows, pendingDirty);
 
                 int denom = runTotal > 0 ? runTotal : pEnabledJobs;
+                int clampedFinished = denom > 0
+                        ? Math.min(Math.max(0, runFinished), denom)
+                        : Math.max(0, runFinished);
+
+                int effectiveCompleted;
+                if (pEnabledJobs <= 0) {
+                    effectiveCompleted = 0;
+                } else if ("SUCCESS".equalsIgnoreCase(status)) {
+                    int completedForProject = runTotal > 0 ? runTotal : pEnabledJobs;
+                    effectiveCompleted = Math.min(pEnabledJobs, Math.max(0, completedForProject));
+                } else {
+                    effectiveCompleted = Math.min(pEnabledJobs, Math.max(0, runFinished));
+                }
+
                 int pct;
                 if ("SUCCESS".equalsIgnoreCase(status)) {
-                    pct = 100;
+                    if (pEnabledJobs > 0 && runTotal > 0 && runTotal < pEnabledJobs) {
+                        pct = computeProgressPct(effectiveCompleted, pEnabledJobs, false);
+                    } else {
+                        pct = 100;
+                    }
+                } else if (pEnabledJobs > 0) {
+                    pct = computeProgressPct(effectiveCompleted, pEnabledJobs, false);
                 } else if (denom > 0) {
-                    pct = Math.min(100, (int) Math.round(runFinished * 100.0 / denom));
+                    pct = computeProgressPct(clampedFinished, denom, false);
                 } else {
                     pct = 0;
                 }
@@ -538,7 +637,7 @@ public class OverviewController {
                 item.setLatestStartTime(latest.getStartTime() != null ? latest.getStartTime() : latest.getCreatedAt());
                 item.setLatestEndTime(latest.getEndTime());
                 item.setRunTotalJobs(denom);
-                item.setRunFinishedJobs(Math.min(runFinished, denom > 0 ? denom : runFinished));
+                item.setRunFinishedJobs(clampedFinished);
                 item.setProgressPct(pct);
                 item.setReadRows(readRows);
                 item.setWriteRows(writeRows);
@@ -546,9 +645,6 @@ public class OverviewController {
                 item.setPendingDirtyRows(pendingDirty);
                 item.setCurrentTps(tps);
 
-                int effectiveCompleted = "SUCCESS".equalsIgnoreCase(status)
-                        ? Math.min(pEnabledJobs > 0 ? pEnabledJobs : denom, denom)
-                        : Math.min(runFinished, pEnabledJobs > 0 ? pEnabledJobs : denom);
                 completedJobsSum += effectiveCompleted;
                 totalReadSum += readRows;
                 totalWriteSum += writeRows;
@@ -584,8 +680,11 @@ public class OverviewController {
                 }
             }
 
-            // Compute real verification status for this batch
-            String verifyStatus = resolveBatchVerifyStatus(latest, verifyReportByRun, latestFullVerifyByProject.get(p.getId()));
+            // Compute real verification status for this batch using live status & batch-scoped terminal full verify
+            MigFullVerifyRun latestFullVerify = (latest != null && latest.getId() != null)
+                    ? latestFullVerifyByBatch.get(latest.getId())
+                    : null;
+            String verifyStatus = resolveBatchVerifyStatus(latest, item.getStatus(), verifyReportByRun, latestFullVerify);
             item.setVerifyStatus(verifyStatus);
             if ("PASSED".equals(verifyStatus)) {
                 verifiedBatchesCnt++;
@@ -612,6 +711,10 @@ public class OverviewController {
             if (mc != null && mc[0] > 0 && mc[1] == mc[0]) {
                 completedModulesCnt++;
             }
+            Set<String> modSrc = moduleSrcTables.get(meta.getId());
+            Set<String> modTgt = moduleTgtTables.get(meta.getId());
+            meta.setMappedSourceTables(modSrc != null ? modSrc.size() : 0);
+            meta.setMappedTargetTables(modTgt != null ? modTgt.size() : 0);
         }
         summary.setCompletedModules(completedModulesCnt);
 
@@ -642,7 +745,10 @@ public class OverviewController {
         summary.setNotStartedBatches(notStartedCnt);
         summary.setTotalJobs(totalJobsSum);
         summary.setTotalEnabledJobs(totalEnabledJobsSum);
-        summary.setCompletedJobs(Math.min(completedJobsSum, totalEnabledJobsSum > 0 ? totalEnabledJobsSum : completedJobsSum));
+        int boundedCompletedJobs = totalEnabledJobsSum > 0
+                ? Math.min(completedJobsSum, totalEnabledJobsSum)
+                : 0;
+        summary.setCompletedJobs(boundedCompletedJobs);
         summary.setTotalMappedSourceTables(globalSrcTables.size());
         summary.setTotalMappedTargetTables(globalTgtTables.size());
         summary.setTotalFieldMappings(totalFieldsSum);
@@ -665,9 +771,9 @@ public class OverviewController {
         }
         int overallPct = 0;
         if (totalEnabledJobsSum > 0) {
-            overallPct = Math.min(100, (int) Math.round(summary.getCompletedJobs() * 100.0 / totalEnabledJobsSum));
+            overallPct = computeProgressPct(boundedCompletedJobs, totalEnabledJobsSum, true);
         } else if (projects.size() > 0) {
-            overallPct = Math.min(100, (int) Math.round(completedCnt * 100.0 / projects.size()));
+            overallPct = computeProgressPct(completedCnt, projects.size(), true);
         }
         summary.setOverallProgressPct(overallPct);
         summary.setTotalReadRows(totalReadSum);
@@ -722,25 +828,86 @@ public class OverviewController {
         return url + "|" + schema;
     }
 
+    static int computeProgressPct(int done, int total, boolean allowHundred) {
+        if (total <= 0) {
+            return allowHundred ? 100 : 0;
+        }
+        int clampedDone = Math.max(0, Math.min(done, total));
+        int rounded = (int) Math.round(clampedDone * 100.0 / total);
+        if (clampedDone < total || !allowHundred) {
+            return Math.min(99, rounded);
+        }
+        return Math.min(100, rounded);
+    }
+
+    static String normalizeTimestampFingerprint(Object val) {
+        if (val == null) {
+            return "";
+        }
+        if (val instanceof Timestamp) {
+            return String.valueOf(((Timestamp) val).getTime());
+        }
+        if (val instanceof Date) {
+            return String.valueOf(((Date) val).getTime());
+        }
+        if (val instanceof LocalDateTime) {
+            return String.valueOf(((LocalDateTime) val).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        }
+        if (val instanceof OffsetDateTime) {
+            return String.valueOf(((OffsetDateTime) val).toInstant().toEpochMilli());
+        }
+        if (val instanceof Instant) {
+            return String.valueOf(((Instant) val).toEpochMilli());
+        }
+        try {
+            java.lang.reflect.Method m = val.getClass().getMethod("timestampValue");
+            Object ts = m.invoke(val);
+            if (ts instanceof Timestamp) {
+                return String.valueOf(((Timestamp) ts).getTime());
+            }
+        } catch (Exception ignored) {
+        }
+        return String.valueOf(val).trim();
+    }
+
     private Map<Long, ProjectAssetSummary> resolveProjectAssetSummaries(
             String storeKey,
             List<MigProject> projects,
-            Map<Long, String> fingerprintByProject) {
+            Set<Long> activeProjectIdSet,
+            Map<Long, String> fingerprintByProject,
+            long startEpoch) {
+        String keyPrefix = storeKey + "|";
+        assetSummaryCache.entrySet().removeIf(entry -> {
+            String k = entry.getKey();
+            ProjectAssetSummary v = entry.getValue();
+            return k == null || !k.startsWith(keyPrefix)
+                    || v == null || v.projectId == null
+                    || !activeProjectIdSet.contains(v.projectId);
+        });
+
         Map<Long, ProjectAssetSummary> out = new HashMap<Long, ProjectAssetSummary>(projects.size() * 2);
         Map<Long, MigProject> projById = new HashMap<Long, MigProject>(projects.size() * 2);
+        Map<Long, String> fullFingerprintByProject = new HashMap<Long, String>(projects.size() * 2);
         List<Long> dirtyProjectIds = new ArrayList<Long>();
 
         for (MigProject p : projects) {
             if (p == null || p.getId() == null) continue;
             projById.put(p.getId(), p);
-            String fp = fingerprintByProject.get(p.getId());
-            if (fp == null) {
+            String jobFp = fingerprintByProject.get(p.getId());
+            String cacheKey = keyPrefix + p.getId();
+            if (jobFp == null) {
+                assetSummaryCache.remove(cacheKey);
                 out.put(p.getId(), ProjectAssetSummary.EMPTY);
                 continue;
             }
-            String cacheKey = storeKey + "|" + p.getId();
+            String fullFp = jobFp
+                    + "|sDs=" + (p.getSourceDsId() != null ? p.getSourceDsId() : "")
+                    + "|sSch=" + (p.getSourceSchema() != null ? p.getSourceSchema().trim().toLowerCase(Locale.ROOT) : "")
+                    + "|tDs=" + (p.getTargetDsId() != null ? p.getTargetDsId() : "")
+                    + "|tSch=" + (p.getTargetSchema() != null ? p.getTargetSchema().trim().toLowerCase(Locale.ROOT) : "");
+            fullFingerprintByProject.put(p.getId(), fullFp);
             ProjectAssetSummary cached = assetSummaryCache.get(cacheKey);
-            if (cached != null && fp.equals(cached.fingerprint)) {
+            if (cached != null && fullFp.equals(cached.fingerprint)) {
                 out.put(p.getId(), cached);
             } else {
                 dirtyProjectIds.add(p.getId());
@@ -756,7 +923,8 @@ public class OverviewController {
                                 .select(MigMappingJob::getId, MigMappingJob::getProjectId,
                                         MigMappingJob::getMappingType, MigMappingJob::getEnabled,
                                         MigMappingJob::getDslJson, MigMappingJob::getDependsOnJson)
-                                .in(MigMappingJob::getProjectId, chunk));
+                                .in(MigMappingJob::getProjectId, chunk)
+                                .eq(MigMappingJob::getEnabled, 1));
                 if (rows != null) {
                     for (MigMappingJob job : rows) {
                         if (job == null || job.getProjectId() == null) continue;
@@ -765,20 +933,22 @@ public class OverviewController {
                 }
             }
             for (Long pid : dirtyProjectIds) {
-                String fp = fingerprintByProject.get(pid);
+                String fullFp = fullFingerprintByProject.get(pid);
                 MigProject p = projById.get(pid);
                 List<MigMappingJob> jobs = jobsByProj.getOrDefault(pid, Collections.<MigMappingJob>emptyList());
-                ProjectAssetSummary computed = computeProjectAssetSummary(fp, p, jobs);
-                assetSummaryCache.put(storeKey + "|" + pid, computed);
+                ProjectAssetSummary computed = computeProjectAssetSummary(pid, fullFp, p, jobs);
+                if (cacheEpoch.get() == startEpoch) {
+                    assetSummaryCache.put(keyPrefix + pid, computed);
+                }
                 out.put(pid, computed);
             }
         }
         return out;
     }
 
-    private ProjectAssetSummary computeProjectAssetSummary(String fp, MigProject project, List<MigMappingJob> jobs) {
+    private ProjectAssetSummary computeProjectAssetSummary(Long projectId, String fp, MigProject project, List<MigMappingJob> jobs) {
         if (jobs == null || jobs.isEmpty()) {
-            return new ProjectAssetSummary(fp, Collections.<String>emptySet(), Collections.<String>emptySet(),
+            return new ProjectAssetSummary(projectId, fp, Collections.<String>emptySet(), Collections.<String>emptySet(),
                     0, 0, Collections.<String>emptyList(), "LOW");
         }
         Set<String> srcTables = new LinkedHashSet<String>();
@@ -786,21 +956,24 @@ public class OverviewController {
         LinkedHashSet<String> patternSet = new LinkedHashSet<String>();
         int totalFields = 0;
         int pendingReviews = 0;
-        String defSrcSchema = project != null && project.getSourceSchema() != null ? project.getSourceSchema().trim().toLowerCase(Locale.ROOT) : "";
-        String defTgtSchema = project != null && project.getTargetSchema() != null ? project.getTargetSchema().trim().toLowerCase(Locale.ROOT) : "";
+        String defSrcSchema = project != null ? cleanSqlIdent(project.getSourceSchema()) : "";
+        String defTgtSchema = project != null ? cleanSqlIdent(project.getTargetSchema()) : "";
 
         for (MigMappingJob job : jobs) {
-            if (job == null || (job.getEnabled() != null && job.getEnabled() == 0)) {
+            if (job == null || !Integer.valueOf(1).equals(job.getEnabled())) {
                 continue;
             }
             String mt = job.getMappingType() != null ? job.getMappingType().trim().toUpperCase(Locale.ROOT) : "";
-            if ("ONE_TO_ONE".equals(mt) || "1:1".equals(mt)) patternSet.add("1:1");
-            else if ("N_TO_ONE".equals(mt) || "N:1".equals(mt)) patternSet.add("N:1");
-            else if ("ONE_TO_N".equals(mt) || "1:N".equals(mt)) patternSet.add("1:N");
-            else if ("M_TO_N".equals(mt) || "M:N".equals(mt)) patternSet.add("M:N");
+            boolean jobIsOneToOne = "ONE_TO_ONE".equals(mt) || "1:1".equals(mt);
+            boolean jobIsNToOne = "N_TO_ONE".equals(mt) || "N:1".equals(mt);
+            boolean jobIsOneToN = "ONE_TO_N".equals(mt) || "1:N".equals(mt);
+            boolean jobIsMn = "M_TO_N".equals(mt) || "M:N".equals(mt);
+            if (jobIsOneToOne) patternSet.add("1:1");
+            else if (jobIsNToOne) patternSet.add("N:1");
+            else if (jobIsOneToN) patternSet.add("1:N");
+            else if (jobIsMn) patternSet.add("M:N");
 
-            String depJson = job.getDependsOnJson();
-            if (depJson != null && depJson.trim().length() > 2 && !"[]".equals(depJson.trim())) {
+            if (hasNonEmptyDependsOn(job.getDependsOnJson())) {
                 patternSet.add("DAG");
             }
 
@@ -810,8 +983,13 @@ public class OverviewController {
             try {
                 MappingJobDsl dsl = objectMapper.readValue(job.getDslJson(), MappingJobDsl.class);
                 if (dsl == null) continue;
-                if (dsl.getDependsOn() != null && !dsl.getDependsOn().isEmpty()) {
-                    patternSet.add("DAG");
+                if (dsl.getDependsOn() != null) {
+                    for (String dep : dsl.getDependsOn()) {
+                        if (dep != null && !dep.trim().isEmpty()) {
+                            patternSet.add("DAG");
+                            break;
+                        }
+                    }
                 }
                 MappingJobDsl.SourceSpec src = dsl.getSource();
                 if (src != null) {
@@ -820,7 +998,9 @@ public class OverviewController {
                         patternSet.add("SQL");
                         extractSqlSourceTables(src.getCustomSql(), defSrcSchema, srcTables);
                     } else if ("UNION".equals(sMode)) {
-                        patternSet.add("N:1");
+                        if (!jobIsMn && !jobIsOneToN) {
+                            patternSet.add("N:1");
+                        }
                         if (src.getUnionSources() != null) {
                             for (MappingJobDsl.UnionSourceSpec u : src.getUnionSources()) {
                                 if (u != null) addQualifiedTable(srcTables, u.getSchema(), u.getTable(), defSrcSchema);
@@ -831,7 +1011,7 @@ public class OverviewController {
                             addQualifiedTable(srcTables, src.getBaseTable().getSchema(), src.getBaseTable().getTable(), defSrcSchema);
                         }
                         if ("JOIN".equals(sMode) && src.getJoins() != null && !src.getJoins().isEmpty()) {
-                            if (!patternSet.contains("M:N") && !patternSet.contains("1:N")) {
+                            if (!jobIsMn && !jobIsOneToN) {
                                 patternSet.add("N:1");
                             }
                             for (MappingJobDsl.JoinSpec j : src.getJoins()) {
@@ -841,25 +1021,26 @@ public class OverviewController {
                     }
                 }
                 if (dsl.getTargets() != null) {
-                    if (dsl.getTargets().size() > 1 && !patternSet.contains("M:N")) {
+                    if (dsl.getTargets().size() > 1 && !jobIsMn) {
                         patternSet.add("1:N");
                     }
                     for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
                         if (ts == null) continue;
                         addQualifiedTable(tgtTables, ts.getSchema(), ts.getTable(), defTgtSchema);
                         if (ts.getRowExplode() != null && ts.getRowExplode().isEnabled()) {
-                            if (!patternSet.contains("M:N")) patternSet.add("1:N");
+                            if (!jobIsMn) patternSet.add("1:N");
                         }
                         if (ts.getFieldMappings() != null) {
                             for (MappingJobDsl.FieldMappingSpec fm : ts.getFieldMappings()) {
+                                if (fm == null) continue;
                                 if (MappingJobDsl.hasTargetCol(fm)) {
                                     totalFields++;
-                                    String rs = fm.getReviewStatus();
-                                    if (rs != null) {
-                                        String rsu = rs.trim().toUpperCase(Locale.ROOT);
-                                        if ("PENDING".equals(rsu) || "AI_DRAFT".equals(rsu)) {
-                                            pendingReviews++;
-                                        }
+                                }
+                                String rs = fm.getReviewStatus();
+                                if (rs != null) {
+                                    String rsu = rs.trim().toUpperCase(Locale.ROOT);
+                                    if ("PENDING".equals(rsu) || "AI_DRAFT".equals(rsu)) {
+                                        pendingReviews++;
                                     }
                                 }
                             }
@@ -877,7 +1058,7 @@ public class OverviewController {
         } else if (patternSet.contains("N:1") || patternSet.contains("SQL")) {
             complexity = "MEDIUM";
         }
-        return new ProjectAssetSummary(fp,
+        return new ProjectAssetSummary(projectId, fp,
                 Collections.unmodifiableSet(srcTables),
                 Collections.unmodifiableSet(tgtTables),
                 totalFields,
@@ -886,50 +1067,199 @@ public class OverviewController {
                 complexity);
     }
 
-    private static void addQualifiedTable(Set<String> set, String schema, String table, String fallbackSchema) {
-        if (table == null || table.trim().isEmpty()) return;
-        String cleanTbl = table.trim().replace("\"", "").replace("`", "").replace("[", "").replace("]", "").toLowerCase(Locale.ROOT);
+    boolean hasNonEmptyDependsOn(String depJson) {
+        if (depJson == null) {
+            return false;
+        }
+        String trimmed = depJson.trim();
+        if (trimmed.isEmpty() || "[]".equals(trimmed) || "null".equalsIgnoreCase(trimmed)) {
+            return false;
+        }
+        if (objectMapper == null) {
+            return false;
+        }
+        try {
+            JsonNode node = objectMapper.readTree(trimmed);
+            if (node == null || !node.isArray() || node.size() == 0) {
+                return false;
+            }
+            for (JsonNode elem : node) {
+                if (elem != null && !elem.isNull()) {
+                    String val = elem.isTextual() ? elem.asText() : elem.toString();
+                    if (val != null && !val.trim().isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String cleanSqlIdent(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.trim()
+                .replace("\"", "")
+                .replace("`", "")
+                .replace("[", "")
+                .replace("]", "")
+                .trim()
+                .toLowerCase(Locale.ROOT);
+    }
+
+    static void addQualifiedTable(Set<String> set, String schema, String table, String fallbackSchema) {
+        String cleanTbl = cleanSqlIdent(table);
         if (cleanTbl.isEmpty() || "dual".equals(cleanTbl)) return;
         if (cleanTbl.contains(".")) {
-            set.add(cleanTbl);
+            String[] parts = cleanTbl.split("\\.");
+            StringBuilder sb = new StringBuilder();
+            for (String part : parts) {
+                String p = part.trim();
+                if (!p.isEmpty()) {
+                    if (sb.length() > 0) sb.append('.');
+                    sb.append(p);
+                }
+            }
+            String normalized = sb.toString();
+            if (!normalized.isEmpty() && !"dual".equals(normalized)) {
+                set.add(normalized);
+            }
             return;
         }
-        String sch = (schema != null && !schema.trim().isEmpty()) ? schema.trim().toLowerCase(Locale.ROOT) : fallbackSchema;
-        set.add((sch != null && !sch.isEmpty()) ? (sch + "." + cleanTbl) : cleanTbl);
+        String sch = cleanSqlIdent(schema);
+        if (sch.isEmpty()) {
+            sch = cleanSqlIdent(fallbackSchema);
+        }
+        set.add(!sch.isEmpty() ? (sch + "." + cleanTbl) : cleanTbl);
     }
 
-    private static void extractSqlSourceTables(String sql, String fallbackSchema, Set<String> out) {
-        if (sql == null || sql.trim().isEmpty()) return;
-        Set<String> ctes = new HashSet<String>();
-        Matcher cm = CTE_ALIAS_PATTERN.matcher(sql);
-        while (cm.find()) {
-            ctes.add(cm.group(1).toLowerCase(Locale.ROOT));
+    static String stripSqlCommentsAndStrings(String sql) {
+        StringBuilder sb = new StringBuilder(sql.length());
+        int len = sql.length();
+        int i = 0;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                sb.append(' ');
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                sb.append(' ');
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
+                    i++;
+                }
+                i = (i + 1 < len) ? i + 2 : len;
+                continue;
+            }
+            if (c == '\'') {
+                sb.append(" '' ");
+                i++;
+                while (i < len) {
+                    if (sql.charAt(i) == '\'') {
+                        if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            sb.append(c);
+            i++;
         }
-        Matcher m = SQL_TABLE_REF_PATTERN.matcher(sql);
+        return sb.toString();
+    }
+
+    private static String stripExtractAndTrimFromKeywords(String sanitizedSql) {
+        Matcher m = EXTRACT_OR_TRIM_PATTERN.matcher(sanitizedSql);
+        if (!m.find()) {
+            return sanitizedSql;
+        }
+        char[] chars = sanitizedSql.toCharArray();
+        int len = chars.length;
+        m.reset();
         while (m.find()) {
-            String raw = m.group(1).replace("\"", "").replace("`", "").replace("[", "").replace("]", "").trim();
-            if (raw.isEmpty() || raw.startsWith("(")) continue;
-            String lower = raw.toLowerCase(Locale.ROOT);
-            if ("dual".equals(lower) || ctes.contains(lower)) continue;
-            if (lower.contains(".")) {
-                out.add(lower);
-            } else {
-                addQualifiedTable(out, fallbackSchema, lower, fallbackSchema);
+            int openParen = m.end() - 1;
+            int depth = 1;
+            int i = openParen + 1;
+            while (i < len && depth > 0) {
+                char c = chars[i];
+                if (c == '(') {
+                    depth++;
+                    i++;
+                } else if (c == ')') {
+                    depth--;
+                    i++;
+                } else if (depth == 1 && i + 4 <= len
+                        && (chars[i] == 'f' || chars[i] == 'F')
+                        && (chars[i + 1] == 'r' || chars[i + 1] == 'R')
+                        && (chars[i + 2] == 'o' || chars[i + 2] == 'O')
+                        && (chars[i + 3] == 'm' || chars[i + 3] == 'M')) {
+                    boolean prevBoundary = (i == 0) || !(Character.isLetterOrDigit(chars[i - 1]) || chars[i - 1] == '_');
+                    boolean nextBoundary = (i + 4 == len) || !(Character.isLetterOrDigit(chars[i + 4]) || chars[i + 4] == '_');
+                    if (prevBoundary && nextBoundary) {
+                        chars[i] = ' ';
+                        chars[i + 1] = ' ';
+                        chars[i + 2] = ' ';
+                        chars[i + 3] = ' ';
+                        i += 4;
+                        continue;
+                    }
+                    i++;
+                } else {
+                    i++;
+                }
             }
         }
+        return new String(chars);
     }
 
-    private static String resolveBatchVerifyStatus(MigExecBatch latestRun,
-                                                   Map<Long, int[]> verifyReportByRun,
-                                                   MigFullVerifyRun latestFullVerify) {
+    static void extractSqlSourceTables(String sql, String fallbackSchema, Set<String> out) {
+        if (sql == null || sql.trim().isEmpty()) return;
+        String cleaned = stripExtractAndTrimFromKeywords(stripSqlCommentsAndStrings(sql));
+        Set<String> ctes = new HashSet<String>();
+        Matcher cm = CTE_ALIAS_PATTERN.matcher(cleaned);
+        while (cm.find()) {
+            String alias = cleanSqlIdent(cm.group(1));
+            if (!alias.isEmpty()) {
+                ctes.add(alias);
+            }
+        }
+        Matcher m = SQL_TABLE_REF_PATTERN.matcher(cleaned);
+        while (m.find()) {
+            String raw = cleanSqlIdent(m.group(1));
+            if (raw.isEmpty() || raw.startsWith("(")) continue;
+            if ("dual".equals(raw) || "lateral".equals(raw) || "unnest".equals(raw) || "values".equals(raw)) continue;
+            if (!raw.contains(".") && ctes.contains(raw)) continue;
+            addQualifiedTable(out, fallbackSchema, raw, fallbackSchema);
+        }
+    }
+
+    static String resolveBatchVerifyStatus(MigExecBatch latestRun,
+                                           String liveStatus,
+                                           Map<Long, int[]> verifyReportByRun,
+                                           MigFullVerifyRun latestFullVerify) {
         if (latestRun == null || latestRun.getId() == null) {
             return "UNVERIFIED";
         }
-        if (!"SUCCESS".equalsIgnoreCase(latestRun.getStatus()) && !"PARTIAL_FAIL".equalsIgnoreCase(latestRun.getStatus())) {
+        String runStatus = (liveStatus != null && !liveStatus.trim().isEmpty())
+                ? liveStatus
+                : latestRun.getStatus();
+        if (!"SUCCESS".equalsIgnoreCase(runStatus) && !"PARTIAL_FAIL".equalsIgnoreCase(runStatus)) {
             return "UNVERIFIED";
         }
-        if (latestFullVerify != null
-                && (latestFullVerify.getBatchId() == null || latestRun.getId().equals(latestFullVerify.getBatchId()))) {
+        if (latestFullVerify != null && latestRun.getId().equals(latestFullVerify.getBatchId())) {
             String st = latestFullVerify.getStatus() != null ? latestFullVerify.getStatus().trim().toUpperCase(Locale.ROOT) : "";
             if ("SUCCESS".equals(st) || "COMPLETED".equals(st) || "PASSED".equals(st)) {
                 long diffRows = latestFullVerify.getDiffRows() != null ? latestFullVerify.getDiffRows() : 0L;
@@ -937,11 +1267,11 @@ public class OverviewController {
                 int tFail = latestFullVerify.getTableFailed() != null ? latestFullVerify.getTableFailed() : 0;
                 return (diffRows == 0L && tDiff == 0 && tFail == 0) ? "PASSED" : "DIFF";
             }
-            if ("FAILED".equals(st)) {
+            if ("DIFF".equals(st) || "FAILED".equals(st)) {
                 return "DIFF";
             }
         }
-        int[] vr = verifyReportByRun.get(latestRun.getId());
+        int[] vr = verifyReportByRun != null ? verifyReportByRun.get(latestRun.getId()) : null;
         if (vr != null && vr[0] > 0) {
             return vr[1] >= vr[0] ? "PASSED" : "DIFF";
         }
@@ -962,8 +1292,9 @@ public class OverviewController {
 
     private static final class ProjectAssetSummary {
         static final ProjectAssetSummary EMPTY = new ProjectAssetSummary(
-                "", Collections.<String>emptySet(), Collections.<String>emptySet(),
+                null, "", Collections.<String>emptySet(), Collections.<String>emptySet(),
                 0, 0, Collections.<String>emptyList(), "LOW");
+        final Long projectId;
         final String fingerprint;
         final Set<String> sourceTables;
         final Set<String> targetTables;
@@ -972,8 +1303,9 @@ public class OverviewController {
         final List<String> patterns;
         final String complexityLevel;
 
-        ProjectAssetSummary(String fingerprint, Set<String> sourceTables, Set<String> targetTables,
+        ProjectAssetSummary(Long projectId, String fingerprint, Set<String> sourceTables, Set<String> targetTables,
                             int totalFields, int pendingReviewFields, List<String> patterns, String complexityLevel) {
+            this.projectId = projectId;
             this.fingerprint = fingerprint;
             this.sourceTables = sourceTables;
             this.targetTables = targetTables;
@@ -988,11 +1320,13 @@ public class OverviewController {
         final OverviewProgressPayload payload;
         final String storeKey;
         final long expiresAtMs;
+        final long epoch;
 
-        OverviewCacheSnapshot(OverviewProgressPayload payload, String storeKey, long expiresAtMs) {
+        OverviewCacheSnapshot(OverviewProgressPayload payload, String storeKey, long expiresAtMs, long epoch) {
             this.payload = payload;
             this.storeKey = storeKey;
             this.expiresAtMs = expiresAtMs;
+            this.epoch = epoch;
         }
     }
 
@@ -1040,6 +1374,7 @@ public class OverviewController {
 
     @Data
     public static class OverviewModuleMeta {
+        @JsonSerialize(using = ToStringSerializer.class)
         private Long id;
         private String moduleCode;
         private String name;
@@ -1047,6 +1382,8 @@ public class OverviewController {
         private String colorTone;
         private Integer sortOrder;
         private String remark;
+        private int mappedSourceTables;
+        private int mappedTargetTables;
     }
 
     @Data
@@ -1091,9 +1428,11 @@ public class OverviewController {
 
     @Data
     public static class BatchProgressItem {
+        @JsonSerialize(using = ToStringSerializer.class)
         private Long projectId;
         private String projectCode;
         private String projectName;
+        @JsonSerialize(using = ToStringSerializer.class)
         private Long moduleId;
         private String moduleCode;
         private String moduleName;
@@ -1119,6 +1458,7 @@ public class OverviewController {
         private String verifyStatus;
         private int runCount;
         private String status;
+        @JsonSerialize(using = ToStringSerializer.class)
         private Long latestRunId;
         private String latestRunNo;
         private String latestTriggerType;

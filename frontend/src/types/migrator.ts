@@ -140,6 +140,8 @@ export interface OverviewModuleMeta {
   colorTone?: string;
   sortOrder?: number;
   remark?: string;
+  mappedSourceTables?: number;
+  mappedTargetTables?: number;
 }
 
 export interface MigProject {

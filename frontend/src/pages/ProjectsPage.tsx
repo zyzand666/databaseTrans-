@@ -260,11 +260,11 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     return urlModuleParam.trim();
   }, [urlModuleParam]);
 
-  const moduleMap = useMemo(() => new Map(modules.map((m) => [m.id, m])), [modules]);
+  const moduleMap = useMemo(() => new Map(modules.map((m) => [String(m.id), m])), [modules]);
 
   const activeModule = useMemo(() => {
     if (selectedModuleFilter === 'ALL' || selectedModuleFilter === 'UNGROUPED') return null;
-    return moduleMap.get(selectedModuleFilter) ?? null;
+    return moduleMap.get(String(selectedModuleFilter)) ?? null;
   }, [selectedModuleFilter, moduleMap]);
 
   const isSingleModule = Boolean(activeModule);
@@ -279,11 +279,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     : sysInfo?.projectCount ?? projectTotal;
 
   const selectModuleFilter = (nextFilter: string) => {
+    const normalizedFilter = String(nextFilter);
     const nextParams = new URLSearchParams(searchParams);
-    if (nextFilter === 'ALL') {
+    if (normalizedFilter === 'ALL') {
       nextParams.delete('moduleId');
     } else {
-      nextParams.set('moduleId', nextFilter);
+      nextParams.set('moduleId', normalizedFilter);
     }
     setSearchParams(nextParams, { replace: true });
     setPage(1);
@@ -297,7 +298,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     if (
       selectedModuleFilter !== 'ALL' &&
       selectedModuleFilter !== 'UNGROUPED' &&
-      !moduleMap.has(selectedModuleFilter)
+      !moduleMap.has(String(selectedModuleFilter))
     ) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('moduleId');
@@ -827,7 +828,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   const applyModuleDefaultsForCreate = (modId?: string | null) => {
     const reqSeq = ++nextOrderReqSeqRef.current;
-    const mod = modId ? moduleMap.get(modId) : undefined;
+    const mod = modId ? moduleMap.get(String(modId)) : undefined;
 
     const resetInheritedSide = (side: 'source' | 'target') => {
       const prev = lastInheritedDsRef.current;
@@ -1173,7 +1174,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     try {
       await api.deleteModule(mod.id);
       message.success(`已删除业务模块「${mod.name}」，其下属批次已归入未分组`);
-      if (selectedModuleFilter === mod.id) {
+      if (selectedModuleFilter === String(mod.id)) {
         selectModuleFilter('ALL');
         await Promise.all([loadModules(true), refreshSystemInfoOnly()]);
       } else {
@@ -1609,7 +1610,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         </button>
       );
     }
-    const mod = moduleMap.get(r.moduleId);
+    const mod = moduleMap.get(String(r.moduleId));
     if (!mod) {
       return <StatusPill tone="neutral">未分组</StatusPill>;
     }
@@ -2113,7 +2114,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                 {modules.length > 0 && <div className="modules-collapsed-divider" />}
                 {modules.map((m) => {
                   const color = getModuleColorMeta(m.colorTone);
-                  const isActive = selectedModuleFilter === m.id;
+                  const isActive = selectedModuleFilter === String(m.id);
                   return (
                     <Tooltip
                       key={m.id}
@@ -2123,7 +2124,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                       <button
                         type="button"
                         className={`modules-collapsed-item${isActive ? ' is-active' : ''}`}
-                        onClick={() => selectModuleFilter(m.id)}
+                        onClick={() => selectModuleFilter(String(m.id))}
                       >
                         <span
                           className="mod-color-dot"
@@ -2252,7 +2253,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                     ) : (
                       modules.map((m, idx) => {
                         const color = getModuleColorMeta(m.colorTone);
-                        const isActive = selectedModuleFilter === m.id;
+                        const isActive = selectedModuleFilter === String(m.id);
                         const runningCnt = m.runningBatchCount ?? 0;
                         const warningCnt = m.warningBatchCount ?? 0;
                         const pct = m.progressPct ?? 0;
@@ -2263,12 +2264,12 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                             role="button"
                             tabIndex={0}
                             className={`mod-item${isActive ? ' is-active' : ''}`}
-                            onClick={() => selectModuleFilter(m.id)}
+                            onClick={() => selectModuleFilter(String(m.id))}
                             onKeyDown={(e) => {
                               if (e.target !== e.currentTarget) return;
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault();
-                                selectModuleFilter(m.id);
+                                selectModuleFilter(String(m.id));
                               }
                             }}
                           >

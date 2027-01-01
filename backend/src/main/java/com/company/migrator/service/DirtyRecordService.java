@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
@@ -57,8 +58,11 @@ import java.util.Map;
 import java.util.Set;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Closed-loop dirty record query, online fix & retry, batch retry, and CSV export service.
@@ -89,6 +93,9 @@ public class DirtyRecordService {
 
     @Autowired(required = false)
     private SnowflakeIdGenerator snowflakeIdGenerator;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
 
     public DirtyRecordService(MigDirtyRecordMapper dirtyMapper,
                               MigExecBatchMapper batchMapper,
@@ -341,6 +348,7 @@ public class DirtyRecordService {
             rec.setFixedRowJson(objectMapper.writeValueAsString(mergedFields));
             rec.setFixStatus("FIXED_RETRY_OK");
             dirtyMapper.updateById(rec);
+            invalidateOverviewCache();
             return rec;
         } catch (BizException be) {
             throw be;
@@ -356,6 +364,7 @@ public class DirtyRecordService {
         }
         rec.setFixStatus("IGNORED");
         dirtyMapper.updateById(rec);
+        invalidateOverviewCache();
         return rec;
     }
 
@@ -376,6 +385,9 @@ public class DirtyRecordService {
                             .eq(MigDirtyRecord::getBatchId, batchId)
                             .in(MigDirtyRecord::getId, chunk)
                             .eq(MigDirtyRecord::getFixStatus, "UNFIXED"));
+        }
+        if (ignored > 0) {
+            invalidateOverviewCache();
         }
         return ignored;
     }
@@ -453,6 +465,9 @@ public class DirtyRecordService {
                     break;
                 }
             }
+        }
+        if (summary.getSuccess() > 0) {
+            invalidateOverviewCache();
         }
         return summary;
     }
@@ -1033,6 +1048,9 @@ public class DirtyRecordService {
             dirtyMapper.update(null, uw);
         }
         persistFailedErrorMessages(batchId, failedErrors);
+        if (!uniqueSucceeded.isEmpty()) {
+            invalidateOverviewCache();
+        }
 
         result.setSucceeded(uniqueSucceeded.size());
         result.setFailed(failedErrors.size());
@@ -1236,11 +1254,33 @@ public class DirtyRecordService {
             dirtyMapper.update(null, uw);
         }
         persistFailedErrorMessages(batchId, failedErrors);
+        if (!uniqueSucceeded.isEmpty()) {
+            invalidateOverviewCache();
+        }
 
         result.setSucceeded(uniqueSucceeded.size());
         result.setFailed(failedErrors.size());
         collectSampleErrors(failedErrors, result.getErrors());
         return result;
+    }
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
+                }
+            });
+        }
     }
 
     private List<MigDirtyRecord> queryUnfixedDirtyRecords(Long batchId, List<Long> dirtyIds,

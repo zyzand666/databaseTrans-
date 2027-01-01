@@ -114,6 +114,7 @@ public class DatasourceService {
         existing.setUpdatedAt(LocalDateTime.now());
         mapper.updateById(existing);
         dsManager.evict(id);
+        invalidateOverviewCache();
         maskDatasourceForResponse(existing);
         return existing;
     }
@@ -145,9 +146,7 @@ public class DatasourceService {
         mapper.deleteById(id);
         dsManager.evict(id);
         invalidateSystemCountsCache();
-        if (clearedModules > 0) {
-            invalidateOverviewCache();
-        }
+        invalidateOverviewCache();
     }
 
     public DynamicDataSourceManager.TestConnectionResult test(DatasourceUpsertReq req) {

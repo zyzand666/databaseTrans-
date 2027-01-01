@@ -9,6 +9,7 @@ import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
@@ -102,9 +103,12 @@ import org.apache.ibatis.session.SqlSessionFactory;
 import org.mapdb.DB;
 import org.mapdb.HTreeMap;
 import org.mapdb.Serializer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 4000万级异步全量逐行全字段精校核心引擎（Full-Row Streaming Verification）：
@@ -183,6 +187,9 @@ public class FullRowVerifyService {
 
     @Autowired(required = false)
     private MigratorProperties properties;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
 
     /** 全局单实例互斥锁：全平台同一时刻仅允许 1 个精校任务运行 */
     private final AtomicReference<RunningFullVerifyHandle> activeRun = new AtomicReference<RunningFullVerifyHandle>(null);
@@ -271,6 +278,7 @@ public class FullRowVerifyService {
                                 .set(MigFullVerifyTable::getEndTime, now));
             }
             log.info("Recovered {} interrupted full-verify run(s) on startup", Integer.valueOf(dangling.size()));
+            invalidateOverviewCache();
         } catch (Exception ex) {
             log.warn("Startup recovery for full-verify runs skipped: {}", ex.getMessage());
         }
@@ -498,6 +506,7 @@ public class FullRowVerifyService {
             coordThread.setDaemon(true);
             coordThread.start();
             threadStarted = true;
+            invalidateOverviewCache();
 
             auditLogService.recordSuccess(
                     "VERIFY",
@@ -574,6 +583,7 @@ public class FullRowVerifyService {
                             .set(MigFullVerifyTable::getStatus, STATUS_CANCELLED)
                             .set(MigFullVerifyTable::getEndTime, now));
         }
+        invalidateOverviewCache();
 
         auditLogService.recordSuccess(
                 "VERIFY",
@@ -691,6 +701,9 @@ public class FullRowVerifyService {
         } else {
             result.setFailedCount(fixable.size());
             result.getErrors().add("策略 [" + strategyLabel(strategy) + "] 无直连同源主键，暂不支持自动定向修复，请通过批次重跑或业务脚本处理");
+        }
+        if (result.getRepairedCount() > 0) {
+            invalidateOverviewCache();
         }
 
         auditLogService.recordSuccess(
@@ -1276,6 +1289,26 @@ public class FullRowVerifyService {
             }
         } finally {
             activeRun.compareAndSet(handle, null);
+            invalidateOverviewCache();
+        }
+    }
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
+                }
+            });
         }
     }
 

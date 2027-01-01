@@ -11,6 +11,7 @@ import org.apache.ibatis.session.SqlSessionFactory;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.dto.MappingJobSummaryDto;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.BatchOrchestrator;
@@ -79,12 +80,15 @@ import org.apache.poi.xssf.usermodel.XSSFCellStyle;
 import org.apache.poi.xssf.usermodel.XSSFColor;
 import org.apache.poi.xssf.usermodel.XSSFFont;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
@@ -120,6 +124,28 @@ public class MappingJobService {
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
+                }
+            });
+        }
+    }
 
     private Object getJobWriteLock(Long jobId) {
         if (jobId == null) {
@@ -705,6 +731,9 @@ public class MappingJobService {
             IdMapProviderDto result = executeInTx(() -> doEnableJobIdMappingInTx(jobId, req, projectIdToEvict));
             if (result != null && result.isModified() && projectIdToEvict[0] != null) {
                 parsedProjectDslCache.remove(projectIdToEvict[0]);
+            }
+            if (result != null && result.isModified()) {
+                invalidateOverviewCache();
             }
             return result;
         }
@@ -1592,6 +1621,7 @@ public class MappingJobService {
                 if (saved != null && saved.getProjectId() != null) {
                     parsedProjectDslCache.remove(saved.getProjectId());
                 }
+                invalidateOverviewCache();
                 return saved;
             }
         }
@@ -1599,6 +1629,7 @@ public class MappingJobService {
         if (saved != null && saved.getProjectId() != null) {
             parsedProjectDslCache.remove(saved.getProjectId());
         }
+        invalidateOverviewCache();
         return saved;
     }
 
@@ -1633,6 +1664,7 @@ public class MappingJobService {
                 }
                 jobMapper.update(null, uw);
                 summary.setUpdatedAt(now);
+                invalidateOverviewCache();
                 return summary;
             }
         }
@@ -1772,6 +1804,7 @@ public class MappingJobService {
         if (saved.getProjectId() != null) {
             parsedProjectDslCache.remove(saved.getProjectId());
         }
+        invalidateOverviewCache();
         return saved;
     }
 
@@ -1841,6 +1874,7 @@ public class MappingJobService {
                         .set(MigMappingJob::getJobCode, archivedCode)
                         .set(MigMappingJob::getUpdatedAt, LocalDateTime.now()));
         jobMapper.deleteById(id);
+        invalidateOverviewCache();
     }
 
     /**
@@ -1900,6 +1934,7 @@ public class MappingJobService {
                 throw new BizException(ErrorCode.ENGINE_ERR, "批量删除映射任务失败: " + e.getMessage(), e);
             }
         }
+        invalidateOverviewCache();
         return targets.size();
     }
 
@@ -1923,6 +1958,9 @@ public class MappingJobService {
                             .in(MigMappingJob::getId, chunk)
                             .set(MigMappingJob::getEnabled, flag)
                             .set(MigMappingJob::getUpdatedAt, now));
+        }
+        if (updated > 0) {
+            invalidateOverviewCache();
         }
         return updated;
     }
@@ -2023,6 +2061,7 @@ public class MappingJobService {
         if (updated <= 0) {
             throw new BizException(ErrorCode.NOT_FOUND, "映射任务恢复失败，可能已被恢复或不存在");
         }
+        invalidateOverviewCache();
         return getSummaryById(id);
     }
 
@@ -2085,6 +2124,7 @@ public class MappingJobService {
                 }
                 batchSession.flushStatements();
                 batchSession.commit();
+                invalidateOverviewCache();
                 return plans.size();
             } catch (Exception ignored) {
                 // fallback to single-statement execution inside outer transaction
@@ -2094,6 +2134,9 @@ public class MappingJobService {
             if (jobMapper.restoreById((Long) p[0], (String) p[1], (String) p[2], now) > 0) {
                 count++;
             }
+        }
+        if (count > 0) {
+            invalidateOverviewCache();
         }
         return count;
     }
@@ -2219,6 +2262,7 @@ public class MappingJobService {
             if (saved != null && saved.getProjectId() != null) {
                 parsedProjectDslCache.remove(saved.getProjectId());
             }
+            invalidateOverviewCache();
             return saved;
         }
     }
@@ -3594,6 +3638,9 @@ public class MappingJobService {
                 }
             }
         }
+        if (result.getCreatedCount() > 0) {
+            invalidateOverviewCache();
+        }
         return result;
     }
 
@@ -4269,6 +4316,9 @@ public class MappingJobService {
         }
         result.setImportedDictsCount(dictsImported);
         parsedProjectDslCache.remove(projectId);
+        if (result.getCreatedCount() > 0 || result.getOverwrittenCount() > 0) {
+            invalidateOverviewCache();
+        }
         return result;
     }
 
@@ -4391,6 +4441,9 @@ public class MappingJobService {
             }
         }
         parsedProjectDslCache.remove(projectId);
+        if (result.getUpdatedCount() > 0) {
+            invalidateOverviewCache();
+        }
         return result;
     }
 
@@ -4485,6 +4538,7 @@ public class MappingJobService {
         snapshotMapper.insert(snap);
 
         parsedProjectDslCache.remove(projectId);
+        invalidateOverviewCache();
         return cloned;
     }
 
@@ -4787,6 +4841,9 @@ public class MappingJobService {
             if (result != null && result.getUpdatedCount() > 0 && projectIdToEvict[0] != null) {
                 parsedProjectDslCache.remove(projectIdToEvict[0]);
             }
+            if (result != null && result.getUpdatedCount() > 0) {
+                invalidateOverviewCache();
+            }
             return result;
         }
     }
@@ -4899,6 +4956,7 @@ public class MappingJobService {
                 projectIdToEvict[0] = job.getProjectId();
                 parsedProjectDslCache.remove(job.getProjectId());
             }
+            invalidateOverviewCache();
             currentVersion = nextVer;
         }
 

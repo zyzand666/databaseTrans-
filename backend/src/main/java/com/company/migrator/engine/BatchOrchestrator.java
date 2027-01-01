@@ -7,6 +7,8 @@ import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.config.MigratorProperties;
 import com.company.migrator.config.WorkDirManager;
+import com.company.migrator.controller.OverviewController;
+import com.company.migrator.controller.SystemController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
@@ -73,6 +75,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Data;
@@ -80,6 +83,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * DAG Topological Batch Orchestrator supporting multi-job scheduling, shard-level RESUME, sequence sync & live metrics.
@@ -217,6 +222,12 @@ public class BatchOrchestrator {
 
     @Autowired(required = false)
     private SqlSessionFactory sqlSessionFactory;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<SystemController> systemControllerProvider;
 
     public BatchOrchestrator(
             MigProjectMapper projectMapper,
@@ -388,6 +399,8 @@ public class BatchOrchestrator {
             jobRuns.add(jr);
         }
         batchInsertJobRuns(jobRuns);
+        invalidateOverviewCache();
+        invalidateSystemCountsCache();
 
         Runnable runner = () -> executeBatchInternal(batch, project, jobRuns, false);
         if (async) {
@@ -413,6 +426,7 @@ public class BatchOrchestrator {
         batch.setStatus("RUNNING");
         batch.setEndTime(null);
         batchMapper.updateById(batch);
+        invalidateOverviewCache();
 
         Runnable runner = () -> executeBatchInternal(batch, project, jobRuns, true);
         if (async) {
@@ -440,6 +454,7 @@ public class BatchOrchestrator {
             batch.setEndTime(LocalDateTime.now());
             batchMapper.updateById(batch);
         }
+        invalidateOverviewCache();
     }
 
     public void cancelBatch(Long batchId) {
@@ -460,6 +475,7 @@ public class BatchOrchestrator {
             batch.setEndTime(LocalDateTime.now());
             batchMapper.updateById(batch);
         }
+        invalidateOverviewCache();
     }
 
     public boolean hasActiveBatches() {
@@ -533,15 +549,60 @@ public class BatchOrchestrator {
             m.setBatchId(batch.getId());
             m.setBatchNo(batch.getBatchNo());
             m.setStatus(batch.getStatus());
-            m.setTotalJobs(batch.getTotalJobs());
-            m.setFinishedJobs(batch.getFinishedJobs());
-            m.setTotalRead(batch.getTotalRead());
-            m.setTotalWrite(batch.getTotalWrite());
-            m.setTotalDirty(batch.getTotalDirty());
+            m.setTotalJobs(batch.getTotalJobs() != null ? batch.getTotalJobs() : Integer.valueOf(0));
+            m.setFinishedJobs(batch.getFinishedJobs() != null ? batch.getFinishedJobs() : Integer.valueOf(0));
+            m.setTotalRead(batch.getTotalRead() != null ? batch.getTotalRead() : Long.valueOf(0L));
+            m.setTotalWrite(batch.getTotalWrite() != null ? batch.getTotalWrite() : Long.valueOf(0L));
+            m.setTotalDirty(batch.getTotalDirty() != null ? batch.getTotalDirty() : Long.valueOf(0L));
+            m.setCurrentTps(0.0);
+        } else {
+            m.setTotalJobs(Integer.valueOf(0));
+            m.setFinishedJobs(Integer.valueOf(0));
+            m.setTotalRead(Long.valueOf(0L));
+            m.setTotalWrite(Long.valueOf(0L));
+            m.setTotalDirty(Long.valueOf(0L));
             m.setCurrentTps(0.0);
         }
         populateHeapMetrics(m);
         return m;
+    }
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
+                }
+            });
+        }
+    }
+
+    private void invalidateSystemCountsCache() {
+        if (systemControllerProvider == null) {
+            return;
+        }
+        final SystemController sc = systemControllerProvider.getIfAvailable();
+        if (sc == null) {
+            return;
+        }
+        sc.invalidateCountsCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    sc.invalidateCountsCache();
+                }
+            });
+        }
     }
 
     private void populateHeapMetrics(LiveBatchMetrics m) {
@@ -575,6 +636,7 @@ public class BatchOrchestrator {
             batch.setStartTime(LocalDateTime.now());
         }
         batchMapper.updateById(batch);
+        invalidateOverviewCache();
 
         boolean anyFailed = false;
         int finishedJobs = 0;
@@ -785,6 +847,7 @@ public class BatchOrchestrator {
             }
             batchMapper.updateById(batch);
             activeBatches.remove(batch.getId());
+            invalidateOverviewCache();
             // Retain per-project idmap.db across batches so subsequent SELECTED child jobs can resolve idLookup()
         }
     }
@@ -3214,11 +3277,11 @@ public class BatchOrchestrator {
         private Long batchId;
         private String batchNo;
         private String status;
-        private Integer totalJobs;
-        private Integer finishedJobs;
-        private Long totalRead;
-        private Long totalWrite;
-        private Long totalDirty;
+        private Integer totalJobs = 0;
+        private Integer finishedJobs = 0;
+        private Long totalRead = 0L;
+        private Long totalWrite = 0L;
+        private Long totalDirty = 0L;
         private double currentTps;
         private long heapUsedMb;
         private long heapMaxMb;

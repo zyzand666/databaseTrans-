@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.controller.OverviewController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.SourceSqlBuilder;
@@ -60,9 +61,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.session.ExecutorType;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 自动化迁后数据核验服务：
@@ -96,6 +100,9 @@ public class VerifyService {
     @Autowired(required = false)
     @Qualifier("controlPlaneIoExecutor")
     private ExecutorService controlPlaneIoExecutor;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
 
     public VerifyService(MigExecBatchMapper batchMapper, MigExecJobRunMapper jobRunMapper,
                          MigVerifyReportMapper verifyMapper, MigDirtyRecordMapper dirtyMapper,
@@ -169,6 +176,7 @@ public class VerifyService {
                 }
             }
         }
+        invalidateOverviewCache();
         if (jobRuns == null || jobRuns.isEmpty()) {
             return targetFilterLower != null && !targetFilterLower.isEmpty()
                     ? listReports(batchId) : new ArrayList<MigVerifyReport>();
@@ -350,10 +358,30 @@ public class VerifyService {
         // 5. Batch-insert all collected verification reports in ONE ExecutorType.BATCH transaction
         List<MigVerifyReport> finalReports = new ArrayList<MigVerifyReport>(reports);
         batchInsertVerifyReports(finalReports);
+        invalidateOverviewCache();
         if (targetFilterLower != null && !targetFilterLower.isEmpty()) {
             return listReports(batchId);
         }
         return finalReports;
+    }
+
+    private void invalidateOverviewCache() {
+        if (overviewControllerProvider == null) {
+            return;
+        }
+        final OverviewController oc = overviewControllerProvider.getIfAvailable();
+        if (oc == null) {
+            return;
+        }
+        oc.invalidateCache();
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    oc.invalidateCache();
+                }
+            });
+        }
     }
 
     private static boolean dslMatchesTargetFilter(MappingJobDsl dsl, Set<String> targetFilterLower) {

@@ -7,6 +7,8 @@ import com.company.migrator.config.ControlPlaneDataSourceConfig;
 import com.company.migrator.config.HotSwappableControlDataSource;
 import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.config.MetaStoreSchemaInitializer;
+import com.company.migrator.controller.OverviewController;
+import com.company.migrator.controller.SystemController;
 import com.company.migrator.datasource.DynamicDataSourceManager;
 import com.company.migrator.datasource.SshTunnelConfig;
 import com.company.migrator.engine.BatchOrchestrator;
@@ -31,7 +33,10 @@ import java.util.Set;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 系统管控库（元数据存储库）管理服务：
@@ -54,6 +59,12 @@ public class MetaStoreService {
     private final ObjectMapper objectMapper;
     private final AuditLogService auditLogService;
     private final ObjectProvider<BatchOrchestrator> batchOrchestratorProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<OverviewController> overviewControllerProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<SystemController> systemControllerProvider;
 
     public MetaStoreService(HotSwappableControlDataSource controlDs,
                             ControlPlaneDataSourceConfig cpConfig,
@@ -231,6 +242,7 @@ public class MetaStoreService {
             if (switchImmediately) {
                 controlDs.hotSwap(newPool, target);
                 newPool = null; // ownership transferred to controlDs
+                invalidateCachesAfterSwitch();
                 result.setSwitched(true);
                 auditLogService.recordSuccess("META_STORE", "SWITCH_STORAGE",
                         target.getDbType() + (target.getSchema() != null ? "." + target.getSchema() : ""),
@@ -443,6 +455,32 @@ public class MetaStoreService {
         if (a != null && !a.trim().isEmpty()) return a.trim();
         if (b != null && !b.trim().isEmpty()) return b.trim();
         return c;
+    }
+
+    private void invalidateCachesAfterSwitch() {
+        final OverviewController oc = overviewControllerProvider != null
+                ? overviewControllerProvider.getIfAvailable() : null;
+        final SystemController sc = systemControllerProvider != null
+                ? systemControllerProvider.getIfAvailable() : null;
+        if (oc != null) {
+            oc.invalidateCache();
+        }
+        if (sc != null) {
+            sc.invalidateCountsCache();
+        }
+        if ((oc != null || sc != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    if (oc != null) {
+                        oc.invalidateCache();
+                    }
+                    if (sc != null) {
+                        sc.invalidateCountsCache();
+                    }
+                }
+            });
+        }
     }
 
     @Data

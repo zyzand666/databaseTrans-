@@ -1,6 +1,7 @@
 /* ============================================================================
    Overview Monitor V5 — Single-Project Governance Panorama & Batch Observatory
    Strictly follows AGENTS.md Cool Slate (#f2f4f8) + Indigo (#4f46e5) tokens.
+   All selectors are scoped under .ov5-* with zero global .ant-* overrides.
    ============================================================================ */
 
 .ov5-root {
@@ -8,15 +9,34 @@
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+  container-type: inline-size;
+  container-name: ov5;
+  --ov5-batch-action-w: 232px;
+}
+
+:root[data-font-scale='large'] .ov5-root {
+  --ov5-batch-action-w: 244px;
 }
 
 .ov5-root.is-presentation {
   position: fixed;
   inset: 0;
-  z-index: 1020;
+  z-index: var(--z-floating, 950);
   background: var(--bg-canvas);
   padding: 20px 28px 32px;
   overflow-y: auto;
+}
+
+@media (max-width: 1024px) {
+  .ov5-root.is-presentation {
+    padding: 16px 18px 24px;
+  }
+}
+
+@media (max-width: 640px) {
+  .ov5-root.is-presentation {
+    padding: 12px 12px 20px;
+  }
 }
 
 .ov5-root.is-presentation .ov5-inner {
@@ -35,6 +55,27 @@
   min-width: 0;
 }
 
+/* Shared Accessible Focus Ring (Indigo) */
+.ov5-bucket-btn:focus-visible,
+.ov5-stage-card:focus-visible,
+.ov5-lens-btn:focus-visible,
+.ov5-tile:focus-visible,
+.ov5-chip-x:focus-visible,
+.ov5-link-btn:focus-visible,
+.ov5-domain-head:focus-visible,
+.ov5-card-title:focus-visible,
+.ov5-root [role='button']:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3.5px rgba(79, 70, 229, 0.16);
+}
+
+.ov5-group-head:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: -2px;
+  box-shadow: inset 0 0 0 2px rgba(79, 70, 229, 0.16);
+}
+
 /* Compact Header Bar + Inline Single-Project Architecture Crest */
 .ov5-header {
   display: flex;
@@ -42,6 +83,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px 14px;
+  min-width: 0;
 }
 
 .ov5-header-left {
@@ -63,6 +105,7 @@
 
 .ov5-arch-crest {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
@@ -73,6 +116,7 @@
   font-size: var(--fs-xs);
   color: var(--text-secondary);
   max-width: 100%;
+  min-width: 0;
 }
 
 .ov5-arch-tag {
@@ -83,6 +127,7 @@
   font-size: var(--fs-2xs);
   font-weight: 700;
   line-height: 1.4;
+  flex-shrink: 0;
 }
 
 .ov5-arch-tag.is-src {
@@ -110,6 +155,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .ov5-refresh-pill {
@@ -141,6 +187,21 @@
   justify-content: space-between;
   gap: 8px 12px;
   margin-bottom: 12px;
+  min-width: 0;
+}
+
+.ov5-section-head > * {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ov5-search-wrap {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ov5-section-head input {
+  max-width: 100%;
 }
 
 .ov5-section-title-group {
@@ -170,18 +231,60 @@
   color: var(--text-subtle);
 }
 
+/* Inline Link Button & Verification Diff Pill */
+.ov5-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  margin: 0;
+  font: inherit;
+  font-weight: 500;
+  color: var(--brand-text);
+  cursor: pointer;
+  border-radius: 4px;
+  text-decoration: none;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+
+.ov5-link-btn:hover {
+  color: var(--brand-primary-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ov5-verify-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--status-red-soft);
+  border: 1px solid var(--status-red-border);
+  color: var(--status-red-text);
+}
+
+.ov5-progress-pct {
+  min-width: 44px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Row 1: 5-Bucket Mutually Exclusive Hero Progress */
 .ov5-hero-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
   gap: 16px;
   align-items: center;
-}
-
-@media (max-width: 1180px) {
-  .ov5-hero-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 .ov5-hero-progress {
@@ -200,7 +303,7 @@
 }
 
 .ov5-hero-pct {
-  font-size: 28px;
+  font-size: var(--fs-kpi);
   font-weight: 800;
   line-height: 1;
   color: var(--brand-primary);
@@ -224,7 +327,7 @@
 .ov5-seg-part.is-clean { background: var(--status-green); }
 .ov5-seg-part.is-dirty-done { background: var(--status-amber); }
 .ov5-seg-part.is-run-done { background: var(--status-blue); }
-.ov5-seg-part.is-run-rem { background: #93c5fd; }
+.ov5-seg-part.is-run-rem { background: var(--pool-idle-bar); }
 .ov5-seg-part.is-blocked { background: var(--status-red); }
 
 .ov5-bucket-pills {
@@ -270,12 +373,7 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
-}
-
-@media (max-width: 768px) {
-  .ov5-hero-kpis {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  min-width: 0;
 }
 
 .ov5-mini-kpi {
@@ -303,23 +401,46 @@
   gap: 4px;
   font-size: var(--fs-xs);
   color: var(--text-muted);
+  min-width: 0;
+}
+
+.ov5-mini-kpi-label,
+.ov5-mini-kpi-head > span:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ov5-mini-kpi-val-row {
+  margin-top: 4px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ov5-mini-kpi-val {
   margin-top: 4px;
-  font-size: 18px;
+  font-size: var(--fs-lg);
   font-weight: 700;
   color: var(--text-primary);
   line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ov5-mini-kpi-val-row .ov5-mini-kpi-val {
+  margin-top: 0;
 }
 
 .ov5-mini-kpi-sub {
   margin-top: 3px;
   font-size: var(--fs-2xs);
-  color: var(--text-subtle);
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -333,6 +454,8 @@
   font-size: var(--fs-2xs);
   font-weight: 600;
   line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: help;
 }
 
@@ -355,21 +478,10 @@
   gap: 10px;
 }
 
-@media (max-width: 1120px) {
-  .ov5-stages-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 700px) {
-  .ov5-stages-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .ov5-stage-card {
   text-align: left;
   width: 100%;
+  min-width: 0;
   padding: 11px 12px;
   border-radius: 10px;
   background: var(--bg-group);
@@ -396,6 +508,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .ov5-stage-step {
@@ -425,12 +538,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .ov5-stage-pct {
   font-size: var(--fs-md);
   font-weight: 800;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .ov5-stage-track {
@@ -456,29 +571,34 @@
   gap: 6px;
   font-size: var(--fs-2xs);
   color: var(--text-muted);
+  min-width: 0;
 }
 
 .ov5-stage-metric {
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ov5-stage-sub {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 /* Row 3: Business Domain Observatory + Interactive Batch Micro-Tiles */
 .ov5-lens-bar {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   padding: 2px;
   border-radius: 8px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-default);
   gap: 2px;
+  max-width: 100%;
 }
 
 .ov5-lens-btn {
@@ -493,6 +613,7 @@
   font-weight: 500;
   color: var(--text-muted);
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
 
@@ -554,19 +675,6 @@
   grid-template-columns: 1fr;
 }
 
-@media (max-width: 1180px) {
-  .ov5-domain-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 720px) {
-  .ov5-domain-grid,
-  .ov5-domain-grid.is-cols-2 {
-    grid-template-columns: 1fr;
-  }
-}
-
 .ov5-domain-card {
   border-radius: 10px;
   border: 1px solid var(--border-default);
@@ -597,6 +705,8 @@
 
 .ov5-domain-head {
   cursor: pointer;
+  min-width: 0;
+  border-radius: 6px;
 }
 
 .ov5-domain-head-top {
@@ -604,6 +714,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .ov5-domain-name-row {
@@ -633,10 +744,11 @@
 }
 
 .ov5-domain-pct {
-  font-size: 19px;
+  font-size: var(--fs-lg);
   font-weight: 800;
   line-height: 1;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .ov5-domain-track {
@@ -671,7 +783,7 @@
   font-size: var(--fs-2xs);
   font-weight: 600;
   cursor: pointer;
-  transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.15s ease;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.15s ease, background-color 0.14s ease;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -697,9 +809,14 @@
 }
 
 .ov5-tile.tone-clean {
-  background: var(--status-green);
-  border-color: #059669;
+  background: var(--status-green-text);
+  border-color: #065f46;
   color: #ffffff;
+}
+
+.ov5-tile.tone-clean:hover {
+  background: #065f46;
+  border-color: #065f46;
 }
 
 .ov5-tile.tone-dirty {
@@ -708,34 +825,32 @@
   color: #451a03;
 }
 
-.ov5-tile.tone-running {
+.ov5-tile.tone-running,
+.ov5-tile.tone-medium {
   background: var(--status-blue);
-  border-color: #1d4ed8;
+  border-color: var(--status-blue-text);
   color: #ffffff;
+}
+
+.ov5-tile.tone-running {
   animation: ov5TilePulse 1.8s ease-in-out infinite;
 }
 
 .ov5-tile.tone-blocked {
   background: var(--status-red);
-  border-color: #dc2626;
+  border-color: var(--status-red-text);
   color: #ffffff;
 }
 
 .ov5-tile.tone-idle {
-  background: #e2e8f0;
-  border-color: #cbd5e1;
+  background: var(--border-muted);
+  border-color: var(--border-strong);
   color: var(--text-secondary);
 }
 
 .ov5-tile.tone-violet {
   background: var(--status-violet);
-  border-color: #6d28d9;
-  color: #ffffff;
-}
-
-.ov5-tile.tone-medium {
-  background: var(--status-blue);
-  border-color: #1d4ed8;
+  border-color: var(--status-violet-text);
   color: #ffffff;
 }
 
@@ -748,6 +863,12 @@
 @keyframes ov5TilePulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.36); }
   50% { box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.08); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov5-tile.tone-running {
+    animation: none;
+  }
 }
 
 .ov5-domain-foot {
@@ -770,16 +891,24 @@
   color: var(--text-secondary);
   font-size: var(--fs-2xs);
   line-height: 1.5;
+  white-space: nowrap;
 }
 
 .ov5-planned-empty {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 54px;
   padding: 12px 10px;
   border-radius: 8px;
   background: var(--bg-surface);
   border: 1px solid var(--border-muted);
   text-align: center;
   font-size: var(--fs-xs);
-  color: var(--text-subtle);
+  color: var(--text-muted);
 }
 
 /* Active Filter Chips */
@@ -811,6 +940,7 @@
   background: transparent;
   color: inherit;
   padding: 0;
+  border-radius: 3px;
   cursor: pointer;
 }
 
@@ -820,6 +950,7 @@
   border-radius: 10px;
   overflow: hidden;
   background: var(--bg-surface);
+  min-width: 0;
 }
 
 .ov5-group-head {
@@ -833,6 +964,15 @@
   gap: 8px 12px;
   cursor: pointer;
   transition: background-color 0.14s ease;
+  min-width: 0;
+}
+
+.ov5-group-head > * {
+  min-width: 0;
+}
+
+.ov5-group-head > :last-child {
+  flex-wrap: wrap;
 }
 
 .ov5-group-head:hover {
@@ -847,10 +987,29 @@
   padding: 10px 14px;
   border-top: 1px solid var(--border-muted);
   display: grid;
-  grid-template-columns: minmax(220px, 1.55fr) minmax(150px, 0.95fr) minmax(200px, 1.15fr) auto;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 0.95fr) minmax(0, 1.15fr) var(--ov5-batch-action-w, 232px);
   gap: 10px 14px;
   align-items: center;
   transition: background-color 0.12s ease;
+}
+
+.ov5-batch-row > * {
+  min-width: 0;
+}
+
+.ov5-batch-row > :nth-child(2) .mono,
+.ov5-batch-row > :nth-child(3) > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ov5-batch-row > :nth-child(4) {
+  justify-self: end;
+}
+
+.ov5-root.is-presentation .ov5-batch-row,
+.ov5-batch-row.is-presentation {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.15fr);
 }
 
 .ov5-batch-row:first-child {
@@ -861,29 +1020,11 @@
   background: var(--bg-hover);
 }
 
-@media (max-width: 1080px) {
-  .ov5-batch-row {
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-}
-
+/* Cards View */
 .ov5-batch-cards-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
-}
-
-@media (max-width: 1180px) {
-  .ov5-batch-cards-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 720px) {
-  .ov5-batch-cards-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 .ov5-batch-card {
@@ -895,12 +1036,24 @@
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .ov5-batch-card:hover {
   border-color: var(--brand-border);
   box-shadow: var(--shadow-xs);
+}
+
+.ov5-card-title,
+.ov5-batch-card > div:first-child > div:first-child > div:first-child > div:nth-child(2) {
+  line-height: 1.4;
+  min-height: 2.8em;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  border-radius: 4px;
 }
 
 .ov5-tile-tip {
@@ -913,4 +1066,142 @@
   display: flex;
   justify-content: space-between;
   gap: 12px;
+}
+
+/* ============================================================================
+   Container-Query Responsive Breakpoints (adapts accurately to sider state &
+   presentation mode without viewport-width guesswork)
+   ============================================================================ */
+
+@container ov5 (max-width: 1240px) {
+  .ov5-hero-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container ov5 (max-width: 1100px) {
+  .ov5-stages-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container ov5 (max-width: 1020px) {
+  .ov5-batch-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .ov5-batch-row > :nth-child(4) {
+    justify-self: start;
+  }
+
+  .ov5-root.is-presentation .ov5-batch-row,
+  .ov5-batch-row.is-presentation {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.15fr);
+  }
+}
+
+@container ov5 (max-width: 960px) {
+  .ov5-domain-grid,
+  .ov5-batch-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container ov5 (max-width: 920px) {
+  .ov5-hero-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container ov5 (max-width: 780px) {
+  .ov5-root.is-presentation .ov5-batch-row,
+  .ov5-batch-row.is-presentation {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+}
+
+@container ov5 (max-width: 680px) {
+  .ov5-stages-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container ov5 (max-width: 640px) {
+  .ov5-domain-grid,
+  .ov5-domain-grid.is-cols-2,
+  .ov5-batch-cards-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container ov5 (max-width: 460px) {
+  .ov5-stages-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container ov5 (max-width: 440px) {
+  .ov5-hero-kpis {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Fallback for browsers without CSS Container Query support */
+@supports not (container-type: inline-size) {
+  @media (max-width: 1500px) {
+    .ov5-hero-kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 1360px) {
+    .ov5-stages-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 1280px) {
+    .ov5-batch-row {
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+
+    .ov5-batch-row > :nth-child(4) {
+      justify-self: start;
+    }
+  }
+
+  @media (max-width: 1180px) {
+    .ov5-hero-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .ov5-domain-grid,
+    .ov5-batch-cards-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 820px) {
+    .ov5-stages-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 720px) {
+    .ov5-domain-grid,
+    .ov5-domain-grid.is-cols-2,
+    .ov5-batch-cards-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 540px) {
+    .ov5-stages-grid,
+    .ov5-hero-kpis {
+      grid-template-columns: 1fr;
+    }
+  }
 }
