@@ -246,21 +246,42 @@ public class OpenGaussDialect implements DbDialect {
         @Override
         public List<TableSummary> listTables(Connection conn, String schema) throws SQLException {
             String targetSchema = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : conn.getSchema();
-            String sql = "SELECT n.nspname, c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, "
-                    + "obj_description(c.oid, 'pg_class'), c.reltuples::bigint "
+            // Prefer pg_stat_all_tables.n_live_tup (updated continuously on INSERT/COPY/DELETE/TRUNCATE)
+            // over pg_class.reltuples (which stays 0/-1/stale until ANALYZE/VACUUM runs).
+            String liveSql = "SELECT n.nspname, c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, "
+                    + "obj_description(c.oid, 'pg_class'), "
+                    + "CASE "
+                    + "  WHEN c.relkind = 'v' THEN NULL "
+                    + "  WHEN s.relid IS NOT NULL AND ("
+                    + "    COALESCE(s.n_live_tup, 0) > 0 "
+                    + "    OR COALESCE(s.n_tup_ins, 0) > 0 "
+                    + "    OR COALESCE(s.n_tup_del, 0) > 0 "
+                    + "    OR s.last_analyze IS NOT NULL "
+                    + "    OR s.last_autoanalyze IS NOT NULL "
+                    + "    OR s.last_vacuum IS NOT NULL"
+                    + "  ) THEN GREATEST(0, COALESCE(s.n_live_tup, 0))::bigint "
+                    + "  WHEN c.reltuples >= 0 THEN c.reltuples::bigint "
+                    + "  ELSE GREATEST(0, COALESCE(s.n_live_tup, 0))::bigint "
+                    + "END "
+                    + "FROM pg_class c "
+                    + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    + "LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid "
+                    + "WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v') "
+                    + "ORDER BY c.relname";
+            String fallbackSql = "SELECT n.nspname, c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, "
+                    + "obj_description(c.oid, 'pg_class'), "
+                    + "CASE WHEN c.relkind = 'v' THEN NULL ELSE GREATEST(0, c.reltuples)::bigint END "
                     + "FROM pg_class c "
                     + "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     + "WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'v') "
                     + "ORDER BY c.relname";
             try {
-                List<TableSummary> list = queryPgClassTables(conn, sql, targetSchema);
-                if (list.isEmpty() && targetSchema != null) {
-                    String lowerSchema = targetSchema.toLowerCase(Locale.ROOT);
-                    if (!lowerSchema.equals(targetSchema)) {
-                        list = queryPgClassTables(conn, sql, lowerSchema);
-                    }
-                }
-                return list;
+                return queryPgClassTablesWithLowerFallback(conn, liveSql, targetSchema);
+            } catch (SQLException liveEx) {
+                log.debug("openGauss pg_stat_all_tables listTables fallback to pg_class.reltuples: {}", liveEx.getMessage());
+            }
+            try {
+                return queryPgClassTablesWithLowerFallback(conn, fallbackSql, targetSchema);
             } catch (SQLException e) {
                 log.debug("Fallback to generic listTables for openGauss: {}", e.getMessage());
                 List<TableSummary> fallbackList = super.listTables(conn, targetSchema);
@@ -272,6 +293,17 @@ public class OpenGaussDialect implements DbDialect {
                 }
                 return fallbackList;
             }
+        }
+
+        private List<TableSummary> queryPgClassTablesWithLowerFallback(Connection conn, String sql, String targetSchema) throws SQLException {
+            List<TableSummary> list = queryPgClassTables(conn, sql, targetSchema);
+            if (list.isEmpty() && targetSchema != null) {
+                String lowerSchema = targetSchema.toLowerCase(Locale.ROOT);
+                if (!lowerSchema.equals(targetSchema)) {
+                    list = queryPgClassTables(conn, sql, lowerSchema);
+                }
+            }
+            return list;
         }
 
         private List<TableSummary> queryPgClassTables(Connection conn, String sql, String schemaName) throws SQLException {

@@ -228,26 +228,52 @@ public class OracleDialect implements DbDialect {
         @Override
         public List<TableSummary> listTables(Connection conn, String schema) throws SQLException {
             String owner = resolveOracleOwner(conn, schema);
-            String sql = "SELECT t.owner, t.table_name, c.comments, t.num_rows "
+            // Combine ALL_TABLES.NUM_ROWS with ALL_TAB_MODIFICATIONS (inserts - deletes / truncated)
+            // so newly inserted/deleted/truncated tables show fresher estimates without full-table COUNT(*).
+            String liveSql = "SELECT t.owner, t.table_name, c.comments, "
+                    + "CASE "
+                    + "  WHEN m.truncated = 'YES' THEN GREATEST(0, NVL(m.inserts, 0) - NVL(m.deletes, 0)) "
+                    + "  WHEN t.num_rows IS NOT NULL OR m.table_name IS NOT NULL "
+                    + "       THEN GREATEST(0, NVL(t.num_rows, 0) + NVL(m.inserts, 0) - NVL(m.deletes, 0)) "
+                    + "  ELSE NULL "
+                    + "END "
+                    + "FROM all_tables t "
+                    + "LEFT JOIN all_tab_comments c ON t.owner = c.owner AND t.table_name = c.table_name "
+                    + "LEFT JOIN all_tab_modifications m "
+                    + "  ON t.owner = m.table_owner AND t.table_name = m.table_name "
+                    + " AND m.partition_name IS NULL AND m.subpartition_name IS NULL "
+                    + "WHERE t.owner = ? ORDER BY t.table_name";
+            try {
+                return queryOracleTables(conn, liveSql, owner);
+            } catch (SQLException liveEx) {
+                log.debug("Oracle ALL_TAB_MODIFICATIONS listTables fallback to num_rows: {}", liveEx.getMessage());
+            }
+            String statsSql = "SELECT t.owner, t.table_name, c.comments, t.num_rows "
                     + "FROM all_tables t "
                     + "LEFT JOIN all_tab_comments c ON t.owner = c.owner AND t.table_name = c.table_name "
                     + "WHERE t.owner = ? ORDER BY t.table_name";
+            try {
+                return queryOracleTables(conn, statsSql, owner);
+            } catch (SQLException e) {
+                log.warn("Fallback to generic listTables for Oracle: {}", e.getMessage());
+                return super.listTables(conn, owner);
+            }
+        }
+
+        private List<TableSummary> queryOracleTables(Connection conn, String sql, String owner) throws SQLException {
             List<TableSummary> list = new ArrayList<TableSummary>();
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, owner);
                 ps.setFetchSize(2000);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        Long rows = rs.getObject(4) != null ? rs.getLong(4) : null;
+                        Long rows = rs.getObject(4) != null ? Long.valueOf(Math.max(0L, rs.getLong(4))) : null;
                         list.add(new TableSummary(rs.getString(1), rs.getString(2), "TABLE",
                                 trimComment(rs.getString(3)), rows));
                     }
                 }
-                return list;
-            } catch (SQLException e) {
-                log.warn("Fallback to generic listTables for Oracle: {}", e.getMessage());
-                return super.listTables(conn, owner);
             }
+            return list;
         }
 
         @Override

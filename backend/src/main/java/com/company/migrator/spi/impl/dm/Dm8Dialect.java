@@ -246,26 +246,43 @@ public class Dm8Dialect implements DbDialect {
         @Override
         public List<TableSummary> listTables(Connection conn, String schema) throws SQLException {
             String owner = (schema != null && !schema.trim().isEmpty()) ? schema.trim().toUpperCase() : conn.getSchema();
-            String sql = "SELECT t.owner, t.table_name, c.comments, t.num_rows "
+            // DM8 native TABLE_ROWCOUNT(owner, table_name) reads live segment row counts in O(1)
+            // without requiring DBMS_STATS.GATHER_TABLE_STATS (ALL_TABLES.NUM_ROWS is NULL/stale until stats are gathered).
+            String liveSql = "SELECT t.owner, t.table_name, c.comments, TABLE_ROWCOUNT(t.owner, t.table_name) "
                     + "FROM all_tables t "
                     + "LEFT JOIN all_tab_comments c ON t.owner = c.owner AND t.table_name = c.table_name "
                     + "WHERE t.owner = ? ORDER BY t.table_name";
+            try {
+                return queryDmTables(conn, liveSql, owner);
+            } catch (SQLException liveEx) {
+                log.debug("DM8 TABLE_ROWCOUNT listTables fallback to num_rows: {}", liveEx.getMessage());
+            }
+            String statsSql = "SELECT t.owner, t.table_name, c.comments, t.num_rows "
+                    + "FROM all_tables t "
+                    + "LEFT JOIN all_tab_comments c ON t.owner = c.owner AND t.table_name = c.table_name "
+                    + "WHERE t.owner = ? ORDER BY t.table_name";
+            try {
+                return queryDmTables(conn, statsSql, owner);
+            } catch (SQLException e) {
+                log.debug("Fallback to generic listTables for DM8: {}", e.getMessage());
+                return super.listTables(conn, owner);
+            }
+        }
+
+        private List<TableSummary> queryDmTables(Connection conn, String sql, String owner) throws SQLException {
             List<TableSummary> list = new ArrayList<TableSummary>();
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, owner);
                 ps.setFetchSize(2000);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        Long rows = rs.getObject(4) != null ? rs.getLong(4) : null;
+                        Long rows = rs.getObject(4) != null ? Long.valueOf(Math.max(0L, rs.getLong(4))) : null;
                         list.add(new TableSummary(rs.getString(1), rs.getString(2), "TABLE",
                                 trimComment(rs.getString(3)), rows));
                     }
                 }
-                return list;
-            } catch (SQLException e) {
-                log.debug("Fallback to generic listTables for DM8: {}", e.getMessage());
-                return super.listTables(conn, owner);
             }
+            return list;
         }
 
         @Override
