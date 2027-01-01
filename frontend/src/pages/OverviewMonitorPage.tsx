@@ -527,6 +527,20 @@ export default function OverviewMonitorPage() {
     [navigate]
   );
 
+  const getBatchHref = useCallback((item: BatchProgressItem) => {
+    if (item.latestRunId) {
+      return `/projects/${item.projectId}/workspace?tab=monitor&batchId=${encodeURIComponent(item.latestRunId)}`;
+    }
+    return `/projects/${item.projectId}/workspace?tab=dag`;
+  }, []);
+
+  const toggleKpiStatusFilter = useCallback((target: 'ALL' | 'RUNNING' | 'SUCCESS' | 'WARNING') => {
+    setStatusFilter((prev) => {
+      if (target === 'ALL') return 'ALL';
+      return prev === target ? 'ALL' : target;
+    });
+  }, []);
+
   const renderModuleBadge = useCallback(
     (r: BatchProgressItem) => {
       const mod = r.moduleId ? moduleMetaById.get(r.moduleId) : null;
@@ -594,7 +608,14 @@ export default function OverviewMonitorPage() {
           <div style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <a
-                onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
+                href={getBatchHref(r)}
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                    e.preventDefault();
+                    if (r.latestRunId) goMonitor(r);
+                    else goConfig(r);
+                  }
+                }}
                 style={{
                   fontWeight: 600,
                   color: 'var(--text-primary)',
@@ -740,7 +761,7 @@ export default function OverviewMonitorPage() {
       {
         title: '下钻查看',
         key: 'actions',
-        width: 186,
+        width: 204,
         fixed: 'right' as const,
         align: 'right' as const,
         render: (_: unknown, r: BatchProgressItem) => (
@@ -777,7 +798,7 @@ export default function OverviewMonitorPage() {
         ),
       },
     ],
-    [goConfig, goMonitor, goVerify]
+    [getBatchHref, goConfig, goMonitor, goVerify]
   );
 
   const flatTableColumns = useMemo(
@@ -816,7 +837,7 @@ export default function OverviewMonitorPage() {
         label: (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <span>全部业务模块</span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
               ({allItems.length})
             </span>
           </span>
@@ -834,7 +855,7 @@ export default function OverviewMonitorPage() {
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 140 }}>
               {m.name}
             </span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
               ({cnt})
             </span>
           </span>
@@ -848,7 +869,7 @@ export default function OverviewMonitorPage() {
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <span className="mod-color-dot" style={{ background: 'var(--text-subtle)' }} />
           <span>未分组</span>
-          <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
             ({ungroupedCnt})
           </span>
         </span>
@@ -925,237 +946,203 @@ export default function OverviewMonitorPage() {
         </div>
       ) : (
         <>
-          {/* 4-Card KPI Summary */}
-          <div className="geist-kpi-grid" style={{ marginBottom: 16 }}>
-            <KpiCard
-              label="迁移批次推进"
-              value={`${summary?.completedBatches ?? 0} / ${summary?.totalBatches ?? 0}`}
-              sub={
-                moduleProgressStats.totalModules > 0 ? (
-                  <Tooltip
-                    title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}`}
-                  >
-                    <span style={kpiSubEllipsisStyle}>
-                      共 {moduleProgressStats.totalModules} 个业务模块 · {moduleProgressStats.completedModules} 个已全完成
-                    </span>
-                  </Tooltip>
-                ) : (
-                  <Tooltip
-                    title={`执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}`}
-                  >
-                    <span style={kpiSubEllipsisStyle}>
-                      执行中 {globalStatusCounts.running} · 异常 {globalStatusCounts.warning} · 未开始 {globalStatusCounts.notStarted}
-                    </span>
-                  </Tooltip>
-                )
-              }
-              valueTone={
-                globalStatusCounts.running > 0
-                  ? 'blue'
-                  : warningBatchCount > 0
-                    ? 'amber'
-                    : (summary?.completedBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches
-                      ? 'green'
-                      : 'default'
-              }
-              icon={<FolderKanban size={14} strokeWidth={1.8} />}
-            />
-            <KpiCard
-              label="映射任务总进度"
-              value={`${summary?.completedJobs ?? 0} / ${summary?.totalEnabledJobs ?? 0}`}
-              sub={
-                <Tooltip
-                  title={`总体任务完成率 ${summary?.overallProgressPct ?? 0}%（已启用 ${summary?.totalEnabledJobs ?? 0} / 共配置 ${summary?.totalJobs ?? 0} 个任务）`}
-                >
-                  <span style={kpiSubEllipsisStyle}>
-                    完成率 {summary?.overallProgressPct ?? 0}% · 共 {summary?.totalJobs ?? 0} 个任务
-                  </span>
-                </Tooltip>
-              }
-              valueTone={
-                (summary?.overallProgressPct ?? 0) >= 100 && (summary?.totalEnabledJobs ?? 0) > 0
-                  ? 'green'
-                  : summary?.hasRunning
+          {/* 4-Card KPI Summary (compact + clickable quick status filter + embedded 6px progress bar) */}
+          <div className="geist-kpi-grid is-compact">
+            <div
+              role="button"
+              tabIndex={0}
+              className={`overview-kpi-clickable${statusFilter === 'ALL' ? '' : ''}`}
+              aria-label="点击查看全部迁移批次"
+              onClick={() => toggleKpiStatusFilter('ALL')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleKpiStatusFilter('ALL');
+                }
+              }}
+            >
+              <KpiCard
+                label="迁移批次推进"
+                value={`${summary?.completedBatches ?? 0} / ${summary?.totalBatches ?? 0}`}
+                sub={
+                  moduleProgressStats.totalModules > 0 ? (
+                    <Tooltip
+                      title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}（点击重置状态筛选查看全部）`}
+                    >
+                      <span style={kpiSubEllipsisStyle}>
+                        共 {moduleProgressStats.totalModules} 模块 · {moduleProgressStats.completedModules} 已全完成
+                      </span>
+                    </Tooltip>
+                  ) : (
+                    <Tooltip
+                      title={`执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}（点击重置状态筛选查看全部）`}
+                    >
+                      <span style={kpiSubEllipsisStyle}>
+                        执行中 {globalStatusCounts.running} · 异常 {globalStatusCounts.warning} · 未开始 {globalStatusCounts.notStarted}
+                      </span>
+                    </Tooltip>
+                  )
+                }
+                valueTone={
+                  globalStatusCounts.running > 0
                     ? 'blue'
-                    : 'default'
-              }
-              icon={<Activity size={14} strokeWidth={1.8} />}
-            />
-            <KpiCard
-              label="最新一轮写入行数"
-              value={formatRows(summary?.totalWriteRows)}
-              sub={
-                summary?.hasRunning && (summary?.totalCurrentTps ?? 0) > 0 ? (
-                  <Tooltip
-                    title={`实时总速率 ${Math.round(summary.totalCurrentTps).toLocaleString()} rows/s · 读 ${formatRows(summary.totalReadRows)} 行`}
-                  >
-                    <span style={kpiSubEllipsisStyle}>
-                      {Math.round(summary.totalCurrentTps).toLocaleString()}/s · 读 {formatRows(summary.totalReadRows)}
-                    </span>
-                  </Tooltip>
-                ) : (
-                  <Tooltip
-                    title={`累计读出 ${formatRows(summary?.totalReadRows)} 行 · 活跃批次历史共执行 ${summary?.totalRunCount ?? 0} 轮`}
-                  >
-                    <span style={kpiSubEllipsisStyle}>
-                      读 {formatRows(summary?.totalReadRows)} 行 · 共 {summary?.totalRunCount ?? 0} 轮
-                    </span>
-                  </Tooltip>
-                )
-              }
-              valueTone={summary?.hasRunning ? 'blue' : 'default'}
-              icon={<Zap size={14} strokeWidth={1.8} />}
-            />
-            <KpiCard
-              label="待修复异常记录"
-              value={formatRows(summary?.totalPendingDirtyRows)}
-              sub={
-                warningBatchCount > 0 || (summary?.totalPendingDirtyRows ?? 0) > 0 ? (
-                  <Tooltip
-                    title={`涉及 ${warningBatchCount} 个异常/待修复批次 · 最新一轮累计异常 ${formatRows(summary?.totalDirtyRows)} 条`}
-                  >
-                    <span style={kpiSubEllipsisStyle}>
-                      {warningBatchCount} 个异常批 · 累计异常 {formatRows(summary?.totalDirtyRows)}
-                    </span>
-                  </Tooltip>
-                ) : (
-                  <Tooltip title="各批次最新一轮均无待修复脏数据">
-                    <span style={kpiSubEllipsisStyle}>各批次最新一轮无待修复异常</span>
-                  </Tooltip>
-                )
-              }
-              valueTone={(summary?.totalPendingDirtyRows ?? 0) > 0 || warningBatchCount > 0 ? 'red' : 'green'}
-              icon={<AlertTriangle size={14} strokeWidth={1.8} />}
-            />
+                    : warningBatchCount > 0
+                      ? 'amber'
+                      : (summary?.completedBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches
+                        ? 'green'
+                        : 'default'
+                }
+                icon={<FolderKanban size={14} strokeWidth={1.8} />}
+              />
+            </div>
+
+            <div
+              role="button"
+              tabIndex={0}
+              className={`overview-kpi-clickable${statusFilter === 'SUCCESS' ? ' is-filter-active' : ''}`}
+              aria-label="点击快捷筛选已完成批次"
+              onClick={() => toggleKpiStatusFilter('SUCCESS')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleKpiStatusFilter('SUCCESS');
+                }
+              }}
+            >
+              <KpiCard
+                label="映射任务总进度"
+                value={`${summary?.completedJobs ?? 0} / ${summary?.totalEnabledJobs ?? 0}`}
+                sub={
+                  <div>
+                    <Tooltip
+                      title={`总体任务完成率 ${summary?.overallProgressPct ?? 0}%（已启用 ${summary?.totalEnabledJobs ?? 0} / 共配置 ${summary?.totalJobs ?? 0} 个任务）· 点击快捷筛选已完成批次`}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                        <span style={kpiSubEllipsisStyle}>
+                          完成率 {summary?.overallProgressPct ?? 0}% · 共 {summary?.totalJobs ?? 0} 任务
+                        </span>
+                        {summary?.hasRunning ? (
+                          <span className="mono" style={{ color: 'var(--status-blue-text)', fontWeight: 600, flexShrink: 0 }}>
+                            {globalStatusCounts.running} 批运行
+                          </span>
+                        ) : (summary?.totalBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches ? (
+                          <span style={{ color: 'var(--status-green-text)', fontWeight: 600, flexShrink: 0 }}>
+                            全部完成
+                          </span>
+                        ) : null}
+                      </div>
+                    </Tooltip>
+                    <div
+                      className="overview-kpi-progress-track"
+                      aria-label={`项目整体迁移进度 ${summary?.overallProgressPct ?? 0}%`}
+                    >
+                      <div
+                        className="overview-kpi-progress-fill"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, summary?.overallProgressPct ?? 0))}%`,
+                          background: overallStrokeColor,
+                        }}
+                      />
+                    </div>
+                  </div>
+                }
+                valueTone={
+                  (summary?.overallProgressPct ?? 0) >= 100 && (summary?.totalEnabledJobs ?? 0) > 0
+                    ? 'green'
+                    : summary?.hasRunning
+                      ? 'blue'
+                      : 'default'
+                }
+                icon={<Activity size={14} strokeWidth={1.8} />}
+              />
+            </div>
+
+            <div
+              role="button"
+              tabIndex={0}
+              className={`overview-kpi-clickable${statusFilter === 'RUNNING' ? ' is-filter-active' : ''}`}
+              aria-label="点击快捷筛选执行中批次"
+              onClick={() => toggleKpiStatusFilter('RUNNING')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleKpiStatusFilter('RUNNING');
+                }
+              }}
+            >
+              <KpiCard
+                label="最新一轮写入行数"
+                value={formatRows(summary?.totalWriteRows)}
+                sub={
+                  summary?.hasRunning && (summary?.totalCurrentTps ?? 0) > 0 ? (
+                    <Tooltip
+                      title={`实时总速率 ${Math.round(summary.totalCurrentTps).toLocaleString()} rows/s · 读 ${formatRows(summary.totalReadRows)} 行（点击快捷筛选执行中批次）`}
+                    >
+                      <span style={kpiSubEllipsisStyle}>
+                        {Math.round(summary.totalCurrentTps).toLocaleString()}/s · 读 {formatRows(summary.totalReadRows)}
+                      </span>
+                    </Tooltip>
+                  ) : (
+                    <Tooltip
+                      title={`累计读出 ${formatRows(summary?.totalReadRows)} 行 · 活跃批次历史共执行 ${summary?.totalRunCount ?? 0} 轮（点击快捷筛选执行中批次）`}
+                    >
+                      <span style={kpiSubEllipsisStyle}>
+                        读 {formatRows(summary?.totalReadRows)} 行 · 共 {summary?.totalRunCount ?? 0} 轮
+                      </span>
+                    </Tooltip>
+                  )
+                }
+                valueTone={summary?.hasRunning ? 'blue' : 'default'}
+                icon={<Zap size={14} strokeWidth={1.8} />}
+              />
+            </div>
+
+            <div
+              role="button"
+              tabIndex={0}
+              className={`overview-kpi-clickable${statusFilter === 'WARNING' ? ' is-filter-active' : ''}`}
+              aria-label="点击快捷筛选有异常批次"
+              onClick={() => toggleKpiStatusFilter('WARNING')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleKpiStatusFilter('WARNING');
+                }
+              }}
+            >
+              <KpiCard
+                label="待修复异常记录"
+                value={formatRows(summary?.totalPendingDirtyRows)}
+                sub={
+                  warningBatchCount > 0 || (summary?.totalPendingDirtyRows ?? 0) > 0 ? (
+                    <Tooltip
+                      title={`涉及 ${warningBatchCount} 个异常/待修复批次 · 最新一轮累计异常 ${formatRows(summary?.totalDirtyRows)} 条（点击快捷筛选有异常批次）`}
+                    >
+                      <span style={kpiSubEllipsisStyle}>
+                        {warningBatchCount} 个异常批 · 累计异常 {formatRows(summary?.totalDirtyRows)}
+                      </span>
+                    </Tooltip>
+                  ) : (
+                    <Tooltip title="各批次最新一轮均无待修复脏数据（点击快捷筛选异常批次）">
+                      <span style={kpiSubEllipsisStyle}>各批次最新一轮无待修复异常</span>
+                    </Tooltip>
+                  )
+                }
+                valueTone={(summary?.totalPendingDirtyRows ?? 0) > 0 || warningBatchCount > 0 ? 'red' : 'green'}
+                icon={<AlertTriangle size={14} strokeWidth={1.8} />}
+              />
+            </div>
           </div>
 
-          {/* Global Progress Bar Card */}
-          <Card
-            size="small"
-            style={{ marginBottom: 16 }}
-            styles={{ body: { padding: '14px 18px' } }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-                marginBottom: 8,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-                  项目整体迁移进度
-                </span>
-                {summary?.hasRunning ? (
-                  <StatusPill tone="blue" dot pulse>
-                    {globalStatusCounts.running} 个批次正在迁移
-                  </StatusPill>
-                ) : warningBatchCount > 0 ? (
-                  <StatusPill tone="amber" dot>
-                    {warningBatchCount} 个批次需关注
-                  </StatusPill>
-                ) : (summary?.totalBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches ? (
-                  <StatusPill tone="green" dot>
-                    全部批次已完成
-                  </StatusPill>
-                ) : (
-                  <StatusPill tone="neutral" dot>
-                    当前空闲
-                  </StatusPill>
-                )}
-              </div>
-              <div className="mono" style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)' }}>
-                {summary?.overallProgressPct ?? 0}%
-                <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 8, fontSize: 'var(--fs-xs)' }}>
-                  ({summary?.completedJobs ?? 0} / {summary?.totalEnabledJobs ?? 0} 启用任务)
-                </span>
-              </div>
-            </div>
-            <Progress
-              percent={summary?.overallProgressPct ?? 0}
-              showInfo={false}
-              strokeColor={overallStrokeColor}
-              trailColor={GEIST_PROGRESS_TOKENS.trail}
-              strokeWidth={8}
-              status={summary?.hasRunning ? 'active' : 'normal'}
-            />
-          </Card>
-
-          {/* Filter Toolbar + Module Grouped / Flat Views */}
-          <Card
-            size="small"
-            title={
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span>{viewMode === 'grouped' ? '按业务模块聚合进度' : '各迁移批次进度明细'}</span>
-                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', fontWeight: 400 }}>
-                  {viewMode === 'grouped'
-                    ? `${moduleGroups.length} 组 · 共 ${filteredItems.length} / ${allItems.length} 批`
-                    : `共 ${filteredItems.length} / ${allItems.length} 批`}
-                </span>
-              </div>
-            }
-            extra={
-              <Space size={8} wrap>
-                <Segmented
-                  size="small"
-                  value={viewMode}
-                  onChange={(v) => handleViewChange(v as OverviewViewMode)}
-                  options={[
-                    {
-                      value: 'grouped',
-                      label: '按模块分组',
-                      icon: <Layers size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                    {
-                      value: 'table',
-                      label: '平铺表格',
-                      icon: <List size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                    {
-                      value: 'cards',
-                      label: '平铺卡片',
-                      icon: <LayoutGrid size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                  ]}
-                />
-                {viewMode === 'grouped' && moduleGroups.length > 0 && (
-                  <Button
-                    size="small"
-                    icon={
-                      allGroupsExpanded ? (
-                        <ChevronsDownUp size={13} strokeWidth={1.8} />
-                      ) : (
-                        <ChevronsUpDown size={13} strokeWidth={1.8} />
-                      )
-                    }
-                    onClick={toggleExpandAllGroups}
-                  >
-                    {allGroupsExpanded ? '全部收起' : '全部展开'}
-                  </Button>
-                )}
-              </Space>
-            }
-          >
-            {/* Filter Sub-bar */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: 10,
-                marginBottom: 14,
-              }}
-            >
-              <Space size={8} wrap>
+          {/* Merged Single-Line Filter + View Switcher Card */}
+          <Card size="small" styles={{ body: { padding: '12px 14px' } }}>
+            <div className="overview-merged-toolbar">
+              <div className="overview-merged-toolbar-left">
                 <Select
                   size="small"
                   value={moduleFilter}
                   onChange={setModuleFilter}
-                  style={{ minWidth: 186 }}
+                  style={{ minWidth: 168 }}
                   popupMatchSelectWidth={false}
                   options={moduleSelectOptions}
                 />
@@ -1171,13 +1158,19 @@ export default function OverviewMonitorPage() {
                     { label: `未开始 (${statusCounts.notStarted})`, value: 'NOT_STARTED' },
                   ]}
                 />
-              </Space>
-              <Space size={8} wrap>
+                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                  {viewMode === 'grouped'
+                    ? `${moduleGroups.length} 组 · ${filteredItems.length}/${allItems.length} 批`
+                    : `${filteredItems.length}/${allItems.length} 批`}
+                </span>
+              </div>
+
+              <div className="overview-merged-toolbar-right">
                 <Input
                   size="small"
                   allowClear
-                  style={{ width: 224 }}
-                  placeholder="搜索模块 / 批次名 / 编码 / Schema..."
+                  style={{ width: 204 }}
+                  placeholder="搜索模块 / 批次 / Schema..."
                   prefix={<Search size={13} color="var(--text-subtle)" />}
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
@@ -1191,10 +1184,49 @@ export default function OverviewMonitorPage() {
                       setKeyword('');
                     }}
                   >
-                    重置筛选
+                    重置
                   </Button>
                 )}
-              </Space>
+                <Segmented
+                  size="small"
+                  value={viewMode}
+                  onChange={(v) => handleViewChange(v as OverviewViewMode)}
+                  options={[
+                    {
+                      value: 'grouped',
+                      label: '分组',
+                      icon: <Layers size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                    {
+                      value: 'table',
+                      label: '表格',
+                      icon: <List size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                    {
+                      value: 'cards',
+                      label: '卡片',
+                      icon: <LayoutGrid size={13} style={{ verticalAlign: '-2px' }} />,
+                    },
+                  ]}
+                />
+                {viewMode === 'grouped' && moduleGroups.length > 0 && (
+                  <Tooltip title={allGroupsExpanded ? '全部收起模块分组' : '全部展开模块分组'}>
+                    <Button
+                      size="small"
+                      icon={
+                        allGroupsExpanded ? (
+                          <ChevronsDownUp size={13} strokeWidth={1.8} />
+                        ) : (
+                          <ChevronsUpDown size={13} strokeWidth={1.8} />
+                        )
+                      }
+                      onClick={toggleExpandAllGroups}
+                    >
+                      {allGroupsExpanded ? '收起' : '展开'}
+                    </Button>
+                  </Tooltip>
+                )}
+              </div>
             </div>
 
             {filteredItems.length === 0 ? (
@@ -1331,7 +1363,7 @@ export default function OverviewMonitorPage() {
                             columns={groupedBatchColumns}
                             dataSource={g.items}
                             pagination={false}
-                            scroll={{ x: 1120 }}
+                            scroll={{ x: 1138 }}
                           />
                         </div>
                       )}
@@ -1346,7 +1378,7 @@ export default function OverviewMonitorPage() {
                 columns={flatTableColumns}
                 dataSource={filteredItems}
                 pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 个迁移批次` }}
-                scroll={{ x: 1228 }}
+                scroll={{ x: 1246 }}
               />
             ) : (
               <Row gutter={[14, 14]}>
@@ -1361,7 +1393,7 @@ export default function OverviewMonitorPage() {
                         ? GEIST_PROGRESS_TOKENS.green
                         : GEIST_PROGRESS_TOKENS.muted;
                   return (
-                    <Col xs={24} lg={12} key={item.projectId}>
+                    <Col xs={24} lg={12} xl={8} key={item.projectId}>
                       <div
                         style={{
                           background: 'var(--bg-surface)',
@@ -1386,7 +1418,14 @@ export default function OverviewMonitorPage() {
                               {renderModuleBadge(item)}
                             </div>
                             <a
-                              onClick={() => (item.latestRunId ? goMonitor(item) : goConfig(item))}
+                              href={getBatchHref(item)}
+                              onClick={(e) => {
+                                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                                  e.preventDefault();
+                                  if (item.latestRunId) goMonitor(item);
+                                  else goConfig(item);
+                                }
+                              }}
                               style={{
                                 fontWeight: 600,
                                 fontSize: 'var(--fs-md)',

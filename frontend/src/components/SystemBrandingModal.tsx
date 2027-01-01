@@ -118,7 +118,8 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
       open={open}
       title="自定义左上角项目名称"
       width={540}
-      destroyOnClose={false}
+      centered
+      destroyOnHidden={false}
       onCancel={onClose}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -223,7 +224,7 @@ export default function SystemBrandingModal({ open, branding, onClose, onSaved }
               tooltip="显示在左上角方块图标及浏览器标签页图标内，建议 1~2 个汉字或 2~3 个字母"
               rules={[{ max: 3, message: '最多输入 3 个字符' }]}
             >
-              <Input allowClear maxLength={3} placeholder="默认 DM" />
+              <Input allowClear maxLength={3} placeholder="默认 DM" onPressEnter={handleSave} />
             </Form.Item>
           </Col>
           <Col span={14}>
@@ -249,7 +250,7 @@ function BrandTonePicker({
   onChange?: (val: BrandBadgeTone) => void;
 }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: 34 }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 'var(--ctrl-h)' }}>
       {BRAND_TONE_OPTIONS.map((opt) => {
         const active = value === opt.value;
         return (

@@ -107,6 +107,7 @@ export default function DictsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<DictGroupVo | null>(null);
   const [items, setItems] = useState<MigDictItem[]>([]);
+  const [modalItemKeyword, setModalItemKeyword] = useState('');
   const [modalItemPage, setModalItemPage] = useState(1);
   const [modalItemPageSize, setModalItemPageSize] = useState(50);
   const [batchPasteOpen, setBatchPasteOpen] = useState(false);
@@ -118,6 +119,7 @@ export default function DictsPage() {
   const [importParseError, setImportParseError] = useState<string | null>(null);
   const [importOverwrite, setImportOverwrite] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [isDraggingImport, setIsDraggingImport] = useState(false);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [form] = Form.useForm();
 
@@ -161,6 +163,17 @@ export default function DictsPage() {
     [items]
   );
 
+  const filteredIndexedItems = useMemo(() => {
+    const q = modalItemKeyword.trim().toLowerCase();
+    if (!q) return indexedItems;
+    return indexedItems.filter(
+      (it) =>
+        (it.sourceVal || '').toLowerCase().includes(q) ||
+        (it.targetVal || '').toLowerCase().includes(q) ||
+        (it.remark || '').toLowerCase().includes(q)
+    );
+  }, [indexedItems, modalItemKeyword]);
+
   const { duplicateSourceKeys, missingSourceIndices } = useMemo(() => {
     const counts = new Map<string, number>();
     const missing = new Set<number>();
@@ -186,6 +199,7 @@ export default function DictsPage() {
     setEditing(null);
     form.resetFields();
     setItems([{ sourceVal: '', targetVal: '', remark: '' }]);
+    setModalItemKeyword('');
     setModalItemPage(1);
     setBatchPasteOpen(false);
     setBatchPasteText('');
@@ -198,6 +212,7 @@ export default function DictsPage() {
     setItems(
       d.items.length > 0 ? d.items.map((x) => ({ ...x })) : [{ sourceVal: '', targetVal: '', remark: '' }]
     );
+    setModalItemKeyword('');
     setModalItemPage(1);
     setBatchPasteOpen(false);
     setBatchPasteText('');
@@ -487,6 +502,7 @@ export default function DictsPage() {
     setImportPreviewCount(null);
     setImportParseError(null);
     setImportOverwrite(false);
+    setIsDraggingImport(false);
   };
 
   const handleImportFileSelected = async (file: File) => {
@@ -618,6 +634,7 @@ export default function DictsPage() {
         }
       >
         <Table
+          size="small"
           rowKey="id"
           loading={loading}
           scroll={{ x: 960 }}
@@ -736,11 +753,20 @@ export default function DictsPage() {
       <Modal
         title={editing ? '编辑代码字典' : '新增代码字典'}
         open={modalOpen}
+        centered
+        maskClosable={false}
         destroyOnHidden
         onCancel={() => setModalOpen(false)}
         onOk={handleSave}
         confirmLoading={saving}
-        width={700}
+        width="min(720px, 94vw)"
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 200px)',
+            overflowY: 'auto',
+            paddingRight: 4,
+          },
+        }}
       >
         <Form form={form} layout="vertical">
           <div className="form-section-group">
@@ -750,21 +776,7 @@ export default function DictsPage() {
                 <Form.Item
                   name="dictName"
                   label="字典名称"
-                  rules={[
-                    { required: true, whitespace: true, message: '请输入字典名称' },
-                    {
-                      validator: (_, value?: string) => {
-                        const trimmed = (value || '').trim().toLowerCase();
-                        if (!trimmed) return Promise.resolve();
-                        const dup = dicts.some(
-                          (d) => d.id !== editing?.id && d.dictName.trim().toLowerCase() === trimmed
-                        );
-                        return dup
-                          ? Promise.reject(new Error('字典名称已存在，请更换其他名称'))
-                          : Promise.resolve();
-                      },
-                    },
-                  ]}
+                  rules={[{ required: true, whitespace: true, message: '请输入字典名称' }]}
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="如 客户状态映射(老->新)" />
@@ -797,7 +809,21 @@ export default function DictsPage() {
                 {items.filter((i) => (i.sourceVal || '').trim() !== '').length} 项有效
               </StatusPill>
             </Space>
-            <Space size={6}>
+            <Space size={6} wrap>
+              {items.length > 10 && (
+                <Input
+                  size="small"
+                  allowClear
+                  style={{ width: 176 }}
+                  prefix={<Search size={12} color="var(--text-subtle)" />}
+                  placeholder="搜索源值 / 目标值 / 备注..."
+                  value={modalItemKeyword}
+                  onChange={(e) => {
+                    setModalItemKeyword(e.target.value);
+                    setModalItemPage(1);
+                  }}
+                />
+              )}
               <Button
                 size="small"
                 icon={<ClipboardPaste size={13} strokeWidth={1.8} />}
@@ -862,7 +888,7 @@ export default function DictsPage() {
           <Table
             size="small"
             pagination={
-              items.length > 50
+              filteredIndexedItems.length > 50
                 ? {
                     current: modalItemPage,
                     pageSize: modalItemPageSize,
@@ -877,8 +903,8 @@ export default function DictsPage() {
                   }
                 : false
             }
-            scroll={{ y: 300 }}
-            dataSource={indexedItems}
+            scroll={{ y: batchPasteOpen ? 220 : 300 }}
+            dataSource={filteredIndexedItems}
             rowKey="_idx"
             onRow={(record) => {
               const trimmedSrc = (record.sourceVal || '').trim();
@@ -963,6 +989,8 @@ export default function DictsPage() {
           </div>
         }
         open={importModalOpen}
+        centered
+        maskClosable={false}
         destroyOnHidden
         width={540}
         onCancel={() => {
@@ -1008,6 +1036,7 @@ export default function DictsPage() {
           <div
             role="button"
             tabIndex={0}
+            className={`dict-dropzone${isDraggingImport ? ' is-dragging' : ''}`}
             onClick={() => importFileInputRef.current?.click()}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -1015,22 +1044,44 @@ export default function DictsPage() {
                 importFileInputRef.current?.click();
               }
             }}
-            style={{
-              padding: '24px 18px',
-              borderRadius: 10,
-              border: '1.5px dashed var(--border-strong)',
-              background: 'var(--bg-group, #f7f8fb)',
-              textAlign: 'center',
-              cursor: 'pointer',
+            onDragEnter={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingImport(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isDraggingImport) setIsDraggingImport(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.currentTarget === e.target) {
+                setIsDraggingImport(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsDraggingImport(false);
+              const file = e.dataTransfer?.files?.[0];
+              if (file) {
+                void handleImportFileSelected(file);
+              }
             }}
           >
             <FileJson size={20} strokeWidth={1.75} style={{ marginBottom: 8, color: 'var(--brand-primary)' }} />
             <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-              {importFileName ? `已选择：${importFileName}` : '点击选择代码字典 JSON 文件'}
+              {isDraggingImport
+                ? '松开鼠标导入该 JSON 文件'
+                : importFileName
+                  ? `已选择：${importFileName}`
+                  : '点击或拖拽代码字典 JSON 文件到此区域'}
             </div>
             <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 4 }}>
               {importPreviewCount !== null
-                ? `已解析到 ${importPreviewCount} 组字典配置，点击可重新选择文件`
+                ? `已解析到 ${importPreviewCount} 组字典配置，点击或重新拖拽可替换文件`
                 : '支持由本平台「导出 JSON」生成的代码字典包'}
             </div>
           </div>

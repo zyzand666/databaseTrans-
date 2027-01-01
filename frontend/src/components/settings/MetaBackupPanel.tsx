@@ -237,16 +237,43 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
     }
   };
 
-  const toggleProjectSelection = (projectId: string, checked: boolean) => {
+  const toggleProjectSelection = (projectId: string, checked: boolean, childJobIds: string[]) => {
+    const childSet = new Set(childJobIds);
     setSelectedProjectIds((prev) =>
       checked ? Array.from(new Set([...prev, projectId])) : prev.filter((id) => id !== projectId)
     );
+    setSelectedJobIds((prev) => prev.filter((id) => !childSet.has(id)));
   };
 
-  const toggleJobSelection = (jobId: string, checked: boolean) => {
-    setSelectedJobIds((prev) =>
-      checked ? Array.from(new Set([...prev, jobId])) : prev.filter((id) => id !== jobId)
-    );
+  const toggleJobSelection = (
+    projectId: string,
+    childJobIds: string[],
+    jobId: string,
+    checked: boolean
+  ) => {
+    const isProjectFullySelected = selectedProjectIds.includes(projectId);
+    if (isProjectFullySelected) {
+      if (!checked) {
+        // Demote project to partial selection of remaining sibling jobs
+        setSelectedProjectIds((prev) => prev.filter((id) => id !== projectId));
+        const remaining = childJobIds.filter((id) => id !== jobId);
+        setSelectedJobIds((prev) => Array.from(new Set([...prev, ...remaining])));
+      }
+      return;
+    }
+
+    setSelectedJobIds((prev) => {
+      const nextSet = new Set(prev);
+      if (checked) nextSet.add(jobId);
+      else nextSet.delete(jobId);
+
+      if (checked && childJobIds.length > 0 && childJobIds.every((id) => nextSet.has(id))) {
+        // Promote to full project selection when every child job is checked
+        childJobIds.forEach((id) => nextSet.delete(id));
+        setSelectedProjectIds((pPrev) => Array.from(new Set([...pPrev, projectId])));
+      }
+      return Array.from(nextSet);
+    });
   };
 
   const handleExecuteRestore = async () => {
@@ -333,10 +360,23 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
     );
   };
 
+  const allDrawerProjectsExpanded = useMemo(() => {
+    const expandable = filteredDrawerProjects.filter((p) => p.jobs.length > 0);
+    return expandable.length > 0 && expandable.every((p) => expandedProjectSet.has(String(p.id)));
+  }, [filteredDrawerProjects, expandedProjectSet]);
+
+  const toggleExpandAllDrawerProjects = () => {
+    if (allDrawerProjectsExpanded) {
+      setExpandedProjectIds([]);
+    } else {
+      setExpandedProjectIds(filteredDrawerProjects.map((p) => String(p.id)));
+    }
+  };
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {/* Top 4-Card KPI Strip */}
-      <div className="geist-kpi-grid">
+      <div className="geist-kpi-grid is-compact">
         <KpiCard
           label="自动备份状态"
           value={overview?.config?.enabled ? '已开启' : '已暂停'}
@@ -422,6 +462,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
             <Row gutter={16}>
               <Col xs={12} sm={6}>
                 <Form.Item
+                  className="meta-backup-switch-item"
                   name="enabled"
                   label="定时自动备份"
                   valuePropName="checked"
@@ -432,6 +473,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
               </Col>
               <Col xs={12} sm={6}>
                 <Form.Item
+                  className="meta-backup-switch-item"
                   name="backupOnChange"
                   label="变更即时补备"
                   valuePropName="checked"
@@ -558,6 +600,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
           size="small"
           loading={loading}
           rowKey="fileName"
+          scroll={{ x: 920 }}
           dataSource={overview?.backups || []}
           pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'] }}
           locale={{ emptyText: '暂无历史备份，点击上方「立即备份」生成首份核心配置快照' }}
@@ -571,7 +614,7 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                   <div className="mono" style={{ fontWeight: 500, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
                     {v || '-'}
                   </div>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                  <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                     {rec.sourceDbType || 'H2'}
                     {rec.sourceSchema ? ` · ${rec.sourceSchema}` : ''}
                   </div>
@@ -696,8 +739,8 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
       <Drawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        width={760}
-        destroyOnClose
+        width="min(760px, 92vw)"
+        destroyOnHidden
         title={
           <Space size={8}>
             <RotateCcw size={15} strokeWidth={1.9} />
@@ -730,8 +773,8 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                   onClick={() => void handleExecuteRestore()}
                 >
                   {restoreMode === 'FULL'
-                    ? '确认全量覆盖恢复核心 9 表'
-                    : `安全合并恢复已选（${selectedProjectIds.length} 项目 · 含 ${effectiveSelectedJobCount} 映射）`}
+                    ? '确认全量恢复'
+                    : `合并恢复 (${selectedProjectIds.length} 项 · ${effectiveSelectedJobCount} 映射)`}
                 </Button>
               </Space>
             </div>
@@ -856,27 +899,48 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                 <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
                   快照内包含的迁移项目与表映射（{detail.projects.length} 个项目 · {detail.record.summary.mappingJobCount} 个映射 · {detail.record.summary.batchCount} 个批次）
                 </span>
-                {restoreMode === 'SELECTIVE' && detail.projects.length > 0 && (
+                {detail.projects.length > 0 && (
                   <Space size={8}>
-                    <Button
-                      size="small"
-                      type="link"
-                      style={{ padding: 0 }}
-                      onClick={() => setSelectedProjectIds(filteredDrawerProjects.map((p) => String(p.id)))}
-                    >
-                      全选当前项目
-                    </Button>
-                    <Button
-                      size="small"
-                      type="link"
-                      style={{ padding: 0 }}
-                      onClick={() => {
-                        setSelectedProjectIds([]);
-                        setSelectedJobIds([]);
-                      }}
-                    >
-                      清空勾选
-                    </Button>
+                    {!drawerSearch.trim() && (
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ padding: 0 }}
+                        onClick={toggleExpandAllDrawerProjects}
+                      >
+                        {allDrawerProjectsExpanded ? '收起全部' : '展开全部'}
+                      </Button>
+                    )}
+                    {restoreMode === 'SELECTIVE' && (
+                      <>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0 }}
+                          onClick={() => {
+                            const visibleIds = filteredDrawerProjects.map((p) => String(p.id));
+                            const visibleChildSet = new Set(
+                              filteredDrawerProjects.flatMap((p) => p.jobs.map((j) => String(j.id)))
+                            );
+                            setSelectedProjectIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                            setSelectedJobIds((prev) => prev.filter((id) => !visibleChildSet.has(id)));
+                          }}
+                        >
+                          全选当前项目
+                        </Button>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0 }}
+                          onClick={() => {
+                            setSelectedProjectIds([]);
+                            setSelectedJobIds([]);
+                          }}
+                        >
+                          清空勾选
+                        </Button>
+                      </>
+                    )}
                   </Space>
                 )}
               </div>
@@ -908,17 +972,29 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
               ) : (
                 filteredDrawerProjects.map((prj) => {
                   const pid = String(prj.id);
+                  const childJobIds = prj.jobs.map((j) => String(j.id));
                   const prjChecked = selectedProjectSet.has(pid);
+                  const selectedChildCount = prjChecked
+                    ? childJobIds.length
+                    : childJobIds.filter((jid) => selectedJobSet.has(jid)).length;
+                  const isPrjIndeterminate =
+                    !prjChecked && selectedChildCount > 0 && selectedChildCount < childJobIds.length;
+                  const isPrjFullyChecked =
+                    prjChecked || (childJobIds.length > 0 && selectedChildCount === childJobIds.length);
                   const isExpanded = Boolean(drawerSearch.trim()) || expandedProjectSet.has(pid);
                   return (
                     <div
                       key={pid}
                       style={{
                         borderRadius: 8,
-                        border: prjChecked
-                          ? '1px solid var(--accent-blue-border)'
-                          : '1px solid var(--border-default)',
-                        background: prjChecked ? 'var(--accent-blue-soft)' : 'var(--bg-surface)',
+                        border:
+                          isPrjFullyChecked || isPrjIndeterminate
+                            ? '1px solid var(--accent-blue-border)'
+                            : '1px solid var(--border-default)',
+                        background:
+                          isPrjFullyChecked || isPrjIndeterminate
+                            ? 'var(--accent-blue-soft)'
+                            : 'var(--bg-surface)',
                         overflow: 'hidden',
                       }}
                     >
@@ -953,8 +1029,9 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                           )}
                           {restoreMode === 'SELECTIVE' && (
                             <Checkbox
-                              checked={prjChecked}
-                              onChange={(e) => toggleProjectSelection(pid, e.target.checked)}
+                              checked={isPrjFullyChecked}
+                              indeterminate={isPrjIndeterminate}
+                              onChange={(e) => toggleProjectSelection(pid, e.target.checked, childJobIds)}
                             />
                           )}
                           <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{prj.name}</span>
@@ -963,7 +1040,9 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                         </Space>
                         <Space size={6} wrap>
                           <StatusPill tone="blue" mono>
-                            {prj.jobCount} 映射
+                            {isPrjIndeterminate
+                              ? `${selectedChildCount}/${prj.jobCount} 映射`
+                              : `${prj.jobCount} 映射`}
                           </StatusPill>
                           <StatusPill tone="neutral" mono>
                             {prj.batchCount} 批次
@@ -994,8 +1073,9 @@ export default function MetaBackupPanel({ onRestored, onCountChange }: MetaBacku
                                   {restoreMode === 'SELECTIVE' && (
                                     <Checkbox
                                       checked={jobChecked}
-                                      disabled={prjChecked}
-                                      onChange={(e) => toggleJobSelection(jid, e.target.checked)}
+                                      onChange={(e) =>
+                                        toggleJobSelection(pid, childJobIds, jid, e.target.checked)
+                                      }
                                     />
                                   )}
                                   <span className="mono" style={{ fontWeight: 500, color: 'var(--text-primary)' }}>

@@ -38,7 +38,7 @@ import type { EngineTuningConfig, EngineTuningPreset, EngineTuningView } from '.
 import { PageHeader, StatusPill } from '../components/ui/GeistUI';
 import { copyTextToClipboard } from '../utils/clipboard';
 
-type TuningSectionId = 'concurrency' | 'pipeline' | 'lookup' | 'features' | 'pool';
+type TuningSectionId = 'concurrency' | 'pipeline' | 'lookup' | 'features' | 'pool' | 'deploy';
 type StartupEnvTab = 'linux_8c32g' | 'windows';
 
 type NormalizedTuningConfig = Required<EngineTuningConfig>;
@@ -402,6 +402,14 @@ const SECTIONS: Array<{
     icon: <Network size={15} strokeWidth={1.8} />,
     keys: POOL_PARAMS.map((p) => p.key),
   },
+  {
+    id: 'deploy',
+    title: '部署与启动命令',
+    desc: '自动探测当前运行主机环境，提供内网 8C32G 服务器与 Windows 本机推荐 JVM 启动参数',
+    badge: 'JVM',
+    icon: <Monitor size={15} strokeWidth={1.8} />,
+    keys: [],
+  },
 ];
 
 const ALL_PARAM_LABELS: Record<keyof EngineTuningConfig, { label: string; unit?: string }> = {
@@ -530,6 +538,16 @@ export default function EngineTuningPage() {
 
   const dirtyKeySet = useMemo(() => new Set(dirtyEntries.map((e) => e.key)), [dirtyEntries]);
   const isDirty = dirtyEntries.length > 0;
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
 
   const matchedPresetCode = useMemo(() => {
     if (!view || !draft) return '';
@@ -937,12 +955,15 @@ export default function EngineTuningPage() {
               <div className="tuning-guardrail-desc">
                 触发项：<span className="mono">{lowHeapGuardrail.reasons.join(' / ')}</span>。
                 在普通 Windows 办公电脑或低堆环境中直接保存 8C32G 极限配置，可能触发堆内存 OOM
-                或耗尽数据库连接池；建议 Windows 本机保持「生产均衡最优（默认）」，或先按左侧启动命令调大{' '}
+                或耗尽数据库连接池；建议 Windows 本机保持「生产均衡最优（默认）」，或先前往「部署与启动命令」按推荐命令调大{' '}
                 <span className="mono">-Xmx</span> 后再启用（若确为预览或即将迁移至 8C32G 服务器，仍可直接保存）。
               </div>
             </div>
           </div>
           <Space size={8} style={{ flexShrink: 0 }}>
+            <Button size="small" onClick={() => setActiveSection('deploy')}>
+              查看启动命令
+            </Button>
             <Button size="small" onClick={handleFallbackToBalanced}>
               切回生产均衡最优
             </Button>
@@ -976,7 +997,12 @@ export default function EngineTuningPage() {
                       </StatusPill>
                     )}
                     {sec.id === 'pool' && dirtyCount === 0 && (
-                      <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>高级</span>
+                      <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>高级</span>
+                    )}
+                    {sec.id === 'deploy' && (
+                      <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                        JVM
+                      </span>
                     )}
                   </span>
                 </button>
@@ -1058,7 +1084,7 @@ export default function EngineTuningPage() {
                   style={{
                     padding: '6px 9px',
                     marginTop: 2,
-                    fontSize: 12,
+                    fontSize: 'var(--fs-xs)',
                     display: 'flex',
                     alignItems: 'center',
                     gap: 6,
@@ -1074,170 +1100,6 @@ export default function EngineTuningPage() {
                     </span>
                   </Tooltip>
                 </div>
-              )}
-            </div>
-          )}
-
-          {/* Dual-Environment Startup & Runtime Card (8C32G Linux Server | Windows Local PC) */}
-          {view && (
-            <div className="settings-footprint-card">
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  paddingBottom: 6,
-                  borderBottom: '1px solid var(--border-muted)',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: 'var(--fs-xs)',
-                    fontWeight: 650,
-                    color: 'var(--text-primary)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Monitor size={13} strokeWidth={1.9} />
-                  双环境部署与 JVM 启动命令
-                </span>
-                {typeof view.detectedJvmMaxHeapMb === 'number' && view.detectedJvmMaxHeapMb > 0 && (
-                  <StatusPill
-                    tone={view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB ? 'green' : 'blue'}
-                    dot
-                  >
-                    {view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB
-                      ? '高内存服务器'
-                      : isWindowsRuntime
-                      ? '本机桌面环境'
-                      : '标准/轻量堆'}
-                  </StatusPill>
-                )}
-              </div>
-
-              <div className="settings-footprint-row">
-                <span>当前操作系统</span>
-                <span className="mono settings-footprint-val" style={{ textAlign: 'right' }}>
-                  {view.detectedOsName || '未知'}
-                </span>
-              </div>
-              <div className="settings-footprint-row">
-                <span>当前实测 CPU</span>
-                <span className="mono settings-footprint-val">
-                  {view.detectedCpuCores ?? '-'} 核
-                </span>
-              </div>
-              <div className="settings-footprint-row">
-                <span>当前 JVM 最大堆</span>
-                <span className="mono settings-footprint-val">
-                  {formatHeapSize(view.detectedJvmMaxHeapMb)}
-                  {view.detectedJvmMaxHeapMb
-                    ? ` (${view.detectedJvmMaxHeapMb.toLocaleString()} MB)`
-                    : ''}
-                </span>
-              </div>
-
-              <div
-                className="tuning-env-switch"
-                role="tablist"
-                aria-label="部署环境启动命令切换"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={startupEnvTab === 'linux_8c32g'}
-                  className={`tuning-env-btn${startupEnvTab === 'linux_8c32g' ? ' is-active' : ''}`}
-                  onClick={() => setStartupEnvTab('linux_8c32g')}
-                >
-                  <Server size={12} strokeWidth={1.9} />
-                  <span>内网 8C32G 服务器</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={startupEnvTab === 'windows'}
-                  className={`tuning-env-btn${startupEnvTab === 'windows' ? ' is-active' : ''}`}
-                  onClick={() => setStartupEnvTab('windows')}
-                >
-                  <Laptop size={12} strokeWidth={1.9} />
-                  <span>Windows 本机运行</span>
-                </button>
-              </div>
-
-              {startupEnvTab === 'linux_8c32g' ? (
-                <>
-                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                    32G 独享服务器推荐 <span className="mono">-Xms16g -Xmx16g</span>（锁定堆大小防扩容抖动 +{' '}
-                    <span className="mono">16m Region</span> 防大对象进 Humongous + 字符串去重），余下{' '}
-                    <span className="mono">16G OS Page Cache</span> 专供堆外{' '}
-                    <span className="mono">MapDB</span> L2 索引与 <span className="mono">IdMapStore</span>{' '}
-                    高速缓存，可稳撑 4000 万级单表迁移与流式精校。
-                  </div>
-                  <div
-                    className="terminal-box"
-                    style={{
-                      padding: '8px 10px',
-                      fontSize: '11px',
-                      lineHeight: 1.5,
-                      wordBreak: 'break-all',
-                      maxHeight: 112,
-                    }}
-                  >
-                    {view.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS}
-                  </div>
-                  <Button
-                    size="small"
-                    block
-                    icon={
-                      copiedJvmEnv === 'linux_8c32g' ? (
-                        <Check size={12} strokeWidth={2.2} />
-                      ) : (
-                        <Copy size={12} strokeWidth={1.9} />
-                      )
-                    }
-                    onClick={() => void handleCopyJvmArgs('linux_8c32g')}
-                  >
-                    {copiedJvmEnv === 'linux_8c32g' ? '已复制 8C32G 启动命令' : '复制 8C32G 服务器启动命令'}
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                    16G 办公机推荐 <span className="mono">-Xms1g -Xmx4g</span>（8G 内存 PC 建议改用{' '}
-                    <span className="mono">-Xmx2g</span>）并保持「生产均衡最优」；堆外{' '}
-                    <span className="mono">MapDB</span> L2 与 <span className="mono">IdMapStore</span>{' '}
-                    自动适配小堆并在批次结束后干净释放 Windows NTFS 文件锁。
-                  </div>
-                  <div
-                    className="terminal-box"
-                    style={{
-                      padding: '8px 10px',
-                      fontSize: '11px',
-                      lineHeight: 1.5,
-                      wordBreak: 'break-all',
-                      maxHeight: 112,
-                    }}
-                  >
-                    {view.recommendedWindowsJvmArgs || FALLBACK_WINDOWS_JVM_ARGS}
-                  </div>
-                  <Button
-                    size="small"
-                    block
-                    icon={
-                      copiedJvmEnv === 'windows' ? (
-                        <Check size={12} strokeWidth={2.2} />
-                      ) : (
-                        <Copy size={12} strokeWidth={1.9} />
-                      )
-                    }
-                    onClick={() => void handleCopyJvmArgs('windows')}
-                  >
-                    {copiedJvmEnv === 'windows' ? '已复制 Windows 启动命令' : '复制 Windows 本机启动命令'}
-                  </Button>
-                </>
               )}
             </div>
           )}
@@ -1317,6 +1179,196 @@ export default function EngineTuningPage() {
                   {renderNumericList(POOL_PARAMS.slice(2))}
                 </div>
               </>
+            )}
+            {activeSection === 'deploy' && view && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div className="form-section-title" style={{ marginBottom: 0 }}>
+                      当前主机运行环境探测
+                    </div>
+                    {typeof view.detectedJvmMaxHeapMb === 'number' && view.detectedJvmMaxHeapMb > 0 && (
+                      <StatusPill
+                        tone={view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB ? 'green' : 'blue'}
+                        dot
+                      >
+                        {view.detectedJvmMaxHeapMb >= HIGH_MEMORY_HEAP_THRESHOLD_MB
+                          ? '高内存服务器'
+                          : isWindowsRuntime
+                            ? '本机桌面环境'
+                            : '标准 / 轻量堆'}
+                      </StatusPill>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                      gap: 12,
+                    }}
+                  >
+                    <div className="readonly-field-box" style={{ padding: '10px 12px' }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>当前操作系统</div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)', marginTop: 4 }}
+                      >
+                        {view.detectedOsName || '未知'}
+                      </div>
+                    </div>
+                    <div className="readonly-field-box" style={{ padding: '10px 12px' }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>当前实测 CPU</div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)', marginTop: 4 }}
+                      >
+                        {view.detectedCpuCores ?? '-'} 核
+                      </div>
+                    </div>
+                    <div className="readonly-field-box" style={{ padding: '10px 12px' }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>当前 JVM 最大堆</div>
+                      <div
+                        className="mono"
+                        style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)', marginTop: 4 }}
+                      >
+                        {formatHeapSize(view.detectedJvmMaxHeapMb)}
+                        {view.detectedJvmMaxHeapMb
+                          ? ` (${view.detectedJvmMaxHeapMb.toLocaleString()} MB)`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="form-section-group" style={{ marginBottom: 0 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 10,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <div className="form-section-title" style={{ marginBottom: 0 }}>
+                      双环境推荐 JVM 启动命令
+                    </div>
+                    <div
+                      className="tuning-env-switch"
+                      role="tablist"
+                      aria-label="部署环境启动命令切换"
+                      style={{ maxWidth: 360 }}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={startupEnvTab === 'linux_8c32g'}
+                        className={`tuning-env-btn${startupEnvTab === 'linux_8c32g' ? ' is-active' : ''}`}
+                        onClick={() => setStartupEnvTab('linux_8c32g')}
+                      >
+                        <Server size={13} strokeWidth={1.9} />
+                        <span>内网 8C32G 服务器</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={startupEnvTab === 'windows'}
+                        className={`tuning-env-btn${startupEnvTab === 'windows' ? ' is-active' : ''}`}
+                        onClick={() => setStartupEnvTab('windows')}
+                      >
+                        <Laptop size={13} strokeWidth={1.9} />
+                        <span>Windows 本机运行</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {startupEnvTab === 'linux_8c32g' ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                        32G 独享服务器推荐 <span className="code-inline">-Xms16g -Xmx16g</span>（锁定堆大小防扩容抖动 +{' '}
+                        <span className="code-inline">16m Region</span> 防大对象进 Humongous + 字符串去重），余下{' '}
+                        <span className="code-inline">16G OS Page Cache</span> 专供堆外{' '}
+                        <span className="code-inline">MapDB</span> L2 索引与 <span className="code-inline">IdMapStore</span>{' '}
+                        高速缓存，可稳撑 4000 万级单表迁移与流式精校。
+                      </div>
+                      <div
+                        className="terminal-box"
+                        style={{
+                          padding: '12px 14px',
+                          fontSize: 'var(--fs-xs)',
+                          lineHeight: 1.6,
+                          wordBreak: 'break-all',
+                          userSelect: 'text',
+                        }}
+                      >
+                        {view.recommended8c32gJvmArgs || FALLBACK_8C32G_JVM_ARGS}
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <Button
+                          type="primary"
+                          size="small"
+                          icon={
+                            copiedJvmEnv === 'linux_8c32g' ? (
+                              <Check size={13} strokeWidth={2.2} />
+                            ) : (
+                              <Copy size={13} strokeWidth={1.9} />
+                            )
+                          }
+                          onClick={() => void handleCopyJvmArgs('linux_8c32g')}
+                        >
+                          {copiedJvmEnv === 'linux_8c32g' ? '已复制 8C32G 启动命令' : '复制 8C32G 服务器启动命令'}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                        16G 办公机推荐 <span className="code-inline">-Xms1g -Xmx4g</span>（8G 内存 PC 建议改用{' '}
+                        <span className="code-inline">-Xmx2g</span>）并保持「生产均衡最优」；堆外{' '}
+                        <span className="code-inline">MapDB</span> L2 与 <span className="code-inline">IdMapStore</span>{' '}
+                        自动适配小堆并在批次结束后干净释放 Windows NTFS 文件锁。
+                      </div>
+                      <div
+                        className="terminal-box"
+                        style={{
+                          padding: '12px 14px',
+                          fontSize: 'var(--fs-xs)',
+                          lineHeight: 1.6,
+                          wordBreak: 'break-all',
+                          userSelect: 'text',
+                        }}
+                      >
+                        {view.recommendedWindowsJvmArgs || FALLBACK_WINDOWS_JVM_ARGS}
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <Button
+                          type="primary"
+                          size="small"
+                          icon={
+                            copiedJvmEnv === 'windows' ? (
+                              <Check size={13} strokeWidth={2.2} />
+                            ) : (
+                              <Copy size={13} strokeWidth={1.9} />
+                            )
+                          }
+                          onClick={() => void handleCopyJvmArgs('windows')}
+                        >
+                          {copiedJvmEnv === 'windows' ? '已复制 Windows 启动命令' : '复制 Windows 本机启动命令'}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </section>

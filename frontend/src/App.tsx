@@ -26,6 +26,7 @@ import SystemBrandingModal, {
   resolveLogoMarkFontSize,
 } from './components/SystemBrandingModal';
 import ConnectionPoolDrawer from './components/ConnectionPoolDrawer';
+import './styles/admin-pages.css';
 
 const OverviewMonitorPage = lazy(() => import('./pages/OverviewMonitorPage'));
 const ProjectsPage = lazy(() => import('./pages/ProjectsPage'));
@@ -229,18 +230,14 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
   const badgeShadow = resolveBrandToneShadow(branding.badgeTone);
   const markFontSize = resolveLogoMarkFontSize(branding.displayLogoMark);
 
-  const handleLogoActivate = collapsed ? onOpenEdit : onNavigateOverview;
+  const handleLogoActivate = onNavigateOverview;
 
   const logoContent = (
     <div
       className={`geist-logo${collapsed ? ' is-collapsed' : ''}`}
       role="button"
       tabIndex={0}
-      aria-label={
-        collapsed
-          ? `自定义项目名称（当前：${branding.displayProjectName}）`
-          : `返回迁移总览监控（当前：${branding.displayProjectName}）`
-      }
+      aria-label={`返回迁移总览监控（当前：${branding.displayProjectName}）`}
       onClick={handleLogoActivate}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -292,7 +289,7 @@ const SidebarBrandLogo = React.memo(function SidebarBrandLogo({
     return (
       <Tooltip
         placement="right"
-        title={`自定义项目名称（${branding.displayProjectName}）`}
+        title={`${branding.displayProjectName} · 点击返回迁移总览监控`}
       >
         {logoContent}
       </Tooltip>
@@ -523,7 +520,30 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
       </>
     );
   }
-  if (!sysInfo && sysOnline) return null;
+  if (!sysInfo && sysOnline) {
+    return (
+      <div className="geist-engine-card geist-engine-skeleton" aria-busy="true" aria-label="正在加载引擎状态">
+        <div className="geist-engine-row" style={{ marginBottom: 0 }}>
+          <span className="geist-engine-skel-line" style={{ width: '44%' }} />
+          <span className="geist-engine-skel-line" style={{ width: '30%' }} />
+        </div>
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+            <span className="geist-engine-skel-line" style={{ width: '48%' }} />
+            <span className="geist-engine-skel-line" style={{ width: '28%' }} />
+          </div>
+          <div className="geist-engine-skel-bar" />
+        </div>
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+            <span className="geist-engine-skel-line" style={{ width: '54%' }} />
+            <span className="geist-engine-skel-line" style={{ width: '22%' }} />
+          </div>
+          <div className="geist-engine-skel-bar" />
+        </div>
+      </div>
+    );
+  }
   return (
     <>
       <Tooltip placement="right" title={engineTooltip}>
@@ -628,7 +648,7 @@ const EngineStatusCard = React.memo(function EngineStatusCard({ collapsed }: { c
                     {poolIdlePct > 0 && (
                       <div
                         className="pool-stacked-seg"
-                        style={{ width: `${poolIdlePct}%`, background: '#93c5fd' }}
+                        style={{ width: `${poolIdlePct}%`, background: 'var(--pool-idle-bar, #93c5fd)' }}
                       />
                     )}
                   </div>
@@ -767,42 +787,44 @@ export default function App() {
         width={244}
         collapsedWidth={64}
       >
-        <div>
+        <div className="geist-sider-top">
           <SidebarBrandLogo
             collapsed={collapsed}
             onNavigateOverview={handleNavigateOverview}
             onOpenEdit={handleOpenBrandingModal}
           />
 
-          <div className="geist-nav-section">
-            {!collapsed && <div className="geist-nav-label">功能菜单</div>}
-            <nav className="geist-nav-list">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = selectedKey === item.key;
-                const btn = (
-                  <button
-                    key={item.key}
-                    type="button"
-                    aria-label={item.label}
-                    aria-current={active ? 'page' : undefined}
-                    title={collapsed ? item.label : undefined}
-                    className={`geist-nav-item${active ? ' is-active' : ''}${collapsed ? ' is-collapsed' : ''}`}
-                    onClick={() => navigate(item.key)}
-                  >
-                    <Icon size={16} strokeWidth={active ? 2 : 1.75} />
-                    {!collapsed && <span>{item.label}</span>}
-                  </button>
-                );
-                return collapsed ? (
-                  <Tooltip key={item.key} title={item.label} placement="right">
-                    <span style={{ display: 'block' }}>{btn}</span>
-                  </Tooltip>
-                ) : (
-                  btn
-                );
-              })}
-            </nav>
+          <div className="geist-nav-scroll">
+            <div className="geist-nav-section">
+              {!collapsed && <div className="geist-nav-label">功能菜单</div>}
+              <nav className="geist-nav-list">
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  const active = selectedKey === item.key;
+                  const btn = (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-label={item.label}
+                      aria-current={active ? 'page' : undefined}
+                      title={collapsed ? item.label : undefined}
+                      className={`geist-nav-item${active ? ' is-active' : ''}${collapsed ? ' is-collapsed' : ''}`}
+                      onClick={() => navigate(item.key)}
+                    >
+                      <Icon size={16} strokeWidth={active ? 2 : 1.75} />
+                      {!collapsed && <span>{item.label}</span>}
+                    </button>
+                  );
+                  return collapsed ? (
+                    <Tooltip key={item.key} title={item.label} placement="right">
+                      <span style={{ display: 'block' }}>{btn}</span>
+                    </Tooltip>
+                  ) : (
+                    btn
+                  );
+                })}
+              </nav>
+            </div>
           </div>
         </div>
 

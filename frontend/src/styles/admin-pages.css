@@ -1,0 +1,383 @@
+/* =========================================================
+   Shell & First-Level Admin Pages UX/UI Styles (1080p Comfort)
+   Owned by shell-admin — do not modify styles.css / modules.css
+   ========================================================= */
+
+:root {
+  --pool-idle-bar: #93c5fd;
+}
+
+/* 1. App Shell Sidebar: Scrollable Nav Region + Fixed Footer */
+.geist-sider-top {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.geist-sider-top > .geist-logo {
+  flex-shrink: 0;
+}
+
+.geist-nav-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.geist-sider-footer {
+  flex-shrink: 0;
+}
+
+/* EngineStatusCard Skeleton Placeholder (prevents ~120px vertical jump) */
+.geist-engine-skeleton {
+  min-height: 108px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.geist-engine-skel-line {
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--border-muted) 25%, var(--bg-subtle) 50%, var(--border-muted) 75%);
+  background-size: 200% 100%;
+  animation: geist-skel-shimmer 1.4s ease infinite;
+}
+
+.geist-engine-skel-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border-muted);
+}
+
+@keyframes geist-skel-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+/* 2. Compact KPI Grid Variant (1080p 940px Viewport Optimization) */
+.geist-kpi-grid.is-compact {
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-card {
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-head {
+  margin-bottom: 5px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-label {
+  font-size: var(--fs-xs);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-value {
+  font-size: calc(var(--fs-kpi) - 4px);
+  line-height: 1.15;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-sub {
+  margin-top: 5px;
+  font-size: var(--fs-xs);
+}
+
+/* Overview Clickable KPI Card + Embedded 6px Progress Bar */
+.overview-kpi-clickable {
+  cursor: pointer;
+  user-select: none;
+  border-radius: var(--radius-md);
+  outline: none;
+}
+
+.overview-kpi-clickable .geist-kpi-card {
+  height: 100%;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.overview-kpi-clickable:hover .geist-kpi-card {
+  border-color: var(--brand-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.overview-kpi-clickable:focus-visible .geist-kpi-card {
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+}
+
+.overview-kpi-clickable.is-filter-active .geist-kpi-card {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.14);
+}
+
+.overview-kpi-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.overview-kpi-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease, background-color 0.2s ease;
+}
+
+/* Overview Single-Line Merged Toolbar */
+.overview-merged-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.overview-merged-toolbar-left,
+.overview-merged-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 3. Connection Pool Drawer Controls */
+.pool-section-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pool-standby-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.pool-standby-toggle:hover {
+  border-color: var(--brand-border);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* 4. Datasources Page: Compact Driver Strip, Modal Test Result, Flex Metadata Drawer */
+.ds-driver-bar {
+  padding: 7px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.ds-driver-bar-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ds-driver-bar-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.ds-driver-bar-meta {
+  flex-shrink: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ds-test-result-bar {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.ds-test-result-bar.is-success {
+  background: var(--status-green-soft);
+  border-color: var(--status-green-border);
+  color: var(--status-green-text);
+}
+
+.ds-test-result-bar.is-error {
+  background: var(--status-red-soft);
+  border-color: var(--status-red-border);
+  color: var(--status-red-text);
+}
+
+.ds-meta-split {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-meta-left {
+  width: clamp(270px, 32%, 380px);
+  flex-shrink: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-meta-right {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-meta-right .ant-spin-nested-loading,
+.ds-meta-right .ant-spin-container {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ds-meta-col-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+
+/* 5. Dicts Page: Drag & Drop Upload Zone */
+.dict-dropzone {
+  padding: 24px 18px;
+  border-radius: 10px;
+  border: 1.5px dashed var(--border-strong);
+  background: var(--bg-group, #f7f8fb);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.dict-dropzone:hover {
+  border-color: var(--brand-primary);
+  background: var(--bg-hover);
+}
+
+.dict-dropzone.is-dragging {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+}
+
+/* 6. AuditLogs Page: Editing Row Highlight in IP Directory Modal */
+.audit-dir-row-editing > td {
+  background: var(--brand-soft) !important;
+}
+
+.audit-dir-row-editing:hover > td {
+  background: var(--brand-soft) !important;
+}
+
+/* 7. MetaStoreSettingsPage: Sticky Switch Footer & Scrollable DDL Segmented */
+.meta-switch-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 12;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-default);
+  background: rgba(247, 248, 251, 0.95);
+  backdrop-filter: blur(8px);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  box-shadow: 0 -4px 14px rgba(15, 23, 42, 0.05);
+}
+
+.meta-ddl-segmented-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+/* 8. MetaBackupPanel: Switch Vertical Alignment with Input Controls */
+.meta-backup-switch-item .ant-form-item-control-input {
+  min-height: var(--ctrl-h);
+  display: flex;
+  align-items: center;
+}
+
+/* 9. McpHubPage: Compact Safety Banner & Write-Tool Warning */
+.mcp-safety-strip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius-md);
+  background: var(--status-blue-soft);
+  border: 1px solid var(--status-blue-border);
+  color: var(--status-blue-text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.mcp-write-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--status-amber-soft);
+  border: 1px solid var(--status-amber-border);
+  color: var(--status-amber-text);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}

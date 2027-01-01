@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert,
   Button,
   Card,
   Col,
@@ -18,7 +17,10 @@ import {
   message,
 } from 'antd';
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Cpu,
   KeyRound,
@@ -26,6 +28,7 @@ import {
   MessageSquare,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -116,6 +119,7 @@ export default function McpHubPage() {
   const [profileMode, setProfileMode] = useState<'default' | 'readonly'>('default');
   const [transportTab, setTransportTab] = useState<ClientTemplateTab>('streamable-generic');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [safetyExpanded, setSafetyExpanded] = useState(false);
 
   // Online tool test drawer
   const [activeTool, setActiveTool] = useState<McpToolItem | null>(null);
@@ -283,7 +287,7 @@ export default function McpHubPage() {
   }
 
   return (
-    <Space direction="vertical" style={{ width: '100%' }} size={16}>
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
       <PageHeader
         title="AI / MCP 接入中心"
         subtitle={`开放原生 Streamable HTTP 与 SSE 双协议 MCP Server，面向内网 128k 上下文大模型精简聚合 ${data?.toolCount ?? 12} 个高内聚工具，提供界面操作问答导航、全栈只读诊断（极值体检 / 批量体检 / 隐式外键 / 单行 X 光 / 分桶核验）与 128k 深度压缩编排`}
@@ -308,8 +312,8 @@ export default function McpHubPage() {
         }
       />
 
-      {/* KPI Strip */}
-      <div className="geist-kpi-grid">
+      {/* KPI Strip (compact) */}
+      <div className="geist-kpi-grid is-compact">
         <KpiCard
           label="高内聚聚合工具"
           value={data?.toolCount ?? 12}
@@ -343,20 +347,39 @@ export default function McpHubPage() {
         />
       </div>
 
-      {/* Safety Boundaries Alert */}
-      <Alert
-        type="info"
-        showIcon
-        icon={<ShieldCheck size={16} strokeWidth={1.9} style={{ marginTop: 2 }} />}
-        message="安全边界与只读/受控写硬隔离说明"
-        description={
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--fs-xs)' }}>
-            {(data?.safetyBoundaries || []).map((item, idx) => (
-              <div key={idx}>• {item}</div>
-            ))}
+      {/* Compact Safety Boundaries Strip */}
+      <div className="mcp-safety-strip">
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0, flex: 1 }}>
+          <ShieldCheck size={15} strokeWidth={1.9} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontWeight: 600 }}>
+              安全边界与只读/受控写硬隔离：
+              <span style={{ fontWeight: 400, marginLeft: 4 }}>
+                {(data?.safetyBoundaries || [])[0] ||
+                  '仅允许只读诊断与受控配置写，严禁删除数据及触发真实迁移 / DDL / 目标库写入。'}
+              </span>
+            </div>
+            {safetyExpanded && (data?.safetyBoundaries?.length ?? 0) > 1 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginTop: 6 }}>
+                {(data?.safetyBoundaries || []).slice(1).map((item, idx) => (
+                  <div key={idx}>• {item}</div>
+                ))}
+              </div>
+            )}
           </div>
-        }
-      />
+        </div>
+        {(data?.safetyBoundaries?.length ?? 0) > 1 && (
+          <Button
+            size="small"
+            type="link"
+            style={{ padding: 0, height: 'auto', flexShrink: 0, fontSize: 'var(--fs-xs)' }}
+            icon={safetyExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            onClick={() => setSafetyExpanded((v) => !v)}
+          >
+            {safetyExpanded ? '收起' : `查看全部 ${(data?.safetyBoundaries || []).length} 条`}
+          </Button>
+        )}
+      </div>
 
       {/* Config & Quick Connect */}
       <Row gutter={[16, 16]}>
@@ -475,14 +498,14 @@ export default function McpHubPage() {
             }
             style={{ height: '100%' }}
           >
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
               <Segmented
                 size="small"
                 value={profileMode}
                 onChange={(v) => setProfileMode(v as 'default' | 'readonly')}
                 options={[
-                  { value: 'default', label: '标准视图（查+配）' },
-                  { value: 'readonly', label: '纯只读视图' },
+                  { value: 'default', label: '标准 (查+配)' },
+                  { value: 'readonly', label: '纯只读' },
                 ]}
               />
               <Segmented
@@ -490,8 +513,8 @@ export default function McpHubPage() {
                 value={transportTab}
                 onChange={(v) => setTransportTab(v as ClientTemplateTab)}
                 options={[
-                  { value: 'streamable-generic', label: '通用 Streamable HTTP (仅 URL)' },
-                  { value: 'streamable-typed', label: 'IDEA / 显式 type' },
+                  { value: 'streamable-generic', label: '通用 HTTP' },
+                  { value: 'streamable-typed', label: 'IDEA (显式type)' },
                   { value: 'sse', label: 'Legacy SSE' },
                 ]}
               />
@@ -526,7 +549,7 @@ export default function McpHubPage() {
               </div>
 
               <div style={{ position: 'relative' }}>
-                <div className="terminal-box" style={{ maxHeight: 200, padding: '12px 14px', fontSize: 12 }}>
+                <div className="terminal-box" style={{ maxHeight: 200, padding: '12px 14px', fontSize: 'var(--fs-xs)' }}>
                   {clientJsonSnippet}
                 </div>
                 <Button
@@ -540,94 +563,14 @@ export default function McpHubPage() {
               </div>
 
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                提示：通用 MCP 客户端优先选用「通用 Streamable HTTP (仅 URL)」；IDEA 插件或显式校验传输类型的客户端选用「IDEA / 显式 type」；Dify / FastGPT 等旧客户端选用「Legacy SSE」。局域网同事接入请将 <span className="mono">127.0.0.1</span> 替换为本机局域网 IP。
+                提示：通用客户端选「通用 HTTP」；IDEA 插件或显式校验传输类型的客户端选「IDEA (显式type)」；Dify / FastGPT 等旧客户端选「Legacy SSE」。局域网同事接入请将 <span className="mono">127.0.0.1</span> 替换为本机局域网 IP。
               </div>
             </Space>
           </Card>
         </Col>
       </Row>
 
-      {/* High-Frequency Colleague Prompt Examples */}
-      <Card
-        size="small"
-        title={
-          <Space size={6}>
-            <MessageSquare size={14} strokeWidth={1.9} />
-            <span>同事高频提问范例（复制问内网 AI）</span>
-          </Space>
-        }
-        extra={<StatusPill tone="violet">直连 mig_query_ui_guide 精准答疑</StatusPill>}
-      >
-        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 12 }}>
-          接入上方 MCP 后，直接复制以下真实高频场景提问发给内网 AI，即可自动检索最新 Web 界面操作手册并结合当前项目给出精确到「菜单 → 按钮 → 弹窗 → 输入框」的落地指引：
-        </div>
-        <Row gutter={[12, 12]}>
-          {COLLEAGUE_PROMPT_EXAMPLES.map((item) => {
-            const isCopied = copiedKey === `prompt:${item.key}`;
-            return (
-              <Col xs={24} md={12} xl={8} key={item.key}>
-                <div
-                  className="form-section-group"
-                  style={{
-                    height: '100%',
-                    marginBottom: 0,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div
-                        className="form-section-title"
-                        style={{ marginBottom: 4, color: 'var(--text-primary)' }}
-                      >
-                        <span>{item.title}</span>
-                      </div>
-                      <Space size={6} wrap>
-                        <StatusPill tone={item.tone}>{item.badge}</StatusPill>
-                        <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
-                          {item.hint}
-                        </span>
-                      </Space>
-                    </div>
-                    <Button
-                      size="small"
-                      icon={isCopied ? <Check size={12} /> : <Copy size={12} />}
-                      onClick={() => void copyText(`prompt:${item.key}`, item.prompt, '提问范例')}
-                    >
-                      {isCopied ? '已复制' : '复制'}
-                    </Button>
-                  </div>
-                  <div
-                    style={{
-                      flex: 1,
-                      background: 'var(--bg-surface)',
-                      border: '1px solid var(--border-muted)',
-                      borderRadius: 7,
-                      padding: '8px 10px',
-                      fontSize: 'var(--fs-xs)',
-                      color: 'var(--text-secondary)',
-                      lineHeight: 1.6,
-                    }}
-                  >
-                    {item.prompt}
-                  </div>
-                </div>
-              </Col>
-            );
-          })}
-        </Row>
-      </Card>
-
-      {/* Catalog Tabs: Tools / Resources / Prompts / Recent MCP Audits */}
+      {/* Catalog Tabs: Tools / Prompt Examples / Resources / Recent MCP Audits */}
       <Card size="small" styles={{ body: { padding: '0 14px 14px' } }}>
         <Tabs
           items={[
@@ -703,6 +646,98 @@ export default function McpHubPage() {
                     },
                   ]}
                 />
+              ),
+            },
+            {
+              key: 'examples',
+              label: (
+                <Space size={6}>
+                  <MessageSquare size={13} strokeWidth={1.8} />
+                  <span>高频提问范例 ({COLLEAGUE_PROMPT_EXAMPLES.length})</span>
+                </Space>
+              ),
+              children: (
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      marginBottom: 12,
+                    }}
+                  >
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                      接入上方 MCP 后，直接复制以下高频场景提问发给内网 AI，即可检索最新 Web 操作手册并结合当前项目给出精确落地指引：
+                    </span>
+                    <StatusPill tone="violet">直连 mig_query_ui_guide 精准答疑</StatusPill>
+                  </div>
+                  <Row gutter={[12, 12]}>
+                    {COLLEAGUE_PROMPT_EXAMPLES.map((item) => {
+                      const isCopied = copiedKey === `prompt:${item.key}`;
+                      return (
+                        <Col xs={24} md={12} xl={8} key={item.key}>
+                          <div
+                            className="form-section-group"
+                            style={{
+                              height: '100%',
+                              marginBottom: 0,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'flex-start',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div
+                                  className="form-section-title"
+                                  style={{ marginBottom: 4, color: 'var(--text-primary)' }}
+                                >
+                                  <span>{item.title}</span>
+                                </div>
+                                <Space size={6} wrap>
+                                  <StatusPill tone={item.tone}>{item.badge}</StatusPill>
+                                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                                    {item.hint}
+                                  </span>
+                                </Space>
+                              </div>
+                              <Button
+                                size="small"
+                                icon={isCopied ? <Check size={12} /> : <Copy size={12} />}
+                                onClick={() => void copyText(`prompt:${item.key}`, item.prompt, '提问范例')}
+                              >
+                                {isCopied ? '已复制' : '复制'}
+                              </Button>
+                            </div>
+                            <div
+                              style={{
+                                flex: 1,
+                                background: 'var(--bg-surface)',
+                                border: '1px solid var(--border-muted)',
+                                borderRadius: 7,
+                                padding: '8px 10px',
+                                fontSize: 'var(--fs-xs)',
+                                color: 'var(--text-secondary)',
+                                lineHeight: 1.6,
+                              }}
+                            >
+                              {item.prompt}
+                            </div>
+                          </div>
+                        </Col>
+                      );
+                    })}
+                  </Row>
+                </div>
               ),
             },
             {
@@ -840,14 +875,15 @@ export default function McpHubPage() {
                   size="small"
                   rowKey="id"
                   pagination={false}
+                  scroll={{ x: 960 }}
                   dataSource={data?.recentAudits || []}
                   columns={[
                     {
                       title: '时间',
                       dataIndex: 'createdAt',
-                      width: 160,
+                      width: 164,
                       render: (v?: string) => (
-                        <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+                        <span className="mono" style={{ fontSize: 'var(--fs-xs)', whiteSpace: 'nowrap' }}>
                           {v ? v.replace('T', ' ').slice(0, 19) : '-'}
                         </span>
                       ),
@@ -855,32 +891,57 @@ export default function McpHubPage() {
                     {
                       title: '客户端 IP',
                       dataIndex: 'clientIp',
-                      width: 120,
+                      width: 128,
                       render: (v?: string) => <span className="mono">{v || '-'}</span>,
                     },
                     {
                       title: '动作',
                       dataIndex: 'action',
-                      width: 180,
+                      width: 184,
                       render: (v: string) => <StatusPill tone="blue" mono>{v}</StatusPill>,
                     },
                     {
                       title: '对象',
                       dataIndex: 'resourceName',
-                      width: 200,
-                      render: (v?: string) => <span className="mono">{v || '-'}</span>,
+                      width: 190,
+                      ellipsis: true,
+                      render: (v?: string) => (
+                        <Tooltip title={v || '-'}>
+                          <span className="mono">{v || '-'}</span>
+                        </Tooltip>
+                      ),
                     },
                     {
                       title: '结果',
                       dataIndex: 'status',
-                      width: 84,
-                      render: (s: string) => (
-                        <StatusPill tone={s === 'SUCCESS' ? 'green' : 'red'}>{s}</StatusPill>
-                      ),
+                      width: 92,
+                      render: (s: string) => {
+                        const upper = (s || '').toUpperCase();
+                        if (upper === 'SUCCESS') {
+                          return (
+                            <StatusPill tone="green" dot>
+                              成功
+                            </StatusPill>
+                          );
+                        }
+                        if (upper === 'DENIED' || upper === 'ACCESS_DENIED') {
+                          return (
+                            <StatusPill tone="amber" dot>
+                              已拦截
+                            </StatusPill>
+                          );
+                        }
+                        return (
+                          <StatusPill tone="red" dot>
+                            {upper === 'FAILED' ? '失败' : s || '失败'}
+                          </StatusPill>
+                        );
+                      },
                     },
                     {
                       title: '详情 / 报错',
                       dataIndex: 'detailText',
+                      ellipsis: true,
                       render: (d: string, r: { errorMsg?: string }) => (
                         <Tooltip title={r.errorMsg || d}>
                           <span style={{ fontSize: 'var(--fs-xs)', color: r.errorMsg ? 'var(--status-red-text)' : 'var(--text-secondary)' }}>
@@ -901,9 +962,9 @@ export default function McpHubPage() {
       <Drawer
         title={
           activeTool ? (
-            <Space size={8}>
+            <Space size={8} wrap>
               <span className="mono">{activeTool.name}</span>
-              <StatusPill tone={activeTool.accessMode === 'READ' ? 'green' : 'blue'}>
+              <StatusPill tone={activeTool.accessMode === 'READ' ? 'green' : 'amber'}>
                 {activeTool.accessMode === 'READ' ? '纯只读' : '受控配置写'}
               </StatusPill>
             </Space>
@@ -914,21 +975,68 @@ export default function McpHubPage() {
         open={Boolean(activeTool)}
         destroyOnHidden
         onClose={() => setActiveTool(null)}
-        width={640}
+        width="min(680px, 92vw)"
         extra={
-          <Button
-            size="small"
-            type="primary"
-            icon={<Play size={12} strokeWidth={2} />}
-            loading={testing}
-            onClick={() => void handleRunTest()}
-          >
-            执行试调
-          </Button>
+          <Space size={8}>
+            <Segmented
+              size="small"
+              value={profileMode}
+              onChange={(v) => setProfileMode(v as 'default' | 'readonly')}
+              options={[
+                { value: 'default', label: '标准模式' },
+                { value: 'readonly', label: '只读模式' },
+              ]}
+            />
+            {activeTool && activeTool.accessMode !== 'READ' ? (
+              <Popconfirm
+                placement="bottomRight"
+                title="确认执行受控配置写试调？"
+                description={
+                  profileMode === 'readonly'
+                    ? '当前处于「只读模式」，写操作将被服务端拦截并记录审计。确认继续测试？'
+                    : '此操作将按当前 JSON 入参真实修改项目 / 任务 / 字典配置并留痕审计（不会执行迁移或删除）。'
+                }
+                okText="确认执行"
+                cancelText="取消"
+                onConfirm={() => void handleRunTest()}
+              >
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<Play size={12} strokeWidth={2} />}
+                  loading={testing}
+                >
+                  执行试调
+                </Button>
+              </Popconfirm>
+            ) : (
+              <Button
+                size="small"
+                type="primary"
+                icon={<Play size={12} strokeWidth={2} />}
+                loading={testing}
+                onClick={() => void handleRunTest()}
+              >
+                执行试调
+              </Button>
+            )}
+          </Space>
         }
       >
         {activeTool && (
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            {activeTool.accessMode !== 'READ' && (
+              <div className="mcp-write-warning" role="alert">
+                <AlertTriangle size={15} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>受控配置写工具警示：</strong>
+                  {profileMode === 'readonly'
+                    ? '当前试调处于「只读模式」，执行此写工具会被策略拦截并返回拒绝提示；如需真实写入，请先切换为「标准模式」。'
+                    : '执行后将按下方 JSON 入参真实写入元数据配置并记录操作审计日志，请仔细核对项目 / 任务标识与字段内容。'}
+                </div>
+              </div>
+            )}
+
             <div
               className="readonly-field-box"
               style={{
@@ -939,9 +1047,30 @@ export default function McpHubPage() {
             >
               {activeTool.description}
             </div>
+
             <div className="form-section-group" style={{ marginBottom: 0 }}>
-              <div className="form-section-title">
-                JSON 入参（当前试调视图：<span className="mono">{profileMode}</span>）
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <div className="form-section-title" style={{ marginBottom: 0 }}>
+                  JSON 入参（当前视图：<span className="mono">{profileMode === 'readonly' ? '纯只读' : '标准'}</span>）
+                </div>
+                <Button
+                  size="small"
+                  icon={<RotateCcw size={12} strokeWidth={1.8} />}
+                  onClick={() => {
+                    setTestArgsText(JSON.stringify(activeTool.exampleArguments || {}, null, 2));
+                    message.info('已恢复默认示例入参');
+                  }}
+                >
+                  恢复示例入参
+                </Button>
               </div>
               <Input.TextArea
                 className="mono"
@@ -950,11 +1079,33 @@ export default function McpHubPage() {
                 onChange={(e) => setTestArgsText(e.target.value)}
               />
             </div>
+
             <div>
-              <div className="form-section-title" style={{ marginBottom: 6 }}>
-                返回结果
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 6,
+                }}
+              >
+                <div className="form-section-title" style={{ marginBottom: 0 }}>
+                  返回结果
+                </div>
+                <Button
+                  size="small"
+                  disabled={!testOutput}
+                  icon={copiedKey === 'test-output' ? <Check size={12} /> : <Copy size={12} />}
+                  onClick={() => void copyText('test-output', testOutput, '返回结果')}
+                >
+                  {copiedKey === 'test-output' ? '已复制' : '复制返回结果'}
+                </Button>
               </div>
-              <div className="terminal-box" style={{ minHeight: 220, maxHeight: 420, padding: '12px 14px', fontSize: 12 }}>
+              <div
+                className="terminal-box"
+                style={{ minHeight: 220, maxHeight: 420, padding: '12px 14px', fontSize: 'var(--fs-xs)' }}
+              >
                 {testOutput || '// 点击右上角「执行试调」查看实时 JSON 返回结果'}
               </div>
             </div>

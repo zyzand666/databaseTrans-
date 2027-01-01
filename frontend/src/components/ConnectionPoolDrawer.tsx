@@ -1,6 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Drawer, Empty, Popconfirm, Space, Spin, Switch, message } from 'antd';
-import { Activity, Database, HardDrive, RefreshCw, Shield, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Button, Drawer, Empty, Input, Popconfirm, Space, Spin, Switch, message } from 'antd';
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  HardDrive,
+  RefreshCw,
+  Search,
+  Shield,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionPoolItem, ConnectionPoolsSnapshot } from '../types/migrator';
 import { StatusPill, type PillTone } from './ui/GeistUI';
@@ -51,7 +61,7 @@ function PoolBar({ item }: { item: ConnectionPoolItem }) {
       {idlePct > 0 && (
         <div
           className="pool-stacked-seg"
-          style={{ width: `${idlePct}%`, background: '#93c5fd' }}
+          style={{ width: `${idlePct}%`, background: 'var(--pool-idle-bar, #93c5fd)' }}
         />
       )}
     </div>
@@ -67,12 +77,25 @@ export default function ConnectionPoolDrawer({
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [evictingId, setEvictingId] = useState<string | null>(null);
+  const [searchKeyword, setSearchKeyword] = useState('');
+  const [showStandby, setShowStandby] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState('');
+
+  const stampRefreshedNow = () => {
+    const now = new Date();
+    setLastRefreshedAt(
+      `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(
+        now.getSeconds()
+      ).padStart(2, '0')}`
+    );
+  };
 
   const fetchPools = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
       const snap = await api.getConnectionPools();
       setData(snap);
+      stampRefreshedNow();
     } catch (e: unknown) {
       if (!silent) {
         message.error(e instanceof Error ? e.message : '加载连接池状态失败');
@@ -103,6 +126,7 @@ export default function ConnectionPoolDrawer({
     try {
       const next = await api.evictConnectionPool(item.datasourceId);
       setData(next);
+      stampRefreshedNow();
       message.success(`已释放「${item.name}」连接池，下次查询时将自动懒加载重建`);
       onPoolChanged?.();
       window.dispatchEvent(new CustomEvent('db-migrator:pools-changed'));
@@ -116,8 +140,21 @@ export default function ConnectionPoolDrawer({
   const summary = data?.summary;
   const ctrl = data?.controlPlane;
   const dsList = data?.datasources || [];
-  const activeDsPools = dsList.filter((d) => d.initialized);
-  const idleDsPools = dsList.filter((d) => !d.initialized);
+  const filteredDsList = useMemo(() => {
+    const q = searchKeyword.trim().toLowerCase();
+    if (!q) return dsList;
+    return dsList.filter(
+      (d) =>
+        (d.name || '').toLowerCase().includes(q) ||
+        (d.dbType || '').toLowerCase().includes(q) ||
+        (d.host || '').toLowerCase().includes(q) ||
+        (d.schema || '').toLowerCase().includes(q) ||
+        (d.poolName || '').toLowerCase().includes(q)
+    );
+  }, [dsList, searchKeyword]);
+  const activeDsPools = filteredDsList.filter((d) => d.initialized);
+  const idleDsPools = filteredDsList.filter((d) => !d.initialized);
+  const standbyExpanded = showStandby || (Boolean(searchKeyword.trim()) && idleDsPools.length > 0);
 
   const renderPoolCard = (item: ConnectionPoolItem, isControlPlane: boolean) => {
     const roleInfo = ROLE_META[item.role || ''] || { label: item.role || '通用库', tone: 'neutral' as PillTone };
@@ -233,7 +270,7 @@ export default function ConnectionPoolDrawer({
           )}
         </div>
       }
-      width={680}
+      width="min(720px, 92vw)"
       open={open}
       onClose={onClose}
       destroyOnHidden={false}
@@ -337,7 +374,7 @@ export default function ConnectionPoolDrawer({
                 活跃使用中
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <span className="pool-legend-dot" style={{ background: '#93c5fd' }} />
+                <span className="pool-legend-dot" style={{ background: 'var(--pool-idle-bar, #93c5fd)' }} />
                 池内空闲
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -350,7 +387,7 @@ export default function ConnectionPoolDrawer({
               </span>
             </Space>
             <span className="mono" style={{ color: 'var(--text-subtle)' }}>
-              HikariCP MXBean · 零查询开销
+              {lastRefreshedAt ? `上次刷新 ${lastRefreshedAt} · ` : ''}HikariCP MXBean
             </span>
           </div>
 
@@ -372,31 +409,70 @@ export default function ConnectionPoolDrawer({
 
           {/* 业务数据源连接池 */}
           <div className="form-section-group" style={{ marginBottom: 0 }}>
-            <div className="form-section-title" style={{ marginBottom: 10 }}>
-              <Database size={13} strokeWidth={1.8} />
-              <span>业务数据源连接池（已激活 {activeDsPools.length} / 总计 {dsList.length}）</span>
+            <div className="pool-section-toolbar">
+              <div className="form-section-title" style={{ marginBottom: 0 }}>
+                <Database size={13} strokeWidth={1.8} />
+                <span>
+                  业务数据源连接池（已激活 {dsList.filter((d) => d.initialized).length} / 总计 {dsList.length}）
+                </span>
+              </div>
+              {dsList.length > 0 && (
+                <Space size={8} wrap>
+                  <Input
+                    size="small"
+                    allowClear
+                    style={{ width: 200 }}
+                    prefix={<Search size={12} color="var(--text-subtle)" />}
+                    placeholder="按数据源名 / 类型筛选..."
+                    value={searchKeyword}
+                    onChange={(e) => setSearchKeyword(e.target.value)}
+                  />
+                  {idleDsPools.length > 0 && (
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        fontSize: 'var(--fs-xs)',
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <Switch size="small" checked={standbyExpanded} onChange={setShowStandby} />
+                      <span>展开待机池 ({idleDsPools.length})</span>
+                    </label>
+                  )}
+                </Space>
+              )}
             </div>
             {dsList.length === 0 ? (
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚未配置任何业务数据源" />
+            ) : filteredDsList.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未匹配到符合条件的数据源连接池" />
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {activeDsPools.map((item) => renderPoolCard(item, false))}
                 {idleDsPools.length > 0 && (
                   <>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        fontSize: 'var(--fs-xs)',
-                        color: 'var(--text-subtle)',
-                        marginTop: activeDsPools.length > 0 ? 4 : 0,
-                      }}
+                    <button
+                      type="button"
+                      className="pool-standby-toggle"
+                      aria-expanded={standbyExpanded}
+                      onClick={() => setShowStandby((v) => !v)}
                     >
-                      <Shield size={12} strokeWidth={1.8} />
-                      <span>以下 {idleDsPools.length} 个数据源尚未建池（按需懒加载，不占用连接资源）</span>
-                    </div>
-                    {idleDsPools.map((item) => renderPoolCard(item, false))}
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {standbyExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <Shield size={12} strokeWidth={1.8} />
+                        <span>
+                          未初始化 / 待机连接池（{idleDsPools.length} 个，按需懒加载不占用连接）
+                        </span>
+                      </span>
+                      <span style={{ color: 'var(--brand-text)', fontWeight: 500 }}>
+                        {standbyExpanded ? '收起' : '展开查看'}
+                      </span>
+                    </button>
+                    {standbyExpanded && idleDsPools.map((item) => renderPoolCard(item, false))}
                   </>
                 )}
               </div>

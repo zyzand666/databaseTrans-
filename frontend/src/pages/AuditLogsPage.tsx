@@ -332,6 +332,9 @@ export default function AuditLogsPage() {
   const handleOpenDirectoryModal = () => {
     setDirModalOpen(true);
     setDirTab('list');
+    setDirSearch('');
+    setImportText('');
+    setImportMode('MERGE');
     setEditingOriginalIp(null);
     setEditIp('');
     setEditName('');
@@ -418,11 +421,7 @@ export default function AuditLogsPage() {
     }
   };
 
-  const handleImportOperatorsText = async () => {
-    if (!importText.trim()) {
-      message.warning('请粘贴需要导入的姓名与 IP 名单');
-      return;
-    }
+  const executeImportOperatorsText = async () => {
     setDirSaving(true);
     try {
       const res = await api.importAuditOperatorsText({ text: importText, mode: importMode });
@@ -441,6 +440,25 @@ export default function AuditLogsPage() {
     } finally {
       setDirSaving(false);
     }
+  };
+
+  const handleImportOperatorsText = async () => {
+    if (!importText.trim()) {
+      message.warning('请粘贴需要导入的姓名与 IP 名单');
+      return;
+    }
+    if (importMode === 'REPLACE') {
+      Modal.confirm({
+        title: '高危确认：全量覆盖现有人员 IP 映射名单？',
+        content: `当前已配置 ${dirData?.totalCount ?? 0} 位同事的 IP 映射，选择「全量覆盖 (REPLACE)」将清空原有全部映射，仅保留本次粘贴解析出的名单。确认继续？`,
+        okText: '确认全量覆盖',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => executeImportOperatorsText(),
+      });
+      return;
+    }
+    await executeImportOperatorsText();
   };
 
   const handleResetOperators = async () => {
@@ -631,7 +649,7 @@ export default function AuditLogsPage() {
     a.download = `audit_logs_${nowTag}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    message.success(`已导出 ${records.length} 条审计日志 CSV`);
+    message.success(`已导出当前页 ${records.length} 条 / 共匹配 ${total.toLocaleString()} 条`);
   };
 
   const handleCopyDetail = async (r: MigAuditLog) => {
@@ -699,13 +717,15 @@ export default function AuditLogsPage() {
             >
               人员 IP 映射
             </Button>
-            <Button
-              icon={<Download size={14} strokeWidth={1.8} />}
-              disabled={records.length === 0}
-              onClick={handleExportCsv}
-            >
-              导出 CSV
-            </Button>
+            <Tooltip title="导出当前页展示的审计日志为 UTF-8 CSV 文件（如需更多记录可调整分页大小）">
+              <Button
+                icon={<Download size={14} strokeWidth={1.8} />}
+                disabled={records.length === 0}
+                onClick={handleExportCsv}
+              >
+                导出当前页 CSV
+              </Button>
+            </Tooltip>
             <Button
               icon={<RefreshCw size={14} strokeWidth={1.8} />}
               onClick={() => loadLogs(page, pageSize, appliedFilters, appliedTimeRange)}
@@ -716,10 +736,11 @@ export default function AuditLogsPage() {
         }
       />
 
-      <Card size="small" style={{ marginBottom: 14 }}>
-        <Row gutter={[12, 10]} align="middle">
+      <Card size="small" style={{ marginBottom: 12 }}>
+        <Row gutter={[8, 8]} align="middle">
           <Col xs={24} sm={12} lg={5}>
             <Input
+              size="small"
               allowClear
               placeholder="姓名或终端 IP（如 苏鑫哲 / 99.6.）"
               value={draftFilters.clientIp}
@@ -736,6 +757,7 @@ export default function AuditLogsPage() {
           </Col>
           <Col xs={24} sm={12} lg={5}>
             <Select
+              size="small"
               allowClear
               style={{ width: '100%' }}
               listHeight={400}
@@ -760,6 +782,7 @@ export default function AuditLogsPage() {
           </Col>
           <Col xs={24} sm={12} lg={5}>
             <Select
+              size="small"
               allowClear
               showSearch
               style={{ width: '100%' }}
@@ -785,6 +808,7 @@ export default function AuditLogsPage() {
           </Col>
           <Col xs={24} sm={12} lg={4}>
             <Select
+              size="small"
               allowClear
               style={{ width: '100%' }}
               placeholder="执行结果"
@@ -802,6 +826,7 @@ export default function AuditLogsPage() {
           </Col>
           <Col xs={24} sm={12} lg={5}>
             <Input
+              size="small"
               allowClear
               placeholder="搜索姓名、对象名称或详情关键词"
               value={draftFilters.keyword}
@@ -818,6 +843,7 @@ export default function AuditLogsPage() {
           </Col>
           <Col xs={24} sm={16} lg={10}>
             <DatePicker.RangePicker
+              size="small"
               showTime
               allowClear
               style={{ width: '100%' }}
@@ -832,6 +858,7 @@ export default function AuditLogsPage() {
           <Col xs={24} sm={8} lg={14} style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <Space size={6}>
               <Button
+                size="small"
                 type="primary"
                 icon={<Search size={13} strokeWidth={2} />}
                 onClick={handleSearch}
@@ -839,6 +866,7 @@ export default function AuditLogsPage() {
                 查询
               </Button>
               <Button
+                size="small"
                 icon={<RotateCcw size={13} strokeWidth={1.8} />}
                 onClick={handleReset}
               >
@@ -1133,9 +1161,16 @@ export default function AuditLogsPage() {
         }
         open={dirModalOpen}
         onCancel={() => setDirModalOpen(false)}
-        width={680}
-        style={{ top: 48 }}
-        destroyOnClose
+        width="min(720px, 94vw)"
+        centered
+        destroyOnHidden
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 220px)',
+            overflowY: 'auto',
+            paddingRight: 4,
+          },
+        }}
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <Popconfirm
@@ -1242,6 +1277,7 @@ export default function AuditLogsPage() {
                     rowKey="ip"
                     loading={dirLoading}
                     dataSource={filteredDirectoryEntries}
+                    rowClassName={(record) => (editingOriginalIp === record.ip ? 'audit-dir-row-editing' : '')}
                     pagination={{
                       pageSize: 6,
                       size: 'small',
@@ -1251,7 +1287,7 @@ export default function AuditLogsPage() {
                       {
                         title: '姓名',
                         dataIndex: 'name',
-                        width: 140,
+                        width: 130,
                         render: (v: string) => (
                           <span style={{ fontWeight: 500, color: 'var(--text-primary)' }}>{v}</span>
                         ),
@@ -1259,7 +1295,7 @@ export default function AuditLogsPage() {
                       {
                         title: '终端 IP',
                         dataIndex: 'ip',
-                        width: 180,
+                        width: 168,
                         render: (v: string) => (
                           <StatusPill tone="neutral" mono>
                             {v}
@@ -1269,7 +1305,7 @@ export default function AuditLogsPage() {
                       {
                         title: '来源',
                         dataIndex: 'builtIn',
-                        width: 96,
+                        width: 88,
                         render: (builtIn: boolean) => (
                           <StatusPill tone={builtIn ? 'neutral' : 'blue'}>
                             {builtIn ? '内置' : '自定义'}
@@ -1278,13 +1314,14 @@ export default function AuditLogsPage() {
                       },
                       {
                         title: '操作',
-                        width: 120,
+                        width: 148,
                         align: 'right',
                         render: (_: unknown, record: AuditOperatorEntry) => (
-                          <Space size={4}>
+                          <Space size={4} style={{ whiteSpace: 'nowrap' }}>
                             <Button
                               type="link"
                               size="small"
+                              style={{ padding: '0 4px' }}
                               icon={<Pencil size={12} strokeWidth={1.8} />}
                               onClick={() => {
                                 setEditingOriginalIp(record.ip);
@@ -1304,6 +1341,7 @@ export default function AuditLogsPage() {
                                 type="link"
                                 size="small"
                                 danger
+                                style={{ padding: '0 4px' }}
                                 icon={<Trash2 size={12} strokeWidth={1.8} />}
                               >
                                 删除

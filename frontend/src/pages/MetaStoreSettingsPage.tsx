@@ -234,6 +234,16 @@ export default function MetaStoreSettingsPage() {
     setFormDirty(dirty);
   };
 
+  useEffect(() => {
+    if (!formDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [formDirty]);
+
   const reusedDatasource = useMemo(
     () => (copyFromDsId ? datasources.find((d) => d.id === copyFromDsId) : undefined),
     [copyFromDsId, datasources]
@@ -919,7 +929,7 @@ export default function MetaStoreSettingsPage() {
               style={{
                 padding: '6px 9px',
                 marginTop: 2,
-                fontSize: 12,
+                fontSize: 'var(--fs-xs)',
               }}
             >
               <Tooltip title={status?.configFilePath || './data/meta-store.json'}>
@@ -1057,7 +1067,7 @@ export default function MetaStoreSettingsPage() {
                         >
                           {totalRows.toLocaleString()}
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginTop: 2 }}>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
                           覆盖 {tableCount} 张 MIGZYZ_* 表
                         </div>
                       </div>
@@ -1080,7 +1090,7 @@ export default function MetaStoreSettingsPage() {
                         >
                           {status?.tablePrefix || 'MIGZYZ_'}*
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-subtle)', marginTop: 2 }}>
+                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
                           基线冻结 + 幂等增量升级
                         </div>
                       </div>
@@ -1114,7 +1124,7 @@ export default function MetaStoreSettingsPage() {
                         <div
                           className="mono"
                           style={{
-                            fontSize: 12,
+                            fontSize: 'var(--fs-xs)',
                             color: 'var(--text-subtle)',
                             marginTop: 4,
                             overflow: 'hidden',
@@ -1593,18 +1603,32 @@ export default function MetaStoreSettingsPage() {
                     />
                   </div>
                 </div>
+              </section>
 
-                <div
-                  style={{
-                    padding: '14px 20px',
-                    borderTop: '1px solid var(--border-default)',
-                    background: 'var(--bg-group, #f7f8fb)',
-                    display: 'flex',
-                    justifyContent: 'flex-end',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                  }}
-                >
+              {/* Sticky Bottom Action Bar for Switch Tab */}
+              <div
+                className="meta-switch-sticky-bar"
+                style={{
+                  border: '1px solid var(--border-default)',
+                  borderRadius: 'var(--radius-lg)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                  {dangerArmed ? (
+                    <StatusPill tone="red" dot>
+                      高危：将先清空目标库 MIGZYZ_* 表
+                    </StatusPill>
+                  ) : formDirty ? (
+                    <StatusPill tone="amber" dot>
+                      有未提交切换配置
+                    </StatusPill>
+                  ) : (
+                    <span>
+                      目标模式：{storageType === 'EMBEDDED_H2' ? '本地内嵌 H2 文件库' : '外部关系型数据库'}
+                    </span>
+                  )}
+                </div>
+                <Space size={8} wrap>
                   <Button
                     icon={<PlugZap size={14} strokeWidth={1.8} />}
                     loading={testing}
@@ -1623,8 +1647,8 @@ export default function MetaStoreSettingsPage() {
                   >
                     {dangerArmed ? '清空覆盖并热切换存储库' : '一键建表、迁移数据并切换'}
                   </Button>
-                </div>
-              </section>
+                </Space>
+              </div>
 
               {switchResult && (
                 <section className="settings-panel">
@@ -1772,6 +1796,8 @@ export default function MetaStoreSettingsPage() {
                     dataIndex: 'rowCount',
                     width: 170,
                     align: 'right',
+                    sorter: (a, b) => (a.rowCount || 0) - (b.rowCount || 0),
+                    sortDirections: ['descend', 'ascend'],
                     render: (v: number) => {
                       const pct = v > 0 ? Math.max(4, Math.round((v / maxTableRows) * 100)) : 0;
                       return (
@@ -1858,24 +1884,26 @@ export default function MetaStoreSettingsPage() {
                       <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
                         数据库方言版本
                       </div>
-                      <Segmented
-                        value={ddlDbType}
-                        onChange={(val) => {
-                          const next = String(val);
-                          setDdlDbType(next);
-                          const nextSc = DB_TYPE_TEMPLATES[next]?.defaultSchema ?? '';
-                          setDdlSchema(nextSc);
-                          void fetchDdlPreview(next, nextSc);
-                        }}
-                        options={[
-                          { value: 'DM8', label: '达梦 DM8 版' },
-                          { value: 'OPENGAUSS', label: 'openGauss / GaussDB 版' },
-                          { value: 'POSTGRESQL', label: 'PostgreSQL' },
-                          { value: 'MYSQL', label: 'MySQL' },
-                          { value: 'ORACLE', label: 'Oracle' },
-                          { value: 'H2', label: 'H2' },
-                        ]}
-                      />
+                      <div className="meta-ddl-segmented-wrap">
+                        <Segmented
+                          value={ddlDbType}
+                          onChange={(val) => {
+                            const next = String(val);
+                            setDdlDbType(next);
+                            const nextSc = DB_TYPE_TEMPLATES[next]?.defaultSchema ?? '';
+                            setDdlSchema(nextSc);
+                            void fetchDdlPreview(next, nextSc);
+                          }}
+                          options={[
+                            { value: 'DM8', label: '达梦 DM8 版' },
+                            { value: 'OPENGAUSS', label: 'openGauss / GaussDB 版' },
+                            { value: 'POSTGRESQL', label: 'PostgreSQL' },
+                            { value: 'MYSQL', label: 'MySQL' },
+                            { value: 'ORACLE', label: 'Oracle' },
+                            { value: 'H2', label: 'H2' },
+                          ]}
+                        />
+                      </div>
                     </div>
 
                     <Row gutter={16} align="bottom">
@@ -1927,7 +1955,8 @@ export default function MetaStoreSettingsPage() {
                 <div
                   className="terminal-box"
                   style={{
-                    maxHeight: 520,
+                    minHeight: 240,
+                    maxHeight: 'calc(100vh - 440px)',
                     overflowY: 'auto',
                     whiteSpace: 'pre',
                     lineHeight: 1.55,

@@ -6,6 +6,7 @@ import {
   Col,
   Descriptions,
   Drawer,
+  Dropdown,
   Form,
   Input,
   InputNumber,
@@ -21,7 +22,10 @@ import {
   message,
 } from 'antd';
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
+  ChevronDown,
   Copy,
   Database,
   Eraser,
@@ -83,6 +87,13 @@ export default function DatasourcesPage() {
   const [batchTestProgress, setBatchTestProgress] = useState<{ done: number; total: number } | null>(null);
   const [saving, setSaving] = useState(false);
   const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
+  const [modalTestResult, setModalTestResult] = useState<{
+    success: boolean;
+    summary: string;
+    detail?: string;
+    testedAt: string;
+  } | null>(null);
+  const [copiedTestErr, setCopiedTestErr] = useState(false);
   const [form] = Form.useForm();
   const sshEnabled = Form.useWatch('sshEnabled', form) as boolean | undefined;
   const sshAuthType = Form.useWatch('sshAuthType', form) as string | undefined;
@@ -103,7 +114,10 @@ export default function DatasourcesPage() {
   const [tables, setTables] = useState<TableSummary[]>([]);
   const [tableKeyword, setTableKeyword] = useState('');
   const [tableLoading, setTableLoading] = useState(false);
+  const [metaTablePage, setMetaTablePage] = useState(1);
+  const [metaTablePageSize, setMetaTablePageSize] = useState(50);
   const [inspectedTable, setInspectedTable] = useState<TableMeta | null>(null);
+  const [columnKeyword, setColumnKeyword] = useState('');
   const [inspectLoading, setInspectLoading] = useState(false);
   const inspectReqSeqRef = useRef(0);
   const testedStateRef = useRef<{ fingerprint: string; status: 'SUCCESS' | 'FAILED' } | null>(null);
@@ -238,6 +252,19 @@ export default function DatasourcesPage() {
     );
   }, [tables, tableKeyword]);
 
+  const filteredInspectedColumns = useMemo(() => {
+    const cols = inspectedTable?.columns || [];
+    const q = columnKeyword.trim().toLowerCase();
+    if (!q) return cols;
+    return cols.filter(
+      (c) =>
+        (c.name || '').toLowerCase().includes(q) ||
+        (c.comment || '').toLowerCase().includes(q) ||
+        (c.nativeType || '').toLowerCase().includes(q) ||
+        (c.canonicalType || '').toLowerCase().includes(q)
+    );
+  }, [inspectedTable, columnKeyword]);
+
   const handleReloadDrivers = async () => {
     setReloadingDrivers(true);
     try {
@@ -253,6 +280,8 @@ export default function DatasourcesPage() {
 
   const openCreate = () => {
     setEditing(null);
+    setModalTestResult(null);
+    setCopiedTestErr(false);
     testedStateRef.current = null;
     form.resetFields();
     const defaultDialect =
@@ -296,6 +325,8 @@ export default function DatasourcesPage() {
 
   const openEdit = (record: MigDatasource) => {
     setEditing(record);
+    setModalTestResult(null);
+    setCopiedTestErr(false);
     testedStateRef.current = null;
     form.resetFields();
     let sshObj: Record<string, unknown> = {};
@@ -406,6 +437,11 @@ export default function DatasourcesPage() {
       return;
     }
     setTesting(true);
+    setCopiedTestErr(false);
+    const now = new Date();
+    const testedAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(
+      now.getSeconds()
+    ).padStart(2, '0')}`;
     try {
       const payload = buildPayloadWithSsh(vals);
       const res = await api.testDatasource({ ...payload, id: editing?.id });
@@ -417,12 +453,25 @@ export default function DatasourcesPage() {
       if (res.success) {
         const product = res.databaseProduct || res.dbProduct || '数据库';
         const rawVer = res.databaseVersion || res.dbVersion || '';
-        const shortVer = rawVer.split('\n')[0].slice(0, 64);
+        const shortVer = rawVer.split('\n')[0].slice(0, 80);
+        const summaryText = `${res.message || '连接成功'} · ${product}${shortVer ? ` (${shortVer})` : ''} · 耗时 ${res.elapsedMs}ms`;
+        setModalTestResult({
+          success: true,
+          summary: summaryText,
+          testedAt,
+        });
         message.success(
           `${res.message || '连接成功'}！${product}${shortVer ? ` · ${shortVer}` : ''} (${res.elapsedMs}ms)`
         );
       } else {
-        message.error(`连接失败：${res.message}`);
+        const errMsg = res.message || '无法建立数据库连接';
+        setModalTestResult({
+          success: false,
+          summary: '连通性测试失败',
+          detail: errMsg,
+          testedAt,
+        });
+        message.error(`连接失败：${errMsg}`);
       }
       if (editing?.id) {
         const nowIso = new Date().toISOString();
@@ -434,7 +483,14 @@ export default function DatasourcesPage() {
         await reloadDatasourcesOnly();
       }
     } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '测试失败');
+      const errMsg = e instanceof Error ? e.message : '测试失败';
+      setModalTestResult({
+        success: false,
+        summary: '连通性测试异常',
+        detail: errMsg,
+        testedAt,
+      });
+      message.error(errMsg);
     } finally {
       setTesting(false);
     }
@@ -606,9 +662,11 @@ export default function DatasourcesPage() {
     setSchemas(initialDefault ? [initialDefault] : []);
     setSelectedSchema(initialDefault);
     setInspectedTable(null);
+    setColumnKeyword('');
     setInspectLoading(false);
     setTables([]);
     setTableKeyword('');
+    setMetaTablePage(1);
     setTableLoading(true);
     try {
       if (initialDefault) {
@@ -656,6 +714,8 @@ export default function DatasourcesPage() {
     inspectReqSeqRef.current += 1;
     setSelectedSchema(schema);
     setInspectedTable(null);
+    setColumnKeyword('');
+    setMetaTablePage(1);
     setInspectLoading(false);
     setTableLoading(true);
     try {
@@ -752,6 +812,7 @@ export default function DatasourcesPage() {
   const handleInspectTable = async (tableName: string) => {
     if (!metaDrawerDs) return;
     const reqSeq = ++inspectReqSeqRef.current;
+    setColumnKeyword('');
     setInspectLoading(true);
     try {
       const meta = await api.inspectTable(metaDrawerDs.id, tableName, selectedSchema);
@@ -789,23 +850,33 @@ export default function DatasourcesPage() {
                 ? `测试中 (${batchTestProgress.done}/${batchTestProgress.total})`
                 : '批量测试全部连接'}
             </Button>
-            <Tooltip title="一键清空平台所有数据源的元数据缓存与关联分析缓存">
-              <Button
-                icon={<Eraser size={14} strokeWidth={1.8} />}
-                loading={refreshingAllCache}
-                disabled={datasources.length === 0}
-                onClick={() => void handleRefreshAllCaches()}
-              >
-                清空全部库缓存
-              </Button>
-            </Tooltip>
-            <Button
-              icon={<FolderCog size={14} strokeWidth={1.8} />}
-              loading={reloadingDrivers}
-              onClick={handleReloadDrivers}
+            <Dropdown
+              menu={{
+                items: [
+                  {
+                    key: 'clear-all-cache',
+                    label: refreshingAllCache ? '正在清空全部库缓存...' : '清空全部库缓存',
+                    icon: <Eraser size={14} strokeWidth={1.8} />,
+                    disabled: datasources.length === 0 || refreshingAllCache,
+                    onClick: () => void handleRefreshAllCaches(),
+                  },
+                  {
+                    key: 'reload-drivers',
+                    label: reloadingDrivers ? '正在扫描扩展驱动...' : '扫描扩展驱动',
+                    icon: <FolderCog size={14} strokeWidth={1.8} />,
+                    disabled: reloadingDrivers,
+                    onClick: () => void handleReloadDrivers(),
+                  },
+                ],
+              }}
             >
-              扫描扩展驱动
-            </Button>
+              <Button loading={refreshingAllCache || reloadingDrivers}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span>更多维护</span>
+                  <ChevronDown size={13} strokeWidth={1.9} />
+                </span>
+              </Button>
+            </Dropdown>
             <Button
               icon={<RefreshCw size={14} strokeWidth={1.8} />}
               onClick={() => loadAll(true)}
@@ -824,21 +895,18 @@ export default function DatasourcesPage() {
       />
 
       {drivers && (
-        <div
-          className="geist-card"
-          style={{
-            padding: '12px 16px',
-            marginBottom: 16,
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-primary)' }}>
-              已支持的数据库类型
+        <div className="geist-card ds-driver-bar">
+          <div className="ds-driver-bar-pills">
+            <span
+              style={{
+                fontSize: 'var(--fs-xs)',
+                fontWeight: 600,
+                color: 'var(--text-secondary)',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              支持方言
             </span>
             {drivers.dialects.map((d) => (
               <StatusPill key={d.dbType} tone={d.builtInDriver ? 'blue' : 'neutral'} mono>
@@ -846,13 +914,15 @@ export default function DatasourcesPage() {
               </StatusPill>
             ))}
           </div>
-          <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
-            扩展驱动目录 <span className="code-inline">{drivers.driversDir.replace(/\\/g, '/')}</span> · 已发现{' '}
-            <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-              {drivers.externalDrivers.length}
-            </span>{' '}
-            个驱动包
-          </div>
+          <Tooltip title={`外置驱动目录：${drivers.driversDir.replace(/\\/g, '/')}`}>
+            <div className="ds-driver-bar-meta">
+              扩展驱动{' '}
+              <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                {drivers.externalDrivers.length}
+              </span>{' '}
+              个 · <span className="code-inline">./drivers/</span>
+            </div>
+          </Tooltip>
         </div>
       )}
 
@@ -960,9 +1030,10 @@ export default function DatasourcesPage() {
           }
         >
           <Table
+            size="small"
             rowKey="id"
             loading={loading}
-            scroll={{ x: 1372 }}
+            scroll={{ x: 1260 }}
             dataSource={filteredDatasources}
             pagination={{
               defaultPageSize: 10,
@@ -1184,7 +1255,7 @@ export default function DatasourcesPage() {
               },
               {
                 title: '操作',
-                width: 372,
+                width: 276,
                 fixed: 'right',
                 align: 'right',
                 render: (_: unknown, r: MigDatasource) => (
@@ -1214,9 +1285,7 @@ export default function DatasourcesPage() {
                         loading={refreshingCacheRowId === r.id}
                         icon={<RotateCcw size={13} strokeWidth={1.8} />}
                         onClick={() => void handleRefreshRowCache(r)}
-                      >
-                        刷缓存
-                      </Button>
+                      />
                     </Tooltip>
                     <Tooltip title="编辑数据库连接">
                       <Button
@@ -1263,26 +1332,108 @@ export default function DatasourcesPage() {
       <Modal
         title={editing ? '编辑数据库连接' : '新增数据库连接'}
         open={modalOpen}
+        centered
+        maskClosable={false}
         destroyOnHidden
-        onCancel={() => setModalOpen(false)}
-        width={740}
-        footer={[
-          <Button
-            key="test"
-            icon={<PlugZap size={14} strokeWidth={1.8} />}
-            loading={testing}
-            onClick={handleTest}
-          >
-            一键测试连通性
-          </Button>,
-          <Button key="cancel" onClick={() => setModalOpen(false)}>
-            取消
-          </Button>,
-          <Button key="save" type="primary" loading={saving} onClick={handleSave}>
-            保存
-          </Button>,
-        ]}
+        onCancel={() => {
+          setModalOpen(false);
+          setModalTestResult(null);
+        }}
+        width="min(760px, 94vw)"
+        styles={{
+          body: {
+            maxHeight: 'calc(100vh - 200px)',
+            overflowY: 'auto',
+            paddingRight: 4,
+          },
+        }}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+            <Button
+              key="test"
+              icon={<PlugZap size={14} strokeWidth={1.8} />}
+              loading={testing}
+              onClick={handleTest}
+            >
+              一键测试连通性
+            </Button>
+            <Space size={8}>
+              <Button
+                key="cancel"
+                onClick={() => {
+                  setModalOpen(false);
+                  setModalTestResult(null);
+                }}
+              >
+                取消
+              </Button>
+              <Button key="save" type="primary" loading={saving} onClick={handleSave}>
+                保存
+              </Button>
+            </Space>
+          </div>
+        }
       >
+        {modalTestResult && (
+          <div
+            className={`ds-test-result-bar ${modalTestResult.success ? 'is-success' : 'is-error'}`}
+            role="status"
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0, flex: 1 }}>
+              {modalTestResult.success ? (
+                <CheckCircle2 size={15} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+              ) : (
+                <AlertCircle size={15} strokeWidth={2} style={{ flexShrink: 0, marginTop: 2 }} />
+              )}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 600 }}>
+                  {modalTestResult.summary}
+                  <span className="mono" style={{ fontWeight: 400, opacity: 0.8, marginLeft: 8 }}>
+                    {modalTestResult.testedAt}
+                  </span>
+                </div>
+                {modalTestResult.detail && (
+                  <div
+                    className="mono"
+                    style={{
+                      marginTop: 4,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      userSelect: 'text',
+                    }}
+                  >
+                    {modalTestResult.detail}
+                  </div>
+                )}
+              </div>
+            </div>
+            <Space size={4} style={{ flexShrink: 0 }}>
+              {!modalTestResult.success && modalTestResult.detail && (
+                <Button
+                  size="small"
+                  icon={copiedTestErr ? <Check size={12} /> : <Copy size={12} />}
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(modalTestResult.detail || '');
+                    if (ok) {
+                      setCopiedTestErr(true);
+                      message.success('已复制错误信息');
+                      window.setTimeout(() => setCopiedTestErr(false), 1800);
+                    }
+                  }}
+                >
+                  {copiedTestErr ? '已复制' : '复制错误'}
+                </Button>
+              )}
+              <Button
+                size="small"
+                type="text"
+                aria-label="关闭测试结果提示"
+                icon={<X size={13} />}
+                onClick={() => setModalTestResult(null)}
+              />
+            </Space>
+          </div>
+        )}
         <Form form={form} layout="vertical" onValuesChange={handleFormValuesChange}>
           <div className="form-section-group">
             <div className="form-section-title">基础标识与用途</div>
@@ -1545,9 +1696,19 @@ export default function DatasourcesPage() {
         onClose={() => {
           inspectReqSeqRef.current += 1;
           setMetaDrawerDs(null);
+          setColumnKeyword('');
           setInspectLoading(false);
         }}
         width="min(1440px, 92vw)"
+        styles={{
+          body: {
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            overflow: 'hidden',
+            padding: '14px 18px',
+          },
+        }}
       >
         <div
           className="editor-sub-panel"
@@ -1557,11 +1718,12 @@ export default function DatasourcesPage() {
             justifyContent: 'space-between',
             flexWrap: 'wrap',
             gap: 10,
-            marginBottom: 16,
-            padding: '10px 14px',
+            marginBottom: 12,
+            padding: '9px 14px',
             background: 'var(--bg-group, #f7f8fb)',
             border: '1px solid var(--border-default)',
             borderRadius: 10,
+            flexShrink: 0,
           }}
         >
           <Space size={10} wrap>
@@ -1606,19 +1768,32 @@ export default function DatasourcesPage() {
             prefix={<Search size={13} color="var(--text-subtle)" />}
             placeholder="快速筛选表名或表注释..."
             value={tableKeyword}
-            onChange={(e) => setTableKeyword(e.target.value)}
+            onChange={(e) => {
+              setTableKeyword(e.target.value);
+              setMetaTablePage(1);
+            }}
           />
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 16 }}>
-          <div style={{ width: 'clamp(260px, 32%, 380px)', flexShrink: 0, minWidth: 0 }}>
+        <div className="ds-meta-split">
+          <div className="ds-meta-left">
             <Table
               size="small"
               rowKey="tableName"
               loading={tableLoading}
-              scroll={{ y: 'calc(100vh - 290px)' }}
+              scroll={{ y: 'calc(100vh - 285px)' }}
               dataSource={filteredTables}
-              pagination={{ pageSize: 15, showSizeChanger: false }}
+              pagination={{
+                current: metaTablePage,
+                pageSize: metaTablePageSize,
+                showSizeChanger: true,
+                pageSizeOptions: ['20', '50', '100', '200'],
+                size: 'small',
+                onChange: (p, ps) => {
+                  setMetaTablePage(p);
+                  setMetaTablePageSize(ps);
+                },
+              }}
               rowClassName={(record) =>
                 inspectedTable?.tableName === record.tableName ? 'geist-row-selected' : ''
               }
@@ -1667,11 +1842,11 @@ export default function DatasourcesPage() {
             />
           </div>
 
-          <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="ds-meta-right">
             <Spin spinning={inspectLoading} tip="正在读取表结构...">
               {inspectedTable ? (
-                <div>
-                  <Descriptions size="small" bordered column={3} style={{ marginBottom: 12 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+                  <Descriptions size="small" bordered column={3} style={{ marginBottom: 10, flexShrink: 0 }}>
                     <Descriptions.Item label="表名">
                       <span className="code-inline">
                         {inspectedTable.schema}.{inspectedTable.tableName}
@@ -1695,22 +1870,49 @@ export default function DatasourcesPage() {
                       </Descriptions.Item>
                     )}
                   </Descriptions>
-                  <Table
-                    size="small"
-                    rowKey="name"
-                    pagination={
-                      inspectedTable.columns.length > 50
-                        ? {
-                            pageSize: 50,
-                            showSizeChanger: true,
-                            pageSizeOptions: ['30', '50', '100'],
-                            size: 'small',
-                            showTotal: (t) => `共 ${t.toLocaleString()} 列`,
-                          }
-                        : false
-                    }
-                    scroll={{ x: 'max-content', y: 'calc(100vh - 320px)' }}
-                    dataSource={inspectedTable.columns}
+
+                  <div className="ds-meta-col-toolbar">
+                    <Space size={8}>
+                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        字段明细
+                      </span>
+                      <StatusPill tone="neutral" mono>
+                        {columnKeyword.trim()
+                          ? `匹配 ${filteredInspectedColumns.length} / ${inspectedTable.columns.length} 列`
+                          : `共 ${inspectedTable.columns.length} 列`}
+                      </StatusPill>
+                    </Space>
+                    <Input
+                      allowClear
+                      size="small"
+                      style={{ width: 240 }}
+                      prefix={<Search size={13} color="var(--text-subtle)" />}
+                      placeholder="筛选列名 / 注释 / 类型..."
+                      value={columnKeyword}
+                      onChange={(e) => setColumnKeyword(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+                    <Table
+                      size="small"
+                      rowKey="name"
+                      pagination={
+                        filteredInspectedColumns.length > 50
+                          ? {
+                              pageSize: 50,
+                              showSizeChanger: true,
+                              pageSizeOptions: ['30', '50', '100'],
+                              size: 'small',
+                              showTotal: (t) => `共 ${t.toLocaleString()} 列`,
+                            }
+                          : false
+                      }
+                      scroll={{
+                        x: 'max-content',
+                        y: inspectedTable.comment ? 'calc(100vh - 418px)' : 'calc(100vh - 372px)',
+                      }}
+                      dataSource={filteredInspectedColumns}
                     columns={[
                       {
                         title: '列名',
@@ -1806,6 +2008,7 @@ export default function DatasourcesPage() {
                       },
                     ]}
                   />
+                  </div>
                 </div>
               ) : (
                 <Alert
