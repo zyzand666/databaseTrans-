@@ -954,6 +954,20 @@ const WRITE_MODE_OPTIONS: DualSelectOption[] = [
   },
 ];
 
+const PK_STRATEGY_SHORT_LABELS: Record<string, string> = {
+  KEEP_SOURCE: '沿用老ID',
+  ALLOC_AUTO_INC: '重生成自增',
+  EXPR: '公式自定义',
+};
+
+const WRITE_MODE_SHORT_LABELS: Record<string, string> = {
+  AUTO: '自动最优',
+  UPSERT: '冲突覆盖',
+  SKIP_DUPLICATE: '冲突跳过',
+  COPY: '高速COPY',
+  JDBC_BATCH: 'JDBC批量',
+};
+
 const EXCEED_LEN_OPTIONS: DualSelectOption[] = [
   {
     value: 'ERROR',
@@ -1062,6 +1076,7 @@ export default function MappingEditorPage() {
   const [targetAdvancedOpenMap, setTargetAdvancedOpenMap] = useState<Record<string, boolean>>({});
   const [cleanSqlPhaseMap, setCleanSqlPhaseMap] = useState<Record<string, CleanSqlPhase>>({});
   const [openStrategyPopover, setOpenStrategyPopover] = useState<'target' | 'strategy' | null>(null);
+  const [toolboxOpen, setToolboxOpen] = useState(false);
   const [deleteTargetPopOpen, setDeleteTargetPopOpen] = useState(false);
   const [extraFilterOpen, setExtraFilterOpen] = useState(false);
   const [ruleTemplatesOpen, setRuleTemplatesOpen] = useState(false);
@@ -1079,6 +1094,17 @@ export default function MappingEditorPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [openStrategyPopover]);
+
+  useEffect(() => {
+    if (!toolboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setToolboxOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toolboxOpen]);
   const projectRef = useRef<MigProject | null>(null);
   projectRef.current = project;
 
@@ -5394,6 +5420,15 @@ export default function MappingEditorPage() {
               excludeJobId: job?.id,
             })
           : [];
+      const hadNoRows = currentTarget.fieldMappings.length === 0;
+      if (pairs.length === 0 && !hadNoRows) {
+        message.info(
+          unmappedTargetCols.length === 0
+            ? '目标表所有字段均已配置映射'
+            : '未发现可新增自动匹配的字段，请手动选择或使用表达式配置'
+        );
+        return;
+      }
       const pairObjMap = new Map(pairs.map((p) => [p.targetCol.toLowerCase(), p]));
       const targetMetaKeySet = new Set(tCols.map((tc) => tc.name.toLowerCase()));
       const targetMetaByName = new Map(currentTargetColMetas.map((c) => [c.name.toLowerCase(), c]));
@@ -7895,7 +7930,6 @@ export default function MappingEditorPage() {
         lastSavedAt={lastSavedAt}
         lastSaveKind={lastSaveKind}
         historyMeta={historyMeta}
-        sourcePanelCollapsed={sourcePanelCollapsed}
         metaRefreshing={metaRefreshing}
         metaLoading={metaLoading && !metaError.source && !metaError.target}
         validationOpen={validationOpen}
@@ -7914,7 +7948,6 @@ export default function MappingEditorPage() {
         onSwitchJob={handleTopBarSwitchJob}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onToggleSourcePanel={handleTopBarToggleSourcePanel}
         onRefreshMetadata={handleTopBarRefreshMetadata}
         onValidationOpenChange={setValidationOpen}
         onLocateIssue={handleTopBarLocateIssue}
@@ -10513,7 +10546,8 @@ export default function MappingEditorPage() {
                       >
                         <div className="editor-pill-strip-left">
                           {/* Target Table Tabs / Selector Pill */}
-                          <div className="editor-target-tabs-inline">
+                          <div className="editor-target-tabs-wrap">
+                            <div className="editor-target-tabs-inline">
                             {dsl.targets.map((t, idx) => {
                               const tComment = t.table ? tgtTableCommentMap[t.table.toLowerCase()] : undefined;
                               const tabIssues = validationSummary.targetIssuesByIdx.get(idx) || [];
@@ -10736,7 +10770,16 @@ export default function MappingEditorPage() {
                                           background: tabErrCount > 0 ? 'var(--status-red)' : 'var(--status-green)',
                                         }}
                                       />
-                                      <span className="mono" style={{ fontWeight: 600 }}>
+                                      <span
+                                        className="mono"
+                                        style={{
+                                          fontWeight: 600,
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap',
+                                          minWidth: 0,
+                                        }}
+                                      >
                                         {t.table || `选择目标表`}
                                       </span>
                                       {tComment && (
@@ -10767,11 +10810,12 @@ export default function MappingEditorPage() {
                                 </Popover>
                               );
                             })}
+                            </div>
 
                             <Tooltip title="添加目标表（支持 1:N 一表拆多表）">
                               <Button
                                 size="small"
-                                style={{ width: 26, minWidth: 26, padding: 0 }}
+                                style={{ width: 26, minWidth: 26, padding: 0, flexShrink: 0 }}
                                 aria-label="添加目标表"
                                 icon={<Plus size={13} strokeWidth={2} />}
                                 onClick={() => {
@@ -10813,8 +10857,8 @@ export default function MappingEditorPage() {
                             const curTargetAdvKey = currentTarget.targetId || String(activeTargetIdx);
                             const isCurTargetAdvOpen = Boolean(targetAdvancedOpenMap[curTargetAdvKey]);
 
-                            const pkShort = pkOpt.label.split(' ')[0];
-                            const writeShort = writeOpt.label.split(' ')[0];
+                            const pkShort = PK_STRATEGY_SHORT_LABELS[String(pkOpt.value)] || pkOpt.label;
+                            const writeShort = WRITE_MODE_SHORT_LABELS[String(writeOpt.value)] || writeOpt.label;
 
                             return (
                               <>
@@ -11863,9 +11907,15 @@ export default function MappingEditorPage() {
 
                             {/* Consolidated Toolbox Menu (Batch Ops + Profiling + Unmapped Source + Clone) */}
                             <Dropdown
+                              open={toolboxOpen}
+                              onOpenChange={setToolboxOpen}
                               trigger={['click']}
                               placement="bottomRight"
                               menu={{
+                                style: {
+                                  maxHeight: 'min(360px, calc(100vh - 180px))',
+                                  overflowY: 'auto',
+                                },
                                 items: [
                                   ...(srcColumns.length > 0
                                     ? [
@@ -11942,6 +11992,7 @@ export default function MappingEditorPage() {
                                   },
                                 ],
                                 onClick: ({ key }) => {
+                                  setToolboxOpen(false);
                                   if (key === 'unmapped-source') {
                                     setUnmappedSourceOpen(true);
                                     return;

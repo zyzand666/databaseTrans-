@@ -1950,6 +1950,33 @@ button.shard-cell {
 
   .editor-topbar {
     flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .editor-topbar-left {
+    flex: 1 1 400px;
+    min-width: min(300px, 100%);
+  }
+
+  .editor-topbar-meta {
+    flex: 1 1 auto;
+    min-width: 170px;
+  }
+
+  .editor-topbar .editor-job-title-wrap {
+    min-width: 96px;
+  }
+
+  .editor-topbar .editor-job-switcher-btn {
+    min-width: 72px;
+  }
+
+  .editor-topbar > .ant-space {
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 6px;
+    max-width: 100%;
   }
 
   .editor-body {

@@ -109,6 +109,34 @@
   padding: 5px 10px;
   min-height: 40px;
   background: var(--accent-blue-soft);
+  flex-wrap: nowrap;
+  overflow: hidden;
+  gap: 8px;
+}
+
+.fm-batch-bar.is-inplace + .fm-vgrid-root {
+  border-top: none;
+}
+
+.fm-batch-bar.is-inplace .fm-batch-bar-actions {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-right: 4px;
+}
+
+.fm-batch-bar.is-inplace .fm-batch-bar-actions::-webkit-scrollbar {
+  display: none;
+}
+
+.fm-batch-bar.is-inplace .fm-batch-bar-actions > *,
+.fm-batch-bar.is-inplace > button,
+.fm-batch-bar.is-inplace .ant-btn {
+  flex-shrink: 0;
 }
 
 /* 4. FieldMappingGrid Direct Quick-Pick Chevron & Readonly Alignment */
@@ -389,10 +417,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 34px;
-  padding: 4px 12px;
+  min-height: 32px;
+  padding: 3px 12px;
   flex-shrink: 0;
   font-size: var(--fs-xs);
+  line-height: 1.35;
   border-bottom: 1px solid var(--border-default);
 }
 
@@ -452,6 +481,20 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.editor-unified-notice-bar .ant-btn.ant-btn-sm,
+.editor-unified-notice-bar .collab-focus-jump-btn {
+  height: 24px !important;
+  line-height: 22px;
+  padding-block: 0;
+  font-size: var(--fs-2xs);
+}
+
+.editor-unified-notice-bar .ant-btn.ant-btn-sm.ant-btn-icon-only {
+  width: 24px !important;
+  min-width: 24px !important;
+  padding-inline: 0;
 }
 
 .editor-notice-queue-pop {
@@ -558,6 +601,22 @@
   user-select: none;
 }
 
+@media (max-width: 1180px) {
+  .editor-collapsed-left-rail {
+    width: 100%;
+    height: 34px;
+    flex-direction: row;
+    justify-content: flex-start;
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  .editor-collapsed-left-label {
+    writing-mode: horizontal-tb;
+    letter-spacing: 0.5px;
+  }
+}
+
 /* Plan A Single-Line Target Tabs & Unified Strategy Popover */
 .editor-pill-strip {
   flex-wrap: nowrap;
@@ -565,18 +624,73 @@
 
 .editor-pill-strip-left {
   flex-wrap: nowrap;
-  overflow: visible;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 3px 2px;
+  margin: -3px -2px;
+}
+
+.editor-pill-strip-left::-webkit-scrollbar {
+  display: none;
+}
+
+.editor-pill-strip-left .editor-strategy-chip {
+  flex-shrink: 0;
+}
+
+.editor-target-tabs-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.editor-target-tabs-wrap > .ant-btn {
+  flex-shrink: 0;
 }
 
 .editor-target-tabs-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-wrap: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow-x: auto;
   max-width: 100%;
   scrollbar-width: none;
+  padding: 3px 8px 3px 3px;
+  margin: -3px -4px -3px -3px;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 8px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 8px), transparent 100%);
 }
 
 .editor-target-tabs-inline::-webkit-scrollbar {
   display: none;
+}
+
+.editor-target-tab-pill {
+  flex-shrink: 0;
+  overflow: hidden;
+  max-width: 260px;
+}
+
+.editor-target-tab-pill.is-active {
+  max-width: 340px;
+}
+
+.editor-target-tab-pill > .editor-target-dot + .mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-target-tab-pill > .editor-target-dot + .mono + .mono {
+  flex-shrink: 0;
 }
 
 .editor-unified-strategy-popover {
@@ -616,6 +730,10 @@
 
 .editor-unified-strategy-grid.is-two-col {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.editor-unified-strategy-grid:not(.is-two-col) > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .editor-strategy-pill-opt {
@@ -763,4 +881,15 @@
   border-radius: 50%;
   display: inline-block;
   flex-shrink: 0;
+}
+
+/* Unified Indigo Focus-Visible Ring for Custom Interactive Controls */
+.editor-meta-summary-pill:focus-visible,
+.editor-collapsed-left-rail:focus-visible,
+.editor-strategy-pill-opt:focus-visible,
+.editor-cmd-filter-opt:focus-visible,
+.editor-sample-capsule:focus-visible,
+.editor-sample-capsule.ant-btn:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
 }

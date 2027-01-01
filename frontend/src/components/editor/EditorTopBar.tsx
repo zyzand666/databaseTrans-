@@ -48,7 +48,6 @@ export interface EditorTopBarProps {
   lastSavedAt: string | null;
   lastSaveKind: 'auto' | 'manual' | null;
   historyMeta: { canUndo: boolean; canRedo: boolean; undoCount: number; redoCount: number };
-  sourcePanelCollapsed?: boolean;
   metaRefreshing: boolean;
   metaLoading?: boolean;
   validationOpen: boolean;
@@ -67,7 +66,6 @@ export interface EditorTopBarProps {
   onSwitchJob: (targetJobId: string) => void;
   onUndo: () => void;
   onRedo: () => void;
-  onToggleSourcePanel?: () => void;
   onRefreshMetadata: () => void;
   onValidationOpenChange: (open: boolean) => void;
   onLocateIssue: (issue: MappingValidationIssue) => void;
@@ -175,6 +173,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [dryRunMenuOpen, setDryRunMenuOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const { scale: fontScale } = useFontScale();
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -748,6 +747,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
             </Button>
           </Tooltip>
           <Dropdown
+            open={dryRunMenuOpen}
+            onOpenChange={setDryRunMenuOpen}
             trigger={['click']}
             placement="bottomRight"
             menu={{
@@ -772,13 +773,17 @@ const EditorTopBar = React.memo(function EditorTopBar({
                   </div>
                 ),
                 onClick: () => {
+                  setDryRunMenuOpen(false);
                   onChangeDryRunSampleSize?.(size);
                   onDryRun(size);
                 },
               })),
             }}
           >
-            <Tooltip title="选择抽样试跑条数（20 / 50 / 100 / 200）">
+            <Tooltip
+              title="选择抽样试跑条数（20 / 50 / 100 / 200）"
+              open={dryRunMenuOpen ? false : undefined}
+            >
               <Button
                 size="small"
                 className="editor-topbar-neutral-btn"
@@ -852,7 +857,10 @@ const EditorTopBar = React.memo(function EditorTopBar({
               </div>
             }
           >
-            <Tooltip title={isReadOnlyWatch ? '只读围观模式下禁止保存' : '填写自定义变更说明后保存版本'}>
+            <Tooltip
+              title={isReadOnlyWatch ? '只读围观模式下禁止保存' : '填写自定义变更说明后保存版本'}
+              open={saveNotePopoverOpen ? false : undefined}
+            >
               <Button
                 size="small"
                 type="primary"
