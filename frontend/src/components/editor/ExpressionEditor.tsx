@@ -1,5 +1,5 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Button, Input, Modal, Space, Tooltip } from 'antd';
+import { Button, Input, Modal, Segmented, Space, Tooltip } from 'antd';
 import { AlertCircle, AlertTriangle, CheckCircle2, Maximize2, Play, RotateCcw, X } from 'lucide-react';
 import {
   acceptCompletion,
@@ -224,6 +224,15 @@ function MultilineAviatorCm({
 
     const multiKeymap = keymap.of([
       {
+        key: 'Escape',
+        run: (view) => {
+          if (completionStatus(view.state) === 'active') {
+            return closeCompletion(view);
+          }
+          return false;
+        },
+      },
+      {
         key: 'Mod-Enter',
         run: () => {
           onCtrlEnterRef.current();
@@ -334,6 +343,17 @@ function MultilineAviatorCm({
   return (
     <div
       ref={hostRef}
+      onKeyDownCapture={(e) => {
+        if (
+          e.key === 'Escape' &&
+          editorViewOut.current &&
+          completionStatus(editorViewOut.current.state) === 'active'
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeCompletion(editorViewOut.current);
+        }
+      }}
       style={
         status === 'error'
           ? { borderRadius: 8, boxShadow: '0 0 0 1.5px var(--status-red)' }
@@ -977,6 +997,7 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
 
   const isJoinMode = contextData.sourceMode === 'JOIN';
   const [modalColSearch, setModalColSearch] = useState('');
+  const [modalChipsTab, setModalChipsTab] = useState<'fn' | 'src' | 'ctx'>('fn');
   const allColChips = modalOpen
     ? (contextData.sourceColumns || []).map((c) => {
         const refName = !isJoinMode && c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name;
@@ -1121,7 +1142,8 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
       {modalOpen && (
       <Modal
         open={modalOpen}
-        keyboard={false}
+        centered
+        zIndex={1120}
         title={
           <Space size={8}>
             <span>
@@ -1134,8 +1156,9 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
             </span>
           </Space>
         }
-        width="min(880px, 94vw)"
-        destroyOnClose
+        width="min(960px, 94vw)"
+        destroyOnHidden
+        styles={{ body: { maxHeight: 'calc(100vh - 170px)', overflowY: 'auto', padding: '12px 16px' } }}
         onCancel={handleModalClose}
         footer={
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -1611,140 +1634,146 @@ const ExpressionEditorInner = forwardRef<ExpressionEditorHandle, ExpressionEdito
             )}
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
-                {contextData.mode === 'condition' ? '常用条件片段：' : '常用函数：'}
-              </span>
-              {(contextData.mode === 'condition'
-                ? [
-                    'col != nil',
-                    "col != nil && col != ''",
-                    "status == '1'",
-                    "include(seq.list('A', 'B'), type_col)",
-                    "string.contains(name_col, 'keyword')",
-                    'amount > 0',
-                  ]
-                : [
-                    'concat(col1, col2)',
-                    "coalesce(col, 'default')",
-                    "decode(col, '1', '启用', '0', '停用', '未知')",
-                    "inList(col, 'A', 'B')",
-                    "ifBlank(col, 'default')",
-                    'substr(col, 0, 6)',
-                    'round(col, 2)',
-                    "formatDate(col, 'yyyy-MM-dd')",
-                    "jsonGet(col, 'key')",
-                    'now()',
-                    "seqNext('target_table')",
-                    "tableSeq('BIZ_ORDER', 8)",
-                    "dict('dict_code', col, 'default')",
-                    "idLookup('domain_name', old_id)",
-                    "dbLookup('target_table', 'match_col', src_col, 'ret_col', 'default')",
-                    "targetSql('SELECT col FROM tgt_tbl WHERE k = ?', src_col)",
-                    "targetRow('SELECT c1, c2 FROM tgt_tbl WHERE k = ?', src_col)",
-                    "sourceSql('SELECT col FROM old_tbl WHERE k = ?', src_col)",
-                    "sourceRow('SELECT c1, c2 FROM old_tbl WHERE k = ?', src_col)",
-                  ]
-              ).map((fn) => (
-                <button
-                  key={fn}
-                  type="button"
-                  className="route-cond-col-chip mono"
-                  onClick={() => handleModalInsert(fn)}
-                >
-                  {fn}
-                </button>
-              ))}
-            </div>
+          <div className="expr-modal-chips-box">
+            {(() => {
+              const tgtColChips = (contextData.targetColumns || []).filter((tc) => tc.name?.trim());
+              const ctxVarChips = (contextData.contextVars || []).filter((cv) => cv.name?.trim());
+              const hasCtxOrTgt = tgtColChips.length > 0 || ctxVarChips.length > 0;
+              const activeTab =
+                modalChipsTab === 'src' && allColChips.length === 0
+                  ? 'fn'
+                  : modalChipsTab === 'ctx' && !hasCtxOrTgt
+                    ? 'fn'
+                    : modalChipsTab;
+              return (
+                <>
+                  <div className="expr-modal-chips-bar">
+                    <Segmented
+                      size="small"
+                      value={activeTab}
+                      onChange={(v) => setModalChipsTab(v as 'fn' | 'src' | 'ctx')}
+                      options={[
+                        {
+                          value: 'fn',
+                          label: contextData.mode === 'condition' ? '常用条件片段' : '常用函数',
+                        },
+                        ...(allColChips.length > 0
+                          ? [{ value: 'src', label: `源表字段 (${allColChips.length})` }]
+                          : []),
+                        ...(hasCtxOrTgt
+                          ? [{ value: 'ctx', label: `$tgt & $ctx (${tgtColChips.length + ctxVarChips.length})` }]
+                          : []),
+                      ]}
+                    />
+                    {activeTab === 'src' && allColChips.length > 0 && (
+                      <Input
+                        size="small"
+                        allowClear
+                        style={{ width: 200 }}
+                        placeholder="搜索源表列名或注释..."
+                        value={modalColSearch}
+                        onChange={(e) => setModalColSearch(e.target.value)}
+                      />
+                    )}
+                    {activeTab !== 'src' && (
+                      <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                        点击芯片在光标处插入
+                      </span>
+                    )}
+                  </div>
+                  <div className="expr-modal-chips-body">
+                    {activeTab === 'fn' &&
+                      (contextData.mode === 'condition'
+                        ? [
+                            'col != nil',
+                            "col != nil && col != ''",
+                            "status == '1'",
+                            "include(seq.list('A', 'B'), type_col)",
+                            "string.contains(name_col, 'keyword')",
+                            'amount > 0',
+                          ]
+                        : [
+                            'concat(col1, col2)',
+                            "coalesce(col, 'default')",
+                            "decode(col, '1', '启用', '0', '停用', '未知')",
+                            "inList(col, 'A', 'B')",
+                            "ifBlank(col, 'default')",
+                            'substr(col, 0, 6)',
+                            'round(col, 2)',
+                            "formatDate(col, 'yyyy-MM-dd')",
+                            "jsonGet(col, 'key')",
+                            'now()',
+                            "seqNext('target_table')",
+                            "tableSeq('BIZ_ORDER', 8)",
+                            "dict('dict_code', col, 'default')",
+                            "idLookup('domain_name', old_id)",
+                            "dbLookup('target_table', 'match_col', src_col, 'ret_col', 'default')",
+                            "targetSql('SELECT col FROM tgt_tbl WHERE k = ?', src_col)",
+                            "targetRow('SELECT c1, c2 FROM tgt_tbl WHERE k = ?', src_col)",
+                            "sourceSql('SELECT col FROM old_tbl WHERE k = ?', src_col)",
+                            "sourceRow('SELECT c1, c2 FROM old_tbl WHERE k = ?', src_col)",
+                          ]
+                      ).map((fn) => (
+                        <button
+                          key={fn}
+                          type="button"
+                          className="route-cond-col-chip mono"
+                          onClick={() => handleModalInsert(fn)}
+                        >
+                          {fn}
+                        </button>
+                      ))}
 
-            {contextData.targetColumns && contextData.targetColumns.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', maxHeight: 72, overflowY: 'auto' }}>
-                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>
-                  新表字段 ($tgt)：
-                </span>
-                {contextData.targetColumns
-                  .filter((tc) => tc.name?.trim())
-                  .map((tc) => (
-                    <Tooltip
-                      key={`tgt_${tc.name}`}
-                      title={tc.comment ? `$tgt.${tc.name}：${tc.comment}` : `$tgt.${tc.name}`}
-                    >
-                      <button
-                        type="button"
-                        className="route-cond-col-chip mono"
-                        style={{
-                          background: 'var(--brand-soft)',
-                          borderColor: 'var(--brand-border)',
-                          color: 'var(--brand-text)',
-                        }}
-                        onClick={() => handleModalInsert(`$tgt.${tc.name}`)}
-                      >
-                        $tgt.{tc.name}
-                      </button>
-                    </Tooltip>
-                  ))}
-              </div>
-            )}
+                    {activeTab === 'src' &&
+                      quickColChips.map((c) => (
+                        <Tooltip key={c.key} title={c.comment ? `${c.refName}：${c.comment}` : c.refName}>
+                          <button
+                            type="button"
+                            className="route-cond-col-chip mono"
+                            onClick={() => handleModalInsert(c.refName)}
+                          >
+                            {c.refName}
+                          </button>
+                        </Tooltip>
+                      ))}
 
-            {contextData.contextVars && contextData.contextVars.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', flexShrink: 0 }}>临时变量：</span>
-                {contextData.contextVars
-                  .filter((cv) => cv.name?.trim())
-                  .map((cv) => (
-                    <button
-                      key={cv.name}
-                      type="button"
-                      className="route-cond-col-chip mono"
-                      onClick={() => handleModalInsert(`$ctx.${cv.name}`)}
-                    >
-                      $ctx.{cv.name}
-                    </button>
-                  ))}
-              </div>
-            )}
-
-            {allColChips.length > 0 && (
-              <div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    marginBottom: 6,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                    点击插入源表字段（共 <span className="mono">{allColChips.length}</span> 列
-                    {modalColSearch.trim() ? `，命中 ${quickColChips.length} 列` : ''}）：
-                  </span>
-                  <Input
-                    size="small"
-                    allowClear
-                    style={{ width: 200 }}
-                    placeholder="搜索源表列名或注释..."
-                    value={modalColSearch}
-                    onChange={(e) => setModalColSearch(e.target.value)}
-                  />
-                </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, maxHeight: 112, overflowY: 'auto' }}>
-                  {quickColChips.map((c) => (
-                    <Tooltip key={c.key} title={c.comment ? `${c.refName}：${c.comment}` : c.refName}>
-                      <button
-                        type="button"
-                        className="route-cond-col-chip mono"
-                        onClick={() => handleModalInsert(c.refName)}
-                      >
-                        {c.refName}
-                      </button>
-                    </Tooltip>
-                  ))}
-                </div>
-              </div>
-            )}
+                    {activeTab === 'ctx' && (
+                      <>
+                        {tgtColChips.map((tc) => (
+                          <Tooltip
+                            key={`tgt_${tc.name}`}
+                            title={tc.comment ? `$tgt.${tc.name}：${tc.comment}` : `$tgt.${tc.name}`}
+                          >
+                            <button
+                              type="button"
+                              className="route-cond-col-chip mono"
+                              style={{
+                                background: 'var(--brand-soft)',
+                                borderColor: 'var(--brand-border)',
+                                color: 'var(--brand-text)',
+                              }}
+                              onClick={() => handleModalInsert(`$tgt.${tc.name}`)}
+                            >
+                              $tgt.{tc.name}
+                            </button>
+                          </Tooltip>
+                        ))}
+                        {ctxVarChips.map((cv) => (
+                          <button
+                            key={cv.name}
+                            type="button"
+                            className="route-cond-col-chip mono"
+                            onClick={() => handleModalInsert(`$ctx.${cv.name}`)}
+                          >
+                            $ctx.{cv.name}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       </Modal>

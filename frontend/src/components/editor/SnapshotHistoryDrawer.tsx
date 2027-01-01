@@ -432,7 +432,7 @@ export default function SnapshotHistoryDrawer({
           size="small"
           rowKey={(_, idx) => String(idx)}
           pagination={false}
-          scroll={{ x: 'max-content', y: 360 }}
+          scroll={{ x: 'max-content' }}
           dataSource={t.fieldMappings || []}
           locale={{ emptyText: '该目标表尚未配置字段映射' }}
           columns={[
@@ -504,6 +504,7 @@ export default function SnapshotHistoryDrawer({
       }
       open={open}
       onClose={onClose}
+      destroyOnHidden
       width="min(1240px, 94vw)"
       styles={{ body: { padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
     >
@@ -571,8 +572,8 @@ export default function SnapshotHistoryDrawer({
                       <span className="mono">{sum.targetCount}</span> 目标表 ·{' '}
                       <span className="mono">{sum.fieldCount}</span> 字段
                     </span>
-                    {sum.hasCond && <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 11 }}>路由</StatusPill>}
-                    {sum.hasExplode && <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 11 }}>拆行</StatusPill>}
+                    {sum.hasCond && <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>路由</StatusPill>}
+                    {sum.hasExplode && <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>拆行</StatusPill>}
                   </div>
                 </div>
               );
@@ -650,7 +651,7 @@ export default function SnapshotHistoryDrawer({
                   </Space>
                 </div>
 
-                <div className="snap-detail-body">
+                <div className={`snap-detail-body${viewTab === 'json' ? ' is-json-tab' : ''}`}>
                   {/* Tab 1: Semantic PR-style Diff */}
                   {viewTab === 'diff' && (
                     <div className="sem-diff-root">
@@ -816,7 +817,7 @@ export default function SnapshotHistoryDrawer({
                                 {visibleGlobalChanges.map((g) => (
                                   <div key={g.key} className="sem-policy-row">
                                     <div className="sem-policy-meta">
-                                      <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{g.section}</span>
+                                      <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>{g.section}</span>
                                       <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>{g.label}</span>
                                     </div>
                                     <div className="sem-policy-values">
@@ -928,7 +929,7 @@ export default function SnapshotHistoryDrawer({
                                     {tg.visiblePolicies.map((p) => (
                                       <div key={p.key} className="sem-policy-row">
                                         <div className="sem-policy-meta">
-                                          <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>表级策略</span>
+                                          <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>表级策略</span>
                                           <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>{p.label}</span>
                                         </div>
                                         <div className="sem-policy-values">
@@ -995,7 +996,7 @@ export default function SnapshotHistoryDrawer({
                                               </div>
                                               {f.exprTokenDiff && (
                                                 <div>
-                                                  <div style={{ fontSize: 11, color: 'var(--text-subtle)', marginBottom: 3 }}>
+                                                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginBottom: 3 }}>
                                                     自定义公式词级对比：
                                                   </div>
                                                   <InlineTokenDiff tokens={f.exprTokenDiff} />
@@ -1169,8 +1170,8 @@ export default function SnapshotHistoryDrawer({
 
                   {/* Tab 3: Raw JSON */}
                   {viewTab === 'json' && (
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                    <div className="snap-json-pane">
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8, flexShrink: 0 }}>
                         <Tooltip title="复制完整 DSL JSON">
                           <Button
                             size="small"
@@ -1181,16 +1182,7 @@ export default function SnapshotHistoryDrawer({
                           </Button>
                         </Tooltip>
                       </div>
-                      <pre
-                        className="terminal-box"
-                        style={{
-                          margin: 0,
-                          maxHeight: 'calc(100vh - 220px)',
-                          overflow: 'auto',
-                          padding: '12px 14px',
-                          whiteSpace: 'pre-wrap',
-                        }}
-                      >
+                      <pre className="terminal-box snap-json-pre">
                         {formattedJson}
                       </pre>
                     </div>

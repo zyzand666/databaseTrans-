@@ -1060,8 +1060,8 @@ export default function UnionAlignModal({
       open={open}
       onClose={handleRequestClose}
       width="min(1320px, 96vw)"
-      destroyOnClose
-      styles={{ body: { padding: '14px 20px 16px' } }}
+      destroyOnHidden
+      styles={{ body: { padding: '12px 18px', display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
       title={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -1120,10 +1120,10 @@ export default function UnionAlignModal({
         </div>
       }
     >
-      <Spin spinning={loading} tip="正在智能分析源表字段与目标表结构...">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <Spin spinning={loading} tip="正在智能分析源表字段与目标表结构..." wrapperClassName="union-align-spin-wrap">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0 }}>
           {/* 4-Card KPI Strip */}
-          <div className="geist-kpi-grid" style={{ marginBottom: 0 }}>
+          <div className="geist-kpi-grid is-compact">
             <KpiCard
               label="合并输出列数"
               value={stats.activeCount}
@@ -1373,16 +1373,8 @@ export default function UnionAlignModal({
             </div>
           )}
 
-          {/* Alignment Matrix Table (full-height Drawer viewport + sticky left/right columns) */}
-          <div
-            style={{
-              border: '1px solid var(--border-default)',
-              borderRadius: 8,
-              background: 'var(--bg-surface)',
-              overflow: 'auto',
-              maxHeight: showSql ? 'max(300px, calc(100vh - 510px))' : 'max(380px, calc(100vh - 340px))',
-            }}
-          >
+          {/* Alignment Matrix Table (full-height Flex Drawer viewport + sticky left/right columns) */}
+          <div className="union-align-matrix-wrap">
             {visibleRows.length === 0 ? (
               <div style={{ padding: '42px 0' }}>
                 <Empty description="当前筛选条件下无字段" />
@@ -1473,11 +1465,11 @@ export default function UnionAlignModal({
                     return (
                       <tr
                         key={row.uid}
+                        className={row.included ? undefined : 'union-row-excluded'}
                         style={{
                           borderBottom: '1px solid var(--border-muted)',
-                          opacity: row.included ? 1 : 0.48,
-                          background: isFlashing ? 'var(--accent-blue-soft)' : 'transparent',
-                          transition: 'background 0.35s ease, opacity 0.15s ease',
+                          background: isFlashing ? 'var(--accent-blue-soft)' : undefined,
+                          transition: 'background 0.35s ease',
                           verticalAlign: 'top',
                         }}
                       >
@@ -1570,7 +1562,7 @@ export default function UnionAlignModal({
                                   style={{ width: '100%' }}
                                   className="mono"
                                   popupMatchSelectWidth={false}
-                                  dropdownStyle={{ minWidth: 320, maxWidth: 440 }}
+                                  styles={{ popup: { root: { minWidth: 320, maxWidth: 440 } } }}
                                   value={curVal}
                                   options={selectOptions}
                                   filterOption={(input, opt) => {

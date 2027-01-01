@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button, Input, Modal, Popconfirm, Space, Table, Tooltip, message } from 'antd';
+import { Button, Col, Input, Modal, Popconfirm, Row, Space, Table, Tooltip, message } from 'antd';
 import { Plus, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import type { DictGroupVo, MigDictItem } from '../../types/migrator';
@@ -117,6 +117,8 @@ export default function QuickDictCreateModal({
   return (
     <Modal
       open={open}
+      centered
+      zIndex={1120}
       title={
         <Space size={8}>
           <Sparkles size={15} color="var(--brand-primary)" strokeWidth={2} />
@@ -124,7 +126,8 @@ export default function QuickDictCreateModal({
         </Space>
       }
       width="min(680px, 94vw)"
-      destroyOnClose
+      destroyOnHidden
+      styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto' } }}
       onCancel={onCancel}
       onOk={() => void handleSave()}
       confirmLoading={saving}
@@ -133,51 +136,46 @@ export default function QuickDictCreateModal({
     >
       <div className="form-section-group">
         <div className="form-section-title">字典基本信息</div>
-        <Space direction="vertical" style={{ width: '100%' }} size={10}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div>
+        <Row gutter={[16, 12]}>
+          <Col span={12}>
+            <div
+              style={{
+                fontSize: 'var(--fs-xs)',
+                lineHeight: '20px',
+                color: 'var(--text-secondary)',
+                marginBottom: 4,
+              }}
+            >
+              字典名称 <span style={{ color: 'var(--status-red)' }}>*</span>
+            </div>
+            <Input
+              value={dictName}
+              onChange={(e) => setDictName(e.target.value)}
+              placeholder="例如：客户状态码表"
+            />
+          </Col>
+          <Col span={12}>
+            <Tooltip title="选填，留空将根据字典名称自动生成编码">
               <div
                 style={{
                   fontSize: 'var(--fs-xs)',
                   lineHeight: '20px',
                   color: 'var(--text-secondary)',
                   marginBottom: 4,
+                  width: 'fit-content',
                 }}
               >
-                字典名称 <span style={{ color: 'var(--status-red)' }}>*</span>
+                字典编码
               </div>
-              <Input
-                size="small"
-                value={dictName}
-                onChange={(e) => setDictName(e.target.value)}
-                placeholder="例如：客户状态码表"
-              />
-            </div>
-            <div>
-              <Tooltip title="选填，留空将根据字典名称自动生成编码">
-                <div
-                  style={{
-                    fontSize: 'var(--fs-xs)',
-                    lineHeight: '20px',
-                    color: 'var(--text-secondary)',
-                    marginBottom: 4,
-                    width: 'fit-content',
-                  }}
-                >
-                  字典编码
-                </div>
-              </Tooltip>
-              <Input
-                size="small"
-                className="mono"
-                value={dictCode}
-                onChange={(e) => setDictCode(e.target.value)}
-                placeholder="选填，留空自动生成（如 DICT_CUST_STATUS）"
-              />
-            </div>
-          </div>
-
-          <div>
+            </Tooltip>
+            <Input
+              className="mono"
+              value={dictCode}
+              onChange={(e) => setDictCode(e.target.value)}
+              placeholder="选填，留空自动生成（如 DICT_CUST_STATUS）"
+            />
+          </Col>
+          <Col span={24}>
             <div
               style={{
                 fontSize: 'var(--fs-xs)',
@@ -189,13 +187,12 @@ export default function QuickDictCreateModal({
               备注说明
             </div>
             <Input
-              size="small"
               value={remark}
               onChange={(e) => setRemark(e.target.value)}
               placeholder="选填，记录该字典适用字段或业务含义"
             />
-          </div>
-        </Space>
+          </Col>
+        </Row>
       </div>
 
       <div className="form-section-group" style={{ marginBottom: 0 }}>

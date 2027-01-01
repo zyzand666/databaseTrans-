@@ -561,6 +561,8 @@ export default function SmartSourcePicker({
   // Picker local form state
   const [tab, setTab] = useState<PickerTab>('DIRECT');
   const [colSearch, setColSearch] = useState('');
+  const [directActiveIdx, setDirectActiveIdx] = useState(0);
+  const directListRef = useRef<HTMLDivElement | null>(null);
 
   // TARGET_DERIVE state
   const [deriveTargetCol, setDeriveTargetCol] = useState<string>('');
@@ -1108,6 +1110,18 @@ export default function SmartSourcePicker({
       )
     );
   }, [srcColumns, colSearch]);
+
+  useEffect(() => {
+    setDirectActiveIdx(0);
+  }, [colSearch, open, tab]);
+
+  useEffect(() => {
+    if (tab !== 'DIRECT' || !open) return;
+    const container = directListRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(`[data-direct-idx="${directActiveIdx}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [directActiveIdx, tab, open]);
 
   const srcColDualOptions = useMemo<DualSelectOption[]>(
     () =>
@@ -3573,8 +3587,9 @@ export default function SmartSourcePicker({
       open={open}
       onCancel={onClose}
       centered
+      zIndex={1050}
       width="min(860px, 95vw)"
-      destroyOnClose={false}
+      destroyOnHidden={false}
       title={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingRight: 26, flexWrap: 'wrap' }}>
           <Space size={8} wrap>
@@ -3801,23 +3816,43 @@ export default function SmartSourcePicker({
                   searchInputRef.current = node?.input || null;
                 }}
                 allowClear
-                placeholder="搜索老表列名、注释、类型或 PK，点击即选中..."
+                placeholder="搜索老表列名、注释、类型或 PK（↑↓ 移动，Enter 选中）..."
                 value={colSearch}
                 onChange={(e) => setColSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (filteredSrcCols.length === 0) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setDirectActiveIdx((prev) => (prev + 1) % filteredSrcCols.length);
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setDirectActiveIdx((prev) => (prev - 1 + filteredSrcCols.length) % filteredSrcCols.length);
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const picked = filteredSrcCols[directActiveIdx] || filteredSrcCols[0];
+                    if (picked) {
+                      onApply({ kind: 'DIRECT', sourceCol: picked.name }, { currentJobCode });
+                      onClose();
+                    }
+                  }
+                }}
               />
 
-              <div className="ssp-col-list">
+              <div ref={directListRef} className="ssp-col-list">
                 {filteredSrcCols.length === 0 ? (
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无匹配的老表字段" style={{ margin: '24px 0' }} />
                 ) : (
-                  filteredSrcCols.map((col) => {
+                  filteredSrcCols.map((col, colIdx) => {
                     const isSelected = currentDirectSrcCol.toLowerCase() === col.name.toLowerCase();
+                    const isKbActive = colIdx === directActiveIdx;
                     const fullType = formatColumnType(col);
                     return (
                       <button
                         key={col.name}
                         type="button"
-                        className={`ssp-col-item${isSelected ? ' is-selected' : ''}`}
+                        data-direct-idx={colIdx}
+                        className={`ssp-col-item${isSelected ? ' is-selected' : ''}${isKbActive ? ' is-kb-active' : ''}`}
+                        onMouseEnter={() => setDirectActiveIdx(colIdx)}
                         onClick={() => {
                           onApply({ kind: 'DIRECT', sourceCol: col.name }, { currentJobCode });
                           onClose();
@@ -4185,7 +4220,7 @@ export default function SmartSourcePicker({
                           {card.badge && (
                             <StatusPill
                               tone="violet"
-                              style={{ fontSize: 10, padding: '0 5px', lineHeight: 1.45, fontWeight: 600 }}
+                              style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px', lineHeight: 1.45, fontWeight: 600 }}
                             >
                               {card.badge}
                             </StatusPill>

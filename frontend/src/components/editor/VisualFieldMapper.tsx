@@ -1,9 +1,11 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import type { InputRef } from 'antd';
 import { Button, Empty, Input, Popconfirm, Segmented, Select, Space, Tooltip } from 'antd';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  Code2,
   Crosshair,
   ExternalLink,
   Flag,
@@ -60,6 +62,8 @@ interface VisualFieldMapperProps {
   ) => void;
   onDeleteFieldMapping: (targetIdx: number, rowIdx: number) => void;
   onJumpToTableRow: (targetIdx: number, rowIdx: number) => void;
+  onOpenSmartSourcePicker?: (targetIdx: number, rowIdx: number) => void;
+  searchInputRef?: React.Ref<InputRef>;
   onAutoMatchCurrentTarget?: () => void;
 }
 
@@ -177,6 +181,8 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
   onUpdateFieldMapping,
   onDeleteFieldMapping,
   onJumpToTableRow,
+  onOpenSmartSourcePicker,
+  searchInputRef,
   onAutoMatchCurrentTarget,
 }: VisualFieldMapperProps) {
   const [scopeMode, setScopeMode] = useState<'current' | 'all'>(
@@ -981,13 +987,14 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
       <div className="vfm-toolbar">
         <Space size={8} wrap>
           <Input
+            ref={searchInputRef}
             size="small"
             allowClear
             prefix={<Search size={13} color="var(--text-subtle)" />}
-            placeholder="搜索源/目标字段、注释、公式或字典..."
+            placeholder="搜索源/目标字段、注释、公式或字典 (Ctrl+F)..."
             value={searchKeyword}
             onChange={(e) => setSearchKeyword(e.target.value)}
-            style={{ width: 240 }}
+            style={{ width: 256 }}
           />
           {dsl.targets.length > 1 && (
             <Segmented
@@ -1533,7 +1540,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                         {tgtComment && (
                           <span
                             style={{
-                              fontSize: 11.5,
+                              fontSize: 'var(--fs-2xs)',
                               color: 'var(--text-muted)',
                               fontWeight: 400,
                               overflow: 'hidden',
@@ -1548,13 +1555,13 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                       <Space size={4}>
                         {hasRoute && (
                           <Tooltip title={`条件写入：${routeCond}`}>
-                            <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 11 }}>
+                            <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                               路由
                             </StatusPill>
                           </Tooltip>
                         )}
                         {tgt.rowExplode?.enabled && (
-                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 11 }}>
+                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                             拆行
                           </StatusPill>
                         )}
@@ -1626,7 +1633,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                               </span>
                               {isRequiredUnmapped && (
                                 <Tooltip title="目标表非空必填列，尚未配置映射">
-                                  <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 11 }}>
+                                  <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                                     必填未连
                                   </StatusPill>
                                 </Tooltip>
@@ -1634,7 +1641,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                               {isMapped && primaryConn && (
                                 <StatusPill
                                   tone={primaryConn.hasError ? 'red' : getKindTone(primaryConn.kind)}
-                                  style={{ padding: '0 5px', fontSize: 11 }}
+                                  style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}
                                 >
                                   {MODE_LABELS[primaryConn.kind]}
                                 </StatusPill>
@@ -1666,7 +1673,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                                       </div>
                                     )}
                                     {primaryConn.fm.remarkUpdatedAt && (
-                                      <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
+                                      <div className="mono" style={{ marginTop: 4, fontSize: 'var(--fs-2xs)', opacity: 0.72 }}>
                                         更新于 {formatReviewTimestamp(primaryConn.fm.remarkUpdatedAt, false)}
                                       </div>
                                     )}
@@ -1818,6 +1825,26 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                 ]}
               />
 
+              {onOpenSmartSourcePicker && (
+                <Button
+                  size="small"
+                  type={selectedConnection.fm.mode === 'EXPR' ? 'primary' : 'default'}
+                  ghost={selectedConnection.fm.mode === 'EXPR'}
+                  icon={
+                    selectedConnection.fm.mode === 'EXPR' ? (
+                      <Code2 size={12} strokeWidth={1.9} />
+                    ) : (
+                      <Sparkles size={12} strokeWidth={1.9} />
+                    )
+                  }
+                  onClick={() =>
+                    onOpenSmartSourcePicker(selectedConnection.targetIdx, selectedConnection.rowIdx)
+                  }
+                >
+                  {selectedConnection.fm.mode === 'EXPR' ? '编辑公式' : '配置来源'}
+                </Button>
+              )}
+
               <Button
                 size="small"
                 icon={<ExternalLink size={12} strokeWidth={1.9} />}
@@ -1920,7 +1947,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
               </Button>
             </FieldReviewPopover>
             {selectedConnection.fm.remarkUpdatedAt && (
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)', flexShrink: 0 }}>
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', flexShrink: 0 }}>
                 {formatReviewTimestamp(selectedConnection.fm.remarkUpdatedAt, false)}
               </span>
             )}

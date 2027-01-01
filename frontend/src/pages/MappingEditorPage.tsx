@@ -6,6 +6,7 @@ import {
   Button,
   Card,
   Col,
+  Drawer,
   Dropdown,
   Empty,
   Input,
@@ -24,6 +25,7 @@ import {
   Typography,
   message,
 } from 'antd';
+import '../styles/editor-ux.css';
 import {
   Activity,
   AlertCircle,
@@ -312,6 +314,7 @@ interface LocalDraftRecord {
 }
 
 const AUTOSAVE_PREF_KEY = 'db_migrator_autosave_enabled';
+const SOURCE_PANEL_COLLAPSED_KEY = 'db_migrator_editor_source_panel_collapsed';
 const AUTOSAVE_DEBOUNCE_MS = 3000;
 const AUTOSAVE_MAX_WAIT_MS = 30000;
 const MAX_UNDO_HISTORY = 30;
@@ -1004,9 +1007,16 @@ export default function MappingEditorPage() {
   const [metaRefreshVersion, setMetaRefreshVersion] = useState(0);
   const [activeTargetIdx, setActiveTargetIdx] = useState(0);
   const [mappingViewMode, setMappingViewMode] = useState<'table' | 'visual' | 'json'>('table');
-  const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.innerWidth < 1440
-  );
+  const [sourcePanelCollapsed, setSourcePanelCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(SOURCE_PANEL_COLLAPSED_KEY);
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    return typeof window !== 'undefined' && window.innerWidth < 1440;
+  });
   const [showSourceAdvanced, setShowSourceAdvanced] = useState(false);
   const [targetAdvancedOpenMap, setTargetAdvancedOpenMap] = useState<Record<string, boolean>>({});
   const [cleanSqlPhaseMap, setCleanSqlPhaseMap] = useState<Record<string, CleanSqlPhase>>({});
@@ -1044,6 +1054,7 @@ export default function MappingEditorPage() {
   const [, setFieldTablePage] = useState(1);
   const fieldGridRef = useRef<FieldMappingGridHandle | null>(null);
   const fieldSearchInputRef = useRef<InputRef | null>(null);
+  const visualSearchInputRef = useRef<InputRef | null>(null);
   const batchValidateSeqRef = useRef(0);
   const lastValidatedExprSigRef = useRef<string>('');
   const [newlyMatchedUids, setNewlyMatchedUids] = useState<Set<string>>(() => new Set());
@@ -1170,6 +1181,9 @@ export default function MappingEditorPage() {
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [leaveConfirmMode, setLeaveConfirmMode] = useState<'unsaved' | 'autosave_failed'>('unsaved');
   const [leaveSaving, setLeaveSaving] = useState(false);
+  const [navigatingGuard, setNavigatingGuard] = useState(false);
+  const dirtyGuardPushedRef = useRef(false);
+  const allowPopstateBypassRef = useRef(false);
 
   // Undo / Redo history stack (max 30 steps)
   const undoStackRef = useRef<MappingJobDsl[]>([]);
@@ -1291,7 +1305,9 @@ export default function MappingEditorPage() {
       editorImportBundle ||
       widenDdlModal.open ||
       unmappedSourceOpen ||
-      tableSwitchConfirm
+      tableSwitchConfirm ||
+      smartPickerUid ||
+      tableSeqOpen
   );
 
   const inspectTablesGrouped = async (
@@ -1607,6 +1623,8 @@ export default function MappingEditorPage() {
       .catch(() => {});
     setSourceProfile(null);
     setProjectMemory(null);
+    setServerLintResult(null);
+    setServerLintLoading(false);
     setDirtySampleMode(false);
     setDirtySampleIdx(0);
     setRecentDirty(null);
@@ -1783,6 +1801,7 @@ export default function MappingEditorPage() {
       dslRef.current = next;
       setDsl(next);
       setDslVersionSeq((v) => v + 1);
+      setServerLintResult((prevLint) => (prevLint ? null : prevLint));
       if (shouldRecord) {
         setAutoMatchNotice(null);
       }
@@ -1849,6 +1868,7 @@ export default function MappingEditorPage() {
       dslRef.current = next;
       setDsl(next);
       setDslVersionSeq((v) => v + 1);
+      setServerLintResult((prevLint) => (prevLint ? null : prevLint));
       if (shouldRecord) {
         setAutoMatchNotice(null);
       }
@@ -1875,6 +1895,7 @@ export default function MappingEditorPage() {
     dslRef.current = prevSnapshot;
     setDsl(prevSnapshot);
     setDslVersionSeq((v) => v + 1);
+    setServerLintResult((prevLint) => (prevLint ? null : prevLint));
     setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, prevSnapshot.targets.length - 1)));
     setAutoMatchNotice(null);
     setNewlyMatchedUids(new Set());
@@ -1907,6 +1928,7 @@ export default function MappingEditorPage() {
     dslRef.current = nextSnapshot;
     setDsl(nextSnapshot);
     setDslVersionSeq((v) => v + 1);
+    setServerLintResult((prevLint) => (prevLint ? null : prevLint));
     setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, nextSnapshot.targets.length - 1)));
     if (viewModeRef.current === 'json') {
       setRawDslText(JSON.stringify(nextSnapshot, null, 2));
@@ -4234,7 +4256,7 @@ export default function MappingEditorPage() {
                 <Button
                   type="primary"
                   size="small"
-                  style={{ height: 22, padding: '0 8px', fontSize: 12 }}
+                  style={{ height: 22, padding: '0 8px', fontSize: 'var(--fs-xs)' }}
                   onClick={async () => {
                     message.destroy(toastKey);
                     try {
@@ -4726,20 +4748,37 @@ export default function MappingEditorPage() {
     }
   }, [validationSummary.issues, targetColsMap, updateDsl]);
 
+  const executeLeaveNavigation = (dest: string) => {
+    if (dest === '__HISTORY_BACK__') {
+      allowPopstateBypassRef.current = true;
+      dirtyGuardPushedRef.current = false;
+      window.history.back();
+      return;
+    }
+    dirtyGuardPushedRef.current = false;
+    navigate(dest);
+  };
+
   const navigateWithUnsavedGuard = async (dest: string) => {
+    if (navigatingGuard) return;
     const latestPayload = getLatestPayloadText();
     const reallyDirty = Boolean(dslRef.current && lastSavedPayloadRef.current && latestPayload !== lastSavedPayloadRef.current);
     if (!reallyDirty) {
-      navigate(dest);
+      executeLeaveNavigation(dest);
       return;
     }
     pendingNavDestRef.current = dest;
     if (autoSaveEnabled) {
-      const ok = await performSave(true);
-      if (ok) {
-        pendingNavDestRef.current = null;
-        navigate(dest);
-        return;
+      setNavigatingGuard(true);
+      try {
+        const ok = await performSave(true);
+        if (ok) {
+          pendingNavDestRef.current = null;
+          executeLeaveNavigation(dest);
+          return;
+        }
+      } finally {
+        setNavigatingGuard(false);
       }
       setLeaveConfirmMode('autosave_failed');
       setLeaveConfirmOpen(true);
@@ -4773,7 +4812,7 @@ export default function MappingEditorPage() {
     const dest = pendingNavDestRef.current || `/projects/${project.id}/workspace?tab=dag`;
     pendingNavDestRef.current = null;
     setLeaveConfirmOpen(false);
-    navigate(dest);
+    executeLeaveNavigation(dest);
   };
 
   const handleSaveAndLeave = async () => {
@@ -4785,7 +4824,7 @@ export default function MappingEditorPage() {
         const dest = pendingNavDestRef.current || `/projects/${project.id}/workspace?tab=dag`;
         pendingNavDestRef.current = null;
         setLeaveConfirmOpen(false);
-        navigate(dest);
+        executeLeaveNavigation(dest);
       }
     } finally {
       setLeaveSaving(false);
@@ -4936,13 +4975,21 @@ export default function MappingEditorPage() {
 
   // Keyboard shortcuts: Ctrl+S (save), Ctrl+F (focus field search), Alt+N (add row), Ctrl+Z/Y (Undo/Redo), Alt+[/] (prev/next job)
   useEffect(() => {
+    const hasOpenDomOverlay = () =>
+      Boolean(
+        document.querySelector(
+          '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open'
+        )
+      );
+
     const onKeyDown = (e: KeyboardEvent) => {
       const eventTarget = e.target as HTMLElement | null;
       if (eventTarget?.closest('.ant-popover')) return;
+      const overlayBlocked = anyOverlayOpenRef.current || hasOpenDomOverlay();
 
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '[' || e.key === ']')) {
         const jobs = shortcutCtxRef.current.allJobs;
-        if (anyOverlayOpenRef.current || jobs.length <= 1 || !jobRef.current) return;
+        if (overlayBlocked || jobs.length <= 1 || !jobRef.current) return;
         const idx = jobs.findIndex((j) => j.id === jobRef.current?.id);
         if (idx < 0) return;
         const nextIdx = e.key === '[' ? idx - 1 : idx + 1;
@@ -4954,7 +5001,7 @@ export default function MappingEditorPage() {
       }
 
       if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
-        if (anyOverlayOpenRef.current || viewModeRef.current !== 'table') return;
+        if (overlayBlocked || viewModeRef.current !== 'table') return;
         e.preventDefault();
         shortcutCtxRef.current.addFieldRow();
         return;
@@ -4964,24 +5011,28 @@ export default function MappingEditorPage() {
       const key = e.key.toLowerCase();
 
       if (key === 'f' && !e.shiftKey) {
-        if (anyOverlayOpenRef.current || viewModeRef.current !== 'table') return;
-        if (fieldSearchInputRef.current) {
+        if (overlayBlocked) return;
+        if (viewModeRef.current === 'table' && fieldSearchInputRef.current) {
           e.preventDefault();
           fieldSearchInputRef.current.focus();
           fieldSearchInputRef.current.select();
+        } else if (viewModeRef.current === 'visual' && visualSearchInputRef.current) {
+          e.preventDefault();
+          visualSearchInputRef.current.focus();
+          visualSearchInputRef.current.select();
         }
         return;
       }
 
       if (key === 's') {
-        if (anyOverlayOpenRef.current) return;
+        if (overlayBlocked) return;
         e.preventDefault();
         shortcutCtxRef.current.performSave(false);
         return;
       }
 
       if (key === 'z' || key === 'y') {
-        if (anyOverlayOpenRef.current || viewModeRef.current === 'json') return;
+        if (overlayBlocked || viewModeRef.current === 'json') return;
         const target = e.target as HTMLElement | null;
         if (
           target &&
@@ -5008,6 +5059,49 @@ export default function MappingEditorPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo]);
+
+  // Browser back-button (popstate) unsaved changes guard
+  useEffect(() => {
+    if (isDirty && !dirtyGuardPushedRef.current) {
+      window.history.pushState({ ...(window.history.state || {}), __editorDirtyGuard: true }, '', window.location.href);
+      dirtyGuardPushedRef.current = true;
+    }
+  }, [isDirty]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (allowPopstateBypassRef.current) {
+        allowPopstateBypassRef.current = false;
+        return;
+      }
+      const latest =
+        viewModeRef.current === 'json'
+          ? rawDslTextRef.current
+          : dslRef.current
+            ? JSON.stringify(dslRef.current, null, 2)
+            : currentPayloadRef.current;
+      const reallyDirty = Boolean(
+        jobRef.current &&
+          dslRef.current &&
+          lastSavedPayloadRef.current &&
+          latest &&
+          latest !== lastSavedPayloadRef.current
+      );
+      if (reallyDirty) {
+        window.history.pushState({ ...(window.history.state || {}), __editorDirtyGuard: true }, '', window.location.href);
+        dirtyGuardPushedRef.current = true;
+        pendingNavDestRef.current = '__HISTORY_BACK__';
+        setLeaveConfirmMode('unsaved');
+        setLeaveConfirmOpen(true);
+      } else if (dirtyGuardPushedRef.current) {
+        dirtyGuardPushedRef.current = false;
+        allowPopstateBypassRef.current = true;
+        window.history.back();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   // Browser close / reload guard + synchronous localStorage backup
   useEffect(() => {
@@ -7133,7 +7227,15 @@ export default function MappingEditorPage() {
     void topBarRef.current.handleSwitchJob(tid);
   }, []);
   const handleTopBarToggleSourcePanel = useCallback(() => {
-    setSourcePanelCollapsed((v) => !v);
+    setSourcePanelCollapsed((v) => {
+      const next = !v;
+      try {
+        window.localStorage.setItem(SOURCE_PANEL_COLLAPSED_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   }, []);
   const handleTopBarRefreshMetadata = useCallback(() => {
     void topBarRef.current.handleRefreshMetadata();
@@ -7331,6 +7433,13 @@ export default function MappingEditorPage() {
         onRenameJob={handleRenameJobInline}
         onToggleJobEnabled={handleTopBarToggleJobEnabled}
         togglingEnabled={togglingJobEnabled}
+        navigating={navigatingGuard}
+        onDraftBadgeClick={() => {
+          setValidationOpen(true);
+          if (autoSaveReason) {
+            message.info(`本地草稿说明：${autoSaveReason}（修复或点击右上角「保存版本」即可同步）`);
+          }
+        }}
         serverLintResult={serverLintResult}
         serverLintLoading={serverLintLoading}
         onRunServerLint={handleTopBarRunServerLint}
@@ -7857,13 +7966,13 @@ export default function MappingEditorPage() {
                               if (suggestions.length === 0) return null;
                               return (
                                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5, alignItems: 'center' }}>
-                                  <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>推荐关联：</span>
+                                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>推荐关联：</span>
                                   {suggestions.map((sg) => (
                                     <button
                                       key={sg}
                                       type="button"
                                       className="route-cond-col-chip mono"
-                                      style={{ fontSize: 11 }}
+                                      style={{ fontSize: 'var(--fs-2xs)' }}
                                       onClick={() =>
                                         updateDsl((d) => {
                                           d.source.joins![idx].on = sg;
@@ -9327,7 +9436,7 @@ export default function MappingEditorPage() {
                     </div>
                     <Row gutter={[8, 8]}>
                       <Col span={12}>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
                           最大脏数据行数
                         </div>
                         <InputNumber
@@ -9347,7 +9456,7 @@ export default function MappingEditorPage() {
                         />
                       </Col>
                       <Col span={12}>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
                           最大脏数据比例 (%)
                         </div>
                         <InputNumber
@@ -9370,7 +9479,7 @@ export default function MappingEditorPage() {
                         />
                       </Col>
                       <Col span={14}>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>
+                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
                           自定义分片列（留空自动探测）
                         </div>
                         <Select
@@ -9398,7 +9507,7 @@ export default function MappingEditorPage() {
                       <Col span={10} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 24 }}>
                           <Tooltip title="自动过滤字符串中的 \\u0000 空字节，防止 PostgreSQL / openGauss UTF-8 写入报错">
-                            <span style={{ fontSize: 11, color: 'var(--text-secondary)', cursor: 'help' }}>
+                            <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)', cursor: 'help' }}>
                               自动剔除 NUL 字节
                             </span>
                           </Tooltip>
@@ -9546,7 +9655,7 @@ export default function MappingEditorPage() {
                                       <span className="mono">{t.table || `目标表 ${idx + 1}`}</span>
                                       <span
                                         className="mono"
-                                        style={{ fontSize: 10.5, color: 'var(--text-muted)', marginLeft: 1 }}
+                                        style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginLeft: 1 }}
                                       >
                                         {progressLabel}
                                       </span>
@@ -10058,9 +10167,34 @@ export default function MappingEditorPage() {
                         </div>
                       </div>
 
-                      {/* Optional Target Advanced Rules Panel (on-demand collapsible below pill strip) */}
-                      {Boolean(targetAdvancedOpenMap[currentTarget.targetId || String(activeTargetIdx)]) && (
-                        <div className="editor-advanced-drawer">
+                      {/* Target Advanced Rules Right Drawer (releases full vertical height for FieldMappingGrid) */}
+                      <Drawer
+                        open={Boolean(targetAdvancedOpenMap[currentTarget.targetId || String(activeTargetIdx)])}
+                        onClose={() =>
+                          setTargetAdvancedOpenMap((prev) => ({
+                            ...prev,
+                            [currentTarget.targetId || String(activeTargetIdx)]: false,
+                          }))
+                        }
+                        width="min(780px, 60vw)"
+                        destroyOnHidden={false}
+                        title={
+                          <Space size={8} wrap>
+                            <SlidersHorizontal size={15} strokeWidth={2} color="var(--brand-primary)" />
+                            <span>目标表进阶规则</span>
+                            <StatusPill tone="green" mono>
+                              {currentTarget.table || `目标表 #${activeTargetIdx + 1}`}
+                            </StatusPill>
+                            {currentTargetAdvancedCount > 0 && (
+                              <StatusPill tone="blue" mono>
+                                已启用 {currentTargetAdvancedCount} 项
+                              </StatusPill>
+                            )}
+                          </Space>
+                        }
+                        styles={{ body: { padding: '14px 16px', background: 'var(--bg-canvas)' } }}
+                      >
+                        <div className="editor-advanced-right-drawer-body">
                           <div className="editor-advanced-panel" style={{ marginTop: 0, paddingTop: 0, borderTop: 'none' }}>
                             {/* Row 1: Full-width Route Condition Card */}
                             <div
@@ -10473,10 +10607,10 @@ export default function MappingEditorPage() {
                             </Row>
                           </div>
                         </div>
-                      )}
+                      </Drawer>
 
-                      {/* Row 2: Plan A Merged Single-Line Search + Filter + Action + Inline Sample Command Bar */}
-                      {mappingViewMode === 'table' && (
+                      {/* Row 2: Plan A Merged Single-Line Command Bar — replaced in-place by Batch Action Bar when rows are selected */}
+                      {mappingViewMode === 'table' && visibleSelectedFieldUids.length === 0 && (
                         <div className="editor-cmd-bar">
                           <div className="editor-cmd-bar-left">
                             {currentTarget.fieldMappings.length > 0 ? (
@@ -10491,7 +10625,7 @@ export default function MappingEditorPage() {
                                     setFieldSearch(e.target.value);
                                   }}
                                   prefix={<Search size={13} strokeWidth={1.8} color="var(--text-subtle)" />}
-                                  placeholder="搜列名、注释、公式、备注 (Ctrl+F)"
+                                  placeholder="搜列名/注释/公式 (Ctrl+F)"
                                 />
                                 <Segmented
                                   size="small"
@@ -10511,27 +10645,36 @@ export default function MappingEditorPage() {
                                     },
                                     {
                                       value: 'issues',
-                                      label: (
-                                        <span>
-                                          异常 <span className="mono">{fieldFilterCounts.issues}</span>
-                                        </span>
-                                      ),
+                                      label:
+                                        fieldFilterCounts.issues > 0 ? (
+                                          <span>
+                                            异常 <span className="mono">{fieldFilterCounts.issues}</span>
+                                          </span>
+                                        ) : (
+                                          '异常'
+                                        ),
                                     },
                                     {
                                       value: 'unmapped',
-                                      label: (
-                                        <span>
-                                          未映射 <span className="mono">{fieldFilterCounts.unmapped}</span>
-                                        </span>
-                                      ),
+                                      label:
+                                        fieldFilterCounts.unmapped > 0 ? (
+                                          <span>
+                                            未映射 <span className="mono">{fieldFilterCounts.unmapped}</span>
+                                          </span>
+                                        ) : (
+                                          '未映射'
+                                        ),
                                     },
                                     {
                                       value: 'formula_dict',
-                                      label: (
-                                        <span>
-                                          公式/字典 <span className="mono">{fieldFilterCounts.formulaDict}</span>
-                                        </span>
-                                      ),
+                                      label:
+                                        fieldFilterCounts.formulaDict > 0 ? (
+                                          <span>
+                                            公式/字典 <span className="mono">{fieldFilterCounts.formulaDict}</span>
+                                          </span>
+                                        ) : (
+                                          '公式/字典'
+                                        ),
                                     },
                                     {
                                       value: 'pending',
@@ -10547,20 +10690,21 @@ export default function MappingEditorPage() {
                                             </span>
                                           </span>
                                         ) : (
-                                          <span>
-                                            待确认 <span className="mono">0</span>
-                                          </span>
+                                          '待确认'
                                         ),
                                     },
                                     ...(fieldFilterCounts.remarked > 0 || fieldFilterStatus === 'remarked'
                                       ? [
                                           {
                                             value: 'remarked',
-                                            label: (
-                                              <span>
-                                                批注 <span className="mono">{fieldFilterCounts.remarked}</span>
-                                              </span>
-                                            ),
+                                            label:
+                                              fieldFilterCounts.remarked > 0 ? (
+                                                <span>
+                                                  批注 <span className="mono">{fieldFilterCounts.remarked}</span>
+                                                </span>
+                                              ) : (
+                                                '批注'
+                                              ),
                                           },
                                         ]
                                       : []),
@@ -10571,7 +10715,7 @@ export default function MappingEditorPage() {
                                     size="small"
                                     value={fieldSortMode}
                                     onChange={setFieldSortMode}
-                                    style={{ width: 120 }}
+                                    style={{ width: 106 }}
                                     popupMatchSelectWidth={false}
                                     options={[
                                       { value: 'default', label: '默认物理序' },
@@ -11078,21 +11222,21 @@ export default function MappingEditorPage() {
                                                           样本 #{idx + 1}
                                                         </span>
                                                         {isSkipped && (
-                                                          <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                          <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                                                             条件跳过
                                                           </StatusPill>
                                                         )}
                                                         {!isSkipped && rowErr && (
                                                           <Tooltip title={rowErr.message}>
                                                             <span>
-                                                              <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                              <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                                                                 转换异常
                                                               </StatusPill>
                                                             </span>
                                                           </Tooltip>
                                                         )}
                                                         {explodeCnt > 1 && (
-                                                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
                                                             拆出 {explodeCnt} 行
                                                           </StatusPill>
                                                         )}
@@ -11100,7 +11244,7 @@ export default function MappingEditorPage() {
                                                       <div
                                                         className="mono"
                                                         style={{
-                                                          fontSize: 11,
+                                                          fontSize: 'var(--fs-2xs)',
                                                           color: 'var(--text-muted)',
                                                           overflow: 'hidden',
                                                           textOverflow: 'ellipsis',
@@ -11161,7 +11305,7 @@ export default function MappingEditorPage() {
                                       content={
                                         <div style={{ width: 350, display: 'flex', flexDirection: 'column', gap: 10 }}>
                                           <div>
-                                            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
+                                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                                               输入只读 WHERE 条件精准抓取指定单据（无需写 WHERE 关键字）：
                                             </div>
                                             <Input
@@ -11221,7 +11365,7 @@ export default function MappingEditorPage() {
 
                                           {pinnedSampleRows.length > 0 && (
                                             <div style={{ borderTop: '1px dashed var(--border-default)', paddingTop: 8 }}>
-                                              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>
+                                              <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                                                 已固定的边界测试样本 ({pinnedSampleRows.length}) · 点击回放：
                                               </div>
                                               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -11246,7 +11390,7 @@ export default function MappingEditorPage() {
                                                         border: 'none',
                                                         background: 'transparent',
                                                         padding: 0,
-                                                        fontSize: 11,
+                                                        fontSize: 'var(--fs-2xs)',
                                                         color: 'var(--text-primary)',
                                                         cursor: 'pointer',
                                                         textAlign: 'left',
@@ -11489,9 +11633,9 @@ export default function MappingEditorPage() {
 
                       {/* (Search, filter & inline sample controls merged into Row 2 command bar above) */}
 
-                      {/* Multi-select Batch Action Bar for Field Rows */}
+                      {/* Multi-select Batch Action Bar (in-place replacement of command bar to prevent vertical layout shift) */}
                       {mappingViewMode === 'table' && visibleSelectedFieldUids.length > 0 && (
-                        <div className="fm-batch-bar" role="region" aria-label="已选字段批量操作栏">
+                        <div className="fm-batch-bar is-inplace" role="region" aria-label="已选字段批量操作栏">
                           <div className="fm-batch-bar-actions">
                             <StatusPill tone="blue" mono>
                               已选 {visibleSelectedFieldUids.length} 行
@@ -11504,6 +11648,7 @@ export default function MappingEditorPage() {
                               }}
                               trigger="click"
                               placement="bottomLeft"
+                              autoAdjustOverflow
                               title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {visibleSelectedFieldUids.length} 行批量追加 / 清空清洗规则</span>}
                               content={
                                 <div style={{ width: 320, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -11556,6 +11701,7 @@ export default function MappingEditorPage() {
                               }}
                               trigger="click"
                               placement="bottomLeft"
+                              autoAdjustOverflow
                               title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为已选 {visibleSelectedFieldUids.length} 行批量设置默认值 / 常量值</span>}
                               content={
                                 <div style={{ width: 280, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -11567,7 +11713,7 @@ export default function MappingEditorPage() {
                                     onChange={(e) => setBatchDefaultValDraft(e.target.value)}
                                     onPressEnter={handleBatchSetDefaultVal}
                                   />
-                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
                                     提示：固定常量行将写入常量值，字典/普通行将写入默认值。
                                   </div>
                                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
@@ -11610,7 +11756,7 @@ export default function MappingEditorPage() {
                               open={batchWrapExprOpen}
                               onOpenChange={setBatchWrapExprOpen}
                               trigger="click"
-                              placement="topLeft"
+                              placement="bottomLeft"
                               autoAdjustOverflow
                               title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>将已选 {visibleSelectedFieldUids.length} 行批量包装为公式</span>}
                               content={
@@ -11634,7 +11780,7 @@ export default function MappingEditorPage() {
                                         key={preset}
                                         type="button"
                                         className="route-cond-col-chip mono"
-                                        style={{ fontSize: 11 }}
+                                        style={{ fontSize: 'var(--fs-2xs)' }}
                                         onClick={() => setBatchWrapExprTemplate(preset)}
                                       >
                                         {preset}
@@ -11655,7 +11801,7 @@ export default function MappingEditorPage() {
                               open={batchReplaceOpen}
                               onOpenChange={setBatchReplaceOpen}
                               trigger="click"
-                              placement="topLeft"
+                              placement="bottomLeft"
                               autoAdjustOverflow
                               title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>所选行源列 / 公式批量查找替换</span>}
                               content={
@@ -11689,7 +11835,7 @@ export default function MappingEditorPage() {
                               open={batchDictOpen}
                               onOpenChange={setBatchDictOpen}
                               trigger="click"
-                              placement="topLeft"
+                              placement="bottomLeft"
                               autoAdjustOverflow
                               title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>为所选 {visibleSelectedFieldUids.length} 行批量绑定字典</span>}
                               content={
@@ -11724,7 +11870,7 @@ export default function MappingEditorPage() {
                                   }
                                 }}
                                 trigger="click"
-                                placement="topLeft"
+                                placement="bottomLeft"
                                 autoAdjustOverflow
                                 title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>复制 / 移动所选 {visibleSelectedFieldUids.length} 行到其他目标表</span>}
                                 content={
@@ -11954,6 +12100,7 @@ export default function MappingEditorPage() {
                               tgtTableCommentMap={tgtTableCommentMap}
                               dicts={dicts}
                               validationSummary={validationSummary}
+                              searchInputRef={visualSearchInputRef}
                               onSelectTargetIdx={setActiveTargetIdx}
                               onConnectField={handleVisualConnectField}
                               onUpdateFieldMapping={handleVisualUpdateField}
@@ -11961,6 +12108,14 @@ export default function MappingEditorPage() {
                               onJumpToTableRow={(tIdx, rIdx) => {
                                 handleViewModeChange('table');
                                 scrollAndFlashFieldRow(tIdx, rIdx);
+                              }}
+                              onOpenSmartSourcePicker={(tIdx, rIdx) => {
+                                const fm = dsl.targets[tIdx]?.fieldMappings?.[rIdx];
+                                if (!fm) return;
+                                if (tIdx !== activeTargetIdx) {
+                                  setActiveTargetIdx(tIdx);
+                                }
+                                handleOpenSmartSourcePicker(getRowUid(fm));
                               }}
                               onAutoMatchCurrentTarget={() => void handleAutoMatch()}
                             />
@@ -12604,6 +12759,7 @@ export default function MappingEditorPage() {
           <UnmappedSourceDrawer
             open={unmappedSourceOpen}
             onClose={() => setUnmappedSourceOpen(false)}
+            targetTableName={currentTarget?.table}
             allSourceCols={srcColumns}
             usedSourceColsLower={allTargetsUsedSourceColsLower}
             sourceProfileByCol={sourceProfileByCol}

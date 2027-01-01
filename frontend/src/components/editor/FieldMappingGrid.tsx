@@ -15,6 +15,7 @@ import {
   AlertCircle,
   AlertTriangle,
   BookOpen,
+  ChevronDown,
   ChevronRight,
   Code2,
   Copy,
@@ -639,7 +640,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
         </div>
       )}
       {fm.remarkUpdatedAt && (
-        <div className="mono" style={{ marginTop: 4, fontSize: 11, opacity: 0.72 }}>
+        <div className="mono" style={{ marginTop: 4, fontSize: 'var(--fs-2xs)', opacity: 0.72 }}>
           更新于 {formatReviewTimestamp(fm.remarkUpdatedAt, false)}
         </div>
       )}
@@ -729,7 +730,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               </Tooltip>
             ) : null}
             {isNewlyMatched && (
-              <StatusPill tone="blue" style={{ padding: '0 4px', fontSize: 10 }}>
+              <StatusPill tone="blue" style={{ padding: '0 4px', fontSize: 'var(--fs-2xs)' }}>
                 新
               </StatusPill>
             )}
@@ -947,9 +948,23 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                   {fm.sourceCol || '点击选老列 / 查表 / 生成ID...'}
                 </span>
                 {onOpenSmartSourcePicker && (
-                  <span className="fm-light-spark-hint" aria-hidden="true">
-                    <Sparkles size={11} strokeWidth={1.9} />
-                  </span>
+                  <>
+                    <button
+                      type="button"
+                      className="fm-light-quickpick-btn"
+                      title="行内快速下拉换列"
+                      aria-label="行内快速下拉换列"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onActivateCell(uid, 'source');
+                      }}
+                    >
+                      <ChevronDown size={12} strokeWidth={2} />
+                    </button>
+                    <span className="fm-light-spark-hint" aria-hidden="true">
+                      <Sparkles size={11} strokeWidth={1.9} />
+                    </span>
+                  </>
                 )}
               </div>
             )}
@@ -1211,6 +1226,8 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
             style={{
               display: 'inline-flex',
               alignItems: 'center',
+              minHeight: 'var(--ctrl-h-sm)',
+              width: '100%',
               padding: '2px 8px',
               fontSize: 'var(--fs-xs)',
             }}
@@ -1945,11 +1962,18 @@ const FieldMappingGrid = React.memo(
         const curRow = rows.find((r) => r.uid === anchor.uid);
         if (curRow && isRowColEditable(curRow, anchor.col)) {
           e.preventDefault();
+          if (anchor.col === 'source' && onOpenSmartSourcePicker) {
+            const intent = decodedIntentByUid.get(curRow.uid) || UNMAPPED_INTENT;
+            if (isRichVisualIntent(intent)) {
+              onOpenSmartSourcePicker(curRow.uid);
+              return;
+            }
+          }
           setActiveCell({ uid: curRow.uid, col: anchor.col });
         }
       }
     },
-    [activeCell, focusedCell, rows, virtualizer]
+    [activeCell, focusedCell, rows, virtualizer, onOpenSmartSourcePicker, decodedIntentByUid]
   );
 
   const allVisibleSelected = rows.length > 0 && rows.every((r) => selectedUidSet.has(r.uid));

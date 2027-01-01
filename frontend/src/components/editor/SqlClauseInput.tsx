@@ -613,7 +613,7 @@ export default function SqlClauseInput({
                     key={`${item.colName}_${al}`}
                     type="button"
                     className="route-cond-col-chip mono"
-                    style={{ fontSize: 11 }}
+                    style={{ fontSize: 'var(--fs-2xs)' }}
                     onClick={() => handleQualifyAmbiguousColumn(item.colName, al)}
                   >
                     {al}.{item.colName}

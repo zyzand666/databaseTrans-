@@ -266,7 +266,10 @@ export default function RouteConditionInput({
   };
 
   const popoverContent = (
-    <div className="route-cond-popover">
+    <div
+      className="route-cond-popover"
+      style={{ maxHeight: 'min(540px, calc(100vh - 120px))', overflowY: 'auto' }}
+    >
       <div className="route-cond-popover-head">
         <div className="route-cond-popover-title">条件写入表达式样例</div>
         <div className="route-cond-popover-sub">
@@ -381,7 +384,7 @@ export default function RouteConditionInput({
           onOpenChange={setPopoverOpen}
           trigger="click"
           placement="bottomRight"
-          overlayInnerStyle={{ padding: 0 }}
+          styles={{ body: { padding: 0 } }}
           content={popoverContent}
         >
           <button type="button" className="route-cond-help-btn">

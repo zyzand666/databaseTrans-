@@ -547,7 +547,7 @@ export default function PostSqlSection({
                   <span
                     className="mono"
                     style={{
-                      fontSize: 11,
+                      fontSize: 'var(--fs-2xs)',
                       padding: '0 5px',
                       borderRadius: 999,
                       background:
@@ -573,7 +573,7 @@ export default function PostSqlSection({
                   <span
                     className="mono"
                     style={{
-                      fontSize: 11,
+                      fontSize: 'var(--fs-2xs)',
                       padding: '0 5px',
                       borderRadius: 999,
                       background:
@@ -971,7 +971,7 @@ export default function PostSqlSection({
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: 3,
-                                  fontSize: 11,
+                                  fontSize: 'var(--fs-2xs)',
                                   padding: '0 5px',
                                 }}
                               >
@@ -1250,7 +1250,7 @@ export default function PostSqlSection({
                                 padding: '6px 8px',
                                 maxHeight: 130,
                                 overflow: 'auto',
-                                fontSize: 11.5,
+                                fontSize: 'var(--fs-2xs)',
                               }}
                             >
                               {feedback.validateResult?.renderedSql || feedback.runResult?.renderedSql}

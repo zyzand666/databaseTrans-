@@ -1,0 +1,298 @@
+/* ============================================================================
+   Mapping Editor UX & 1080p (940px height / 125% DPI 1536px width) Overrides
+   Linear / Catalyst · Cool Slate + Indigo Design System
+   ============================================================================ */
+
+/* 1. Left Source Panel Width Budget (1920px & 125% DPI 1536px) */
+.editor-split-left {
+  width: 340px;
+}
+
+.editor-split-left.is-sql-wide {
+  width: 460px;
+}
+
+@media (max-width: 1580px) {
+  .editor-split-left {
+    width: 276px;
+  }
+
+  .editor-split-left.is-sql-wide {
+    width: 396px;
+  }
+}
+
+@media (max-width: 1360px) {
+  .editor-split-left {
+    width: 256px;
+  }
+
+  .editor-split-left.is-sql-wide {
+    width: 360px;
+  }
+}
+
+/* 2. TopBar Neutral Secondary Action Buttons & Clickable Local Draft Pill */
+.editor-topbar-neutral-btn.ant-btn {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  font-weight: 550;
+}
+
+.editor-topbar-neutral-btn.ant-btn:hover,
+.editor-topbar-neutral-btn.ant-btn:focus-visible {
+  background: var(--bg-hover) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--text-primary) !important;
+}
+
+.editor-topbar-sample-badge {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: var(--fs-2xs);
+  line-height: 16px;
+  background: var(--status-green-soft);
+  border: 1px solid var(--status-green-border);
+  color: var(--status-green-text);
+}
+
+.editor-save-indicator-btn {
+  cursor: pointer;
+  border-style: solid;
+  transition: filter 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.editor-save-indicator-btn:hover {
+  filter: brightness(0.96);
+  box-shadow: var(--shadow-xs);
+}
+
+.editor-save-indicator-btn:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+}
+
+/* 3. Command Bar Single-Line Compaction & In-Place Batch Bar Replacement */
+.editor-cmd-bar {
+  padding: 5px 10px;
+  gap: 6px;
+  min-height: 40px;
+}
+
+.editor-cmd-bar-left,
+.editor-cmd-bar-right {
+  gap: 5px;
+}
+
+.editor-cmd-search {
+  width: clamp(138px, 13.5vw, 200px);
+  min-width: 132px;
+}
+
+@media (max-width: 1580px) {
+  .editor-cmd-search {
+    width: 152px;
+  }
+
+  .editor-cmd-bar .ant-segmented-item-label {
+    padding-inline: 7px;
+  }
+}
+
+.fm-batch-bar.is-inplace {
+  margin: 0;
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--accent-blue-border);
+  padding: 5px 10px;
+  min-height: 40px;
+  background: var(--accent-blue-soft);
+}
+
+/* 4. FieldMappingGrid Direct Quick-Pick Chevron & Readonly Alignment */
+.fm-light-box.fm-light-src {
+  position: relative;
+}
+
+.fm-light-quickpick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.fm-light-box:hover .fm-light-quickpick-btn,
+.fm-light-quickpick-btn:focus-visible {
+  opacity: 1;
+}
+
+.fm-light-quickpick-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-default);
+  color: var(--brand-primary);
+}
+
+.fm-vrow .readonly-field-box {
+  min-height: var(--ctrl-h-sm);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* 5. SmartSourcePicker Keyboard Highlight in DIRECT Search List */
+.ssp-col-item.is-kb-active {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.14);
+}
+
+/* 6. ExpressionEditor Compact Tabbed Chips Panel */
+.expr-modal-chips-box {
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-group);
+  overflow: hidden;
+}
+
+.expr-modal-chips-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-muted);
+  flex-wrap: wrap;
+}
+
+.expr-modal-chips-body {
+  padding: 8px 10px;
+  max-height: 126px;
+  overflow-y: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-content: flex-start;
+}
+
+/* 7. UnionAlignModal Full-Height Flex Drawer & Opaque Excluded Row Fix */
+.union-align-spin-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.union-align-spin-wrap > .ant-spin-container {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.union-align-matrix-wrap {
+  flex: 1;
+  min-height: 220px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  overflow: auto;
+}
+
+.geist-kpi-grid.is-compact {
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-card {
+  padding: 8px 12px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-value {
+  font-size: var(--fs-lg);
+  margin-top: 2px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-sub {
+  margin-top: 2px;
+}
+
+/* Opaque muted row background instead of tr opacity so sticky columns never show bleed-through ghosting */
+.union-row-excluded,
+.union-row-excluded td {
+  background-color: var(--bg-subtle) !important;
+}
+
+.union-row-excluded td.union-sticky-l1,
+.union-row-excluded td.union-sticky-l2,
+.union-row-excluded td.union-sticky-l3,
+.union-row-excluded td.union-sticky-r {
+  background-color: var(--bg-subtle) !important;
+}
+
+.union-row-excluded td > * {
+  opacity: 0.56;
+  transition: opacity 0.14s ease;
+}
+
+.union-row-excluded:hover td > * {
+  opacity: 0.78;
+}
+
+/* 8. Tall Popover Viewport Clamp (InlineSampleCell FlashFill & RouteConditionInput) */
+.fm-flash-popover-body {
+  width: min(448px, calc(100vw - 40px));
+  max-height: min(540px, calc(100vh - 120px));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.route-cond-popover {
+  max-height: min(540px, calc(100vh - 120px));
+  overflow-y: auto;
+}
+
+/* 9. SnapshotHistoryDrawer Single-Scrollbar Layout for JSON Tab */
+.snap-detail-body.is-json-tab {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.snap-json-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.snap-json-pre {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  padding: 12px 14px;
+  white-space: pre-wrap;
+}
+
+/* 10. Right-Side Advanced Rules Drawer Body Polish */
+.editor-advanced-right-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}

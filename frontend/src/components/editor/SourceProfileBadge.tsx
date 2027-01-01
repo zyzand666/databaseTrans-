@@ -78,7 +78,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
           <Activity size={13} color="var(--accent-blue)" strokeWidth={2} />
           <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>列数据画像雷达</span>
         </Space>
-        <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+        <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
           抽样 {profile.totalRows} 行
         </span>
       </div>
@@ -97,7 +97,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
         }}
       >
         <div>
-          <div style={{ color: 'var(--text-subtle)', fontSize: 11 }}>空值率</div>
+          <div style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-2xs)' }}>空值率</div>
           <div
             className="mono"
             style={{
@@ -109,7 +109,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
           </div>
         </div>
         <div>
-          <div style={{ color: 'var(--text-subtle)', fontSize: 11 }}>实测最大长</div>
+          <div style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-2xs)' }}>实测最大长</div>
           <div
             className="mono"
             style={{
@@ -121,7 +121,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
           </div>
         </div>
         <div>
-          <div style={{ color: 'var(--text-subtle)', fontSize: 11 }}>唯一值基数</div>
+          <div style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-2xs)' }}>唯一值基数</div>
           <div className="mono" style={{ fontWeight: 600 }}>
             {profile.distinctCount}
             {profile.distinctCapped ? '+' : ''}
@@ -132,7 +132,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
       {/* Capacity bar when target string col has explicit length */}
       {targetIsString && targetCap > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--fs-2xs)' }}>
             <span style={{ color: 'var(--text-muted)' }}>
               目标容量安全度（{isByteSemantics ? 'BYTE 语义' : '字符长度'}）
             </span>
@@ -168,7 +168,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
               size="small"
               style={{
                 marginTop: 2,
-                background: 'var(--status-amber-bg)',
+                background: 'var(--status-amber-soft)',
                 borderColor: 'var(--status-amber-border)',
                 color: 'var(--status-amber-text)',
               }}
@@ -231,7 +231,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
       {profile.topValues.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)' }}>
+            <span style={{ fontSize: 'var(--fs-2xs)', fontWeight: 600, color: 'var(--text-secondary)' }}>
               {profile.dictCandidate ? '检测到离散枚举分布（适合建码表）' : '高频采样值 Top 6'}
             </span>
             {profile.dictCandidate && onCreateDictFromEnums && (
@@ -265,7 +265,7 @@ const SourceProfileBadge = React.memo(function SourceProfileBadge({
                 key={`${v.value}_${idx}`}
                 className="mono"
                 style={{
-                  fontSize: 11,
+                  fontSize: 'var(--fs-2xs)',
                   padding: '1px 6px',
                   borderRadius: 4,
                   background: 'var(--bg-subtle)',

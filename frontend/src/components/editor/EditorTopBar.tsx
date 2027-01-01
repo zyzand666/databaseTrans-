@@ -86,6 +86,8 @@ export interface EditorTopBarProps {
   onRenameJob?: (nextName: string) => void;
   onToggleJobEnabled?: () => void;
   togglingEnabled?: boolean;
+  navigating?: boolean;
+  onDraftBadgeClick?: () => void;
   serverLintResult?: ServerLintResult | null;
   serverLintLoading?: boolean;
   onRunServerLint?: () => void;
@@ -147,6 +149,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
   onRenameJob,
   onToggleJobEnabled,
   togglingEnabled = false,
+  navigating = false,
+  onDraftBadgeClick,
   serverLintResult,
   serverLintLoading = false,
   onRunServerLint,
@@ -178,9 +182,9 @@ const EditorTopBar = React.memo(function EditorTopBar({
       : fontScale === 'comfort'
         ? viewportWidth - 60
         : viewportWidth;
-  const isCompactTopbar = effectiveWidth <= 1460;
-  const hideTopologyPill = effectiveWidth <= 1360;
-  const hideCoveragePill = effectiveWidth <= 1160;
+  const isCompactTopbar = effectiveWidth <= 1560;
+  const hideTopologyPill = effectiveWidth <= 1500;
+  const hideCoveragePill = effectiveWidth <= 1220;
   const businessModuleColor = businessModule ? getModuleColorMeta(businessModule.colorTone) : null;
 
   useEffect(() => {
@@ -255,7 +259,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                 >
                   {j.jobName}
                 </div>
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                   {j.jobCode} · v{j.version}
                 </div>
               </div>
@@ -269,7 +273,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
                     }
                   >
                     <span style={{ display: 'inline-flex' }}>
-                      <StatusPill tone="amber" mono style={{ padding: '0 6px', fontSize: 11 }}>
+                      <StatusPill tone="amber" mono style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
                         待核 {pendingCnt}
                       </StatusPill>
                     </span>
@@ -296,7 +300,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
       style={{ position: 'relative' }}
     >
       <div className="editor-topbar-left">
-        <Button size="small" icon={<ArrowLeft size={14} strokeWidth={1.8} />} onClick={onBack}>
+        <Button size="small" loading={navigating} icon={<ArrowLeft size={14} strokeWidth={1.8} />} onClick={onBack}>
           返回
         </Button>
 
@@ -305,7 +309,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
             <Tooltip title={prevJob ? `上一张表：${prevJob.jobName} (Alt+[)` : '已是第一张表'}>
               <Button
                 size="small"
-                disabled={!prevJob}
+                disabled={!prevJob || navigating}
+                loading={navigating}
                 aria-label="上一张表"
                 icon={<ChevronLeft size={13} strokeWidth={2} />}
                 onClick={() => prevJob && onSwitchJob(prevJob.id)}
@@ -314,7 +319,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
             <Tooltip title={nextJob ? `下一张表：${nextJob.jobName} (Alt+])` : '已是最后一张表'}>
               <Button
                 size="small"
-                disabled={!nextJob}
+                disabled={!nextJob || navigating}
+                loading={navigating}
                 aria-label="下一张表"
                 icon={<ChevronRight size={13} strokeWidth={2} />}
                 onClick={() => nextJob && onSwitchJob(nextJob.id)}
@@ -588,11 +594,17 @@ const EditorTopBar = React.memo(function EditorTopBar({
             </Tooltip>
           )}
           {autoSaveStatus === 'draft_only' && (
-            <Tooltip title={autoSaveReason || '暂未同步到服务端，已自动备份至浏览器本地草稿'}>
-              <span className="editor-save-indicator is-draft">
+            <Tooltip
+              title={`${autoSaveReason || '暂未同步到服务端，已自动备份至浏览器本地草稿'}（点击查看校验详情或手动保存）`}
+            >
+              <button
+                type="button"
+                className="editor-save-indicator is-draft editor-save-indicator-btn"
+                onClick={() => onDraftBadgeClick?.()}
+              >
                 <CloudOff size={12} strokeWidth={2} />
                 <span>本地草稿</span>
-              </span>
+              </button>
             </Tooltip>
           )}
           {autoSaveStatus === 'saved' && lastSavedAt && (
@@ -695,7 +707,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
               ].map(([k, desc]) => (
                 <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <span style={{ color: 'var(--text-secondary)' }}>{desc}</span>
-                  <kbd className="mono" style={{ padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-strong)', background: 'var(--bg-subtle)', fontSize: 11, whiteSpace: 'nowrap', flexShrink: 0 }}>{k}</kbd>
+                  <kbd className="mono" style={{ padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-strong)', background: 'var(--bg-subtle)', fontSize: 'var(--fs-2xs)', whiteSpace: 'nowrap', flexShrink: 0 }}>{k}</kbd>
                 </div>
               ))}
             </div>
@@ -710,28 +722,12 @@ const EditorTopBar = React.memo(function EditorTopBar({
           <Tooltip title={`抽取源库前 ${dryRunSampleSize} 条真实样本模拟转换并预演目标库约束`}>
             <Button
               size="small"
-              style={{
-                background: 'var(--status-green-soft)',
-                borderColor: 'var(--status-green-border)',
-                color: 'var(--status-green-text)',
-                fontWeight: 550,
-              }}
-              icon={<Eye size={13} strokeWidth={1.9} />}
+              className="editor-topbar-neutral-btn"
+              icon={<Eye size={13} strokeWidth={1.9} color="var(--status-green)" />}
               onClick={() => onDryRun()}
             >
               <span>{isCompactTopbar ? '试跑' : '抽样试跑'}</span>
-              <span
-                className="mono"
-                style={{
-                  marginLeft: 4,
-                  padding: '0 4px',
-                  borderRadius: 4,
-                  fontSize: 11,
-                  lineHeight: '16px',
-                  background: 'rgba(16, 185, 129, 0.14)',
-                  color: 'var(--status-green-text)',
-                }}
-              >
+              <span className="mono editor-topbar-sample-badge">
                 {dryRunSampleSize}
               </span>
             </Button>
@@ -770,14 +766,10 @@ const EditorTopBar = React.memo(function EditorTopBar({
             <Tooltip title="选择抽样试跑条数（20 / 50 / 100 / 200）">
               <Button
                 size="small"
+                className="editor-topbar-neutral-btn"
                 aria-label="选择抽样试跑条数"
-                style={{
-                  background: 'var(--status-green-soft)',
-                  borderColor: 'var(--status-green-border)',
-                  color: 'var(--status-green-text)',
-                  paddingInline: 6,
-                }}
-                icon={<ChevronDown size={12} strokeWidth={2.1} />}
+                style={{ paddingInline: 6 }}
+                icon={<ChevronDown size={12} strokeWidth={2.1} color="var(--status-green-text)" />}
               />
             </Tooltip>
           </Dropdown>
@@ -850,14 +842,9 @@ const EditorTopBar = React.memo(function EditorTopBar({
         >
           <Button
             size="small"
+            className="editor-topbar-neutral-btn"
             loading={runningCurrentJob}
-            style={{
-              background: 'var(--accent-blue-soft)',
-              borderColor: 'var(--accent-blue-border)',
-              color: 'var(--accent-blue-text)',
-              fontWeight: 600,
-            }}
-            icon={<Play size={13} strokeWidth={2.1} />}
+            icon={<Play size={13} strokeWidth={2.1} color="var(--accent-blue)" />}
             onClick={onRunCurrentJob}
           >
             {isCompactTopbar ? '执行' : '执行任务'}

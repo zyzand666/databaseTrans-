@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Button, Drawer, Empty, Input, Space, Tooltip } from 'antd';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Button, Drawer, Empty, Input, Popconfirm, Space, Tooltip } from 'antd';
 import { AlertCircle, ArrowRight, CheckCircle2, Plus, Search } from 'lucide-react';
 import type { SourceColumnProfile } from '../../types/migrator';
 import { StatusPill } from '../ui/GeistUI';
@@ -9,6 +9,7 @@ import type { GridSourceColMeta } from './FieldMappingGrid';
 interface UnmappedSourceDrawerProps {
   open: boolean;
   onClose: () => void;
+  targetTableName?: string;
   allSourceCols: GridSourceColMeta[];
   usedSourceColsLower: Set<string>;
   sourceProfileByCol: Map<string, SourceColumnProfile>;
@@ -20,6 +21,7 @@ interface UnmappedSourceDrawerProps {
 const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
   open,
   onClose,
+  targetTableName,
   allSourceCols,
   usedSourceColsLower,
   sourceProfileByCol,
@@ -28,6 +30,12 @@ const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
   onMapAllUnmapped,
 }: UnmappedSourceDrawerProps) {
   const [keyword, setKeyword] = useState('');
+
+  useEffect(() => {
+    if (!open) {
+      setKeyword('');
+    }
+  }, [open]);
 
   const unmappedCols = useMemo(() => {
     return allSourceCols.filter((c) => {
@@ -54,32 +62,57 @@ const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
   const consumedCount = allSourceCols.length - unmappedCols.length;
   const consumedPct = allSourceCols.length > 0 ? Math.round((consumedCount / allSourceCols.length) * 100) : 100;
 
+  const handleBatchAppend = () => {
+    onMapAllUnmapped(filtered.map((c) => c.name));
+    onClose();
+  };
+
+  const targetDisplay = targetTableName?.trim() || '当前目标表';
+
   return (
     <Drawer
       open={open}
       onClose={onClose}
-      width={560}
+      width="min(560px, 92vw)"
+      destroyOnHidden
       title={
-        <Space size={8}>
+        <Space size={8} wrap>
           <span>源表字段消费审计（防漏迁）</span>
+          {targetTableName?.trim() && (
+            <StatusPill tone="blue" mono>
+              → {targetTableName.trim()}
+            </StatusPill>
+          )}
           <StatusPill tone={unmappedCols.length === 0 ? 'green' : 'amber'} mono>
             已用 {consumedCount}/{allSourceCols.length} ({consumedPct}%)
           </StatusPill>
         </Space>
       }
       extra={
-        unmappedCols.length > 0 ? (
-          <Button
-            size="small"
-            type="primary"
-            icon={<Plus size={12} strokeWidth={2} />}
-            onClick={() => {
-              onMapAllUnmapped(filtered.map((c) => c.name));
-              onClose();
-            }}
-          >
-            一键追加{keyword.trim() ? '当前筛选' : '全部未用'} ({filtered.length})
-          </Button>
+        filtered.length > 0 ? (
+          filtered.length > 5 ? (
+            <Popconfirm
+              title={`确认一次性追加 ${filtered.length} 个未用源列到「${targetDisplay}」？`}
+              description="追加后会生成对应的字段映射行，支持 Ctrl+Z 一键撤销。"
+              okText="确认追加"
+              cancelText="取消"
+              placement="bottomRight"
+              onConfirm={handleBatchAppend}
+            >
+              <Button size="small" type="primary" icon={<Plus size={12} strokeWidth={2} />}>
+                一键追加{keyword.trim() ? '当前筛选' : '全部未用'} ({filtered.length})
+              </Button>
+            </Popconfirm>
+          ) : (
+            <Button
+              size="small"
+              type="primary"
+              icon={<Plus size={12} strokeWidth={2} />}
+              onClick={handleBatchAppend}
+            >
+              一键追加{keyword.trim() ? '当前筛选' : '全部未用'} ({filtered.length})
+            </Button>
+          )
         ) : null
       }
     >
@@ -95,7 +128,8 @@ const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
             lineHeight: 1.6,
           }}
         >
-          已统计当前任务所有目标表（含直取、字典、公式、临时变量）对源表字段的引用情况。排查下方未引用列可防止核心业务字段遗漏迁移。
+          已统计当前任务所有目标表（含直取、字典、公式、临时变量）对源表字段的引用情况。当前点击映射将追加至目标表{' '}
+          <span className="code-inline">{targetDisplay}</span>。
         </div>
 
         <Input
@@ -146,7 +180,7 @@ const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
                       </span>
                       {col.primaryKey && <span className="dual-option-badge-pk">PK</span>}
                       {formatColumnType(col) && (
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                        <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                           {formatColumnType(col)}
                         </span>
                       )}
@@ -160,7 +194,7 @@ const UnmappedSourceDrawer = React.memo(function UnmappedSourceDrawer({
                       )}
                     </div>
                     {col.comment && (
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                         {col.comment}
                       </div>
                     )}

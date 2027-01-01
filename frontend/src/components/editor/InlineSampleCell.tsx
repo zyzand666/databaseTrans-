@@ -307,7 +307,17 @@ const InlineSampleCell = React.memo(function InlineSampleCell({
         : String(ev.rawSourceValue);
 
     return (
-      <div style={{ width: 448, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div
+        className="fm-flash-popover-body"
+        style={{
+          width: 448,
+          maxHeight: 'min(540px, calc(100vh - 120px))',
+          overflowY: 'auto',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <Space size={6}>

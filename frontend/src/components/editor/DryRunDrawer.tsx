@@ -219,6 +219,7 @@ export default function DryRunDrawer({
       }
       open={open}
       onClose={onClose}
+      destroyOnHidden
       width="min(1060px, 94vw)"
       extra={
         <Space size={10}>
@@ -246,7 +247,7 @@ export default function DryRunDrawer({
                   onRerun?.(checked);
                 }}
               />
-              <span style={{ fontWeight: sandboxWrite ? 600 : 400 }}>目标库事务沙盒预演（强制回滚）</span>
+              <span style={{ fontWeight: sandboxWrite ? 600 : 400 }}>事务沙盒预演</span>
             </label>
           </Tooltip>
           <Tooltip title="切换本次抽样试跑条数并立即重新试跑">
@@ -718,67 +719,6 @@ export default function DryRunDrawer({
             </div>
           )}
 
-          <Card
-            size="small"
-            title="生成的老库查询 SQL"
-            extra={
-              <Button
-                size="small"
-                icon={<Copy size={12} strokeWidth={1.8} />}
-                onClick={handleCopySql}
-              >
-                复制 SQL
-              </Button>
-            }
-          >
-            <div className="terminal-box" style={{ maxHeight: 140, padding: '10px 14px' }}>
-              {result.sampleSql}
-            </div>
-          </Card>
-
-          <Card
-            size="small"
-            title={
-              <Space size={8}>
-                <span>老库抽样原始数据</span>
-                <StatusPill tone="neutral" mono>
-                  {result.sourceRows.length} 行
-                </StatusPill>
-              </Space>
-            }
-          >
-            <Table
-              size="small"
-              rowKey={(_, idx) => String(idx)}
-              scroll={{ x: 'max-content', y: 210 }}
-              pagination={{
-                pageSize: 10,
-                size: 'small',
-                hideOnSinglePage: true,
-                showSizeChanger: true,
-                pageSizeOptions: ['10', '20', '50', '100'],
-                showTotal: (total) => `共 ${total} 条`,
-              }}
-              dataSource={result.sourceRows}
-              columns={result.sourceColumns.map((col) => ({
-                title: renderColTitle(col, lookupSourceComment(col)),
-                dataIndex: col,
-                width: 165,
-                ellipsis: true,
-                render: (v: unknown) =>
-                  v === null || v === undefined ? (
-                    <span className="mono" style={{ color: 'var(--text-subtle)' }}>
-                      NULL
-                    </span>
-                  ) : (
-                    <span className="mono" style={{ fontSize: 'var(--fs-sm)' }} title={String(v)}>
-                      {String(v)}
-                    </span>
-                  ),
-              }))}
-            />
-          </Card>
-
           <Card size="small" title="新库拟写入数据预览（按配置规则转换后的最终效果 · 变更值已微高亮）">
             <Tabs
               items={targetEntries.map((tp) => {
@@ -1005,7 +945,7 @@ export default function DryRunDrawer({
                       <Table
                         size="small"
                         rowKey={(_, idx) => String((pageState.current - 1) * pageState.pageSize + (idx ?? 0))}
-                        scroll={{ x: 'max-content', y: 260 }}
+                        scroll={{ x: 'max-content', y: 300 }}
                         pagination={{
                           current: pageState.current,
                           pageSize: pageState.pageSize,
@@ -1108,6 +1048,78 @@ export default function DryRunDrawer({
                   ),
                 };
               })}
+            />
+          </Card>
+
+          <Card size="small" styles={{ body: { paddingTop: 4 } }}>
+            <Tabs
+              size="small"
+              defaultActiveKey="source_rows"
+              items={[
+                {
+                  key: 'source_rows',
+                  label: (
+                    <Space size={6}>
+                      <span>老库抽样原始数据</span>
+                      <StatusPill tone="neutral" mono>
+                        {result.sourceRows.length} 行
+                      </StatusPill>
+                    </Space>
+                  ),
+                  children: (
+                    <Table
+                      size="small"
+                      rowKey={(_, idx) => String(idx)}
+                      scroll={{ x: 'max-content', y: 220 }}
+                      pagination={{
+                        pageSize: 10,
+                        size: 'small',
+                        hideOnSinglePage: true,
+                        showSizeChanger: true,
+                        pageSizeOptions: ['10', '20', '50', '100'],
+                        showTotal: (total) => `共 ${total} 条`,
+                      }}
+                      dataSource={result.sourceRows}
+                      columns={result.sourceColumns.map((col) => ({
+                        title: renderColTitle(col, lookupSourceComment(col)),
+                        dataIndex: col,
+                        width: 165,
+                        ellipsis: true,
+                        render: (v: unknown) =>
+                          v === null || v === undefined ? (
+                            <span className="mono" style={{ color: 'var(--text-subtle)' }}>
+                              NULL
+                            </span>
+                          ) : (
+                            <span className="mono" style={{ fontSize: 'var(--fs-sm)' }} title={String(v)}>
+                              {String(v)}
+                            </span>
+                          ),
+                      }))}
+                    />
+                  ),
+                },
+                {
+                  key: 'sample_sql',
+                  label: '生成的老库查询 SQL',
+                  children: (
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+                        <Button
+                          size="small"
+                          icon={<Copy size={12} strokeWidth={1.8} />}
+                          onClick={handleCopySql}
+                        >
+                          复制 SQL
+                        </Button>
+                      </div>
+                      <div className="terminal-box" style={{ maxHeight: 180, padding: '10px 14px' }}>
+                        {result.sampleSql}
+                      </div>
+                    </div>
+                  ),
+                },
+              ]}
             />
           </Card>
         </Space>

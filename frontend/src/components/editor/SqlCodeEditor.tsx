@@ -1274,9 +1274,11 @@ export default function SqlCodeEditor({
 
       <Modal
         open={expanded}
+        centered
         onCancel={() => setExpanded(false)}
         width="min(980px, 94vw)"
-        destroyOnClose
+        destroyOnHidden
+        styles={{ body: { maxHeight: 'calc(100vh - 180px)', overflowY: 'auto' } }}
         title={
           <Space size={8}>
             <Terminal size={15} strokeWidth={1.9} />
@@ -1326,8 +1328,8 @@ export default function SqlCodeEditor({
             placeholder={placeholder}
             mode={mode}
             tableRoleLabel={tableRoleText}
-            minHeight={560}
-            maxHeight={760}
+            minHeight={420}
+            maxHeight={620}
             tables={effectiveTables}
             sourceColumns={sourceColumns}
             defaultSchema={defaultSchema}
