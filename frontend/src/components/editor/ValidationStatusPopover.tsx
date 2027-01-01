@@ -127,7 +127,7 @@ export default function ValidationStatusPopover({
                 key={item.key}
                 role={canJump ? 'button' : undefined}
                 tabIndex={canJump ? 0 : undefined}
-                className={`fm-review-val-item${item.status === 'AI_DRAFT' ? ' is-aidraft' : ''}`}
+                className="fm-review-val-item"
                 style={canJump ? { cursor: 'pointer' } : undefined}
                 onClick={canJump ? handleJump : undefined}
                 onKeyDown={
@@ -146,8 +146,8 @@ export default function ValidationStatusPopover({
                     <span className="fm-review-val-scope mono" title={`${item.targetTable}.${item.targetCol}`}>
                       {item.targetTable}.{item.targetCol}
                     </span>
-                    <span className={`fm-review-val-tag ${item.status === 'AI_DRAFT' ? 'is-aidraft' : 'is-pending'}`}>
-                      {item.status === 'AI_DRAFT' ? 'AI待核' : '待确认'}
+                    <span className="fm-review-val-tag is-pending">
+                      待确认
                     </span>
                   </span>
                   {canJump && (

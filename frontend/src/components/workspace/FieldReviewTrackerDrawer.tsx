@@ -29,7 +29,6 @@ import {
   Pencil,
   RefreshCw,
   Search,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -45,7 +44,10 @@ import { copyTextToClipboard } from '../../utils/clipboard';
 import { sanitizeDownloadFileName } from '../../utils/jobPortability';
 import { formatReviewTimestamp } from '../../utils/reviewTime';
 import { KpiCard, StatusPill, type PillTone } from '../ui/GeistUI';
-import { PENDING_TARGET_COL_DEFAULT_REMARK } from '../editor/FieldReviewPopover';
+import {
+  PENDING_TARGET_COL_DEFAULT_REMARK,
+  normalizeFieldReviewStatus,
+} from '../editor/FieldReviewPopover';
 
 export interface FieldReviewTrackerDrawerProps {
   open: boolean;
@@ -57,7 +59,7 @@ export interface FieldReviewTrackerDrawerProps {
   onChanged?: () => void;
 }
 
-type ReviewFilterTab = 'ALL' | 'PENDING' | 'AI_DRAFT' | 'REMARKED';
+type ReviewFilterTab = 'ALL' | 'PENDING' | 'REMARKED';
 
 const QUICK_REMARK_PHRASES = [
   PENDING_TARGET_COL_DEFAULT_REMARK,
@@ -77,7 +79,7 @@ const MODE_BADGE: Record<string, { label: string; tone: PillTone }> = {
 
 const REVIEW_STATUS_LABEL: Record<FieldReviewStatus, string> = {
   PENDING: '待确认',
-  AI_DRAFT: 'AI待核',
+  AI_DRAFT: '待确认',
   CONFIRMED: '已确认',
 };
 
@@ -227,7 +229,9 @@ interface InlineRemarkPopoverProps {
 
 function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineRemarkPopoverProps) {
   const [open, setOpen] = useState(false);
-  const [draftStatus, setDraftStatus] = useState<FieldReviewStatus>(item.reviewStatus || 'CONFIRMED');
+  const [draftStatus, setDraftStatus] = useState<FieldReviewStatus>(
+    normalizeFieldReviewStatus(item.reviewStatus)
+  );
   const [draftRemark, setDraftRemark] = useState(item.remark || '');
   const textAreaRef = useRef<TextAreaRef | null>(null);
 
@@ -236,7 +240,7 @@ function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineR
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen && isDisabled) return;
     if (nextOpen) {
-      setDraftStatus(item.reviewStatus || 'CONFIRMED');
+      setDraftStatus(normalizeFieldReviewStatus(item.reviewStatus));
       setDraftRemark(item.remark || '');
     }
     setOpen(nextOpen);
@@ -283,57 +287,26 @@ function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineR
     }
   };
 
-  const showAiDraftOption = item.reviewStatus === 'AI_DRAFT' || draftStatus === 'AI_DRAFT';
-  const segmentedOptions = showAiDraftOption
-    ? [
-        {
-          value: 'AI_DRAFT',
-          label: (
-            <span className="fm-review-seg-opt is-aidraft">
-              <Sparkles size={11} strokeWidth={2.1} />
-              <span>AI待核</span>
-            </span>
-          ),
-        },
-        {
-          value: 'PENDING',
-          label: (
-            <span className="fm-review-seg-opt is-pending">
-              <Flag size={11} strokeWidth={2.1} />
-              <span>待确认</span>
-            </span>
-          ),
-        },
-        {
-          value: 'CONFIRMED',
-          label: (
-            <span className="fm-review-seg-opt is-confirmed">
-              <CheckCircle2 size={11} strokeWidth={2.1} />
-              <span>已确认</span>
-            </span>
-          ),
-        },
-      ]
-    : [
-        {
-          value: 'PENDING',
-          label: (
-            <span className="fm-review-seg-opt is-pending">
-              <Flag size={11} strokeWidth={2.1} />
-              <span>待确认</span>
-            </span>
-          ),
-        },
-        {
-          value: 'CONFIRMED',
-          label: (
-            <span className="fm-review-seg-opt is-confirmed">
-              <CheckCircle2 size={11} strokeWidth={2.1} />
-              <span>已确认</span>
-            </span>
-          ),
-        },
-      ];
+  const segmentedOptions = [
+    {
+      value: 'PENDING',
+      label: (
+        <span className="fm-review-seg-opt is-pending">
+          <Flag size={11} strokeWidth={2.1} />
+          <span>待确认</span>
+        </span>
+      ),
+    },
+    {
+      value: 'CONFIRMED',
+      label: (
+        <span className="fm-review-seg-opt is-confirmed">
+          <CheckCircle2 size={11} strokeWidth={2.1} />
+          <span>已确认</span>
+        </span>
+      ),
+    },
+  ];
 
   const fullTargetTitle = formatFullTargetTitle(item);
   const formattedShortTime = item.remarkUpdatedAt ? formatReviewTimestamp(item.remarkUpdatedAt, false) : '';
@@ -360,10 +333,8 @@ function InlineRemarkPopover({ item, saving, disabled = false, onSave }: InlineR
         >
           <div className="fm-review-popover-head">
             <div className="fm-review-popover-title-wrap">
-              {draftStatus === 'PENDING' ? (
+              {draftStatus === 'PENDING' || draftStatus === 'AI_DRAFT' ? (
                 <Flag size={13} strokeWidth={2.1} color="var(--status-amber-text)" style={{ flexShrink: 0 }} />
-              ) : draftStatus === 'AI_DRAFT' ? (
-                <Sparkles size={13} strokeWidth={2.1} color="var(--status-violet-text)" style={{ flexShrink: 0 }} />
               ) : (
                 <MessageSquareText size={13} strokeWidth={2} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
               )}
@@ -633,17 +604,14 @@ export default function FieldReviewTrackerDrawer({
 
   const tabCounts = useMemo(() => {
     let pending = 0;
-    let aiDraft = 0;
     let remarked = 0;
     for (const it of jobScopedItems) {
-      if (it.reviewStatus === 'PENDING') pending += 1;
-      if (it.reviewStatus === 'AI_DRAFT') aiDraft += 1;
+      if (it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT') pending += 1;
       if (it.remark && it.remark.trim().length > 0) remarked += 1;
     }
     return {
       all: jobScopedItems.length,
       pending,
-      aiDraft,
       remarked,
     };
   }, [jobScopedItems]);
@@ -651,8 +619,9 @@ export default function FieldReviewTrackerDrawer({
   const filteredItems = useMemo(() => {
     const kw = deferredKeyword.trim().toLowerCase();
     return jobScopedItems.filter((it) => {
-      if (filterTab === 'PENDING' && it.reviewStatus !== 'PENDING') return false;
-      if (filterTab === 'AI_DRAFT' && it.reviewStatus !== 'AI_DRAFT') return false;
+      if (filterTab === 'PENDING' && it.reviewStatus !== 'PENDING' && it.reviewStatus !== 'AI_DRAFT') {
+        return false;
+      }
       if (filterTab === 'REMARKED' && !(it.remark && it.remark.trim().length > 0)) return false;
       if (!kw) return true;
       return (
@@ -817,12 +786,12 @@ export default function FieldReviewTrackerDrawer({
     try {
       const scope: FieldReviewScope =
         filterTab === 'PENDING'
-          ? 'pending'
-          : filterTab === 'AI_DRAFT'
-            ? 'ai_draft'
-            : filterTab === 'REMARKED'
-              ? 'remarked'
-              : 'all';
+          ? (data?.totalAiDraftCount ?? 0) > 0
+            ? 'all'
+            : 'pending'
+          : filterTab === 'REMARKED'
+            ? 'remarked'
+            : 'all';
       const baseName = sanitizeDownloadFileName(projectName || projectId || 'project');
       const fileName = await api.exportProjectFieldReviewsExcel(
         projectId,
@@ -849,18 +818,17 @@ export default function FieldReviewTrackerDrawer({
     const scopeLabel =
       filterTab === 'PENDING'
         ? '仅待确认'
-        : filterTab === 'AI_DRAFT'
-          ? '仅AI待核'
-          : filterTab === 'REMARKED'
-            ? '含批注'
-            : '全部审阅与批注';
-    const pendingCnt = filteredItems.filter((it) => it.reviewStatus === 'PENDING').length;
-    const aiCnt = filteredItems.filter((it) => it.reviewStatus === 'AI_DRAFT').length;
+        : filterTab === 'REMARKED'
+          ? '含批注'
+          : '全部审阅与批注';
+    const pendingCnt = filteredItems.filter(
+      (it) => it.reviewStatus === 'PENDING' || it.reviewStatus === 'AI_DRAFT'
+    ).length;
     const remarkCnt = filteredItems.filter((it) => it.remark && it.remark.trim().length > 0).length;
 
     const lines: string[] = [
       `### 字段映射审阅清单 — ${projectName || projectId}`,
-      `> 筛选范围：${scopeLabel}${jobFilter ? `（已按单个任务过滤${activeJobMeta ? `：${activeJobMeta.jobName}` : ''}）` : ''} · 共 ${filteredItems.length} 项（待确认 ${pendingCnt} · AI待核 ${aiCnt} · 含批注 ${remarkCnt}）`,
+      `> 筛选范围：${scopeLabel}${jobFilter ? `（已按单个任务过滤${activeJobMeta ? `：${activeJobMeta.jobName}` : ''}）` : ''} · 共 ${filteredItems.length} 项（待确认 ${pendingCnt} · 含批注 ${remarkCnt}）`,
       '',
       '| 任务名称 (编码) | 目标表.字段 | 映射方式 | 映射简览 | 审阅状态 | 批注说明 | 更新时间 |',
       '| --- | --- | --- | --- | --- | --- | --- |',
@@ -883,18 +851,10 @@ export default function FieldReviewTrackerDrawer({
   };
 
   const renderStatusPill = (status: FieldReviewStatus) => {
-    if (status === 'PENDING') {
+    if (status === 'PENDING' || status === 'AI_DRAFT') {
       return (
         <StatusPill tone="amber" dot>
           待确认
-        </StatusPill>
-      );
-    }
-    if (status === 'AI_DRAFT') {
-      return (
-        <StatusPill tone="violet">
-          <Sparkles size={10} strokeWidth={2} />
-          AI待核
         </StatusPill>
       );
     }
@@ -906,13 +866,11 @@ export default function FieldReviewTrackerDrawer({
   };
 
   const isSingleJobScoped = Boolean(jobFilter);
-  const projectPendingCount = data?.totalPendingCount ?? 0;
-  const projectAiDraftCount = data?.totalAiDraftCount ?? 0;
+  const projectPendingCount = (data?.totalPendingCount ?? 0) + (data?.totalAiDraftCount ?? 0);
   const projectRemarkedCount = data?.totalRemarkedCount ?? 0;
   const projectJobCount = data?.totalJobCount ?? 0;
 
   const displayPendingCount = isSingleJobScoped ? tabCounts.pending : projectPendingCount;
-  const displayAiDraftCount = isSingleJobScoped ? tabCounts.aiDraft : projectAiDraftCount;
   const displayRemarkedCount = isSingleJobScoped ? tabCounts.remarked : projectRemarkedCount;
 
   return (
@@ -992,7 +950,7 @@ export default function FieldReviewTrackerDrawer({
               <strong className="mono" style={{ color: 'var(--text-primary)' }}>
                 {visibleSelectedTargets.length}
               </strong>{' '}
-              个当前列表内的待确认 / AI待核字段（批量消标将完整保留各自原有批注）
+              个当前列表内的待确认字段（批量消标将完整保留各自原有批注）
             </span>
             <Space size={8}>
               <Button
@@ -1016,36 +974,18 @@ export default function FieldReviewTrackerDrawer({
         ) : undefined
       }
     >
-      {/* Top 4 KPI Summary Cards */}
-      <div className="geist-kpi-grid is-compact">
+      {/* Top 3 KPI Summary Cards */}
+      <div className="geist-kpi-grid is-compact" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
         <KpiCard
           label={isSingleJobScoped ? '待确认字段（当前任务）' : '待确认字段数'}
           value={data ? displayPendingCount.toLocaleString() : '-'}
           sub={
             isSingleJobScoped
               ? `单任务统计 · 全项目共 ${projectPendingCount.toLocaleString()} 列`
-              : '人工标旗待业务/研发核对'
+              : '已标记待业务/研发核对确认'
           }
           dotTone="amber"
           valueTone={displayPendingCount > 0 ? 'amber' : 'default'}
-        />
-        <KpiCard
-          label={isSingleJobScoped ? 'AI待核字段（当前任务）' : 'AI待核字段数'}
-          value={
-            data ? (
-              <span style={{ color: displayAiDraftCount > 0 ? 'var(--status-violet-text)' : undefined }}>
-                {displayAiDraftCount.toLocaleString()}
-              </span>
-            ) : (
-              '-'
-            )
-          }
-          sub={
-            isSingleJobScoped
-              ? `单任务统计 · 全项目共 ${projectAiDraftCount.toLocaleString()} 列`
-              : 'Excel / AI 生成待二次复核'
-          }
-          dotTone="violet"
         />
         <KpiCard
           label={isSingleJobScoped ? '含批注字段（当前任务）' : '含批注字段数'}
@@ -1098,7 +1038,6 @@ export default function FieldReviewTrackerDrawer({
             options={[
               { value: 'ALL', label: `全部 (${tabCounts.all})` },
               { value: 'PENDING', label: `仅待确认 (${tabCounts.pending})` },
-              { value: 'AI_DRAFT', label: `仅AI待核 (${tabCounts.aiDraft})` },
               { value: 'REMARKED', label: `含批注 (${tabCounts.remarked})` },
             ]}
           />

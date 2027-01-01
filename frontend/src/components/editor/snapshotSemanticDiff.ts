@@ -101,13 +101,12 @@ const PRE_CLEAN_LABELS: Record<string, string> = {
 const REVIEW_STATUS_LABELS: Record<string, string> = {
   CONFIRMED: '已确认',
   PENDING: '待确认',
-  AI_DRAFT: 'AI待核',
+  AI_DRAFT: '待确认',
 };
 
-function normReviewStatus(fm?: FieldMappingSpec): 'CONFIRMED' | 'PENDING' | 'AI_DRAFT' {
+function normReviewStatus(fm?: FieldMappingSpec): 'CONFIRMED' | 'PENDING' {
   const raw = (fm?.reviewStatus || '').trim().toUpperCase();
-  if (raw === 'PENDING') return 'PENDING';
-  if (raw === 'AI_DRAFT') return 'AI_DRAFT';
+  if (raw === 'PENDING' || raw === 'AI_DRAFT') return 'PENDING';
   return 'CONFIRMED';
 }
 

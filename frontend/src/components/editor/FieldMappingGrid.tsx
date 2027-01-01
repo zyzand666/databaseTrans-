@@ -619,11 +619,9 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
       <div style={{ fontWeight: 600 }}>
         {reviewStatus === 'PENDING'
           ? '待确认审阅'
-          : reviewStatus === 'AI_DRAFT'
-            ? 'AI 建议待核对'
-            : hasRemark
-              ? '已确认 · 字段备注'
-              : '添加审阅标旗或批注'}
+          : hasRemark
+            ? '已确认 · 字段备注'
+            : '添加审阅标旗或批注'}
       </div>
       {hasRemark && (
         <div
@@ -650,11 +648,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
   const rowClasses = [
     'fm-vrow',
     hasErr ? 'fm-row-error' : hasWarn ? 'fm-row-warning' : '',
-    reviewStatus === 'PENDING'
-      ? 'fm-row-review-pending'
-      : reviewStatus === 'AI_DRAFT'
-        ? 'fm-row-review-aidraft'
-        : '',
+    reviewStatus === 'PENDING' ? 'fm-row-review-pending' : '',
     isFlashClass(isFlashing),
     isDragging ? 'fm-row-dragging' : '',
     dragOverPos === 'top' ? 'fm-row-drag-over-top' : '',
@@ -1119,18 +1113,12 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 <button
                   type="button"
                   className={`fm-review-inline-chip ${
-                    reviewStatus === 'PENDING'
-                      ? 'is-pending'
-                      : reviewStatus === 'AI_DRAFT'
-                        ? 'is-aidraft'
-                        : 'is-remarked'
+                    reviewStatus === 'PENDING' ? 'is-pending' : 'is-remarked'
                   }`}
                   onClick={(e) => e.stopPropagation()}
                 >
                   {reviewStatus === 'PENDING' ? (
                     <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
-                  ) : reviewStatus === 'AI_DRAFT' ? (
-                    <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
                   ) : (
                     <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
                   )}
@@ -1139,11 +1127,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                       ? hasRemark
                         ? `待确认 · ${trimmedRemark}`
                         : '待确认'
-                      : reviewStatus === 'AI_DRAFT'
-                        ? hasRemark
-                          ? `AI待核 · ${trimmedRemark}`
-                          : 'AI待核'
-                        : trimmedRemark}
+                      : trimmedRemark}
                   </span>
                 </button>
               </FieldReviewPopover>
@@ -1151,17 +1135,11 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
               <Tooltip title={reviewTooltipTitle}>
                 <span
                   className={`fm-review-inline-chip ${
-                    reviewStatus === 'PENDING'
-                      ? 'is-pending'
-                      : reviewStatus === 'AI_DRAFT'
-                        ? 'is-aidraft'
-                        : 'is-remarked'
+                    reviewStatus === 'PENDING' ? 'is-pending' : 'is-remarked'
                   }`}
                 >
                   {reviewStatus === 'PENDING' ? (
                     <Flag size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
-                  ) : reviewStatus === 'AI_DRAFT' ? (
-                    <Sparkles size={10} strokeWidth={2.2} style={{ flexShrink: 0 }} />
                   ) : (
                     <MessageSquareText size={10} strokeWidth={2} style={{ flexShrink: 0 }} />
                   )}
@@ -1170,11 +1148,7 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                       ? hasRemark
                         ? `待确认 · ${trimmedRemark}`
                         : '待确认'
-                      : reviewStatus === 'AI_DRAFT'
-                        ? hasRemark
-                          ? `AI待核 · ${trimmedRemark}`
-                          : 'AI待核'
-                        : trimmedRemark}
+                      : trimmedRemark}
                   </span>
                 </span>
               </Tooltip>
@@ -1422,19 +1396,15 @@ const FieldMappingRow = React.memo(function FieldMappingRow({
                 className={`fm-review-action-btn ${
                   reviewStatus === 'PENDING'
                     ? 'is-pending'
-                    : reviewStatus === 'AI_DRAFT'
-                      ? 'is-aidraft'
-                      : hasRemark
-                        ? 'is-remarked'
-                        : 'is-empty'
+                    : hasRemark
+                      ? 'is-remarked'
+                      : 'is-empty'
                 }`}
                 aria-label={`审阅标旗与批注第 ${origIdx + 1} 行字段映射`}
                 onClick={(e) => e.stopPropagation()}
               >
                 {reviewStatus === 'PENDING' ? (
                   <Flag size={12} strokeWidth={2.1} />
-                ) : reviewStatus === 'AI_DRAFT' ? (
-                  <Sparkles size={12} strokeWidth={2.1} />
                 ) : hasRemark ? (
                   <MessageSquareText size={12} strokeWidth={1.9} />
                 ) : (

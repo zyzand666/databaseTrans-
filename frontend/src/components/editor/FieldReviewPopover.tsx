@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, Popover, Segmented, Space, Tooltip } from 'antd';
 import type { PopoverProps, TooltipProps } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { CheckCircle2, Clock, Flag, MessageSquareText, Sparkles } from 'lucide-react';
+import { CheckCircle2, Clock, Flag, MessageSquareText } from 'lucide-react';
 import type { FieldMappingSpec, FieldReviewStatus } from '../../types/migrator';
 import {
   formatReviewTimestamp as formatReviewTimeDisplay,
@@ -38,8 +38,7 @@ export const QUICK_REVIEW_PHRASES = [
 
 export function normalizeFieldReviewStatus(status?: FieldReviewStatus | string): FieldReviewStatus {
   const upper = (status || '').trim().toUpperCase();
-  if (upper === 'PENDING') return 'PENDING';
-  if (upper === 'AI_DRAFT') return 'AI_DRAFT';
+  if (upper === 'PENDING' || upper === 'AI_DRAFT') return 'PENDING';
   return 'CONFIRMED';
 }
 
@@ -151,57 +150,26 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
     [commitSave, draftStatus, draftRemark, onOpenChange]
   );
 
-  const showAiDraftOption = origStatus === 'AI_DRAFT' || draftStatus === 'AI_DRAFT';
-  const segmentedOptions = showAiDraftOption
-    ? [
-        {
-          value: 'AI_DRAFT',
-          label: (
-            <span className="fm-review-seg-opt is-aidraft">
-              <Sparkles size={11} strokeWidth={2.1} />
-              <span>AI待核</span>
-            </span>
-          ),
-        },
-        {
-          value: 'PENDING',
-          label: (
-            <span className="fm-review-seg-opt is-pending">
-              <Flag size={11} strokeWidth={2.1} />
-              <span>待确认</span>
-            </span>
-          ),
-        },
-        {
-          value: 'CONFIRMED',
-          label: (
-            <span className="fm-review-seg-opt is-confirmed">
-              <CheckCircle2 size={11} strokeWidth={2.1} />
-              <span>已确认</span>
-            </span>
-          ),
-        },
-      ]
-    : [
-        {
-          value: 'PENDING',
-          label: (
-            <span className="fm-review-seg-opt is-pending">
-              <Flag size={11} strokeWidth={2.1} />
-              <span>待确认</span>
-            </span>
-          ),
-        },
-        {
-          value: 'CONFIRMED',
-          label: (
-            <span className="fm-review-seg-opt is-confirmed">
-              <CheckCircle2 size={11} strokeWidth={2.1} />
-              <span>已确认</span>
-            </span>
-          ),
-        },
-      ];
+  const segmentedOptions = [
+    {
+      value: 'PENDING',
+      label: (
+        <span className="fm-review-seg-opt is-pending">
+          <Flag size={11} strokeWidth={2.1} />
+          <span>待确认</span>
+        </span>
+      ),
+    },
+    {
+      value: 'CONFIRMED',
+      label: (
+        <span className="fm-review-seg-opt is-confirmed">
+          <CheckCircle2 size={11} strokeWidth={2.1} />
+          <span>已确认</span>
+        </span>
+      ),
+    },
+  ];
 
   const displayCol = targetColLabel || fm.targetCol || '未指定目标列';
   const showSaveAndConfirm = draftStatus === 'PENDING' || draftStatus === 'AI_DRAFT';
@@ -216,10 +184,8 @@ const FieldReviewPopover = React.memo(function FieldReviewPopover({
       {/* Header: Field Name + Updated Time */}
       <div className="fm-review-popover-head">
         <div className="fm-review-popover-title-wrap">
-          {draftStatus === 'PENDING' ? (
+          {draftStatus === 'PENDING' || draftStatus === 'AI_DRAFT' ? (
             <Flag size={13} strokeWidth={2.1} color="var(--status-amber-text)" style={{ flexShrink: 0 }} />
-          ) : draftStatus === 'AI_DRAFT' ? (
-            <Sparkles size={13} strokeWidth={2.1} color="var(--status-violet-text)" style={{ flexShrink: 0 }} />
           ) : (
             <MessageSquareText size={13} strokeWidth={2} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
           )}

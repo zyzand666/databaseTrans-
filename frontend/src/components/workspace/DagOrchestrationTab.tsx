@@ -494,11 +494,11 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
           )}
           {(job.pendingReviewFieldCount ?? 0) > 0 ? (
             <Tooltip
-              title={`该任务有 ${job.pendingReviewFieldCount} 个字段处于「待确认 / AI待核」状态${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认 / AI待核清单`}
+              title={`该任务有 ${job.pendingReviewFieldCount} 个字段处于「待确认」状态${(job.remarkedFieldCount ?? 0) > 0 ? `，共 ${job.remarkedFieldCount} 条字段批注` : ''}，点击打开待确认清单`}
             >
               <InteractivePillButton
                 className="nodrag nopan"
-                ariaLabel={`查看任务 ${job.jobName} 的 ${job.pendingReviewFieldCount} 个待确认或AI待核字段`}
+                ariaLabel={`查看任务 ${job.jobName} 的 ${job.pendingReviewFieldCount} 个待确认字段`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenFieldReviews(job.id);
@@ -506,7 +506,7 @@ const MappingJobNode = React.memo(function MappingJobNode({ data }: NodeProps<No
               >
                 <StatusPill tone="amber" mono style={{ padding: '1px 7px' }}>
                   <Flag size={10} strokeWidth={2.1} />
-                  待确认/AI待核 {job.pendingReviewFieldCount} 列
+                  待确认 {job.pendingReviewFieldCount} 列
                 </StatusPill>
               </InteractivePillButton>
             </Tooltip>
@@ -2916,8 +2916,8 @@ export default function DagOrchestrationTab({
               <Tooltip
                 title={
                   totalPendingReviewFields > 0
-                    ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 列处于「待确认 / AI待核」状态，点击集中核对与批量消标`
-                    : '查看全项目字段映射「待确认 / AI待核」标旗与批注清单'
+                    ? `当前批次有 ${jobsWithPendingReviewCount} 个任务共 ${totalPendingReviewFields} 列处于「待确认」状态，点击集中核对与批量消标`
+                    : '查看全项目字段映射「待确认」标旗与批注清单'
                 }
               >
                 <Button
@@ -3685,10 +3685,10 @@ export default function DagOrchestrationTab({
                     )}
                     {(r.pendingReviewFieldCount ?? 0) > 0 ? (
                       <Tooltip
-                        title={`该任务有 ${r.pendingReviewFieldCount} 个字段处于「待确认 / AI待核」状态${(r.remarkedFieldCount ?? 0) > 0 ? `，共 ${r.remarkedFieldCount} 条字段批注` : ''}，点击查看并就地消标`}
+                        title={`该任务有 ${r.pendingReviewFieldCount} 个字段处于「待确认」状态${(r.remarkedFieldCount ?? 0) > 0 ? `，共 ${r.remarkedFieldCount} 条字段批注` : ''}，点击查看并就地消标`}
                       >
                         <InteractivePillButton
-                          ariaLabel={`查看任务 ${r.jobName} 的 ${r.pendingReviewFieldCount} 个待确认或AI待核字段`}
+                          ariaLabel={`查看任务 ${r.jobName} 的 ${r.pendingReviewFieldCount} 个待确认字段`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleOpenReviewTracker(r.id);
@@ -3696,7 +3696,7 @@ export default function DagOrchestrationTab({
                         >
                           <StatusPill tone="amber" mono>
                             <Flag size={10} strokeWidth={2.1} />
-                            待确认/AI待核 {r.pendingReviewFieldCount} 列
+                            待确认 {r.pendingReviewFieldCount} 列
                           </StatusPill>
                         </InteractivePillButton>
                       </Tooltip>
@@ -4492,7 +4492,7 @@ export default function DagOrchestrationTab({
                   message={
                     <>
                       本次执行的 <span className="mono">{allPlanned.length}</span> 个任务中共有{' '}
-                      <span className="mono">{pendingTotal}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移（仅提醒，不阻断执行）。
+                      <span className="mono">{pendingTotal}</span> 个字段处于「待确认」状态，请确认是否继续启动迁移（仅提醒，不阻断执行）。
                     </>
                   }
                 />
@@ -4510,7 +4510,7 @@ export default function DagOrchestrationTab({
         title={
           <Space size={8}>
             <Flag size={16} strokeWidth={2} color="var(--status-amber)" />
-            <span>执行前待确认 / AI待核字段提醒</span>
+            <span>执行前待确认字段提醒</span>
           </Space>
         }
         footer={
@@ -4528,7 +4528,7 @@ export default function DagOrchestrationTab({
                   handleOpenReviewTracker(filterJobId);
                 }}
               >
-                查看待确认 / AI待核清单
+                查看待确认清单
               </Button>
               <Space size={8}>
                 <Button disabled={startingBatch} onClick={() => setPendingRunConfirm(null)}>
@@ -4559,14 +4559,14 @@ export default function DagOrchestrationTab({
               message={
                 <>
                   本次执行的 <span className="mono">{pendingRunConfirm.execJobs.length}</span> 个任务中共有{' '}
-                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移
+                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认」状态，请确认是否继续启动迁移
                 </>
               }
-              description="「待确认 / AI待核」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以先打开清单复核，或直接点击「仍继续执行」。"
+              description="「待确认」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以先打开清单复核，或直接点击「仍继续执行」。"
             />
             <div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                涉及待确认 / AI待核字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个）：
+                涉及待确认字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个）：
               </div>
               <div
                 style={{
@@ -4584,7 +4584,7 @@ export default function DagOrchestrationTab({
                 {pendingRunConfirm.affectedJobs.map((j) => (
                   <InteractivePillButton
                     key={j.id}
-                    ariaLabel={`打开任务 ${j.jobName} 的待确认 / AI待核清单`}
+                    ariaLabel={`打开任务 ${j.jobName} 的待确认清单`}
                     onClick={() => {
                       setPendingRunConfirm(null);
                       handleOpenReviewTracker(j.id);

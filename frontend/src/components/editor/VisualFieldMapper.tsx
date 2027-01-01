@@ -1653,11 +1653,7 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                                 const tipTitle = (
                                   <div style={{ maxWidth: 260 }}>
                                     <div style={{ fontWeight: 600 }}>
-                                      {rev === 'PENDING'
-                                        ? '待确认审阅'
-                                        : rev === 'AI_DRAFT'
-                                          ? 'AI 建议待核对'
-                                          : '字段备注'}
+                                      {rev === 'PENDING' ? '待确认审阅' : '字段备注'}
                                     </div>
                                     {rem && (
                                       <div
@@ -1683,22 +1679,13 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                                   <Tooltip title={tipTitle}>
                                     <span
                                       className={`fm-review-vfm-badge ${
-                                        rev === 'PENDING'
-                                          ? 'is-pending'
-                                          : rev === 'AI_DRAFT'
-                                            ? 'is-aidraft'
-                                            : 'is-remarked'
+                                        rev === 'PENDING' ? 'is-pending' : 'is-remarked'
                                       }`}
                                     >
                                       {rev === 'PENDING' ? (
                                         <>
                                           <Flag size={10} strokeWidth={2.2} />
-                                          <span>待核</span>
-                                        </>
-                                      ) : rev === 'AI_DRAFT' ? (
-                                        <>
-                                          <Sparkles size={10} strokeWidth={2.2} />
-                                          <span>AI</span>
+                                          <span>待确认</span>
                                         </>
                                       ) : (
                                         <MessageSquareText size={10} strokeWidth={2} />
@@ -1874,8 +1861,6 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
             <span className="fm-review-vfm-bar-label">
               {normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'PENDING' ? (
                 <Flag size={12} strokeWidth={2.1} color="var(--status-amber-text)" />
-              ) : normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'AI_DRAFT' ? (
-                <Sparkles size={12} strokeWidth={2.1} color="var(--status-violet-text)" />
               ) : (
                 <MessageSquareText size={12} strokeWidth={1.9} color="var(--text-muted)" />
               )}
@@ -1900,9 +1885,6 @@ const VisualFieldMapper = React.memo(function VisualFieldMapper({
                 });
               }}
               options={[
-                ...(normalizeFieldReviewStatus(selectedConnection.fm.reviewStatus) === 'AI_DRAFT'
-                  ? [{ value: 'AI_DRAFT', label: 'AI待核' }]
-                  : []),
                 { value: 'PENDING', label: '待确认' },
                 { value: 'CONFIRMED', label: '已确认' },
               ]}

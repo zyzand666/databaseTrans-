@@ -2390,7 +2390,7 @@ export default function ExecutionMonitorTab({
         title={
           <Space size={8}>
             <Flag size={16} strokeWidth={2} color="var(--status-amber)" />
-            <span>执行前待确认 / AI待核字段提醒</span>
+            <span>执行前待确认字段提醒</span>
           </Space>
         }
         footer={
@@ -2423,14 +2423,14 @@ export default function ExecutionMonitorTab({
               message={
                 <>
                   本次执行的 <span className="mono">{pendingRunConfirm.execJobs.length}</span> 个任务中共有{' '}
-                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认 / AI待核」状态，请确认是否继续启动迁移
+                  <span className="mono">{pendingRunConfirm.totalPendingFields}</span> 个字段处于「待确认」状态，请确认是否继续启动迁移
                 </>
               }
-              description="「待确认 / AI待核」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以点击下方任务进入映射编辑器复核，或点击「仍继续执行」继续进入后续安全预检。"
+              description="「待确认」标旗仅用于映射核对提醒，绝不阻断迁移执行。您可以点击下方任务进入映射编辑器复核，或点击「仍继续执行」继续进入后续安全预检。"
             />
             <div>
               <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-                涉及待确认 / AI待核字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个，点击直达映射编辑器）：
+                涉及待确认字段的任务（<span className="mono">{pendingRunConfirm.affectedJobs.length}</span> 个，点击直达映射编辑器）：
               </div>
               <div
                 style={{
