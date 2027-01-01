@@ -5424,12 +5424,24 @@ public class MappingJobService {
                     if (dsl.getRuntimePolicy() == null) {
                         dsl.setRuntimePolicy(new MappingJobDsl.RuntimePolicySpec());
                     }
-                    if (req.getFetchSize() != null && req.getFetchSize() > 0) {
+                    if (req.getFetchSize() != null && req.getFetchSize() >= 0) {
                         dsl.getRuntimePolicy().setFetchSize(req.getFetchSize());
                         modified = true;
                     }
-                    if (req.getParallelShards() != null && req.getParallelShards() > 0) {
+                    if (req.getParallelShards() != null && req.getParallelShards() >= 0) {
                         dsl.getRuntimePolicy().setParallelShards(req.getParallelShards());
+                        if (dsl.getSource() != null) {
+                            String modeStr = dsl.getSource().getMode() != null ? dsl.getSource().getMode().trim().toUpperCase() : "SINGLE";
+                            if ("SINGLE".equals(modeStr) || "JOIN".equals(modeStr)) {
+                                if (dsl.getSource().getSplitConfig() == null) {
+                                    dsl.getSource().setSplitConfig(new MappingJobDsl.SplitConfigSpec());
+                                }
+                                dsl.getSource().getSplitConfig().setShardCount(req.getParallelShards());
+                                if (req.getParallelShards() == 0 && "PK_RANGE".equalsIgnoreCase(dsl.getSource().getSplitConfig().getStrategy())) {
+                                    dsl.getSource().getSplitConfig().setStrategy("AUTO");
+                                }
+                            }
+                        }
                         modified = true;
                     }
                     if (req.getMaxDirtyRows() != null && req.getMaxDirtyRows() > 0) {

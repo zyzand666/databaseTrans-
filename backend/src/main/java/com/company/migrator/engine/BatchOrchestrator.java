@@ -1280,9 +1280,15 @@ public class BatchOrchestrator {
             } else if (sameDs) {
                 maxAllowedShards = Math.min(maxAllowedShards, Math.max(1, (poolSize - 4) / 2));
             }
-            int parallelShards = (dsl.getRuntimePolicy() != null && dsl.getRuntimePolicy().getParallelShards() > 0)
-                    ? Math.min(dsl.getRuntimePolicy().getParallelShards(), maxAllowedShards)
-                    : Math.min(defaultParallel, maxAllowedShards);
+            int configuredParallel = dsl.getRuntimePolicy() != null ? dsl.getRuntimePolicy().getParallelShards() : 0;
+            int plannedShardCount = Math.max(1, shards.size());
+            int parallelShards;
+            if (configuredParallel > 0) {
+                parallelShards = Math.min(configuredParallel, maxAllowedShards);
+            } else {
+                // Auto mode (0): match actual planned shard count up to safe runtime cap
+                parallelShards = Math.min(Math.max(1, Math.min(plannedShardCount, Math.max(defaultParallel, plannedShardCount))), maxAllowedShards);
+            }
             final Semaphore shardPermits = new Semaphore(parallelShards, true);
 
             final AtomicInteger finishedShards = new AtomicInteger(0);
@@ -2206,7 +2212,7 @@ public class BatchOrchestrator {
     }
 
     /**
-     * Picks an optimal shard count based on table size while respecting the configured upper cap (default 8).
+     * Picks an optimal shard count based on table size while respecting the configured upper cap (maxAutoShards).
      */
     static int recommendShardCount(long estimatedRows, int maxCap) {
         int cap = Math.max(1, maxCap);
@@ -2216,16 +2222,19 @@ public class BatchOrchestrator {
         if (estimatedRows < 10_000L) {
             return 1;
         }
-        if (estimatedRows < 100_000L) {
+        if (estimatedRows < 50_000L) {
             return Math.min(2, cap);
         }
-        if (estimatedRows < 500_000L) {
+        if (estimatedRows < 200_000L) {
             return Math.min(4, cap);
         }
-        if (estimatedRows < 2_000_000L) {
-            return Math.min(6, cap);
+        if (estimatedRows < 1_000_000L) {
+            return Math.min(8, cap);
         }
-        return Math.min(8, cap);
+        if (estimatedRows < 5_000_000L) {
+            return Math.min(12, cap);
+        }
+        return Math.min(16, cap);
     }
 
     private String detectNumericOrFirstPk(Long sourceDsId, Connection conn, DbDialect dialect, String schema, String table) {

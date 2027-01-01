@@ -206,25 +206,25 @@ export default function BatchConfigModal({
                 </Form.Item>
               </Col>
               <Col span={8}>
-                <Form.Item name="fetchSize" label="游标抓取数" tooltip="JDBC FetchSize，如 2000">
+                <Form.Item name="fetchSize" label="游标抓取数" tooltip="JDBC FetchSize，0 表示自动跟随全局引擎默认">
                   <InputNumber
-                    min={100}
+                    min={0}
                     max={50000}
                     step={500}
                     className="mono"
                     style={{ width: '100%' }}
-                    placeholder="不变"
+                    placeholder="不变（0=自动）"
                   />
                 </Form.Item>
               </Col>
               <Col span={8}>
-                <Form.Item name="parallelShards" label="并行分片数" tooltip="每张表同时执行的分片并发度">
+                <Form.Item name="parallelShards" label="并行分片数" tooltip="填 0 表示按源表数据量自动调整分片数，>0 为手动指定">
                   <InputNumber
-                    min={1}
+                    min={0}
                     max={32}
                     className="mono"
                     style={{ width: '100%' }}
-                    placeholder="不变"
+                    placeholder="不变（0=自动）"
                   />
                 </Form.Item>
               </Col>

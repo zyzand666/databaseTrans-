@@ -626,13 +626,24 @@ function suggestJoinOnConditions(
     .map((s) => s.expr);
 }
 
+function recommendAutoShardCount(estimatedRows: number | null | undefined, maxCap: number): number {
+  const cap = Math.max(1, maxCap || 6);
+  if (estimatedRows == null || estimatedRows < 0) return Math.min(4, cap);
+  if (estimatedRows < 10_000) return 1;
+  if (estimatedRows < 50_000) return Math.min(2, cap);
+  if (estimatedRows < 200_000) return Math.min(4, cap);
+  if (estimatedRows < 1_000_000) return Math.min(8, cap);
+  if (estimatedRows < 5_000_000) return Math.min(12, cap);
+  return Math.min(16, cap);
+}
+
 function normalizeJobDsl(raw: MappingJobDsl): MappingJobDsl {
   const next = { ...raw };
   if (!next.contextVars) next.contextVars = [];
   if (!next.dependsOn) next.dependsOn = [];
   if (!next.source.splitConfig) next.source.splitConfig = { strategy: 'AUTO', shardCount: 0 };
   if (!next.runtimePolicy) {
-    next.runtimePolicy = { maxDirtyRows: 10000, maxDirtyRatio: 0.05, stripNul: true, parallelShards: 4, fetchSize: 2000 };
+    next.runtimePolicy = { maxDirtyRows: 10000, maxDirtyRatio: 0.05, stripNul: true, parallelShards: 0, fetchSize: 0 };
   }
   if (Array.isArray(next.targets)) {
     next.targets = next.targets.map((t) => ({
@@ -1047,6 +1058,7 @@ export default function MappingEditorPage() {
 
   const [srcTables, setSrcTables] = useState<TableSummary[]>([]);
   const [tgtTables, setTgtTables] = useState<TableSummary[]>([]);
+  const [engineMaxAutoShards, setEngineMaxAutoShards] = useState<number>(6);
   const [srcTablesLoading, setSrcTablesLoading] = useState(false);
   const [tgtTablesLoading, setTgtTablesLoading] = useState(false);
   const [metaRefreshing, setMetaRefreshing] = useState(false);
@@ -1733,6 +1745,16 @@ export default function MappingEditorPage() {
       .listDicts(projectId)
       .then((dList) => {
         if (!cancelled) setDicts(dList);
+      })
+      .catch(() => {});
+
+    api
+      .getEngineTuning()
+      .then((tuning) => {
+        const cap = tuning?.current?.maxAutoShards;
+        if (!cancelled && typeof cap === 'number' && cap > 0) {
+          setEngineMaxAutoShards(cap);
+        }
       })
       .catch(() => {});
 
@@ -10519,98 +10541,263 @@ export default function MappingEditorPage() {
                   {/* Task-level Runtime Policy & Custom Split Column */}
                   <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
                     <div className="form-section-title" style={{ marginBottom: 8 }}>
-                      单表容错与分片覆写（选填）
+                      单表容错与分片策略（默认按数据量自动）
                     </div>
-                    <Row gutter={[8, 8]}>
-                      <Col span={12}>
-                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
-                          最大脏数据行数
-                        </div>
-                        <InputNumber
-                          size="small"
-                          className="mono"
-                          min={0}
-                          max={1000000}
-                          step={1000}
-                          style={{ width: '100%' }}
-                          value={dsl.runtimePolicy?.maxDirtyRows ?? 10000}
-                          onChange={(v) =>
-                            updateDsl((d) => {
-                              d.runtimePolicy = { ...(d.runtimePolicy || {}), maxDirtyRows: Number(v) ?? 10000 };
-                              return d;
-                            })
-                          }
-                        />
-                      </Col>
-                      <Col span={12}>
-                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
-                          最大脏数据比例 (%)
-                        </div>
-                        <InputNumber
-                          size="small"
-                          className="mono"
-                          min={0}
-                          max={100}
-                          step={1}
-                          style={{ width: '100%' }}
-                          value={Math.round(((dsl.runtimePolicy?.maxDirtyRatio ?? 0.05) * 100) * 10) / 10}
-                          onChange={(v) =>
-                            updateDsl((d) => {
-                              d.runtimePolicy = {
-                                ...(d.runtimePolicy || {}),
-                                maxDirtyRatio: Math.max(0, Math.min(1, (Number(v) || 0) / 100)),
-                              };
-                              return d;
-                            })
-                          }
-                        />
-                      </Col>
-                      <Col span={14}>
-                        <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
-                          自定义分片列（留空自动探测）
-                        </div>
-                        <Select
-                          size="small"
-                          showSearch
-                          allowClear
-                          style={{ width: '100%' }}
-                          placeholder="自动选择主键/数值列分片"
-                          value={dsl.source.splitConfig?.splitColumn || undefined}
-                          options={srcColumns.map((c) => {
-                            const bare = c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name;
-                            return { value: bare, label: c.comment ? `${bare} (${c.comment})` : bare };
-                          })}
-                          onChange={(v) =>
-                            updateDsl((d) => {
-                              d.source.splitConfig = {
-                                ...(d.source.splitConfig || { strategy: 'AUTO', shardCount: 0 }),
-                                splitColumn: v || undefined,
-                              };
-                              return d;
-                            })
-                          }
-                        />
-                      </Col>
-                      <Col span={10} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 24 }}>
-                          <Tooltip title="自动过滤字符串中的 \\u0000 空字节，防止 PostgreSQL / openGauss UTF-8 写入报错">
-                            <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)', cursor: 'help' }}>
-                              自动剔除 NUL 字节
-                            </span>
-                          </Tooltip>
-                          <Switch
-                            size="small"
-                            checked={dsl.runtimePolicy?.stripNul !== false}
-                            onChange={(checked) =>
-                              updateDsl((d) => {
-                                d.runtimePolicy = { ...(d.runtimePolicy || {}), stripNul: checked };
-                                return d;
-                              })
-                            }
-                          />
-                        </div>
-                      </Col>
-                    </Row>
+                    {(() => {
+                      const srcMode = (dsl.source.mode || 'SINGLE').toUpperCase();
+                      const isSingleStream = srcMode === 'UNION' || srcMode === 'CUSTOM_SQL';
+                      const baseTblName = dsl.source.baseTable?.table || '';
+                      const matchedSrcMeta = baseTblName
+                        ? srcTables.find((t) => t.tableName.toLowerCase() === baseTblName.toLowerCase())
+                        : undefined;
+                      const estRows =
+                        typeof matchedSrcMeta?.estimatedRows === 'number' ? matchedSrcMeta.estimatedRows : null;
+                      const recShards = isSingleStream
+                        ? 1
+                        : recommendAutoShardCount(estRows, engineMaxAutoShards);
+                      const configuredShardCount = dsl.source.splitConfig?.shardCount ?? 0;
+                      const configuredParallel = dsl.runtimePolicy?.parallelShards ?? 0;
+                      const isAutoShard = !isSingleStream && configuredShardCount <= 0;
+                      const legacyParallelCapped =
+                        isAutoShard && configuredParallel > 0 && configuredParallel < recShards;
+
+                      return (
+                        <Row gutter={[8, 8]}>
+                          <Col span={24}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 6,
+                                marginBottom: 4,
+                              }}
+                            >
+                              <Tooltip
+                                title={`默认按源表实时行数自动计算分片数（<1万→1 / 1~5万→2 / 5~20万→4 / 20~100万→8 / 100~500万→12 / ≥500万→16，受全局引擎上限 ${engineMaxAutoShards} 保护），运行前实时决策。`}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 'var(--fs-2xs)',
+                                    color: 'var(--text-muted)',
+                                    cursor: 'help',
+                                  }}
+                                >
+                                  分片并发策略
+                                </span>
+                              </Tooltip>
+                              {isSingleStream ? (
+                                <StatusPill tone="neutral" mono>
+                                  单流固定 1 分片
+                                </StatusPill>
+                              ) : (
+                                <Segmented
+                                  size="small"
+                                  value={isAutoShard ? 'auto' : 'manual'}
+                                  options={[
+                                    { value: 'auto', label: '按数据量自动' },
+                                    { value: 'manual', label: '手动指定' },
+                                  ]}
+                                  onChange={(modeVal) => {
+                                    updateDsl((d) => {
+                                      const prevSc = d.source.splitConfig || { strategy: 'AUTO', shardCount: 0 };
+                                      if (modeVal === 'auto') {
+                                        d.source.splitConfig = {
+                                          ...prevSc,
+                                          strategy: prevSc.strategy === 'SINGLE_STREAM' ? 'AUTO' : prevSc.strategy || 'AUTO',
+                                          shardCount: 0,
+                                        };
+                                        d.runtimePolicy = {
+                                          ...(d.runtimePolicy || {}),
+                                          parallelShards: 0,
+                                        };
+                                      } else {
+                                        const seed = Math.max(1, recShards);
+                                        d.source.splitConfig = {
+                                          ...prevSc,
+                                          strategy: prevSc.strategy === 'SINGLE_STREAM' ? 'AUTO' : prevSc.strategy || 'AUTO',
+                                          shardCount: seed,
+                                        };
+                                        d.runtimePolicy = {
+                                          ...(d.runtimePolicy || {}),
+                                          parallelShards: seed,
+                                        };
+                                      }
+                                      return d;
+                                    });
+                                  }}
+                                />
+                              )}
+                            </div>
+
+                            {!isSingleStream && isAutoShard ? (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
+                                  padding: '6px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--brand-soft)',
+                                  border: '1px solid var(--brand-border)',
+                                  fontSize: 'var(--fs-2xs)',
+                                  color: 'var(--brand-text)',
+                                }}
+                              >
+                                <span className="mono">
+                                  {estRows != null
+                                    ? `约 ${estRows.toLocaleString()} 行 → 自动 ${recShards} 分片（上限 ${engineMaxAutoShards}）`
+                                    : `运行时按实时行数自动分片（1~${engineMaxAutoShards}）`}
+                                </span>
+                                {legacyParallelCapped && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateDsl((d) => {
+                                        d.runtimePolicy = { ...(d.runtimePolicy || {}), parallelShards: 0 };
+                                        return d;
+                                      })
+                                    }
+                                    style={{
+                                      border: 'none',
+                                      background: 'transparent',
+                                      color: 'var(--status-amber-text)',
+                                      fontSize: 'var(--fs-2xs)',
+                                      cursor: 'pointer',
+                                      padding: 0,
+                                      textDecoration: 'underline',
+                                    }}
+                                  >
+                                    解除旧并发上限({configuredParallel})
+                                  </button>
+                                )}
+                              </div>
+                            ) : !isSingleStream ? (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <InputNumber
+                                  size="small"
+                                  className="mono"
+                                  min={1}
+                                  max={32}
+                                  step={1}
+                                  style={{ width: 92 }}
+                                  value={configuredShardCount}
+                                  onChange={(v) => {
+                                    const n = Math.max(1, Math.min(32, Math.round(Number(v) || 1)));
+                                    updateDsl((d) => {
+                                      d.source.splitConfig = {
+                                        ...(d.source.splitConfig || { strategy: 'AUTO', shardCount: n }),
+                                        shardCount: n,
+                                      };
+                                      d.runtimePolicy = {
+                                        ...(d.runtimePolicy || {}),
+                                        parallelShards: n,
+                                      };
+                                      return d;
+                                    });
+                                  }}
+                                />
+                                <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                                  {estRows != null
+                                    ? `当前约 ${estRows.toLocaleString()} 行，推荐自动 ${recShards} 分片`
+                                    : `全局自动上限 ${engineMaxAutoShards} 分片`}
+                                </span>
+                              </div>
+                            ) : null}
+                          </Col>
+                          <Col span={12}>
+                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                              最大脏数据行数
+                            </div>
+                            <InputNumber
+                              size="small"
+                              className="mono"
+                              min={0}
+                              max={1000000}
+                              step={1000}
+                              style={{ width: '100%' }}
+                              value={dsl.runtimePolicy?.maxDirtyRows ?? 10000}
+                              onChange={(v) =>
+                                updateDsl((d) => {
+                                  d.runtimePolicy = { ...(d.runtimePolicy || {}), maxDirtyRows: Number(v) ?? 10000 };
+                                  return d;
+                                })
+                              }
+                            />
+                          </Col>
+                          <Col span={12}>
+                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                              最大脏数据比例 (%)
+                            </div>
+                            <InputNumber
+                              size="small"
+                              className="mono"
+                              min={0}
+                              max={100}
+                              step={1}
+                              style={{ width: '100%' }}
+                              value={Math.round(((dsl.runtimePolicy?.maxDirtyRatio ?? 0.05) * 100) * 10) / 10}
+                              onChange={(v) =>
+                                updateDsl((d) => {
+                                  d.runtimePolicy = {
+                                    ...(d.runtimePolicy || {}),
+                                    maxDirtyRatio: Math.max(0, Math.min(1, (Number(v) || 0) / 100)),
+                                  };
+                                  return d;
+                                })
+                              }
+                            />
+                          </Col>
+                          <Col span={14}>
+                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 3 }}>
+                              自定义分片列（留空自动探测）
+                            </div>
+                            <Select
+                              size="small"
+                              showSearch
+                              allowClear
+                              style={{ width: '100%' }}
+                              placeholder="自动选择主键/数值列分片"
+                              value={dsl.source.splitConfig?.splitColumn || undefined}
+                              options={srcColumns.map((c) => {
+                                const bare = c.name.includes('.') ? c.name.slice(c.name.indexOf('.') + 1) : c.name;
+                                return { value: bare, label: c.comment ? `${bare} (${c.comment})` : bare };
+                              })}
+                              onChange={(v) =>
+                                updateDsl((d) => {
+                                  d.source.splitConfig = {
+                                    ...(d.source.splitConfig || { strategy: 'AUTO', shardCount: 0 }),
+                                    splitColumn: v || undefined,
+                                  };
+                                  return d;
+                                })
+                              }
+                            />
+                          </Col>
+                          <Col span={10} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 24 }}>
+                              <Tooltip title="自动过滤字符串中的 \\u0000 空字节，防止 PostgreSQL / openGauss UTF-8 写入报错">
+                                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)', cursor: 'help' }}>
+                                  自动剔除 NUL 字节
+                                </span>
+                              </Tooltip>
+                              <Switch
+                                size="small"
+                                checked={dsl.runtimePolicy?.stripNul !== false}
+                                onChange={(checked) =>
+                                  updateDsl((d) => {
+                                    d.runtimePolicy = { ...(d.runtimePolicy || {}), stripNul: checked };
+                                    return d;
+                                  })
+                                }
+                              />
+                            </div>
+                          </Col>
+                        </Row>
+                      );
+                    })()}
                   </div>
                 </Space>
               )}

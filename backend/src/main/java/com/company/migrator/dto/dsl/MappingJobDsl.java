@@ -206,7 +206,9 @@ public class MappingJobDsl {
         private int maxDirtyRows = 10000;
         private double maxDirtyRatio = 0.05;
         private boolean stripNul = true;
-        private int parallelShards = 4;
-        private int fetchSize = 2000;
+        /** 0 means auto-match the planned shard count (bounded by engine concurrency caps). */
+        private int parallelShards = 0;
+        /** 0 means inherit global migrator.default-fetch-size. */
+        private int fetchSize = 0;
     }
 }

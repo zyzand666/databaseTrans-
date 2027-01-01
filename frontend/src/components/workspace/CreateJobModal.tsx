@@ -208,8 +208,8 @@ export default function CreateJobModal({
         maxDirtyRows: 10000,
         maxDirtyRatio: 0.05,
         stripNul: true,
-        parallelShards: 4,
-        fetchSize: 2000,
+        parallelShards: 0,
+        fetchSize: 0,
       },
     };
     setCreatingJob(true);
