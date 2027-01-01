@@ -430,49 +430,42 @@ export default function ValidationStatusPopover({
       styles={{ body: { padding: 0 } }}
       content={content}
     >
-      <button type="button" className={`val-status-pill ${pillToneClass}`} aria-label={triggerAriaLabel}>
-        {totalErrCount > 0 ? (
-          <Space size={5}>
-            <AlertCircle size={13} strokeWidth={2} />
-            <span className="mono">{totalErrCount}</span>
-            <span>项错误</span>
-            {totalWarnCount > 0 && (
-              <span style={{ opacity: 0.78 }}>
-                · <span className="mono">{totalWarnCount}</span> 提醒
+      <Tooltip open={open ? false : undefined} title={triggerAriaLabel}>
+        <button type="button" className={`val-status-pill ${pillToneClass}`} aria-label={triggerAriaLabel}>
+          {totalErrCount > 0 ? (
+            <Space size={4}>
+              <AlertCircle size={13} strokeWidth={2} />
+              <span>
+                <span className="mono">{totalErrCount}</span>错
               </span>
-            )}
-            {pendingCount > 0 && (
-              <span className="fm-review-val-pill-hint">
-                · <span className="mono">{pendingCount}</span>待确认
+              {totalWarnCount > 0 && (
+                <span style={{ opacity: 0.82 }}>
+                  · <span className="mono">{totalWarnCount}</span>醒
+                </span>
+              )}
+            </Space>
+          ) : totalWarnCount > 0 ? (
+            <Space size={4}>
+              <AlertTriangle size={13} strokeWidth={2} />
+              <span>
+                <span className="mono">{totalWarnCount}</span>提醒
               </span>
-            )}
-          </Space>
-        ) : totalWarnCount > 0 ? (
-          <Space size={5}>
-            <AlertTriangle size={13} strokeWidth={2} />
-            <span className="mono">{totalWarnCount}</span>
-            <span>项提醒</span>
-            {pendingCount > 0 && (
-              <span className="fm-review-val-pill-hint">
-                · <span className="mono">{pendingCount}</span>待确认
+            </Space>
+          ) : pendingCount > 0 ? (
+            <Space size={4}>
+              <CheckCircle2 size={13} strokeWidth={2} />
+              <span>
+                通过 · <span className="mono">{pendingCount}</span>待核
               </span>
-            )}
-          </Space>
-        ) : pendingCount > 0 ? (
-          <Space size={5}>
-            <CheckCircle2 size={13} strokeWidth={2} />
-            <span>配置通过</span>
-            <span className="fm-review-val-pill-hint">
-              · <span className="mono">{pendingCount}</span>列待确认
-            </span>
-          </Space>
-        ) : (
-          <Space size={5}>
-            <CheckCircle2 size={13} strokeWidth={2} />
-            <span>校验通过</span>
-          </Space>
-        )}
-      </button>
+            </Space>
+          ) : (
+            <Space size={4}>
+              <CheckCircle2 size={13} strokeWidth={2} />
+              <span>校验通过</span>
+            </Space>
+          )}
+        </button>
+      </Tooltip>
     </Popover>
   );
 }

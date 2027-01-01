@@ -64,6 +64,9 @@ interface FieldRuleTemplatesPopoverProps {
   existingTargetCols: Set<string>;
   onOpenLoadMemory: () => void;
   onApplyTemplates: (specs: FieldMappingSpec[], label: string) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children?: React.ReactNode;
 }
 
 export default function FieldRuleTemplatesPopover({
@@ -73,8 +76,16 @@ export default function FieldRuleTemplatesPopover({
   existingTargetCols,
   onOpenLoadMemory,
   onApplyTemplates,
+  open: controlledOpen,
+  onOpenChange: controlledOnOpenChange,
+  children,
 }: FieldRuleTemplatesPopoverProps) {
-  const [open, setOpen] = useState(false);
+  const [innerOpen, setInnerOpen] = useState(false);
+  const open = controlledOpen !== undefined ? controlledOpen : innerOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setInnerOpen(next);
+    controlledOnOpenChange?.(next);
+  };
 
   const targetColMap = useMemo(() => {
     const m = new Map<string, ColumnMeta>();
@@ -384,14 +395,18 @@ export default function FieldRuleTemplatesPopover({
       open={open}
       onOpenChange={handleOpenChange}
       trigger="click"
-      placement="bottomLeft"
+      placement="bottomRight"
       content={content}
     >
-      <Tooltip title="复用同项目其他表的高频字段规则（映射记忆）或一键填充通用审计列">
-        <Button size="small" icon={<Brain size={13} strokeWidth={1.8} />}>
-          记忆与模板
-        </Button>
-      </Tooltip>
+      {children ? (
+        children
+      ) : (
+        <Tooltip title="复用同项目其他表的高频字段规则（映射记忆）或一键填充通用审计列">
+          <Button size="small" icon={<Brain size={13} strokeWidth={1.8} />}>
+            记忆与模板
+          </Button>
+        </Tooltip>
+      )}
     </Popover>
   );
 }

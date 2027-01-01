@@ -24,6 +24,7 @@ import {
   Tooltip,
   Typography,
   message,
+  notification,
 } from 'antd';
 import '../styles/editor-ux.css';
 import {
@@ -32,6 +33,8 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpDown,
+  Bell,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -50,6 +53,8 @@ import {
   HelpCircle,
   Loader2,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   Play,
   Plus,
@@ -1056,8 +1061,13 @@ export default function MappingEditorPage() {
   const [showSourceAdvanced, setShowSourceAdvanced] = useState(false);
   const [targetAdvancedOpenMap, setTargetAdvancedOpenMap] = useState<Record<string, boolean>>({});
   const [cleanSqlPhaseMap, setCleanSqlPhaseMap] = useState<Record<string, CleanSqlPhase>>({});
-  const [openStrategyPopover, setOpenStrategyPopover] = useState<'target' | 'pk' | 'write' | 'clean' | null>(null);
+  const [openStrategyPopover, setOpenStrategyPopover] = useState<'target' | 'strategy' | null>(null);
   const [deleteTargetPopOpen, setDeleteTargetPopOpen] = useState(false);
+  const [extraFilterOpen, setExtraFilterOpen] = useState(false);
+  const [ruleTemplatesOpen, setRuleTemplatesOpen] = useState(false);
+  const [sampleControlOpen, setSampleControlOpen] = useState(false);
+  const [noticeQueueOpen, setNoticeQueueOpen] = useState(false);
+  const [recentDirtyDismissed, setRecentDirtyDismissed] = useState(false);
 
   useEffect(() => {
     if (!openStrategyPopover) return;
@@ -1094,12 +1104,6 @@ export default function MappingEditorPage() {
   const batchValidateSeqRef = useRef(0);
   const lastValidatedExprSigRef = useRef<string>('');
   const [newlyMatchedUids, setNewlyMatchedUids] = useState<Set<string>>(() => new Set());
-  const [autoMatchNotice, setAutoMatchNotice] = useState<{
-    total: number;
-    exact: number;
-    fuzzy: number;
-    memory?: number;
-  } | null>(null);
   const newlyMatchedTimerRef = useRef<number | null>(null);
 
   // Source Data Profiler (Black Tech #2)
@@ -1189,7 +1193,6 @@ export default function MappingEditorPage() {
   const editingAliasPrevRef = useRef<string>('');
 
   // Phase 3 Black-Tech states: Sample Sniper (WHERE + Pin), Dirty-Row Real Eval, Safe Widen DDL Modal
-  const [sampleSniperOpen, setSampleSniperOpen] = useState(false);
   const [sampleSniperDraft, setSampleSniperDraft] = useState('');
   const [sampleSniperWhere, setSampleSniperWhere] = useState('');
   const [pinnedSampleRows, setPinnedSampleRows] = useState<Array<{ id: string; label: string; row: Record<string, unknown> }>>([]);
@@ -1292,7 +1295,6 @@ export default function MappingEditorPage() {
       // ignore storage errors
     }
   }, []);
-  const [samplePickerOpen, setSamplePickerOpen] = useState(false);
 
   // Source SQL Preview Modal
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -1774,8 +1776,9 @@ export default function MappingEditorPage() {
         setFieldFilterStatus('all');
         setFieldSortMode('default');
         setFieldTablePage(1);
-        setAutoMatchNotice(null);
         setNewlyMatchedUids(new Set());
+        setRecentDirtyDismissed(false);
+        setNoticeQueueOpen(false);
         setAutoSaveStatus('saved');
         setLastSavedAt(null);
         setLastSaveKind(null);
@@ -1854,9 +1857,6 @@ export default function MappingEditorPage() {
       setDsl(next);
       setDslVersionSeq((v) => v + 1);
       setServerLintResult((prevLint) => (prevLint ? null : prevLint));
-      if (shouldRecord) {
-        setAutoMatchNotice(null);
-      }
       return next;
     },
     [syncHistoryMeta]
@@ -1928,9 +1928,6 @@ export default function MappingEditorPage() {
       setDsl(next);
       setDslVersionSeq((v) => v + 1);
       setServerLintResult((prevLint) => (prevLint ? null : prevLint));
-      if (shouldRecord) {
-        setAutoMatchNotice(null);
-      }
       return next;
     },
     [syncHistoryMeta]
@@ -1956,7 +1953,6 @@ export default function MappingEditorPage() {
     setDslVersionSeq((v) => v + 1);
     setServerLintResult((prevLint) => (prevLint ? null : prevLint));
     setActiveTargetIdx((idx) => Math.min(idx, Math.max(0, prevSnapshot.targets.length - 1)));
-    setAutoMatchNotice(null);
     setNewlyMatchedUids(new Set());
     if (viewModeRef.current === 'json') {
       setRawDslText(JSON.stringify(prevSnapshot, null, 2));
@@ -3857,11 +3853,6 @@ export default function MappingEditorPage() {
 
   const hasCurrentTargetAdvanced = currentTargetAdvancedCount > 0;
 
-  const hasExprMapping = useMemo(
-    () => Boolean(currentTarget?.fieldMappings.some((fm) => fm.mode === 'EXPR')),
-    [currentTarget]
-  );
-
   const idMappingDomains = useMemo(() => {
     const set = new Set<string>(projectIdDomains);
     if (dsl?.idMappingOutput?.enabled && dsl.idMappingOutput.domain?.trim()) {
@@ -5501,16 +5492,43 @@ export default function MappingEditorPage() {
         const memoryUsed = pairs.filter((p) => (p.memoryHits || 0) > 0).length;
         const smartFuzzy = pairs.length - exactOrNorm;
         setNewlyMatchedUids(matchedUids);
-        setAutoMatchNotice({ total: pairs.length, exact: exactOrNorm, fuzzy: smartFuzzy, memory: memoryUsed });
         if (newlyMatchedTimerRef.current) window.clearTimeout(newlyMatchedTimerRef.current);
         newlyMatchedTimerRef.current = window.setTimeout(() => setNewlyMatchedUids(new Set()), 8000);
-        message.success(
-          memoryUsed > 0
-            ? `智能匹配完成：新关联 ${pairs.length} 个字段（其中 ${memoryUsed} 个复用项目映射记忆规则）`
-            : smartFuzzy > 0
-              ? `智能匹配完成：新关联 ${pairs.length} 个字段（精准 ${exactOrNorm}，智能推荐 ${smartFuzzy}）`
-              : `智能匹配完成：新关联 ${pairs.length} 个字段`
-        );
+        const notifKey = 'editor-auto-match-toast';
+        notification.success({
+          key: notifKey,
+          placement: 'bottomRight',
+          duration: 7,
+          message: `智能匹配已新关联 ${pairs.length} 个字段`,
+          description: (
+            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+              精准/规范 <strong className="mono">{exactOrNorm}</strong> 个
+              {smartFuzzy > 0 ? (
+                <>
+                  ，注释/模糊推荐 <strong className="mono">{smartFuzzy}</strong> 个
+                </>
+              ) : null}
+              {memoryUsed > 0 ? (
+                <>
+                  ，项目记忆复用 <strong className="mono">{memoryUsed}</strong> 个
+                </>
+              ) : null}
+              ，已在下方高亮新增行。
+            </span>
+          ),
+          btn: (
+            <Button
+              size="small"
+              icon={<Undo2 size={12} strokeWidth={2} />}
+              onClick={() => {
+                notification.destroy(notifKey);
+                handleUndo();
+              }}
+            >
+              撤销自动匹配
+            </Button>
+          ),
+        });
       }
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '智能匹配失败');
@@ -7454,7 +7472,7 @@ export default function MappingEditorPage() {
         });
         setInlineSampleResult(res);
         setInlineSampleIdx(0);
-        setSampleSniperOpen(false);
+        setSampleControlOpen(false);
         message.success(`已切换回放固定样本：${pinned.label}`);
       } catch (e: unknown) {
         message.error(e instanceof Error ? e.message : '回放固定样本失败');
@@ -7879,6 +7897,7 @@ export default function MappingEditorPage() {
         historyMeta={historyMeta}
         sourcePanelCollapsed={sourcePanelCollapsed}
         metaRefreshing={metaRefreshing}
+        metaLoading={metaLoading && !metaError.source && !metaError.target}
         validationOpen={validationOpen}
         validationSummary={validationSummary}
         targetColsMap={targetColsMap}
@@ -7936,8 +7955,20 @@ export default function MappingEditorPage() {
         currentTargetTable={collabTargetTableName}
       />
 
-      {/* Compact Real-time Collaboration / Soft-Lock Banner (0px height when idle) */}
-      {(collabMode === 'READONLY_WATCH' || sameJobEditPeers.length > 0 || pendingRemoteUpdate) && (() => {
+      {/* Unified Single-Row Notification Queue (0px when idle, ALWAYS max 1 line = 34px when active) */}
+      {(() => {
+        interface UnifiedNoticeItem {
+          id: string;
+          tone: 'red' | 'amber' | 'blue' | 'green';
+          icon: React.ReactNode;
+          tag: string;
+          summary: React.ReactNode;
+          detail?: React.ReactNode;
+          actions: React.ReactNode;
+          extraInline?: React.ReactNode;
+        }
+
+        const notices: UnifiedNoticeItem[] = [];
         const peer = primaryEditPeer;
         const isSameIpPeer = Boolean(peer && collabMe?.ip && peer.clientIp === collabMe.ip);
         const peerDisplay = peer
@@ -7946,57 +7977,67 @@ export default function MappingEditorPage() {
             : `${peer.operatorName} (${peer.clientIp})`
           : '';
         const extraPeerCount = Math.max(0, sameJobEditPeers.length - 1);
-        const bannerVariantClass =
-          pendingRemoteUpdate && collabMode === 'EDIT'
-            ? ' is-stale'
-            : collabMode === 'READONLY_WATCH' && !peer
-              ? ' is-unlocked'
-              : collabMode === 'EDIT' && peer
-                ? ' is-parallel'
-                : '';
 
-        return (
-          <div className={`collab-lock-banner${bannerVariantClass}`}>
-            <div className="collab-lock-banner-left">
-              {collabMode === 'READONLY_WATCH' ? (
-                peer ? (
-                  <>
-                    <Lock size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
-                    <span>
-                      <strong>{peerDisplay}</strong>
-                      {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 正在编辑本表，当前已自动进入
-                      <strong>只读围观模式</strong>
-                    </span>
-                    {peer.focusCol && (
-                      <Tooltip title={`点击立即定位到 ${peer.focusCol} 字段行`}>
-                        <button
-                          type="button"
-                          className="collab-focus-jump-btn mono"
-                          onClick={() =>
-                            handleJumpToDryRunColumn(peer.targetTable || collabTargetTableName, peer.focusCol || '')
-                          }
-                        >
-                          聚焦字段 {peer.focusCol}
-                        </button>
-                      </Tooltip>
-                    )}
-                    {takeoverSentToName && (
-                      <StatusPill tone="blue">已向 {takeoverSentToName} 发送接管请求…</StatusPill>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <Unlock size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
-                    <span>原编辑者已离开或让出编辑权，当前可切换为编辑模式</span>
-                  </>
-                )
-              ) : peer ? (
+        // P1: Remote colleague just saved a newer version while we have unsaved edits
+        if (pendingRemoteUpdate) {
+          notices.push({
+            id: 'pending-remote-update',
+            tone: 'red',
+            icon: <AlertTriangle size={13} strokeWidth={2.1} />,
+            tag: '版本更新',
+            summary: (
+              <>
+                <strong>{pendingRemoteUpdate.updatedByName || '同事'}</strong> 刚刚保存了{' '}
+                <span className="mono">v{pendingRemoteUpdate.version}</span>（当前保留你的本地草稿）
+              </>
+            ),
+            actions: (
+              <>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<GitMerge size={12} strokeWidth={2} />}
+                  onClick={() => {
+                    setNoticeQueueOpen(false);
+                    void handleOpenMergeForPendingRemote();
+                  }}
+                >
+                  语义对比合并
+                </Button>
+                <Popconfirm
+                  title="放弃本地未保存草稿并刷新至最新版？"
+                  okText="确认刷新"
+                  cancelText="取消"
+                  onConfirm={() => {
+                    setNoticeQueueOpen(false);
+                    void syncLatestJobFromServer(`已刷新同步至 v${pendingRemoteUpdate.version}`);
+                  }}
+                >
+                  <Button size="small" icon={<RefreshCw size={12} strokeWidth={2} />}>
+                    刷新同步
+                  </Button>
+                </Popconfirm>
+              </>
+            ),
+          });
+        }
+
+        // P2: Read-only watch mode (peer editing or peer left)
+        if (collabMode === 'READONLY_WATCH') {
+          if (peer) {
+            notices.push({
+              id: 'collab-readonly',
+              tone: 'amber',
+              icon: <Lock size={13} strokeWidth={2.1} />,
+              tag: '只读围观',
+              summary: (
                 <>
-                  <Users size={14} strokeWidth={2.1} style={{ flexShrink: 0 }} />
-                  <span>
-                    并行编辑提醒：<strong>{peerDisplay}</strong>
-                    {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 也在编辑本表（保存时将自动检测版本冲突并支持语义级防覆盖合并）
-                  </span>
+                  <strong>{peerDisplay}</strong>
+                  {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 正在编辑本表，当前处于只读围观模式
+                </>
+              ),
+              extraInline: (
+                <>
                   {peer.focusCol && (
                     <Tooltip title={`点击立即定位到 ${peer.focusCol} 字段行`}>
                       <button
@@ -8006,53 +8047,16 @@ export default function MappingEditorPage() {
                           handleJumpToDryRunColumn(peer.targetTable || collabTargetTableName, peer.focusCol || '')
                         }
                       >
-                        聚焦字段 {peer.focusCol}
+                        聚焦 {peer.focusCol}
                       </button>
                     </Tooltip>
                   )}
+                  {takeoverSentToName && (
+                    <StatusPill tone="blue">已向 {takeoverSentToName} 发请求…</StatusPill>
+                  )}
                 </>
-              ) : null}
-
-              {pendingRemoteUpdate && (
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <AlertTriangle size={13} strokeWidth={2.1} style={{ flexShrink: 0 }} />
-                  <span>
-                    <strong>{pendingRemoteUpdate.updatedByName || '同事'}</strong> 刚刚保存了{' '}
-                    <span className="mono">v{pendingRemoteUpdate.version}</span>（当前保留你的本地草稿）
-                  </span>
-                </span>
-              )}
-            </div>
-
-            <div className="collab-lock-banner-actions">
-              {pendingRemoteUpdate && (
-                <>
-                  <Button
-                    size="small"
-                    type="primary"
-                    icon={<GitMerge size={12} strokeWidth={2} />}
-                    onClick={() => void handleOpenMergeForPendingRemote()}
-                  >
-                    语义对比合并
-                  </Button>
-                  <Popconfirm
-                    title="放弃本地未保存草稿并刷新至最新版？"
-                    okText="确认刷新"
-                    cancelText="取消"
-                    onConfirm={() =>
-                      void syncLatestJobFromServer(
-                        `已刷新同步至 v${pendingRemoteUpdate.version}`
-                      )
-                    }
-                  >
-                    <Button size="small" icon={<RefreshCw size={12} strokeWidth={2} />}>
-                      刷新同步
-                    </Button>
-                  </Popconfirm>
-                </>
-              )}
-
-              {collabMode === 'READONLY_WATCH' && peer && (
+              ),
+              actions: (
                 <>
                   <Button
                     size="small"
@@ -8067,9 +8071,16 @@ export default function MappingEditorPage() {
                     仍要并行编辑
                   </Button>
                 </>
-              )}
-
-              {collabMode === 'READONLY_WATCH' && !peer && (
+              ),
+            });
+          } else {
+            notices.push({
+              id: 'collab-unlocked',
+              tone: 'green',
+              icon: <Unlock size={13} strokeWidth={2.1} />,
+              tag: '可进入编辑',
+              summary: '原编辑者已离开或让出编辑权，当前可切换为编辑模式',
+              actions: (
                 <Button
                   size="small"
                   type="primary"
@@ -8078,16 +8089,381 @@ export default function MappingEditorPage() {
                 >
                   进入编辑
                 </Button>
-              )}
+              ),
+            });
+          }
+        }
 
-              {collabMode === 'EDIT' && peer && !pendingRemoteUpdate && (
+        // P3: Active dirty sample debugging mode
+        if (dirtySampleMode && recentDirty && recentDirty.samples.length > 0) {
+          notices.push({
+            id: 'dirty-debug-active',
+            tone: 'red',
+            icon: <AlertTriangle size={13} strokeWidth={2.1} />,
+            tag: `脏数据调试 ${dirtySampleIdx + 1}/${recentDirty.samples.length}`,
+            summary: (
+              <>
+                {activeDirtySampleItem?.errorType ? `[${activeDirtySampleItem.errorType}] ` : ''}
+                {activeDirtySampleItem?.errorMsg?.slice(0, 100) || '历史失败记录'}
+              </>
+            ),
+            actions: (
+              <>
+                <Space.Compact size="small">
+                  <Button
+                    size="small"
+                    disabled={dirtySampleIdx <= 0}
+                    aria-label="上一条脏数据样本"
+                    icon={<ChevronLeft size={12} strokeWidth={2} />}
+                    onClick={() => setDirtySampleIdx((i) => Math.max(0, i - 1))}
+                  />
+                  <Button
+                    size="small"
+                    disabled={dirtySampleIdx >= recentDirty.samples.length - 1}
+                    aria-label="下一条脏数据样本"
+                    icon={<ChevronRight size={12} strokeWidth={2} />}
+                    onClick={() => setDirtySampleIdx((i) => Math.min(recentDirty.samples.length - 1, i + 1))}
+                  />
+                </Space.Compact>
+                <Button size="small" onClick={() => setDirtySampleMode(false)}>
+                  切回正常抽样
+                </Button>
+              </>
+            ),
+          });
+        }
+
+        // P4: Pending local unsynced draft
+        if (pendingDraft) {
+          notices.push({
+            id: 'pending-draft',
+            tone: 'amber',
+            icon: <AlertTriangle size={13} strokeWidth={2} />,
+            tag: '本地草稿',
+            summary: (
+              <>
+                检测到上次未同步到服务端的本地草稿（备份于{' '}
+                <span className="mono">{formatClockTime(pendingDraft.savedAt)}</span>），是否恢复？
+              </>
+            ),
+            actions: (
+              <>
                 <Button
                   size="small"
-                  icon={<Eye size={12} strokeWidth={2} />}
-                  onClick={handleSwitchToReadOnlyWatch}
+                  type="primary"
+                  onClick={() => {
+                    setNoticeQueueOpen(false);
+                    handleRestoreDraft();
+                  }}
                 >
-                  切为只读围观
+                  恢复草稿
                 </Button>
+                <Button size="small" onClick={handleDiscardDraft}>
+                  丢弃
+                </Button>
+              </>
+            ),
+          });
+        }
+
+        // P5: Metadata loading error
+        if (metaError.source || metaError.target) {
+          notices.push({
+            id: 'meta-error',
+            tone: 'amber',
+            icon: <AlertTriangle size={13} strokeWidth={2} />,
+            tag: '表结构异常',
+            summary: (
+              <>
+                {metaError.source ? `来源库：${metaError.source}` : ''}
+                {metaError.source && metaError.target ? '；' : ''}
+                {metaError.target ? `目标库：${metaError.target}` : ''}
+              </>
+            ),
+            detail: '当前仍可正常查看和编辑已有字段映射；网络恢复后点击重新拉取即可。',
+            actions: (
+              <Button
+                size="small"
+                loading={metaLoading}
+                onClick={() => project && dsl && loadAllMetadata(project, dsl, true)}
+              >
+                重新加载表结构
+              </Button>
+            ),
+          });
+        }
+
+        // P6: Schema mismatch vs project latest schema
+        if (schemaMismatchInfo.hasMismatch && !schemaMismatchDismissed && project) {
+          notices.push({
+            id: 'schema-mismatch',
+            tone: 'amber',
+            icon: <AlertTriangle size={13} strokeWidth={2} />,
+            tag: 'Schema 不一致',
+            summary: (
+              <>
+                {schemaMismatchInfo.srcMismatches.length > 0 && (
+                  <span>
+                    来源表用 <span className="code-inline">{schemaMismatchInfo.srcMismatches.join(', ')}</span>
+                    （批次为 <span className="code-inline">{project.sourceSchema}</span>）
+                  </span>
+                )}
+                {schemaMismatchInfo.srcMismatches.length > 0 && schemaMismatchInfo.tgtMismatches.length > 0 && '；'}
+                {schemaMismatchInfo.tgtMismatches.length > 0 && (
+                  <span>
+                    目标表用 <span className="code-inline">{schemaMismatchInfo.tgtMismatches.join(', ')}</span>
+                    （批次为 <span className="code-inline">{project.targetSchema}</span>）
+                  </span>
+                )}
+              </>
+            ),
+            detail: '若并非刻意跨 Schema 迁移，请一键同步以避免执行时出现表或视图不存在报错。',
+            actions: (
+              <>
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={metaRefreshing}
+                  onClick={() => {
+                    setNoticeQueueOpen(false);
+                    void handleSyncProjectSchemas();
+                  }}
+                >
+                  一键同步 Schema
+                </Button>
+                <Button size="small" type="text" onClick={() => setSchemaMismatchDismissed(true)}>
+                  暂不修改
+                </Button>
+              </>
+            ),
+          });
+        }
+
+        // P7: Schema drift & over-capacity defense
+        if (
+          !schemaDriftDismissed &&
+          (targetSchemaDriftInfo.droppedTargetCols.length > 0 ||
+            targetSchemaDriftInfo.droppedOtherTargetCols.length > 0 ||
+            targetSchemaDriftInfo.droppedSourceCols.length > 0 ||
+            targetSchemaDriftInfo.overCapItems.length > 0)
+        ) {
+          const driftParts: React.ReactNode[] = [];
+          if (targetSchemaDriftInfo.droppedSourceCols.length > 0) {
+            driftParts.push(
+              <span key="src-drop">
+                源表缺 <span className="mono">{targetSchemaDriftInfo.droppedSourceCols.length}</span> 列（
+                <span className="mono">{targetSchemaDriftInfo.droppedSourceCols.slice(0, 3).join(', ')}</span>
+                {targetSchemaDriftInfo.droppedSourceCols.length > 3 ? '…' : ''}）
+              </span>
+            );
+          }
+          if (targetSchemaDriftInfo.droppedTargetCols.length > 0) {
+            driftParts.push(
+              <span key="tgt-drop">
+                目标表缺 <span className="mono">{targetSchemaDriftInfo.droppedTargetCols.length}</span> 列（
+                <span className="mono">{targetSchemaDriftInfo.droppedTargetCols.slice(0, 3).join(', ')}</span>
+                {targetSchemaDriftInfo.droppedTargetCols.length > 3 ? '…' : ''}）
+              </span>
+            );
+          }
+          if (targetSchemaDriftInfo.droppedOtherTargetCols.length > 0) {
+            driftParts.push(
+              <span key="other-tgt-drop">
+                其他目标表缺 <span className="mono">{targetSchemaDriftInfo.droppedOtherTargetCols.length}</span> 列
+              </span>
+            );
+          }
+          if (targetSchemaDriftInfo.overCapItems.length > 0) {
+            driftParts.push(
+              <span key="over-cap">
+                画像实测 <span className="mono">{targetSchemaDriftInfo.overCapItems.length}</span> 列容量不足（存在截断/爆库风险）
+              </span>
+            );
+          }
+          notices.push({
+            id: 'schema-drift',
+            tone: 'amber',
+            icon: <AlertTriangle size={13} strokeWidth={2} />,
+            tag: '结构与容量',
+            summary: driftParts.reduce<React.ReactNode[]>((acc, node, idx) => {
+              if (idx > 0) acc.push(<span key={`sep-${idx}`}>；</span>);
+              acc.push(node);
+              return acc;
+            }, []),
+            actions: (
+              <>
+                {targetSchemaDriftInfo.overCapItems.length > 0 && (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<Wrench size={11} strokeWidth={2} />}
+                    onClick={() => {
+                      setNoticeQueueOpen(false);
+                      void handleBatchSuggestWidenDdl();
+                    }}
+                  >
+                    生成无损扩容 DDL ({targetSchemaDriftInfo.overCapItems.length}列)
+                  </Button>
+                )}
+                <Button size="small" type="text" onClick={() => setSchemaDriftDismissed(true)}>
+                  忽略
+                </Button>
+              </>
+            ),
+          });
+        }
+
+        // P8: Passive recent dirty data hint
+        if (!dirtySampleMode && !recentDirtyDismissed && recentDirty && recentDirty.totalDirtyRows > 0) {
+          notices.push({
+            id: 'recent-dirty',
+            tone: 'amber',
+            icon: <AlertTriangle size={13} strokeWidth={2} />,
+            tag: '历史脏数据',
+            summary: (
+              <>
+                最近一次执行产生 <strong className="mono">{recentDirty.totalDirtyRows}</strong> 条脏数据（
+                {Object.entries(recentDirty.errorTypeCounts || {})
+                  .slice(0, 3)
+                  .map(([k, v]) => `${k}×${v}`)
+                  .join('、')}
+                ），可载入失败行调试规则
+              </>
+            ),
+            actions: (
+              <>
+                <Button
+                  size="small"
+                  type="primary"
+                  onClick={() => {
+                    setNoticeQueueOpen(false);
+                    setInlineSampleEnabled(true);
+                    setDirtySampleMode(true);
+                    setDirtySampleIdx(0);
+                  }}
+                >
+                  载入脏数据调试
+                </Button>
+                <Button size="small" type="text" onClick={() => setRecentDirtyDismissed(true)}>
+                  忽略
+                </Button>
+              </>
+            ),
+          });
+        }
+
+        // P9: Parallel edit notice
+        if (collabMode === 'EDIT' && peer) {
+          notices.push({
+            id: 'collab-parallel',
+            tone: 'blue',
+            icon: <Users size={13} strokeWidth={2.1} />,
+            tag: '并行协作',
+            summary: (
+              <>
+                <strong>{peerDisplay}</strong>
+                {extraPeerCount > 0 ? ` 等 ${sameJobEditPeers.length} 个会话` : ''} 也在编辑本表（保存时自动冲突检测并支持语义合并）
+              </>
+            ),
+            extraInline: peer.focusCol ? (
+              <Tooltip title={`点击立即定位到 ${peer.focusCol} 字段行`}>
+                <button
+                  type="button"
+                  className="collab-focus-jump-btn mono"
+                  onClick={() =>
+                    handleJumpToDryRunColumn(peer.targetTable || collabTargetTableName, peer.focusCol || '')
+                  }
+                >
+                  聚焦 {peer.focusCol}
+                </button>
+              </Tooltip>
+            ) : undefined,
+            actions: (
+              <Button
+                size="small"
+                icon={<Eye size={12} strokeWidth={2} />}
+                onClick={handleSwitchToReadOnlyWatch}
+              >
+                切为只读围观
+              </Button>
+            ),
+          });
+        }
+
+        if (notices.length === 0) return null;
+
+        const top = notices[0];
+        const restCount = notices.length - 1;
+
+        return (
+          <div className={`editor-unified-notice-bar is-${top.tone}`} role="status">
+            <div className="editor-unified-notice-left">
+              <span className="editor-unified-notice-icon">{top.icon}</span>
+              <span className="editor-unified-notice-tag">[{top.tag}]</span>
+              <span className="editor-unified-notice-text">{top.summary}</span>
+              {top.extraInline}
+            </div>
+
+            <div className="editor-unified-notice-right">
+              {top.actions}
+              {restCount > 0 && (
+                <>
+                  <span className="editor-strip-sep" />
+                  <Popover
+                    open={noticeQueueOpen}
+                    onOpenChange={setNoticeQueueOpen}
+                    trigger="click"
+                    placement="bottomRight"
+                    content={
+                      <div className="editor-notice-queue-pop">
+                        <div className="editor-notice-queue-head">
+                          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                            全部待处理提醒（<span className="mono">{notices.length}</span> 项）
+                          </span>
+                          <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                            按紧急程度排序，顶部仅占单行
+                          </span>
+                        </div>
+                        <div className="editor-notice-queue-list">
+                          {notices.map((item) => (
+                            <div key={item.id} className="editor-notice-queue-card">
+                              <div className="editor-notice-queue-card-body">
+                                <div className="editor-notice-queue-card-head">
+                                  <StatusPill
+                                    tone={
+                                      item.tone === 'red'
+                                        ? 'red'
+                                        : item.tone === 'blue'
+                                          ? 'blue'
+                                          : item.tone === 'green'
+                                            ? 'green'
+                                            : 'amber'
+                                    }
+                                  >
+                                    {item.tag}
+                                  </StatusPill>
+                                  {item.extraInline}
+                                </div>
+                                <div className="editor-notice-queue-card-summary">{item.summary}</div>
+                                {item.detail && (
+                                  <div className="editor-notice-queue-card-detail">{item.detail}</div>
+                                )}
+                              </div>
+                              <div className="editor-notice-queue-card-actions">{item.actions}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    }
+                  >
+                    <Button size="small" icon={<Bell size={12} strokeWidth={2} />}>
+                      <span>
+                        还有 <span className="mono" style={{ fontWeight: 600 }}>{restCount}</span> 项
+                      </span>
+                      <ChevronDown size={11} style={{ marginLeft: 2 }} />
+                    </Button>
+                  </Popover>
+                </>
               )}
             </div>
           </div>
@@ -8096,137 +8472,21 @@ export default function MappingEditorPage() {
 
       {/* Main 3-Panel Body */}
       <div className="editor-body">
-        {pendingDraft && (
-          <Alert
-            type="warning"
-            showIcon
-            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
-            style={{ marginBottom: 12, borderRadius: 8 }}
-            message={
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <span>
-                  检测到上次未同步到服务端的本地草稿（备份时间{' '}
-                  <span className="mono">{formatClockTime(pendingDraft.savedAt)}</span>），是否恢复？
-                </span>
-                <Space size={8}>
-                  <Button size="small" type="primary" onClick={handleRestoreDraft}>
-                    恢复草稿
-                  </Button>
-                  <Button size="small" onClick={handleDiscardDraft}>
-                    丢弃
-                  </Button>
-                </Space>
-              </div>
-            }
-          />
-        )}
-        {(metaError.source || metaError.target) && (
-          <Alert
-            type="warning"
-            showIcon
-            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
-            style={{ marginBottom: 12, borderRadius: 8 }}
-            message={
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <div style={{ fontSize: 'var(--fs-sm)' }}>
-                  {metaError.source && (
-                    <div>
-                      <b>来源库表结构加载失败：</b>
-                      {metaError.source}
-                    </div>
-                  )}
-                  {metaError.target && (
-                    <div>
-                      <b>目标库表结构加载失败：</b>
-                      {metaError.target}
-                    </div>
-                  )}
-                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                    当前仍可正常查看和编辑已有字段映射；网络恢复后点击右侧按钮重新拉取库表元数据即可。
-                  </span>
-                </div>
-                <Button
-                  size="small"
-                  loading={metaLoading}
-                  onClick={() => project && dsl && loadAllMetadata(project, dsl, true)}
-                >
-                  重新加载表结构
-                </Button>
-              </div>
-            }
-          />
-        )}
-        {schemaMismatchInfo.hasMismatch && !schemaMismatchDismissed && project && (
-          <Alert
-            type="warning"
-            showIcon
-            icon={<AlertTriangle size={15} strokeWidth={2} style={{ marginTop: 2 }} />}
-            style={{ marginBottom: 12, borderRadius: 8 }}
-            message={
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <div style={{ fontSize: 'var(--fs-sm)' }}>
-                  <span>
-                    <b>检测到当前任务的表 Schema 与批次最新配置不一致：</b>
-                    {schemaMismatchInfo.srcMismatches.length > 0 && (
-                      <span>
-                        来源表使用 <span className="code-inline">{schemaMismatchInfo.srcMismatches.join(', ')}</span>
-                        （批次配置为 <span className="code-inline">{project.sourceSchema}</span>）
-                      </span>
-                    )}
-                    {schemaMismatchInfo.srcMismatches.length > 0 && schemaMismatchInfo.tgtMismatches.length > 0 && '；'}
-                    {schemaMismatchInfo.tgtMismatches.length > 0 && (
-                      <span>
-                        目标表使用 <span className="code-inline">{schemaMismatchInfo.tgtMismatches.join(', ')}</span>
-                        （批次配置为 <span className="code-inline">{project.targetSchema}</span>）
-                      </span>
-                    )}
-                    。
-                  </span>
-                  <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                    若并非刻意跨 Schema 迁移，请一键同步以避免执行时出现表或视图不存在（如 ORA-00942）报错。
-                  </div>
-                </div>
-                <Space size={8}>
-                  <Button
-                    size="small"
-                    type="primary"
-                    loading={metaRefreshing}
-                    onClick={handleSyncProjectSchemas}
-                  >
-                    一键同步为批次最新 Schema
-                  </Button>
-                  <Button size="small" onClick={() => setSchemaMismatchDismissed(true)}>
-                    暂不修改
-                  </Button>
-                </Space>
-              </div>
-            }
-          />
-        )}
-        {metaLoading && !metaError.source && !metaError.target && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              marginBottom: 10,
-              padding: '6px 12px',
-              borderRadius: 8,
-              background: 'var(--bg-surface)',
-              border: '1px solid var(--border-default)',
-              fontSize: 'var(--fs-xs)',
-              color: 'var(--text-muted)',
-            }}
-          >
-            <StatusPill tone="blue" dot pulse>
-              后台同步库表结构中
-            </StatusPill>
-            <span>界面已就绪，可直接查看或编辑已有映射配置…</span>
-          </div>
-        )}
         <div className="editor-split">
-          {/* Panel 1: Source Dataset */}
-          {!sourcePanelCollapsed && (
+          {/* Panel 1: Source Dataset (or slim vertical rail when collapsed) */}
+          {sourcePanelCollapsed ? (
+            <Tooltip placement="right" title="展开左侧老表数据来源配置栏">
+              <button
+                type="button"
+                className="editor-collapsed-left-rail"
+                aria-label="展开左侧老表数据来源配置栏"
+                onClick={handleTopBarToggleSourcePanel}
+              >
+                <PanelLeftOpen size={14} strokeWidth={2} color="var(--brand-primary)" />
+                <span className="editor-collapsed-left-label">老表来源</span>
+              </button>
+            </Tooltip>
+          ) : (
           <div className={`editor-split-left${dsl.source.mode === 'CUSTOM_SQL' ? ' is-sql-wide' : ''}`}>
             <Card
               id="editor-panel-source"
@@ -8241,13 +8501,24 @@ export default function MappingEditorPage() {
                     : undefined,
               }}
               extra={
-                <Button
-                  size="small"
-                  icon={<Eye size={13} strokeWidth={1.8} />}
-                  onClick={handlePreviewSource}
-                >
-                  预览前 10 行
-                </Button>
+                <Space size={4}>
+                  <Button
+                    size="small"
+                    icon={<Eye size={13} strokeWidth={1.8} />}
+                    onClick={handlePreviewSource}
+                  >
+                    预览前 10 行
+                  </Button>
+                  <Tooltip title="收起左侧配置栏，最大化右侧字段映射视野">
+                    <Button
+                      size="small"
+                      type="text"
+                      aria-label="收起老表配置栏"
+                      icon={<PanelLeftClose size={14} strokeWidth={1.9} />}
+                      onClick={handleTopBarToggleSourcePanel}
+                    />
+                  </Tooltip>
+                </Space>
               }
             >
               <Space direction="vertical" style={{ width: '100%' }} size={10}>
@@ -10530,7 +10801,7 @@ export default function MappingEditorPage() {
 
                           <span className="editor-strip-sep" />
 
-                          {/* Clickable Strategy Summary Pills */}
+                          {/* Consolidated Target Strategy Summary Chip (PK + Write + PreClean + Advanced Rules) */}
                           {(() => {
                             const pkOpt =
                               PK_STRATEGY_OPTIONS.find((o) => o.value === currentTarget.pkStrategy.mode) ||
@@ -10538,138 +10809,131 @@ export default function MappingEditorPage() {
                             const writeOpt =
                               WRITE_MODE_OPTIONS.find((o) => o.value === (currentTarget.writeStrategy.writeMode || 'AUTO')) ||
                               WRITE_MODE_OPTIONS[0];
-                            const cleanOpt =
-                              PRE_CLEAN_OPTIONS.find((o) => o.value === currentTarget.writeStrategy.preCleanMode) ||
-                              PRE_CLEAN_OPTIONS[0];
                             const isTruncate = currentTarget.writeStrategy.preCleanMode === 'TRUNCATE';
                             const curTargetAdvKey = currentTarget.targetId || String(activeTargetIdx);
                             const isCurTargetAdvOpen = Boolean(targetAdvancedOpenMap[curTargetAdvKey]);
 
-                            const renderOptionCards = (
-                              title: string,
-                              options: DualSelectOption[],
-                              currentValue: string,
-                              onPick: (val: string) => void
-                            ) => (
-                              <div className="editor-strategy-popover">
-                                <div className="editor-strategy-popover-title">{title}</div>
-                                {options.map((opt) => {
-                                  const selected = opt.value === currentValue;
-                                  return (
-                                    <button
-                                      key={opt.value}
-                                      type="button"
-                                      className={`editor-strategy-opt${selected ? ' is-selected' : ''}`}
-                                      onClick={() => onPick(opt.value)}
-                                    >
-                                      <div className="editor-strategy-opt-head">
-                                        <span>{opt.label}</span>
-                                        {selected && <span className="editor-strategy-opt-check">当前</span>}
-                                      </div>
-                                      {opt.comment && (
-                                        <div className="editor-strategy-opt-desc">{opt.comment}</div>
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            );
+                            const pkShort = pkOpt.label.split(' ')[0];
+                            const writeShort = writeOpt.label.split(' ')[0];
 
                             return (
                               <>
                                 <Popover
-                                  open={openStrategyPopover === 'pk'}
-                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'pk' : null)}
-                                  trigger="click"
-                                  placement="bottomLeft"
-                                  content={renderOptionCards(
-                                    '主键处理策略',
-                                    PK_STRATEGY_OPTIONS,
-                                    currentTarget.pkStrategy.mode,
-                                    (v) => {
-                                      updateDsl((d) => {
-                                        d.targets[activeTargetIdx].pkStrategy.mode = v as TargetTableSpec['pkStrategy']['mode'];
-                                        return d;
-                                      });
-                                      setOpenStrategyPopover(null);
-                                    }
-                                  )}
-                                >
-                                  <button
-                                    type="button"
-                                    className={`editor-strategy-chip${openStrategyPopover === 'pk' ? ' is-open' : ''}`}
-                                    title={pkOpt.comment || pkOpt.label}
-                                  >
-                                    <span className="editor-strategy-chip-key">主键</span>
-                                    <span className="editor-strategy-chip-val">{pkOpt.label}</span>
-                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
-                                  </button>
-                                </Popover>
-
-                                <Popover
-                                  open={openStrategyPopover === 'write'}
-                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'write' : null)}
-                                  trigger="click"
-                                  placement="bottomLeft"
-                                  content={renderOptionCards(
-                                    '目标表写入模式',
-                                    WRITE_MODE_OPTIONS,
-                                    currentTarget.writeStrategy.writeMode || 'AUTO',
-                                    (v) => {
-                                      updateDsl((d) => {
-                                        d.targets[activeTargetIdx].writeStrategy.writeMode =
-                                          v as TargetTableSpec['writeStrategy']['writeMode'];
-                                        return d;
-                                      });
-                                      setOpenStrategyPopover(null);
-                                    }
-                                  )}
-                                >
-                                  <button
-                                    type="button"
-                                    className={`editor-strategy-chip${openStrategyPopover === 'write' ? ' is-open' : ''}`}
-                                    title={writeOpt.comment || writeOpt.label}
-                                  >
-                                    <span className="editor-strategy-chip-key">写入</span>
-                                    <span className="editor-strategy-chip-val">{writeOpt.label}</span>
-                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
-                                  </button>
-                                </Popover>
-
-                                <Popover
-                                  open={openStrategyPopover === 'clean'}
-                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'clean' : null)}
+                                  open={openStrategyPopover === 'strategy'}
+                                  onOpenChange={(o) => setOpenStrategyPopover(o ? 'strategy' : null)}
                                   trigger="click"
                                   placement="bottomLeft"
                                   content={
-                                    <div>
-                                      {renderOptionCards(
-                                        '写入前处理策略',
-                                        PRE_CLEAN_OPTIONS,
-                                        currentTarget.writeStrategy.preCleanMode,
-                                        (v) => {
-                                          updateDsl((d) => {
-                                            d.targets[activeTargetIdx].writeStrategy.preCleanMode =
-                                              v as TargetTableSpec['writeStrategy']['preCleanMode'];
-                                            return d;
-                                          });
-                                          setOpenStrategyPopover(null);
-                                        }
-                                      )}
-                                      <div
-                                        style={{
-                                          marginTop: 8,
-                                          paddingTop: 8,
-                                          borderTop: '1px solid var(--border-muted)',
-                                          display: 'flex',
-                                          alignItems: 'center',
-                                          justifyContent: 'space-between',
-                                          gap: 8,
-                                          fontSize: 'var(--fs-xs)',
-                                          color: 'var(--text-muted)',
-                                        }}
-                                      >
-                                        <span>需按条件局部删除（如 DELETE WHERE）？</span>
+                                    <div className="editor-unified-strategy-popover">
+                                      <div className="editor-unified-strategy-head">
+                                        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                                          表写入策略
+                                          {currentTarget.table ? (
+                                            <span className="mono" style={{ marginLeft: 6, color: 'var(--text-muted)', fontWeight: 500 }}>
+                                              {currentTarget.table}
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                        <Button
+                                          size="small"
+                                          type="link"
+                                          style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                          onClick={() => {
+                                            setOpenStrategyPopover(null);
+                                            setTargetAdvancedOpenMap((prev) => ({
+                                              ...prev,
+                                              [curTargetAdvKey]: true,
+                                            }));
+                                          }}
+                                        >
+                                          进阶规则{hasCurrentTargetAdvanced ? ` (${currentTargetAdvancedCount})` : ''} →
+                                        </Button>
+                                      </div>
+
+                                      <div className="editor-unified-strategy-sec">
+                                        <div className="editor-unified-strategy-label">主键处理策略</div>
+                                        <div className="editor-unified-strategy-grid">
+                                          {PK_STRATEGY_OPTIONS.map((opt) => {
+                                            const selected = opt.value === currentTarget.pkStrategy.mode;
+                                            return (
+                                              <Tooltip key={opt.value} title={opt.comment || opt.label}>
+                                                <button
+                                                  type="button"
+                                                  className={`editor-strategy-pill-opt${selected ? ' is-selected' : ''}`}
+                                                  onClick={() => {
+                                                    updateDsl((d) => {
+                                                      d.targets[activeTargetIdx].pkStrategy.mode =
+                                                        opt.value as TargetTableSpec['pkStrategy']['mode'];
+                                                      return d;
+                                                    });
+                                                  }}
+                                                >
+                                                  {opt.label}
+                                                </button>
+                                              </Tooltip>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      <div className="editor-unified-strategy-sec">
+                                        <div className="editor-unified-strategy-label">目标表写入模式</div>
+                                        <div className="editor-unified-strategy-grid">
+                                          {WRITE_MODE_OPTIONS.map((opt) => {
+                                            const selected =
+                                              opt.value === (currentTarget.writeStrategy.writeMode || 'AUTO');
+                                            return (
+                                              <Tooltip key={opt.value} title={opt.comment || opt.label}>
+                                                <button
+                                                  type="button"
+                                                  className={`editor-strategy-pill-opt${selected ? ' is-selected' : ''}`}
+                                                  onClick={() => {
+                                                    updateDsl((d) => {
+                                                      d.targets[activeTargetIdx].writeStrategy.writeMode =
+                                                        opt.value as TargetTableSpec['writeStrategy']['writeMode'];
+                                                      return d;
+                                                    });
+                                                  }}
+                                                >
+                                                  {opt.label}
+                                                </button>
+                                              </Tooltip>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      <div className="editor-unified-strategy-sec">
+                                        <div className="editor-unified-strategy-label">写入前处理</div>
+                                        <div className="editor-unified-strategy-grid is-two-col">
+                                          {PRE_CLEAN_OPTIONS.map((opt) => {
+                                            const selected = opt.value === currentTarget.writeStrategy.preCleanMode;
+                                            const isWarnOpt = opt.value === 'TRUNCATE';
+                                            return (
+                                              <Tooltip key={opt.value} title={opt.comment || opt.label}>
+                                                <button
+                                                  type="button"
+                                                  className={`editor-strategy-pill-opt${selected ? (isWarnOpt ? ' is-selected-warn' : ' is-selected') : ''}`}
+                                                  onClick={() => {
+                                                    updateDsl((d) => {
+                                                      d.targets[activeTargetIdx].writeStrategy.preCleanMode =
+                                                        opt.value as TargetTableSpec['writeStrategy']['preCleanMode'];
+                                                      return d;
+                                                    });
+                                                  }}
+                                                >
+                                                  {opt.label}
+                                                </button>
+                                              </Tooltip>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+
+                                      <div className="editor-unified-strategy-foot">
+                                        <span style={{ color: 'var(--text-muted)' }}>
+                                          条件写入 / 拆行 / 迁前迁后清洗 SQL
+                                        </span>
                                         <Button
                                           size="small"
                                           type="link"
@@ -10690,48 +10954,60 @@ export default function MappingEditorPage() {
                                             });
                                           }}
                                         >
-                                          去配迁前清洗 SQL →
+                                          去配清洗 SQL →
                                         </Button>
                                       </div>
                                     </div>
                                   }
                                 >
-                                  <button
-                                    type="button"
-                                    className={`editor-strategy-chip${isTruncate ? ' is-warn' : ''}${openStrategyPopover === 'clean' ? ' is-open' : ''}`}
-                                    title={cleanOpt.comment || cleanOpt.label}
+                                  <Tooltip
+                                    open={openStrategyPopover === 'strategy' ? false : undefined}
+                                    title={`主键：${pkOpt.label} · 写入：${writeOpt.label} · 前处理：${isTruncate ? '先清空 TRUNCATE' : '保留追加'} · 点击修改或打开进阶规则`}
                                   >
-                                    <span className="editor-strategy-chip-key">前处理</span>
-                                    <span className="editor-strategy-chip-val">
-                                      {isTruncate ? '先清空 TRUNCATE' : '保留追加'}
-                                    </span>
-                                    <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      className={`editor-strategy-chip${openStrategyPopover === 'strategy' ? ' is-open' : ''}`}
+                                    >
+                                      <SlidersHorizontal size={12} strokeWidth={1.85} color="var(--brand-primary)" />
+                                      <span className="editor-strategy-chip-key">策略</span>
+                                      <span className="editor-strategy-chip-val">
+                                        {pkShort} · {writeShort}
+                                      </span>
+                                      <ChevronDown size={11} strokeWidth={2} className="editor-strategy-chip-caret" />
+                                    </button>
+                                  </Tooltip>
                                 </Popover>
 
-                                <Tooltip title="配置条件写入、一列拆多行、迁前/迁后清洗 SQL、逻辑主键及自增序列推进（选填）">
-                                  <button
-                                    type="button"
-                                    className={`editor-strategy-chip${hasCurrentTargetAdvanced ? ' is-accent' : ''}${isCurTargetAdvOpen ? ' is-open' : ''}`}
-                                    onClick={() =>
-                                      setTargetAdvancedOpenMap((prev) => ({
-                                        ...prev,
-                                        [curTargetAdvKey]: !prev[curTargetAdvKey],
-                                      }))
-                                    }
-                                  >
-                                    <SlidersHorizontal size={12} strokeWidth={1.8} />
-                                    <span className="editor-strategy-chip-val">进阶规则</span>
-                                    {hasCurrentTargetAdvanced && (
+                                {isTruncate && (
+                                  <Tooltip title="写入前将清空目标表（TRUNCATE），点击调整策略">
+                                    <button
+                                      type="button"
+                                      className="editor-strategy-chip is-warn"
+                                      onClick={() => setOpenStrategyPopover('strategy')}
+                                    >
+                                      <AlertTriangle size={11} strokeWidth={2.1} />
+                                      <span className="editor-strategy-chip-val">先清空 TRUNCATE</span>
+                                    </button>
+                                  </Tooltip>
+                                )}
+
+                                {hasCurrentTargetAdvanced && (
+                                  <Tooltip title="已启用目标表进阶规则（条件写入 / 一列拆多行 / 逻辑主键 / 清洗 SQL / 序列），点击打开配置抽屉">
+                                    <button
+                                      type="button"
+                                      className={`editor-strategy-chip is-accent${isCurTargetAdvOpen ? ' is-open' : ''}`}
+                                      onClick={() =>
+                                        setTargetAdvancedOpenMap((prev) => ({
+                                          ...prev,
+                                          [curTargetAdvKey]: !prev[curTargetAdvKey],
+                                        }))
+                                      }
+                                    >
+                                      <span className="editor-strategy-chip-val">进阶规则</span>
                                       <span className="editor-micro-badge is-blue mono">{currentTargetAdvancedCount}</span>
-                                    )}
-                                    {isCurTargetAdvOpen ? (
-                                      <ChevronUp size={11} strokeWidth={2} />
-                                    ) : (
-                                      <ChevronDown size={11} strokeWidth={2} />
-                                    )}
-                                  </button>
-                                </Tooltip>
+                                    </button>
+                                  </Tooltip>
+                                )}
 
                                 {currentTargetEnabledCleanSqlTotal > 0 && (
                                   <Tooltip
@@ -11255,7 +11531,7 @@ export default function MappingEditorPage() {
                         </div>
                       </Drawer>
 
-                      {/* Row 2: Plan A Merged Single-Line Command Bar — replaced in-place by Batch Action Bar when rows are selected */}
+                      {/* Row 2: Plan A Streamlined Single-Line Command Bar — replaced in-place by Batch Action Bar when rows are selected */}
                       {mappingViewMode === 'table' && visibleSelectedFieldUids.length === 0 && (
                         <div className="editor-cmd-bar">
                           <div className="editor-cmd-bar-left">
@@ -11275,8 +11551,15 @@ export default function MappingEditorPage() {
                                 />
                                 <Segmented
                                   size="small"
-                                  value={fieldFilterStatus}
+                                  value={
+                                    fieldFilterStatus === 'all' ||
+                                    fieldFilterStatus === 'issues' ||
+                                    fieldFilterStatus === 'unmapped'
+                                      ? fieldFilterStatus
+                                      : ''
+                                  }
                                   onChange={(v) => {
+                                    if (!v) return;
                                     setFieldFilterStatus(v as FieldFilterStatus);
                                     setFieldTablePage(1);
                                   }}
@@ -11311,67 +11594,149 @@ export default function MappingEditorPage() {
                                           '未映射'
                                         ),
                                     },
-                                    {
-                                      value: 'formula_dict',
-                                      label:
-                                        fieldFilterCounts.formulaDict > 0 ? (
-                                          <span>
-                                            公式/字典 <span className="mono">{fieldFilterCounts.formulaDict}</span>
-                                          </span>
-                                        ) : (
-                                          '公式/字典'
-                                        ),
-                                    },
-                                    {
-                                      value: 'pending',
-                                      label:
-                                        fieldFilterCounts.pending > 0 ? (
-                                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                                            <span>待确认</span>
-                                            <span
-                                              className="mono"
-                                              style={{ color: 'var(--status-amber-text)', fontWeight: 600 }}
-                                            >
-                                              {fieldFilterCounts.pending}
-                                            </span>
-                                          </span>
-                                        ) : (
-                                          '待确认'
-                                        ),
-                                    },
-                                    ...(fieldFilterCounts.remarked > 0 || fieldFilterStatus === 'remarked'
-                                      ? [
-                                          {
-                                            value: 'remarked',
-                                            label:
-                                              fieldFilterCounts.remarked > 0 ? (
-                                                <span>
-                                                  批注 <span className="mono">{fieldFilterCounts.remarked}</span>
-                                                </span>
-                                              ) : (
-                                                '批注'
-                                              ),
-                                          },
-                                        ]
-                                      : []),
                                   ]}
                                 />
-                                <Tooltip title="视图排序方式（仅影响展示顺序，不改变物理写入顺序；选默认物理序可拖拽重排）">
-                                  <Select<FieldSortMode>
-                                    size="small"
-                                    value={fieldSortMode}
-                                    onChange={setFieldSortMode}
-                                    style={{ width: 106 }}
-                                    popupMatchSelectWidth={false}
-                                    options={[
-                                      { value: 'default', label: '默认物理序' },
-                                      { value: 'issues_first', label: '异常优先' },
-                                      { value: 'unmapped_first', label: '未映射优先' },
-                                      { value: 'pending_first', label: '待确认优先' },
-                                      { value: 'target_asc', label: '目标列名排序' },
-                                    ]}
-                                  />
-                                </Tooltip>
+                                {/* Secondary Filter Popover (Formula/Dict, Pending Review, Remarked) */}
+                                {(() => {
+                                  const isExtraActive =
+                                    fieldFilterStatus === 'formula_dict' ||
+                                    fieldFilterStatus === 'pending' ||
+                                    fieldFilterStatus === 'remarked';
+                                  const activeExtraLabel =
+                                    fieldFilterStatus === 'formula_dict'
+                                      ? `公式/字典 ${fieldFilterCounts.formulaDict}`
+                                      : fieldFilterStatus === 'pending'
+                                        ? `待确认 ${fieldFilterCounts.pending}`
+                                        : fieldFilterStatus === 'remarked'
+                                          ? `批注 ${fieldFilterCounts.remarked}`
+                                          : '筛选';
+                                  return (
+                                    <Popover
+                                      open={extraFilterOpen}
+                                      onOpenChange={setExtraFilterOpen}
+                                      trigger="click"
+                                      placement="bottomLeft"
+                                      content={
+                                        <div className="editor-cmd-filter-pop">
+                                          <div className="editor-cmd-filter-pop-title">更多筛选维度</div>
+                                          {[
+                                            {
+                                              key: 'formula_dict' as FieldFilterStatus,
+                                              label: '公式 / 字典列',
+                                              count: fieldFilterCounts.formulaDict,
+                                              tone: 'neutral' as const,
+                                            },
+                                            {
+                                              key: 'pending' as FieldFilterStatus,
+                                              label: '待确认审阅列',
+                                              count: fieldFilterCounts.pending,
+                                              tone: fieldFilterCounts.pending > 0 ? ('amber' as const) : ('neutral' as const),
+                                            },
+                                            {
+                                              key: 'remarked' as FieldFilterStatus,
+                                              label: '含批注备注列',
+                                              count: fieldFilterCounts.remarked,
+                                              tone: 'neutral' as const,
+                                            },
+                                          ].map((item) => {
+                                            const selected = fieldFilterStatus === item.key;
+                                            return (
+                                              <button
+                                                key={item.key}
+                                                type="button"
+                                                className={`editor-cmd-filter-opt${selected ? ' is-selected' : ''}`}
+                                                onClick={() => {
+                                                  setFieldFilterStatus(selected ? 'all' : item.key);
+                                                  setFieldTablePage(1);
+                                                  setExtraFilterOpen(false);
+                                                }}
+                                              >
+                                                <span>{item.label}</span>
+                                                <StatusPill tone={item.tone} mono>
+                                                  {item.count}
+                                                </StatusPill>
+                                              </button>
+                                            );
+                                          })}
+                                          {isExtraActive && (
+                                            <Button
+                                              size="small"
+                                              type="link"
+                                              style={{ padding: '4px 0 0', height: 'auto', fontSize: 'var(--fs-xs)', textAlign: 'left' }}
+                                              onClick={() => {
+                                                setFieldFilterStatus('all');
+                                                setFieldTablePage(1);
+                                                setExtraFilterOpen(false);
+                                              }}
+                                            >
+                                              恢复显示全部列
+                                            </Button>
+                                          )}
+                                        </div>
+                                      }
+                                    >
+                                      <Tooltip
+                                        open={extraFilterOpen ? false : undefined}
+                                        title={
+                                          fieldFilterCounts.pending > 0
+                                            ? `按公式/字典、待确认（${fieldFilterCounts.pending} 列）、批注筛选`
+                                            : '按公式/字典、待确认、批注筛选'
+                                        }
+                                      >
+                                        <Button
+                                          size="small"
+                                          className={isExtraActive ? 'editor-cmd-btn-active' : undefined}
+                                          icon={<Filter size={12} strokeWidth={1.9} />}
+                                        >
+                                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                            <span>{activeExtraLabel}</span>
+                                            {!isExtraActive && fieldFilterCounts.pending > 0 && (
+                                              <span className="editor-amber-dot" title={`${fieldFilterCounts.pending} 列待确认`} />
+                                            )}
+                                            <ChevronDown size={11} />
+                                          </span>
+                                        </Button>
+                                      </Tooltip>
+                                    </Popover>
+                                  );
+                                })()}
+
+                                {/* Compact Icon Sort Dropdown */}
+                                {(() => {
+                                  const sortLabels: Record<FieldSortMode, string> = {
+                                    default: '默认物理序（可拖拽）',
+                                    issues_first: '异常优先',
+                                    unmapped_first: '未映射优先',
+                                    pending_first: '待确认优先',
+                                    target_asc: '目标列名排序',
+                                  };
+                                  return (
+                                    <Dropdown
+                                      trigger={['click']}
+                                      placement="bottomLeft"
+                                      menu={{
+                                        selectedKeys: [fieldSortMode],
+                                        items: (Object.entries(sortLabels) as Array<[FieldSortMode, string]>).map(
+                                          ([val, label]) => ({
+                                            key: val,
+                                            label,
+                                            onClick: () => setFieldSortMode(val),
+                                          })
+                                        ),
+                                      }}
+                                    >
+                                      <Tooltip title={`视图排序：${sortLabels[fieldSortMode]}`}>
+                                        <Button
+                                          size="small"
+                                          aria-label="切换字段排序方式"
+                                          className={fieldSortMode !== 'default' ? 'editor-cmd-btn-active' : undefined}
+                                          icon={<ArrowUpDown size={13} strokeWidth={1.9} />}
+                                        />
+                                      </Tooltip>
+                                    </Dropdown>
+                                  );
+                                })()}
+
                                 {(fieldSearch.trim() || fieldFilterStatus !== 'all' || fieldSortMode !== 'default') && (
                                   <Space size={4}>
                                     <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
@@ -11401,14 +11766,93 @@ export default function MappingEditorPage() {
                           </div>
 
                           <div className="editor-cmd-bar-right">
-                            <Button
-                              size="small"
-                              type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
-                              icon={<Sparkles size={13} strokeWidth={1.8} />}
-                              onClick={handleAutoMatch}
+                            {/* Split Auto-Match Button + Controlled Rule Templates Popover */}
+                            <FieldRuleTemplatesPopover
+                              open={ruleTemplatesOpen}
+                              onOpenChange={setRuleTemplatesOpen}
+                              memory={projectMemory}
+                              loadingMemory={loadingMemory}
+                              targetCols={currentTargetColMetas}
+                              existingTargetCols={mappedTargetColSet}
+                              onOpenLoadMemory={() => void handleLoadProjectMemory()}
+                              onApplyTemplates={handleApplyRuleTemplates}
                             >
-                              智能匹配
-                            </Button>
+                              <span style={{ display: 'inline-flex' }}>
+                                <Space.Compact size="small">
+                                  <Button
+                                    size="small"
+                                    type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
+                                    icon={<Sparkles size={13} strokeWidth={1.8} />}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRuleTemplatesOpen(false);
+                                      void handleAutoMatch();
+                                    }}
+                                  >
+                                    智能匹配
+                                  </Button>
+                                  <Dropdown
+                                    trigger={['click']}
+                                    placement="bottomRight"
+                                    menu={{
+                                      items: [
+                                        ...(currentMissingNotNullCols.length > 0
+                                          ? [
+                                              {
+                                                key: 'fill-missing-required',
+                                                icon: <AlertTriangle size={13} strokeWidth={2} color="var(--status-amber-text)" />,
+                                                label: (
+                                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                                                    <span style={{ color: 'var(--status-amber-text)', fontWeight: 550 }}>
+                                                      补齐缺失必填列
+                                                    </span>
+                                                    <StatusPill tone="amber" mono>
+                                                      缺 {currentMissingNotNullCols.length}
+                                                    </StatusPill>
+                                                  </div>
+                                                ),
+                                                onClick: () => handleFillMissingNotNull(activeTargetIdx),
+                                              },
+                                              { type: 'divider' as const },
+                                            ]
+                                          : []),
+                                        {
+                                          key: 'open-rule-templates',
+                                          icon: <Brain size={13} strokeWidth={1.8} color="var(--brand-primary)" />,
+                                          label: '记忆与规则模板（审计列 / 历史高频）',
+                                          onClick: () => {
+                                            void handleLoadProjectMemory();
+                                            setRuleTemplatesOpen(true);
+                                          },
+                                        },
+                                      ],
+                                    }}
+                                  >
+                                    <Tooltip
+                                      title={
+                                        currentMissingNotNullCols.length > 0
+                                          ? `缺失 ${currentMissingNotNullCols.length} 个必填列（${currentMissingNotNullCols.map((c) => c.name).join('、')}）· 点击一键补齐或打开规则模板`
+                                          : '打开项目映射记忆与通用审计列规则模板'
+                                      }
+                                    >
+                                      <Button
+                                        size="small"
+                                        type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
+                                        aria-label="更多智能匹配与模板选项"
+                                        style={{ paddingInline: 6, position: 'relative' }}
+                                        onClick={(e) => e.stopPropagation()}
+                                        icon={<ChevronDown size={12} strokeWidth={2} />}
+                                      >
+                                        {currentMissingNotNullCols.length > 0 && (
+                                          <span className="editor-btn-corner-dot" />
+                                        )}
+                                      </Button>
+                                    </Tooltip>
+                                  </Dropdown>
+                                </Space.Compact>
+                              </span>
+                            </FieldRuleTemplatesPopover>
+
                             <Button
                               size="small"
                               icon={<Plus size={13} strokeWidth={2} />}
@@ -11416,34 +11860,6 @@ export default function MappingEditorPage() {
                             >
                               新增
                             </Button>
-
-                            {currentMissingNotNullCols.length > 0 && (
-                              <Tooltip
-                                title={`缺失必填列：${currentMissingNotNullCols.map((c) => c.name).join('、')}`}
-                              >
-                                <Button
-                                  size="small"
-                                  style={{
-                                    background: 'var(--status-amber-soft)',
-                                    borderColor: 'var(--status-amber-border)',
-                                    color: 'var(--status-amber-text)',
-                                  }}
-                                  icon={<AlertTriangle size={12} strokeWidth={2} />}
-                                  onClick={() => handleFillMissingNotNull(activeTargetIdx)}
-                                >
-                                  补 {currentMissingNotNullCols.length} 必填
-                                </Button>
-                              </Tooltip>
-                            )}
-
-                            <FieldRuleTemplatesPopover
-                              memory={projectMemory}
-                              loadingMemory={loadingMemory}
-                              targetCols={currentTargetColMetas}
-                              existingTargetCols={mappedTargetColSet}
-                              onOpenLoadMemory={() => void handleLoadProjectMemory()}
-                              onApplyTemplates={handleApplyRuleTemplates}
-                            />
 
                             {/* Consolidated Toolbox Menu (Batch Ops + Profiling + Unmapped Source + Clone) */}
                             <Dropdown
@@ -11723,236 +12139,224 @@ export default function MappingEditorPage() {
                               </Button>
                             </Dropdown>
 
-                            {hasExprMapping && (
-                              <Tooltip
-                                title={
-                                  <div>
-                                    公式支持自动补全与实时语法校验（空框点击即提示，也可输入 @ 或点 fx 唤起）；常用：tableSeq() / seqNext() / idLookup() / dbLookup() / dict() / concat() / now()
-                                  </div>
-                                }
-                              >
-                                <Button
-                                  size="small"
-                                  type="text"
-                                  style={{ padding: '0 4px', color: 'var(--text-muted)' }}
-                                  aria-label="公式提示"
-                                  icon={<HelpCircle size={13} strokeWidth={1.8} />}
-                                />
-                              </Tooltip>
-                            )}
-
-                            {/* Inline Live Sample Controls (merged on the same line!) */}
+                            {/* Consolidated Inline Live Sample Capsule (replaces 6 separate controls) */}
                             {currentTarget.fieldMappings.length > 0 && (
                               <>
                                 <span className="editor-strip-sep" />
-                                <Tooltip title="进入编辑器默认自动拉取真实样例行，行内实时预览清洗/字典/公式转换前后结果">
-                                  <label
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: 5,
-                                      fontSize: 'var(--fs-xs)',
-                                      color: 'var(--text-secondary)',
-                                      cursor: 'pointer',
-                                      userSelect: 'none',
-                                      whiteSpace: 'nowrap',
-                                    }}
-                                  >
-                                    <Switch
-                                      size="small"
-                                      checked={inlineSampleEnabled}
-                                      onChange={(checked) => {
-                                        setInlineSampleEnabled(checked);
-                                        if (checked && !inlineSampleResult && job?.id && dsl) {
-                                          void fetchInlineSample(job.id, dsl, false);
-                                        }
-                                      }}
-                                    />
-                                    <span>样例</span>
-                                  </label>
-                                </Tooltip>
-
-                                {inlineSampleEnabled && (
-                                  <>
-                                    {dirtySampleMode && recentDirty && recentDirty.samples.length > 0 ? (
-                                      <Space size={2}>
-                                        <StatusPill tone="red" mono>
-                                          脏样 {dirtySampleIdx + 1}/{recentDirty.samples.length}
-                                        </StatusPill>
-                                        <Button
-                                          size="small"
-                                          type="text"
-                                          disabled={dirtySampleIdx <= 0}
-                                          aria-label="上一条脏数据样本"
-                                          icon={<ChevronLeft size={12} strokeWidth={2} />}
-                                          onClick={() => setDirtySampleIdx((i) => Math.max(0, i - 1))}
-                                        />
-                                        <Button
-                                          size="small"
-                                          type="text"
-                                          disabled={dirtySampleIdx >= recentDirty.samples.length - 1}
-                                          aria-label="下一条脏数据样本"
-                                          icon={<ChevronRight size={12} strokeWidth={2} />}
-                                          onClick={() =>
-                                            setDirtySampleIdx((i) => Math.min(recentDirty.samples.length - 1, i + 1))
-                                          }
-                                        />
-                                      </Space>
-                                    ) : inlineSampleLoading && !inlineSampleResult ? (
-                                      <Loader2 size={13} className="geist-spin" color="var(--text-muted)" />
-                                    ) : inlineSampleError ? (
-                                      <Tooltip title={`实时样例拉取失败：${inlineSampleError}（点击右侧按钮重试）`}>
-                                        <span>
-                                          <StatusPill tone="amber">样例异常</StatusPill>
+                                <Popover
+                                  open={sampleControlOpen}
+                                  onOpenChange={(o) => {
+                                    setSampleControlOpen(o);
+                                    if (o) setSampleSniperDraft(sampleSniperWhere);
+                                  }}
+                                  trigger="click"
+                                  placement="bottomRight"
+                                  content={
+                                    <div style={{ width: 368, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          paddingBottom: 8,
+                                          borderBottom: '1px solid var(--border-muted)',
+                                        }}
+                                      >
+                                        <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
+                                          行内实时样例预览
                                         </span>
-                                      </Tooltip>
-                                    ) : inlineSampleResult && inlineSampleResult.sourceRows.length === 0 ? (
-                                      <StatusPill tone="neutral">无数据</StatusPill>
-                                    ) : inlineSampleResult && inlineSampleResult.sourceRows.length > 0 ? (
-                                      <Space size={1}>
-                                        <Tooltip title="上一条抽样记录">
+                                        <Space size={8}>
                                           <Button
                                             size="small"
                                             type="text"
-                                            style={{ width: 22, padding: 0 }}
-                                            disabled={inlineSampleIdx <= 0}
-                                            aria-label="上一条样例"
-                                            icon={<ChevronLeft size={12} strokeWidth={2} />}
-                                            onClick={() => setInlineSampleIdx((i) => Math.max(0, i - 1))}
-                                          />
-                                        </Tooltip>
-                                        <Popover
-                                          open={samplePickerOpen}
-                                          onOpenChange={setSamplePickerOpen}
-                                          trigger="click"
-                                          placement="bottomRight"
-                                          content={
-                                            <div style={{ width: 340, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
-                                                选择要预览的老库真实抽样记录（共 {inlineSampleResult.sourceRows.length} 条）
-                                              </div>
-                                              {inlineSampleResult.sourceRows.map((row, idx) => {
-                                                const entries = Object.entries(row || {})
-                                                  .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
-                                                  .slice(0, 3);
-                                                const previewText = entries
-                                                  .map(([k, v]) => {
-                                                    const bare = k.includes('.') ? k.slice(k.indexOf('.') + 1) : k;
-                                                    const sv = String(v).replace(/[\u0000\r\n]/g, ' ');
-                                                    return `${bare}=${sv.length > 14 ? `${sv.slice(0, 14)}…` : sv}`;
-                                                  })
-                                                  .join(' · ');
-                                                const bySource = activeSampleMatchedTarget?.previewRowsBySourceRow;
-                                                const bucket = bySource ? bySource[String(idx)] : undefined;
-                                                const isSkipped = Boolean(
-                                                  activeSampleMatchedTarget?.skippedSourceRows?.includes(idx)
-                                                );
-                                                const rowErr = (inlineSampleResult.errors || []).find(
-                                                  (e) => e.rowIndex === idx + 1
-                                                );
-                                                const explodeCnt = bucket && bucket.length > 1 ? bucket.length : 0;
-                                                const isCur = idx === inlineSampleIdx;
-                                                return (
-                                                  <button
-                                                    key={idx}
-                                                    type="button"
-                                                    className={`job-switcher-item${isCur ? ' is-active' : ''}`}
-                                                    onClick={() => {
-                                                      setInlineSampleIdx(idx);
-                                                      setSamplePickerOpen(false);
-                                                    }}
-                                                  >
-                                                    <div style={{ minWidth: 0, flex: 1 }}>
-                                                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                                        <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
-                                                          样本 #{idx + 1}
-                                                        </span>
-                                                        {isSkipped && (
-                                                          <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
-                                                            条件跳过
-                                                          </StatusPill>
-                                                        )}
-                                                        {!isSkipped && rowErr && (
-                                                          <Tooltip title={rowErr.message}>
-                                                            <span>
-                                                              <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
-                                                                转换异常
-                                                              </StatusPill>
-                                                            </span>
-                                                          </Tooltip>
-                                                        )}
-                                                        {explodeCnt > 1 && (
-                                                          <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
-                                                            拆出 {explodeCnt} 行
-                                                          </StatusPill>
-                                                        )}
-                                                      </div>
-                                                      <div
-                                                        className="mono"
-                                                        style={{
-                                                          fontSize: 'var(--fs-2xs)',
-                                                          color: 'var(--text-muted)',
-                                                          overflow: 'hidden',
-                                                          textOverflow: 'ellipsis',
-                                                          whiteSpace: 'nowrap',
-                                                          marginTop: 2,
-                                                        }}
-                                                      >
-                                                        {previewText || '(空行)'}
-                                                      </div>
-                                                    </div>
-                                                    {isCur && <StatusPill tone="blue">当前</StatusPill>}
-                                                  </button>
-                                                );
-                                              })}
-                                            </div>
-                                          }
-                                        >
-                                          <Tooltip
-                                            open={samplePickerOpen ? false : undefined}
-                                            title="点击展开真实抽样记录速选列表（或点左右箭头逐条翻页）"
+                                            loading={inlineSampleLoading}
+                                            icon={<RefreshCw size={12} strokeWidth={1.9} />}
+                                            onClick={() => {
+                                              setDirtySampleMode(false);
+                                              if (job?.id && dsl) {
+                                                void fetchInlineSample(job.id, dsl, true);
+                                              }
+                                            }}
                                           >
-                                            <button
-                                              type="button"
-                                              className="fm-sample-picker-btn mono"
-                                              aria-label="选择抽样记录"
-                                            >
-                                              {inlineSampleIdx + 1}/{inlineSampleResult.sourceRows.length}
-                                            </button>
-                                          </Tooltip>
-                                        </Popover>
-                                        <Tooltip title="下一条抽样记录">
-                                          <Button
+                                            刷新样本
+                                          </Button>
+                                          <Switch
                                             size="small"
-                                            type="text"
-                                            style={{ width: 22, padding: 0 }}
-                                            disabled={inlineSampleIdx >= inlineSampleResult.sourceRows.length - 1}
-                                            aria-label="下一条样例"
-                                            icon={<ChevronRight size={12} strokeWidth={2} />}
-                                            onClick={() =>
-                                              setInlineSampleIdx((i) =>
-                                                Math.min(inlineSampleResult.sourceRows.length - 1, i + 1)
-                                              )
-                                            }
+                                            checked={inlineSampleEnabled}
+                                            onChange={(checked) => {
+                                              setInlineSampleEnabled(checked);
+                                              if (checked && !inlineSampleResult && job?.id && dsl) {
+                                                void fetchInlineSample(job.id, dsl, false);
+                                              }
+                                            }}
                                           />
-                                        </Tooltip>
-                                      </Space>
-                                    ) : null}
+                                        </Space>
+                                      </div>
 
-                                    <Popover
-                                      open={sampleSniperOpen}
-                                      onOpenChange={(o) => {
-                                        setSampleSniperOpen(o);
-                                        if (o) setSampleSniperDraft(sampleSniperWhere);
-                                      }}
-                                      trigger="click"
-                                      placement="bottomRight"
-                                      title={<span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>样本狙击镜 · 定向抓样 & 固定边界用例</span>}
-                                      content={
-                                        <div style={{ width: 350, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                                          <div>
+                                      {inlineSampleEnabled ? (
+                                        <>
+                                          {dirtySampleMode && recentDirty && recentDirty.samples.length > 0 ? (
+                                            <div
+                                              style={{
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: 8,
+                                                padding: '6px 8px',
+                                                borderRadius: 6,
+                                                background: 'var(--status-red-soft)',
+                                                border: '1px solid var(--status-red-border)',
+                                              }}
+                                            >
+                                              <Space size={6}>
+                                                <StatusPill tone="red" mono>
+                                                  脏样 {dirtySampleIdx + 1}/{recentDirty.samples.length}
+                                                </StatusPill>
+                                                <Space.Compact size="small">
+                                                  <Button
+                                                    size="small"
+                                                    disabled={dirtySampleIdx <= 0}
+                                                    icon={<ChevronLeft size={12} strokeWidth={2} />}
+                                                    onClick={() => setDirtySampleIdx((i) => Math.max(0, i - 1))}
+                                                  />
+                                                  <Button
+                                                    size="small"
+                                                    disabled={dirtySampleIdx >= recentDirty.samples.length - 1}
+                                                    icon={<ChevronRight size={12} strokeWidth={2} />}
+                                                    onClick={() =>
+                                                      setDirtySampleIdx((i) =>
+                                                        Math.min(recentDirty.samples.length - 1, i + 1)
+                                                      )
+                                                    }
+                                                  />
+                                                </Space.Compact>
+                                              </Space>
+                                              <Button size="small" onClick={() => setDirtySampleMode(false)}>
+                                                切回正常抽样
+                                              </Button>
+                                            </div>
+                                          ) : inlineSampleLoading && !inlineSampleResult ? (
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 0', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                              <Loader2 size={13} className="geist-spin" />
+                                              <span>正在从源库拉取真实样本...</span>
+                                            </div>
+                                          ) : inlineSampleError ? (
+                                            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-amber-text)' }}>
+                                              实时样例拉取失败：{inlineSampleError}
+                                            </div>
+                                          ) : inlineSampleResult && inlineSampleResult.sourceRows.length === 0 ? (
+                                            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                              当前查询条件下源表暂无可预览样本数据。
+                                            </div>
+                                          ) : inlineSampleResult && inlineSampleResult.sourceRows.length > 0 ? (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                                <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
+                                                  选择真实抽样记录（共 {inlineSampleResult.sourceRows.length} 条）
+                                                </span>
+                                                <Space.Compact size="small">
+                                                  <Button
+                                                    size="small"
+                                                    disabled={inlineSampleIdx <= 0}
+                                                    aria-label="上一条样例"
+                                                    icon={<ChevronLeft size={12} strokeWidth={2} />}
+                                                    onClick={() => setInlineSampleIdx((i) => Math.max(0, i - 1))}
+                                                  />
+                                                  <Button
+                                                    size="small"
+                                                    disabled={inlineSampleIdx >= inlineSampleResult.sourceRows.length - 1}
+                                                    aria-label="下一条样例"
+                                                    icon={<ChevronRight size={12} strokeWidth={2} />}
+                                                    onClick={() =>
+                                                      setInlineSampleIdx((i) =>
+                                                        Math.min(inlineSampleResult.sourceRows.length - 1, i + 1)
+                                                      )
+                                                    }
+                                                  />
+                                                </Space.Compact>
+                                              </div>
+                                              <div style={{ maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                                {inlineSampleResult.sourceRows.map((row, idx) => {
+                                                  const entries = Object.entries(row || {})
+                                                    .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '')
+                                                    .slice(0, 3);
+                                                  const previewText = entries
+                                                    .map(([k, v]) => {
+                                                      const bare = k.includes('.') ? k.slice(k.indexOf('.') + 1) : k;
+                                                      const sv = String(v).replace(/[\u0000\r\n]/g, ' ');
+                                                      return `${bare}=${sv.length > 14 ? `${sv.slice(0, 14)}…` : sv}`;
+                                                    })
+                                                    .join(' · ');
+                                                  const bySource = activeSampleMatchedTarget?.previewRowsBySourceRow;
+                                                  const bucket = bySource ? bySource[String(idx)] : undefined;
+                                                  const isSkipped = Boolean(
+                                                    activeSampleMatchedTarget?.skippedSourceRows?.includes(idx)
+                                                  );
+                                                  const rowErr = (inlineSampleResult.errors || []).find(
+                                                    (e) => e.rowIndex === idx + 1
+                                                  );
+                                                  const explodeCnt = bucket && bucket.length > 1 ? bucket.length : 0;
+                                                  const isCur = idx === inlineSampleIdx;
+                                                  return (
+                                                    <button
+                                                      key={idx}
+                                                      type="button"
+                                                      className={`job-switcher-item${isCur ? ' is-active' : ''}`}
+                                                      onClick={() => {
+                                                        setInlineSampleIdx(idx);
+                                                      }}
+                                                    >
+                                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                                          <span className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-xs)' }}>
+                                                            样本 #{idx + 1}
+                                                          </span>
+                                                          {isSkipped && (
+                                                            <StatusPill tone="amber" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
+                                                              条件跳过
+                                                            </StatusPill>
+                                                          )}
+                                                          {!isSkipped && rowErr && (
+                                                            <Tooltip title={rowErr.message}>
+                                                              <span>
+                                                                <StatusPill tone="red" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
+                                                                  转换异常
+                                                                </StatusPill>
+                                                              </span>
+                                                            </Tooltip>
+                                                          )}
+                                                          {explodeCnt > 1 && (
+                                                            <StatusPill tone="violet" style={{ padding: '0 5px', fontSize: 'var(--fs-2xs)' }}>
+                                                              拆出 {explodeCnt} 行
+                                                            </StatusPill>
+                                                          )}
+                                                        </div>
+                                                        <div
+                                                          className="mono"
+                                                          style={{
+                                                            fontSize: 'var(--fs-2xs)',
+                                                            color: 'var(--text-muted)',
+                                                            overflow: 'hidden',
+                                                            textOverflow: 'ellipsis',
+                                                            whiteSpace: 'nowrap',
+                                                            marginTop: 2,
+                                                          }}
+                                                        >
+                                                          {previewText || '(空行)'}
+                                                        </div>
+                                                      </div>
+                                                      {isCur && <StatusPill tone="blue">当前</StatusPill>}
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          ) : null}
+
+                                          {/* Embedded Sample Sniper WHERE & Pinned Rows */}
+                                          <div style={{ borderTop: '1px solid var(--border-muted)', paddingTop: 8 }}>
                                             <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-                                              输入只读 WHERE 条件精准抓取指定单据（无需写 WHERE 关键字）：
+                                              样本狙击镜（只读 WHERE 定向抓样，无需写 WHERE）：
                                             </div>
                                             <Input
                                               size="small"
@@ -11965,7 +12369,6 @@ export default function MappingEditorPage() {
                                                 const nextW = sampleSniperDraft.trim();
                                                 setSampleSniperWhere(nextW);
                                                 setDirtySampleMode(false);
-                                                setSampleSniperOpen(false);
                                                 if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, nextW);
                                               }}
                                             />
@@ -11985,7 +12388,6 @@ export default function MappingEditorPage() {
                                                     onClick={() => {
                                                       setSampleSniperDraft('');
                                                       setSampleSniperWhere('');
-                                                      setSampleSniperOpen(false);
                                                       if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, '');
                                                     }}
                                                   >
@@ -11999,7 +12401,6 @@ export default function MappingEditorPage() {
                                                     const nextW = sampleSniperDraft.trim();
                                                     setSampleSniperWhere(nextW);
                                                     setDirtySampleMode(false);
-                                                    setSampleSniperOpen(false);
                                                     if (job?.id && dsl) void fetchInlineSample(job.id, dsl, true, nextW);
                                                   }}
                                                 >
@@ -12061,221 +12462,87 @@ export default function MappingEditorPage() {
                                               </div>
                                             </div>
                                           )}
+                                        </>
+                                      ) : (
+                                        <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                          开启后将自动抽取老库真实样本并在表格右侧实时预览清洗/字典/公式转换前后结果。
                                         </div>
+                                      )}
+                                    </div>
+                                  }
+                                >
+                                  <Tooltip
+                                    open={sampleControlOpen ? false : undefined}
+                                    title={
+                                      !inlineSampleEnabled
+                                        ? '行内实时样例已关闭，点击开启或配置定向抓样'
+                                        : dirtySampleMode && recentDirty
+                                          ? `脏数据回灌调试中（第 ${dirtySampleIdx + 1}/${recentDirty.samples.length} 条）· 点击切换或退出`
+                                          : sampleSniperWhere
+                                            ? `定向抓样生效中：${sampleSniperWhere} · 点击管理样本`
+                                            : '行内实时样例预览 · 点击切换样本、定向抓样或开关'
+                                    }
+                                  >
+                                    <Button
+                                      size="small"
+                                      className={
+                                        dirtySampleMode
+                                          ? 'editor-sample-capsule is-dirty'
+                                          : sampleSniperWhere
+                                            ? 'editor-sample-capsule is-sniper'
+                                            : inlineSampleEnabled
+                                              ? 'editor-sample-capsule is-on'
+                                              : 'editor-sample-capsule'
                                       }
                                     >
-                                      <Tooltip title={sampleSniperWhere ? `定向抓样生效中：${sampleSniperWhere}` : '样本狙击镜：按 WHERE 精准抓指定记录或固定边界行'}>
-                                        <Button
-                                          size="small"
-                                          type={sampleSniperWhere || pinnedSampleRows.length > 0 ? 'default' : 'text'}
-                                          style={
-                                            sampleSniperWhere
-                                              ? {
-                                                  background: 'var(--accent-blue-soft)',
-                                                  borderColor: 'var(--accent-blue-border)',
-                                                  color: 'var(--accent-blue-text)',
-                                                }
-                                              : undefined
-                                          }
-                                          icon={<Filter size={12} strokeWidth={2} />}
-                                        >
-                                          {sampleSniperWhere ? '已狙击' : pinnedSampleRows.length > 0 ? `固定(${pinnedSampleRows.length})` : ''}
-                                        </Button>
-                                      </Tooltip>
-                                    </Popover>
-
-                                    <Tooltip title="重新向老库拉取 5 条最新样本">
-                                      <Button
-                                        size="small"
-                                        type="text"
-                                        aria-label="刷新实时样例"
-                                        loading={inlineSampleLoading}
-                                        icon={<RefreshCw size={12} strokeWidth={1.9} />}
-                                        onClick={() => {
-                                          setDirtySampleMode(false);
-                                          if (job?.id && dsl) {
-                                            void fetchInlineSample(job.id, dsl, true);
-                                          }
+                                      <span
+                                        className="editor-sample-capsule-dot"
+                                        style={{
+                                          background: !inlineSampleEnabled
+                                            ? 'var(--text-subtle)'
+                                            : dirtySampleMode
+                                              ? 'var(--status-red)'
+                                              : inlineSampleError
+                                                ? 'var(--status-amber)'
+                                                : sampleSniperWhere
+                                                  ? 'var(--accent-blue)'
+                                                  : 'var(--status-green)',
                                         }}
                                       />
-                                    </Tooltip>
-                                  </>
-                                )}
+                                      {inlineSampleLoading && inlineSampleEnabled && !inlineSampleResult ? (
+                                        <Loader2 size={11} className="geist-spin" />
+                                      ) : null}
+                                      <span>
+                                        {!inlineSampleEnabled
+                                          ? '样例'
+                                          : dirtySampleMode && recentDirty
+                                            ? '脏样'
+                                            : sampleSniperWhere
+                                              ? '狙击'
+                                              : '样例'}
+                                      </span>
+                                      {inlineSampleEnabled && (
+                                        <span className="mono" style={{ fontWeight: 600 }}>
+                                          {dirtySampleMode && recentDirty
+                                            ? `${dirtySampleIdx + 1}/${recentDirty.samples.length}`
+                                            : inlineSampleResult && inlineSampleResult.sourceRows.length > 0
+                                              ? `${inlineSampleIdx + 1}/${inlineSampleResult.sourceRows.length}`
+                                              : inlineSampleError
+                                                ? '!'
+                                                : ''}
+                                        </span>
+                                      )}
+                                      <ChevronDown size={11} strokeWidth={2} />
+                                    </Button>
+                                  </Tooltip>
+                                </Popover>
                               </>
                             )}
                           </div>
                         </div>
                       )}
 
-                      {/* Auto-match transparency banner with 1-click Undo */}
-                      {autoMatchNotice && (
-                        <div
-                          className="fm-editor-banner"
-                          style={{
-                            background: 'var(--accent-blue-soft)',
-                            border: '1px solid var(--accent-blue-border)',
-                            color: 'var(--accent-blue-text)',
-                          }}
-                        >
-                          <span>
-                            智能匹配本次新关联 <strong className="mono">{autoMatchNotice.total}</strong> 个字段（精准/规范{' '}
-                            <span className="mono">{autoMatchNotice.exact}</span> 个
-                            {autoMatchNotice.fuzzy > 0 ? (
-                              <>
-                                ，注释/模糊推荐 <span className="mono">{autoMatchNotice.fuzzy}</span> 个
-                              </>
-                            ) : null}
-                            {autoMatchNotice.memory && autoMatchNotice.memory > 0 ? (
-                              <>
-                                ，<strong>项目记忆复用 <span className="mono">{autoMatchNotice.memory}</span> 个</strong>
-                              </>
-                            ) : null}
-                            ），下方已高亮标出新增行供核对。
-                          </span>
-                          <Space size={6}>
-                            <Button
-                              size="small"
-                              icon={<Undo2 size={12} strokeWidth={2} />}
-                              onClick={handleUndo}
-                              disabled={!historyMeta.canUndo}
-                            >
-                              撤销自动匹配
-                            </Button>
-                            <Button size="small" type="text" onClick={() => setAutoMatchNotice(null)}>
-                              知道了
-                            </Button>
-                          </Space>
-                        </div>
-                      )}
-
-                      {/* Target & Source Schema Drift + Over-Capacity Defense Banner */}
-                      {mappingViewMode === 'table' &&
-                        !schemaDriftDismissed &&
-                        (targetSchemaDriftInfo.droppedTargetCols.length > 0 ||
-                          targetSchemaDriftInfo.droppedOtherTargetCols.length > 0 ||
-                          targetSchemaDriftInfo.droppedSourceCols.length > 0 ||
-                          targetSchemaDriftInfo.overCapItems.length > 0) && (
-                          <div
-                            className="fm-editor-banner"
-                            style={{
-                              background: 'var(--status-amber-soft)',
-                              border: '1px solid var(--status-amber-border)',
-                              color: 'var(--status-amber-text)',
-                            }}
-                          >
-                            <span>
-                              <strong>表结构与容量体检提醒：</strong>
-                              {[
-                                targetSchemaDriftInfo.droppedSourceCols.length > 0 ? (
-                                  <span key="src-drop">
-                                    源表已缺失 <span className="mono">{targetSchemaDriftInfo.droppedSourceCols.length}</span> 列（
-                                    <span className="mono">
-                                      {targetSchemaDriftInfo.droppedSourceCols.slice(0, 3).join(', ')}
-                                    </span>
-                                    {targetSchemaDriftInfo.droppedSourceCols.length > 3 ? '…' : ''}）
-                                  </span>
-                                ) : null,
-                                targetSchemaDriftInfo.droppedTargetCols.length > 0 ? (
-                                  <span key="tgt-drop">
-                                    当前目标表已缺失 <span className="mono">{targetSchemaDriftInfo.droppedTargetCols.length}</span> 列（
-                                    <span className="mono">
-                                      {targetSchemaDriftInfo.droppedTargetCols.slice(0, 3).join(', ')}
-                                    </span>
-                                    {targetSchemaDriftInfo.droppedTargetCols.length > 3 ? '…' : ''}）
-                                  </span>
-                                ) : null,
-                                targetSchemaDriftInfo.droppedOtherTargetCols.length > 0 ? (
-                                  <span key="other-tgt-drop">
-                                    其他拆分目标表缺失 <span className="mono">{targetSchemaDriftInfo.droppedOtherTargetCols.length}</span> 列（
-                                    <span className="mono">
-                                      {targetSchemaDriftInfo.droppedOtherTargetCols.slice(0, 2).join(', ')}
-                                    </span>
-                                    {targetSchemaDriftInfo.droppedOtherTargetCols.length > 2 ? '…' : ''}）
-                                  </span>
-                                ) : null,
-                                targetSchemaDriftInfo.overCapItems.length > 0 ? (
-                                  <span key="over-cap">
-                                    源表画像实测 <span className="mono">{targetSchemaDriftInfo.overCapItems.length}</span> 个目标列容量不足（存在截断或爆库风险）
-                                  </span>
-                                ) : null,
-                              ]
-                                .filter(Boolean)
-                                .reduce<React.ReactNode[]>((acc, node, idx) => {
-                                  if (idx > 0) acc.push(<span key={`sep-${idx}`}>；</span>);
-                                  acc.push(node);
-                                  return acc;
-                                }, [])}
-                            </span>
-                            <Space size={6}>
-                              {targetSchemaDriftInfo.overCapItems.length > 0 && (
-                                <Button
-                                  size="small"
-                                  type="primary"
-                                  icon={<Wrench size={11} strokeWidth={2} />}
-                                  onClick={() => void handleBatchSuggestWidenDdl()}
-                                >
-                                  一键生成无损扩容 DDL ({targetSchemaDriftInfo.overCapItems.length}列)
-                                </Button>
-                              )}
-                              <Button size="small" type="text" onClick={() => setSchemaDriftDismissed(true)}>
-                                忽略
-                              </Button>
-                            </Space>
-                          </div>
-                        )}
-
-                      {/* Recent Dirty Data Feedback Loop Banner */}
-                      {mappingViewMode === 'table' && recentDirty && recentDirty.totalDirtyRows > 0 && (
-                        <div
-                          className="fm-editor-banner"
-                          style={{
-                            background: dirtySampleMode ? 'var(--status-red-soft)' : 'var(--status-amber-soft)',
-                            border: `1px solid ${dirtySampleMode ? 'var(--status-red-border)' : 'var(--status-amber-border)'}`,
-                            color: dirtySampleMode ? 'var(--status-red-text)' : 'var(--status-amber-text)',
-                          }}
-                        >
-                          <Space size={8} wrap>
-                            <AlertTriangle size={13} strokeWidth={2} />
-                            <span>
-                              {dirtySampleMode ? (
-                                <>
-                                  <strong>脏数据回灌调试中</strong>（第 <span className="mono">{dirtySampleIdx + 1}/{recentDirty.samples.length}</span> 条）：
-                                  {activeDirtySampleItem?.errorType ? `[${activeDirtySampleItem.errorType}] ` : ''}
-                                  {activeDirtySampleItem?.errorMsg?.slice(0, 90) || '历史失败记录'}
-                                </>
-                              ) : (
-                                <>
-                                  最近一次执行产生 <strong className="mono">{recentDirty.totalDirtyRows}</strong> 条脏数据（
-                                  {Object.entries(recentDirty.errorTypeCounts || {})
-                                    .slice(0, 3)
-                                    .map(([k, v]) => `${k}×${v}`)
-                                    .join('、')}
-                                  ），可直接载入真实失败行到实时样例列调试规则。
-                                </>
-                              )}
-                            </span>
-                          </Space>
-                          <Space size={6}>
-                            {dirtySampleMode ? (
-                              <Button size="small" onClick={() => setDirtySampleMode(false)}>
-                                切回正常抽样
-                              </Button>
-                            ) : (
-                              <Button
-                                size="small"
-                                type="primary"
-                                onClick={() => {
-                                  setInlineSampleEnabled(true);
-                                  setDirtySampleMode(true);
-                                  setDirtySampleIdx(0);
-                                }}
-                              >
-                                载入脏数据样本调试
-                              </Button>
-                            )}
-                          </Space>
-                        </div>
-                      )}
+                      {/* (Auto-match uses floating toast; schema drift & dirty sample alerts are consolidated into the unified single-row notice bar above) */}
 
                       {/* (Search, filter & inline sample controls merged into Row 2 command bar above) */}
 

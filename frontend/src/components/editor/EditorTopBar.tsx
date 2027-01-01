@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Button, Dropdown, Input, Popover, Space, Switch, Tooltip } from 'antd';
+import { Button, Dropdown, Input, Modal, Popover, Space, Switch, Tooltip } from 'antd';
 import {
   ArrowLeft,
   Check,
@@ -16,8 +16,6 @@ import {
   Loader2,
   Lock,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
   Play,
   Power,
   Redo2,
@@ -50,8 +48,9 @@ export interface EditorTopBarProps {
   lastSavedAt: string | null;
   lastSaveKind: 'auto' | 'manual' | null;
   historyMeta: { canUndo: boolean; canRedo: boolean; undoCount: number; redoCount: number };
-  sourcePanelCollapsed: boolean;
+  sourcePanelCollapsed?: boolean;
   metaRefreshing: boolean;
+  metaLoading?: boolean;
   validationOpen: boolean;
   validationSummary: MappingValidationSummary;
   targetColsMap: Record<string, ColumnMeta[]>;
@@ -68,7 +67,7 @@ export interface EditorTopBarProps {
   onSwitchJob: (targetJobId: string) => void;
   onUndo: () => void;
   onRedo: () => void;
-  onToggleSourcePanel: () => void;
+  onToggleSourcePanel?: () => void;
   onRefreshMetadata: () => void;
   onValidationOpenChange: (open: boolean) => void;
   onLocateIssue: (issue: MappingValidationIssue) => void;
@@ -117,8 +116,8 @@ const EditorTopBar = React.memo(function EditorTopBar({
   lastSavedAt,
   lastSaveKind,
   historyMeta,
-  sourcePanelCollapsed,
   metaRefreshing,
+  metaLoading = false,
   validationOpen,
   validationSummary,
   targetColsMap,
@@ -135,7 +134,6 @@ const EditorTopBar = React.memo(function EditorTopBar({
   onSwitchJob,
   onUndo,
   onRedo,
-  onToggleSourcePanel,
   onRefreshMetadata,
   onValidationOpenChange,
   onLocateIssue,
@@ -173,6 +171,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
   const isReadOnlyWatch = collabMode === 'READONLY_WATCH';
   const [jobSwitcherOpen, setJobSwitcherOpen] = useState(false);
   const [jobSwitchSearch, setJobSwitchSearch] = useState('');
+  const [jobMetaOpen, setJobMetaOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -181,7 +180,6 @@ const EditorTopBar = React.memo(function EditorTopBar({
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1920
   );
-  const [enabledHover, setEnabledHover] = useState(false);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -195,9 +193,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
       : fontScale === 'comfort'
         ? viewportWidth - 60
         : viewportWidth;
-  const isCompactTopbar = effectiveWidth <= 1560;
-  const hideTopologyPill = effectiveWidth <= 1500;
-  const hideCoveragePill = effectiveWidth <= 1220;
+  const isCompactTopbar = effectiveWidth <= 1460;
   const businessModuleColor = businessModule ? getModuleColorMeta(businessModule.colorTone) : null;
 
   useEffect(() => {
@@ -343,50 +339,6 @@ const EditorTopBar = React.memo(function EditorTopBar({
         )}
 
         <div className="editor-topbar-meta">
-          {businessModule && businessModuleColor && !hideTopologyPill && (
-            <Tooltip
-              title={`所属业务模块：${businessModule.name}${
-                businessModule.owner ? ` (${businessModule.owner})` : ''
-              } · 批次：${project.name}${project.sortOrder ? ` (#${project.sortOrder})` : ''}${
-                onNavigateModule ? ' · 点击查看该模块批次' : ''
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => onNavigateModule?.(businessModule.id)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '2px 8px',
-                  height: 22,
-                  borderRadius: 999,
-                  border: `1px solid ${businessModuleColor.border}`,
-                  background: businessModuleColor.soft,
-                  color: businessModuleColor.text,
-                  fontSize: 'var(--fs-2xs)',
-                  fontWeight: 550,
-                  maxWidth: 116,
-                  flexShrink: 0,
-                  cursor: onNavigateModule ? 'pointer' : 'default',
-                  lineHeight: 1,
-                }}
-              >
-                <span
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: '50%',
-                    background: businessModuleColor.hex,
-                    flexShrink: 0,
-                  }}
-                />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {businessModule.name}
-                </span>
-              </button>
-            </Tooltip>
-          )}
           {renaming ? (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Input
@@ -494,98 +446,147 @@ const EditorTopBar = React.memo(function EditorTopBar({
             </div>
           )}
 
-          {!hideTopologyPill && (
-            <StatusPill tone={liveMappingTopology.tone}>{liveMappingTopology.label}</StatusPill>
-          )}
-          <Tooltip title={`当前版本 v${job.version}（只读版本号，保存后自动递增）`}>
-            <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-              <StatusPill tone="neutral" mono>
-                v{job.version}
-              </StatusPill>
-            </span>
-          </Tooltip>
-
-          {onToggleJobEnabled ? (
+          {/* Consolidated Task Overview & Enable Toggle Pill (replaces Module + Topology + Version + Enabled + Coverage pills) */}
+          <Popover
+            open={jobMetaOpen}
+            onOpenChange={setJobMetaOpen}
+            trigger="click"
+            placement="bottomLeft"
+            content={
+              <div className="editor-job-meta-popover">
+                <div className="editor-job-meta-pop-head">
+                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>任务概览与状态</span>
+                  <StatusPill tone="neutral" mono>v{job.version}</StatusPill>
+                </div>
+                <div className="editor-job-meta-pop-rows">
+                  {businessModule && businessModuleColor && (
+                    <div className="editor-job-meta-pop-row">
+                      <span className="editor-job-meta-pop-k">所属模块</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJobMetaOpen(false);
+                          onNavigateModule?.(businessModule.id);
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          padding: '2px 8px',
+                          height: 22,
+                          borderRadius: 999,
+                          border: `1px solid ${businessModuleColor.border}`,
+                          background: businessModuleColor.soft,
+                          color: businessModuleColor.text,
+                          fontSize: 'var(--fs-2xs)',
+                          fontWeight: 550,
+                          cursor: onNavigateModule ? 'pointer' : 'default',
+                          lineHeight: 1,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: businessModuleColor.hex,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span>{businessModule.name}</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="editor-job-meta-pop-row">
+                    <span className="editor-job-meta-pop-k">所属批次</span>
+                    <span style={{ color: 'var(--text-primary)', fontWeight: 500, maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {project.name}
+                    </span>
+                  </div>
+                  <div className="editor-job-meta-pop-row">
+                    <span className="editor-job-meta-pop-k">映射拓扑</span>
+                    <StatusPill tone={liveMappingTopology.tone}>{liveMappingTopology.label}</StatusPill>
+                  </div>
+                  {mappingProgress.total > 0 && (
+                    <div className="editor-job-meta-pop-row">
+                      <span className="editor-job-meta-pop-k">字段覆盖</span>
+                      <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {mappingProgress.mapped}/{mappingProgress.total} ({mappingProgress.percent}%)
+                        {mappingProgress.missingRequired > 0 && (
+                          <span style={{ color: 'var(--status-amber-text)', marginLeft: 4 }}>
+                            缺{mappingProgress.missingRequired}必填
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                  <div className="editor-job-meta-pop-row">
+                    <span className="editor-job-meta-pop-k">任务编码</span>
+                    <span className="mono" style={{ color: 'var(--text-secondary)' }}>{job.jobCode}</span>
+                  </div>
+                </div>
+                {onToggleJobEnabled && (
+                  <div className="editor-job-meta-pop-footer">
+                    <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>任务启用状态</span>
+                    <Button
+                      size="small"
+                      loading={togglingEnabled}
+                      disabled={isReadOnlyWatch}
+                      icon={<Power size={12} strokeWidth={2.1} />}
+                      onClick={() => onToggleJobEnabled()}
+                      style={
+                        job.enabled === 1
+                          ? {
+                              background: 'var(--status-green-soft)',
+                              borderColor: 'var(--status-green-border)',
+                              color: 'var(--status-green-text)',
+                            }
+                          : undefined
+                      }
+                    >
+                      {job.enabled === 1 ? '启用中（点击停用）' : '已停用（点击启用）'}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            }
+          >
             <Tooltip
-              title={
-                isReadOnlyWatch
-                  ? '只读围观模式下不可切换启停状态'
-                  : job.enabled === 1
-                    ? '当前已启用，点击切换为停用'
-                    : '当前已停用，点击切换为启用'
-              }
+              open={jobMetaOpen ? false : undefined}
+              title={`${businessModule ? `模块：${businessModule.name} · ` : ''}批次：${project.name} · ${liveMappingTopology.label}${
+                mappingProgress.total > 0
+                  ? ` · 覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)`
+                  : ''
+              } · 点击查看概览或切换启停`}
             >
               <button
                 type="button"
-                className="editor-enabled-toggle-btn"
-                aria-pressed={job.enabled === 1}
-                disabled={togglingEnabled || isReadOnlyWatch}
-                onClick={onToggleJobEnabled}
-                onMouseEnter={() => setEnabledHover(true)}
-                onMouseLeave={() => setEnabledHover(false)}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '2px 9px',
-                  borderRadius: 999,
-                  fontSize: 'var(--fs-xs)',
-                  fontWeight: 550,
-                  lineHeight: 1.5,
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                  cursor: togglingEnabled ? 'wait' : 'pointer',
-                  transition: 'background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease',
-                  background:
-                    job.enabled === 1
-                      ? enabledHover
-                        ? 'var(--status-green-border)'
-                        : 'var(--status-green-soft)'
-                      : enabledHover
-                        ? 'var(--border-default)'
-                        : 'var(--bg-subtle)',
-                  border:
-                    job.enabled === 1
-                      ? `1px solid ${enabledHover ? 'var(--status-green)' : 'var(--status-green-border)'}`
-                      : `1px dashed ${enabledHover ? 'var(--text-muted)' : 'var(--border-strong)'}`,
-                  color: job.enabled === 1 ? 'var(--status-green-text)' : 'var(--text-secondary)',
-                  boxShadow: enabledHover ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-                }}
+                className={`editor-meta-summary-pill${job.enabled === 1 ? ' is-enabled' : ' is-disabled'}${jobMetaOpen ? ' is-open' : ''}`}
+                aria-label="查看任务概览与启停状态"
               >
-                <Power size={11} strokeWidth={2.2} style={{ flexShrink: 0 }} />
-                <span>{job.enabled === 1 ? '启用中' : '已停用'}</span>
+                <span className="editor-meta-summary-dot" />
+                <span className="mono" style={{ fontWeight: 600 }}>v{job.version}</span>
+                <span style={{ opacity: 0.55 }}>·</span>
+                <span>{job.enabled === 1 ? '启用' : '停用'}</span>
+                <ChevronDown size={11} strokeWidth={2.1} style={{ opacity: 0.7 }} />
               </button>
             </Tooltip>
-          ) : (
-            job.enabled !== 1 && <StatusPill tone="neutral">已停用</StatusPill>
-          )}
-
-          {!hideCoveragePill && mappingProgress.total > 0 && (
-            <Tooltip
-              title={`${businessModule ? `所属模块：${businessModule.name} · ` : ''}所属批次：${project.name} · 目标列覆盖 ${mappingProgress.mapped}/${mappingProgress.total} (${mappingProgress.percent}%)${
-                mappingProgress.missingRequired > 0 ? ` · 尚缺 ${mappingProgress.missingRequired} 个必填列` : ' · 全部必填列已覆盖'
-              }`}
-            >
-              <span className="editor-topbar-coverage mono">
-                覆盖 {mappingProgress.mapped}/{mappingProgress.total}
-                {!isCompactTopbar ? ` (${mappingProgress.percent}%)` : ''}
-                {mappingProgress.missingRequired > 0 ? (
-                  <span style={{ color: 'var(--status-amber-text)', marginLeft: 4 }}>
-                    {isCompactTopbar
-                      ? `缺${mappingProgress.missingRequired}`
-                      : `缺${mappingProgress.missingRequired}必填`}
-                  </span>
-                ) : null}
-              </span>
-            </Tooltip>
-          )}
+          </Popover>
         </div>
 
-        {/* Always-visible autosave / dirty / conflict indicator OUTSIDE overflow:hidden so it never clips at 1280px–1366px */}
+        {/* Always-visible autosave / dirty / conflict / meta-sync indicator OUTSIDE overflow:hidden */}
         <div
           className="editor-topbar-save-slot"
           style={{ flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}
         >
+          {metaLoading && (
+            <Tooltip title="正在后台同步源库与目标库表结构，当前界面已就绪可直接编辑">
+              <span className="editor-save-indicator is-saving">
+                <Loader2 size={12} strokeWidth={2} className="geist-spin" />
+                <span>同步结构</span>
+              </span>
+            </Tooltip>
+          )}
           {versionConflict ? (
             <Tooltip
               title={`${versionConflict.updatedByName || '其他同事'} 已将本表保存至 v${versionConflict.latestVersion}，自动保存已暂停，点击打开语义级防覆盖合并`}
@@ -712,21 +713,6 @@ const EditorTopBar = React.memo(function EditorTopBar({
           </Tooltip>
         </Space.Compact>
 
-        <Tooltip title={sourcePanelCollapsed ? '展开左侧老表来源配置栏' : '收起左侧配置栏，最大化映射视野'}>
-          <Button
-            size="small"
-            aria-label={sourcePanelCollapsed ? '展开老表配置' : '收起老表配置'}
-            icon={
-              sourcePanelCollapsed ? (
-                <PanelLeftOpen size={13} strokeWidth={1.8} />
-              ) : (
-                <PanelLeftClose size={13} strokeWidth={1.8} />
-              )
-            }
-            onClick={onToggleSourcePanel}
-          />
-        </Tooltip>
-
         <ValidationStatusPopover
           open={validationOpen}
           onOpenChange={onValidationOpenChange}
@@ -745,37 +731,7 @@ const EditorTopBar = React.memo(function EditorTopBar({
           onAddDependsOn={onAddDependsOn}
         />
 
-        <Popover
-          open={shortcutsOpen}
-          onOpenChange={setShortcutsOpen}
-          trigger="click"
-          placement="bottomRight"
-          content={
-            <div style={{ width: 300, fontSize: 'var(--fs-xs)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 2 }}>编辑器快捷键速查</div>
-              {[
-                ['Ctrl + S', '立即保存新版本'],
-                ['Ctrl + Z / Y', '撤销 / 重做（支持 30 步）'],
-                ['Ctrl + F', '聚焦字段搜索框'],
-                ['Alt + N', '新增映射行并聚焦'],
-                ['Alt + [ / Alt + ]', '切换上一个 / 下一个任务'],
-                ['Tab / Shift+Tab', '网格单元格向右 / 向左切换'],
-                ['↑ / ↓ + Enter', '上下切行并激活单元格编辑'],
-                ['Shift + 点击勾选', '批量区间勾选映射行'],
-                ['Esc', '退出当前单元格编辑'],
-              ].map(([k, desc]) => (
-                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span style={{ color: 'var(--text-secondary)' }}>{desc}</span>
-                  <kbd className="mono" style={{ padding: '1px 5px', borderRadius: 4, border: '1px solid var(--border-strong)', background: 'var(--bg-subtle)', fontSize: 'var(--fs-2xs)', whiteSpace: 'nowrap', flexShrink: 0 }}>{k}</kbd>
-                </div>
-              ))}
-            </div>
-          }
-        >
-          <Tooltip title="键盘快捷键速查" open={shortcutsOpen ? false : undefined}>
-            <Button size="small" icon={<Keyboard size={13} strokeWidth={1.8} />} />
-          </Tooltip>
-        </Popover>
+        <span className="editor-strip-sep" />
 
         <Space.Compact size="small">
           <Tooltip title={`抽取源库前 ${dryRunSampleSize} 条真实样本模拟转换并预演目标库约束`}>
@@ -966,6 +922,15 @@ const EditorTopBar = React.memo(function EditorTopBar({
               },
               { type: 'divider' },
               {
+                key: 'shortcuts',
+                label: '键盘快捷键速查',
+                icon: <Keyboard size={13} strokeWidth={1.8} />,
+                onClick: () => {
+                  setMoreMenuOpen(false);
+                  setShortcutsOpen(true);
+                },
+              },
+              {
                 key: 'autosave',
                 label: (
                   <div
@@ -1005,6 +970,62 @@ const EditorTopBar = React.memo(function EditorTopBar({
           </Tooltip>
         </Dropdown>
       </Space>
+
+      {/* Keyboard Shortcuts Modal (moved from topbar into More menu to save space) */}
+      <Modal
+        open={shortcutsOpen}
+        onCancel={() => setShortcutsOpen(false)}
+        footer={null}
+        width={420}
+        title={
+          <Space size={8}>
+            <Keyboard size={15} strokeWidth={1.9} color="var(--brand-primary)" />
+            <span>编辑器快捷键速查</span>
+          </Space>
+        }
+      >
+        <div style={{ fontSize: 'var(--fs-xs)', display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+          {[
+            ['Ctrl + S', '立即保存新版本'],
+            ['Ctrl + Z / Y', '撤销 / 重做（支持 30 步）'],
+            ['Ctrl + F', '聚焦字段搜索框'],
+            ['Alt + N', '新增映射行并聚焦'],
+            ['Alt + [ / Alt + ]', '切换上一个 / 下一个任务'],
+            ['Tab / Shift+Tab', '网格单元格向右 / 向左切换'],
+            ['↑ / ↓ + Enter', '上下切行并激活单元格编辑'],
+            ['Shift + 点击勾选', '批量区间勾选映射行'],
+            ['Esc', '退出当前单元格编辑'],
+          ].map(([k, desc]) => (
+            <div
+              key={k}
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                padding: '4px 0',
+                borderBottom: '1px dashed var(--border-muted)',
+              }}
+            >
+              <span style={{ color: 'var(--text-secondary)' }}>{desc}</span>
+              <kbd
+                className="mono"
+                style={{
+                  padding: '2px 6px',
+                  borderRadius: 5,
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--bg-subtle)',
+                  fontSize: 'var(--fs-2xs)',
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                }}
+              >
+                {k}
+              </kbd>
+            </div>
+          ))}
+        </div>
+      </Modal>
 
       {/* Bottom 2px Mapping Completion Progress Hairline */}
       {mappingProgress.total > 0 && (

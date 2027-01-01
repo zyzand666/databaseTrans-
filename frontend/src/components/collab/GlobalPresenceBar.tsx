@@ -505,36 +505,65 @@ const GlobalPresenceBar = React.memo(function GlobalPresenceBar({
           className={`collab-presence-trigger${compact ? ' is-compact' : ''}`}
           aria-label="查看实时在线同事"
         >
-          <span className="collab-me-badge">
-            <span className={liveDotClass} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {me?.operatorName || '在线感知'}
-            </span>
-          </span>
-
-          {visibleAvatars.length > 0 ? (
+          {compact ? (
             <>
-              <span className="collab-divider" />
-              <span className="collab-avatar-stack">
-                {visibleAvatars.map((peer) => {
-                  const tone = getCollabToneStyle(peer.avatarTone);
-                  return (
-                    <span
-                      key={peer.tabId}
-                      className="collab-avatar-circle"
-                      style={{ background: tone.bg }}
-                    >
-                      {peer.avatarText || peer.operatorName.slice(-2)}
-                    </span>
-                  );
-                })}
-                {overflowCount > 0 && (
-                  <span className="collab-avatar-overflow mono">+{overflowCount}</span>
-                )}
-              </span>
+              <span className={liveDotClass} />
+              {visibleAvatars.length > 0 ? (
+                <span className="collab-avatar-stack">
+                  {visibleAvatars.map((peer) => {
+                    const tone = getCollabToneStyle(peer.avatarTone);
+                    return (
+                      <span
+                        key={peer.tabId}
+                        className="collab-avatar-circle"
+                        style={{ background: tone.bg }}
+                      >
+                        {peer.avatarText || peer.operatorName.slice(-2)}
+                      </span>
+                    );
+                  })}
+                  {overflowCount > 0 && (
+                    <span className="collab-avatar-overflow mono">+{overflowCount}</span>
+                  )}
+                </span>
+              ) : (
+                <Users size={13} strokeWidth={1.9} color="var(--text-secondary)" />
+              )}
             </>
           ) : (
-            !compact && <span className="collab-solo-count mono">1人</span>
+            <>
+              <span className="collab-me-badge">
+                <span className={liveDotClass} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {me?.operatorName || '在线感知'}
+                </span>
+              </span>
+
+              {visibleAvatars.length > 0 ? (
+                <>
+                  <span className="collab-divider" />
+                  <span className="collab-avatar-stack">
+                    {visibleAvatars.map((peer) => {
+                      const tone = getCollabToneStyle(peer.avatarTone);
+                      return (
+                        <span
+                          key={peer.tabId}
+                          className="collab-avatar-circle"
+                          style={{ background: tone.bg }}
+                        >
+                          {peer.avatarText || peer.operatorName.slice(-2)}
+                        </span>
+                      );
+                    })}
+                    {overflowCount > 0 && (
+                      <span className="collab-avatar-overflow mono">+{overflowCount}</span>
+                    )}
+                  </span>
+                </>
+              ) : (
+                <span className="collab-solo-count mono">1人</span>
+              )}
+            </>
           )}
         </button>
       </Tooltip>
