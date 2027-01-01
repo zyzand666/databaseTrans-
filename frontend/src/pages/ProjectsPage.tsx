@@ -14,6 +14,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Popover,
   Row,
   Segmented,
   Select,
@@ -30,6 +31,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronUp,
@@ -67,7 +69,7 @@ import type {
   MigProject,
   SystemInfo,
 } from '../types/migrator';
-import { KpiCard, PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
+import { PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
 import JobImportModal from '../components/workspace/JobImportModal';
 import BusinessModuleModal from '../components/modules/BusinessModuleModal';
 import MoveModuleModal from '../components/modules/MoveModuleModal';
@@ -1896,14 +1898,106 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       : '全部迁移批次';
 
   const groupedCount = Math.max(0, allBatchesCount - ungroupedCount);
+  const totalBatchesStat = sysInfo?.projectCount ?? allBatchesCount;
+  const totalDatasourcesStat = sysInfo?.datasourceCount ?? datasources.length;
+  const totalJobsStat = sysInfo?.jobCount ?? 0;
+  const totalExecBatchesStat = sysInfo?.batchCount ?? 0;
+
+  const overviewPopoverContent = (
+    <div className="projects-overview-popover">
+      <div className="projects-overview-popover-head">
+        <span className="projects-overview-popover-title">平台迁移资产概览</span>
+        <span className="projects-overview-popover-sub">
+          内置支持 <span className="mono">{sysInfo?.dialectCount ?? 0}</span> 类数据库
+        </span>
+      </div>
+      <div className="projects-overview-grid">
+        <div className="projects-overview-cell">
+          <div className="projects-overview-cell-head">
+            <span>迁移批次</span>
+            <FolderKanban size={13} strokeWidth={1.8} color="var(--brand-primary)" />
+          </div>
+          <div className="projects-overview-cell-val mono">{totalBatchesStat.toLocaleString()}</div>
+          <div className="projects-overview-cell-desc">
+            {modules.length > 0
+              ? `${modules.length} 个模块 · ${groupedCount} 批已归组${ungroupedCount > 0 ? `，${ungroupedCount} 批未分组` : ''}`
+              : '支持模板导出与跨环境复用'}
+          </div>
+        </div>
+        <div className="projects-overview-cell">
+          <div className="projects-overview-cell-head">
+            <span>已配置数据库</span>
+            <Database size={13} strokeWidth={1.8} color="var(--text-subtle)" />
+          </div>
+          <div className="projects-overview-cell-val mono">{totalDatasourcesStat.toLocaleString()}</div>
+          <div className="projects-overview-cell-desc">
+            内置支持 {sysInfo?.dialectCount ?? 0} 类常见数据库
+          </div>
+        </div>
+        <div className="projects-overview-cell">
+          <div className="projects-overview-cell-head">
+            <span>数据迁移任务</span>
+            <GitBranch size={13} strokeWidth={1.8} color="var(--text-subtle)" />
+          </div>
+          <div className="projects-overview-cell-val mono">{totalJobsStat.toLocaleString()}</div>
+          <div className="projects-overview-cell-desc">单表、合表、拆表与条件筛选</div>
+        </div>
+        <div className="projects-overview-cell">
+          <div className="projects-overview-cell-head">
+            <span>累计执行记录</span>
+            <Play size={13} strokeWidth={1.8} color="var(--text-subtle)" />
+          </div>
+          <div className="projects-overview-cell-val mono">{totalExecBatchesStat.toLocaleString()}</div>
+          <div className="projects-overview-cell-desc">支持断点续传与异常数据留存</div>
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div>
       <PageHeader
         title="迁移批次管理"
+        titleExtra={
+          <div className="projects-header-stats">
+            <Tooltip
+              title={
+                modules.length > 0
+                  ? `已建 ${modules.length} 个业务模块 · ${groupedCount} 批已归组${ungroupedCount > 0 ? `，${ungroupedCount} 批未分组` : ''}`
+                  : '平台已创建的迁移批次总数'
+              }
+            >
+              <span className="projects-header-pill is-brand mono">
+                {totalBatchesStat.toLocaleString()} 批次
+              </span>
+            </Tooltip>
+            <span className="projects-header-pill mono">{modules.length.toLocaleString()} 模块</span>
+            <Tooltip title={`内置支持 ${sysInfo?.dialectCount ?? 0} 类常见数据库 · 点击前往数据源管理`}>
+              <button
+                type="button"
+                className="projects-header-pill is-clickable mono"
+                onClick={() => navigate('/datasources')}
+              >
+                {totalDatasourcesStat.toLocaleString()} 数据源
+              </button>
+            </Tooltip>
+            <Tooltip title="全平台累计配置的数据迁移任务数">
+              <span className="projects-header-pill mono">{totalJobsStat.toLocaleString()} 任务</span>
+            </Tooltip>
+          </div>
+        }
         subtitle="按业务模块分类组织各波次跨库迁移，支持模块默认源/目标库模板继承、批次顺序编排与批量归组"
         extra={
           <>
+            <Popover
+              content={overviewPopoverContent}
+              trigger="click"
+              placement="bottomRight"
+            >
+              <Button icon={<BarChart3 size={14} strokeWidth={1.8} />}>
+                统计概览
+              </Button>
+            </Popover>
             <Button
               icon={<Trash2 size={14} strokeWidth={1.8} />}
               onClick={() => {
@@ -1931,37 +2025,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
           </>
         }
       />
-
-      <div className="geist-kpi-grid">
-        <KpiCard
-          label="迁移批次"
-          value={(sysInfo?.projectCount ?? allBatchesCount).toLocaleString()}
-          sub={
-            modules.length > 0
-              ? `已建 ${modules.length} 个业务模块 · ${groupedCount} 批已归组${ungroupedCount > 0 ? `，${ungroupedCount} 批未分组` : ''}`
-              : '支持模板导出与跨环境复用'
-          }
-          icon={<FolderKanban size={15} strokeWidth={1.75} />}
-        />
-        <KpiCard
-          label="已配置数据库"
-          value={(sysInfo?.datasourceCount ?? datasources.length).toLocaleString()}
-          sub={`内置支持 ${sysInfo?.dialectCount ?? 0} 类常见数据库`}
-          icon={<Database size={15} strokeWidth={1.75} />}
-        />
-        <KpiCard
-          label="数据迁移任务"
-          value={(sysInfo?.jobCount ?? 0).toLocaleString()}
-          sub="支持单表迁移、多表合并、一表拆分及条件筛选"
-          icon={<GitBranch size={15} strokeWidth={1.75} />}
-        />
-        <KpiCard
-          label="累计执行记录"
-          value={(sysInfo?.batchCount ?? 0).toLocaleString()}
-          sub="支持中断后继续迁移与异常数据单独留存"
-          icon={<Play size={15} strokeWidth={1.75} />}
-        />
-      </div>
 
       {showFullEmptyHero ? (
         <div className="geist-empty-hero">

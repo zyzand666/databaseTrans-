@@ -72,15 +72,23 @@ export function KpiCard({
 
 interface SectionHeadingProps {
   title: string;
+  titleExtra?: React.ReactNode;
   subtitle?: React.ReactNode;
   extra?: React.ReactNode;
 }
 
-export function PageHeader({ title, subtitle, extra }: SectionHeadingProps) {
+export function PageHeader({ title, titleExtra, subtitle, extra }: SectionHeadingProps) {
   return (
     <div className="page-header">
       <div style={{ minWidth: 0 }}>
-        <h1 className="page-title">{title}</h1>
+        {titleExtra ? (
+          <div className="page-title-row">
+            <h1 className="page-title">{title}</h1>
+            {titleExtra}
+          </div>
+        ) : (
+          <h1 className="page-title">{title}</h1>
+        )}
         {subtitle && <p className="page-subtitle">{subtitle}</p>}
       </div>
       {extra && <div className="page-header-actions">{extra}</div>}

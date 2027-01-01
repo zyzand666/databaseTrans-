@@ -631,6 +631,13 @@ body,
   flex-wrap: wrap;
 }
 
+.page-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
 .page-title {
   margin: 0;
   font-size: var(--fs-xl);
