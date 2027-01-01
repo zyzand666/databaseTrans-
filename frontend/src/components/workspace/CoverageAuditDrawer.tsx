@@ -1,4 +1,5 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import { useNavigate } from 'react-router-dom';
 import {
   Alert,
@@ -395,6 +396,7 @@ export default function CoverageAuditDrawer({
         open={open}
         onClose={onClose}
         width="min(1140px, 94vw)"
+        destroyOnHidden
         extra={
           <Space size={8}>
             <Button
@@ -418,14 +420,18 @@ export default function CoverageAuditDrawer({
           </Space>
         }
       >
-        <div className="geist-kpi-grid" style={{ marginBottom: 14 }}>
+        <div className="geist-kpi-grid is-compact">
           <KpiCard
             label="老库源表总数"
             value={report ? report.totalSourceTables.toLocaleString() : '-'}
             sub={
-              report
-                ? `有效覆盖率 ${report.effectiveCoveragePct}% (不含已忽略表)`
-                : '正在扫描源库表清单...'
+              report ? (
+                <span>
+                  有效覆盖率 <span className="mono">{report.effectiveCoveragePct}%</span> (不含已忽略表)
+                </span>
+              ) : (
+                '正在扫描源库表清单...'
+              )
             }
             dotTone="neutral"
           />
@@ -433,9 +439,14 @@ export default function CoverageAuditDrawer({
             label="已覆盖迁移"
             value={report ? report.mappedCount.toLocaleString() : '-'}
             sub={
-              report
-                ? `其中已成功执行过 ${report.executedSuccessCount} 张 · 仅停用 ${report.disabledOnlyCount} 张`
-                : '-'
+              report ? (
+                <span>
+                  其中已成功执行过 <span className="mono">{report.executedSuccessCount.toLocaleString()}</span> 张 · 仅停用{' '}
+                  <span className="mono">{report.disabledOnlyCount.toLocaleString()}</span> 张
+                </span>
+              ) : (
+                '-'
+              )
             }
             dotTone="green"
             valueTone="green"
@@ -444,9 +455,14 @@ export default function CoverageAuditDrawer({
             label="未映射待处理"
             value={report ? report.unmappedCount.toLocaleString() : '-'}
             sub={
-              report
-                ? `其中非空业务表 (>0 行) ${report.unmappedNonEmptyCount} 张`
-                : '-'
+              report ? (
+                <span>
+                  其中非空业务表 (&gt;<span className="mono">0</span> 行){' '}
+                  <span className="mono">{report.unmappedNonEmptyCount.toLocaleString()}</span> 张
+                </span>
+              ) : (
+                '-'
+              )
             }
             dotTone={report && report.unmappedNonEmptyCount > 0 ? 'red' : 'amber'}
             valueTone={report && report.unmappedNonEmptyCount > 0 ? 'red' : 'default'}
@@ -830,7 +846,8 @@ export default function CoverageAuditDrawer({
           colReqSeqRef.current++;
           setColDrawerTable(null);
         }}
-        width="min(940px, 90vw)"
+        width="min(940px, 94vw)"
+        destroyOnHidden
         extra={
           colDrawerTable && (
             <Space size={8} wrap>
@@ -1200,79 +1217,88 @@ export default function CoverageAuditDrawer({
 
       {/* Mark table(s) as ignored modal */}
       <Modal
-        title={`标记为无需迁移（共 ${ignoreModalTables.length} 张表）`}
+        title={
+          <span>
+            标记为无需迁移（共 <span className="mono">{ignoreModalTables.length}</span> 张表）
+          </span>
+        }
         open={ignoreModalTables.length > 0}
         onCancel={() => setIgnoreModalTables([])}
         onOk={handleConfirmIgnore}
         confirmLoading={ignoreSubmitting}
         okText="确认标记"
         centered
-        width="min(520px, 92vw)"
+        destroyOnHidden
+        width="min(520px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
       >
-        <Space direction="vertical" style={{ width: '100%' }} size={12}>
-          <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-            已选源表（共 <strong>{ignoreModalTables.length}</strong> 张）：
-            <div
-              className="mono"
-              style={{
-                marginTop: 6,
-                maxHeight: 96,
-                overflowY: 'auto',
-                padding: '6px 8px',
-                borderRadius: 6,
-                background: 'var(--bg-canvas)',
-                border: '1px solid var(--border-default)',
-                color: 'var(--text-primary)',
-                fontWeight: 500,
-                lineHeight: 1.5,
-                wordBreak: 'break-word',
-              }}
-            >
-              {ignoreModalTables.slice(0, 6).join(', ')}
-              {ignoreModalTables.length > 6 ? (
-                <Tooltip title={ignoreModalTables.join(', ')}>
-                  <span style={{ color: 'var(--text-muted)', marginLeft: 4 }}>
-                    等共 {ignoreModalTables.length} 张表（悬停查看完整列表）
-                  </span>
-                </Tooltip>
-              ) : null}
+        <div className="form-section-group" style={{ marginBottom: 0 }}>
+          <div className="form-section-title">待标记源表与原因留痕</div>
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+              已选源表（共 <strong className="mono">{ignoreModalTables.length}</strong> 张）：
+              <div
+                className="mono"
+                style={{
+                  marginTop: 6,
+                  maxHeight: 96,
+                  overflowY: 'auto',
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-default)',
+                  color: 'var(--text-primary)',
+                  fontWeight: 500,
+                  lineHeight: 1.5,
+                  wordBreak: 'break-word',
+                }}
+              >
+                {ignoreModalTables.slice(0, 6).join(', ')}
+                {ignoreModalTables.length > 6 ? (
+                  <Tooltip title={ignoreModalTables.join(', ')}>
+                    <span style={{ color: 'var(--text-muted)', marginLeft: 4 }}>
+                      等共 <span className="mono">{ignoreModalTables.length}</span> 张表（悬停查看完整列表）
+                    </span>
+                  </Tooltip>
+                ) : null}
+              </div>
             </div>
-          </div>
-          <div>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
-              快捷原因模板
+            <div>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 6 }}>
+                快捷原因模板
+              </div>
+              <Space size={6} wrap style={{ marginBottom: 8 }}>
+                {IGNORE_REASON_PRESETS.map((preset) => {
+                  const active = ignoreReason.trim() === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setIgnoreReason(preset)}
+                      style={{
+                        padding: 0,
+                        border: 'none',
+                        background: 'transparent',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <StatusPill tone={active ? 'blue' : 'neutral'}>{preset}</StatusPill>
+                    </button>
+                  );
+                })}
+              </Space>
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
+                无需迁移原因（便于后续团队交接与验收留痕）
+              </div>
+              <Input
+                value={ignoreReason}
+                onChange={(e) => setIgnoreReason(e.target.value)}
+                placeholder="如：历史备份表 / 中间临时表 / 新系统已废弃该模块"
+                onPressEnter={handleConfirmIgnore}
+              />
             </div>
-            <Space size={6} wrap style={{ marginBottom: 8 }}>
-              {IGNORE_REASON_PRESETS.map((preset) => {
-                const active = ignoreReason.trim() === preset;
-                return (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setIgnoreReason(preset)}
-                    style={{
-                      padding: 0,
-                      border: 'none',
-                      background: 'transparent',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <StatusPill tone={active ? 'blue' : 'neutral'}>{preset}</StatusPill>
-                  </button>
-                );
-              })}
-            </Space>
-            <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
-              无需迁移原因（便于后续团队交接与验收留痕）
-            </div>
-            <Input
-              value={ignoreReason}
-              onChange={(e) => setIgnoreReason(e.target.value)}
-              placeholder="如：历史备份表 / 中间临时表 / 新系统已废弃该模块"
-              onPressEnter={handleConfirmIgnore}
-            />
-          </div>
-        </Space>
+          </Space>
+        </div>
       </Modal>
     </>
   );

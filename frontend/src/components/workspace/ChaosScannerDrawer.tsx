@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import {
   Alert,
   Button,
@@ -431,7 +432,7 @@ export function ChaosScannerDrawer({
         open={open}
         onClose={onClose}
         width="min(1240px, 94vw)"
-        destroyOnClose={false}
+        destroyOnHidden
         styles={{
           header: {
             borderBottom: '1px solid var(--border-default)',
@@ -445,19 +446,7 @@ export function ChaosScannerDrawer({
         }}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span
-              style={{
-                width: 30,
-                height: 30,
-                borderRadius: 7,
-                background: 'var(--brand-primary)',
-                color: '#fafafa',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
-            >
+            <span className="wo-drawer-icon">
               <Radar size={16} strokeWidth={2} />
             </span>
             <div style={{ minWidth: 0 }}>
@@ -529,15 +518,15 @@ export function ChaosScannerDrawer({
       >
         <Spin spinning={scanning} tip={scanMode === 'FULL_SCAN' ? '正在执行库内全表聚合极值扫描...' : '正在执行极速采样体检...'}>
           {/* 4-grid Geist KPI summary */}
-          <div className="geist-kpi-grid">
+          <div className="geist-kpi-grid is-compact">
             <KpiCard
               label="扫描表 / 映射列"
               value={
                 report ? (
                   <>
-                    {report.scannedTables}
+                    <span className="mono">{report.scannedTables.toLocaleString()}</span>
                     <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 500, color: 'var(--text-muted)', marginLeft: 4 }}>
-                      表 / {report.scannedColumns} 列
+                      表 / <span className="mono">{report.scannedColumns.toLocaleString()}</span> 列
                     </span>
                   </>
                 ) : (
@@ -545,22 +534,28 @@ export function ChaosScannerDrawer({
                 )
               }
               sub={
-                report
-                  ? `合并 SQL ${report.executedSqlBatches} 次 · 扫描 ${report.scannedRows.toLocaleString()} 行 · ${report.scannedJobs} 个任务`
-                  : '等待扫描'
+                report ? (
+                  <span>
+                    合并 SQL <span className="mono">{report.executedSqlBatches}</span> 次 · 扫描{' '}
+                    <span className="mono">{report.scannedRows.toLocaleString()}</span> 行 ·{' '}
+                    <span className="mono">{report.scannedJobs}</span> 个任务
+                  </span>
+                ) : (
+                  '等待扫描'
+                )
               }
               icon={<Database size={15} />}
             />
             <KpiCard
               label="高危雷区"
-              value={report ? report.highRiskCount : '—'}
+              value={report ? report.highRiskCount.toLocaleString() : '—'}
               valueTone={report ? (report.highRiskCount > 0 ? 'red' : 'green') : 'default'}
               sub={report ? (report.highRiskCount > 0 ? '直接导致落库报错或脏数据' : '无阻塞性高危风险') : '等待扫描'}
               icon={<ShieldAlert size={15} />}
             />
             <KpiCard
               label="中危提醒"
-              value={report ? report.mediumRiskCount : '—'}
+              value={report ? report.mediumRiskCount.toLocaleString() : '—'}
               valueTone={report && report.mediumRiskCount > 0 ? 'amber' : 'default'}
               sub={report ? (report.mediumRiskCount > 0 ? '首尾空格等潜在匹配/超长隐患' : '无中危提醒') : '等待扫描'}
               icon={<AlertTriangle size={15} />}
@@ -570,7 +565,7 @@ export function ChaosScannerDrawer({
               value={
                 report ? (
                   <>
-                    {report.elapsedMs}
+                    <span className="mono">{report.elapsedMs.toLocaleString()}</span>
                     <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 500, color: 'var(--text-muted)', marginLeft: 4 }}>
                       ms
                     </span>
@@ -580,9 +575,20 @@ export function ChaosScannerDrawer({
                 )
               }
               sub={
-                report
-                  ? `${report.sourceDbType} → ${report.targetDbType} · ${report.scanMode === 'FULL_SCAN' ? '全表聚合' : `Top ${report.sampleLimit.toLocaleString()}`}`
-                  : '单表多列合并聚合'
+                report ? (
+                  <span>
+                    <span className="mono">{report.sourceDbType}</span> → <span className="mono">{report.targetDbType}</span> ·{' '}
+                    {report.scanMode === 'FULL_SCAN' ? (
+                      '全表聚合'
+                    ) : (
+                      <>
+                        Top <span className="mono">{report.sampleLimit.toLocaleString()}</span>
+                      </>
+                    )}
+                  </span>
+                ) : (
+                  '单表多列合并聚合'
+                )
               }
               icon={<Clock size={15} />}
             />
@@ -653,7 +659,7 @@ export function ChaosScannerDrawer({
                         cursor: 'pointer',
                         border: active ? '1px solid var(--brand-primary)' : '1px solid var(--border-default)',
                         background: active ? 'var(--brand-primary)' : 'var(--bg-surface)',
-                        color: active ? '#fafafa' : 'var(--text-secondary)',
+                        color: active ? '#ffffff' : 'var(--text-secondary)',
                         transition: 'all 0.15s ease',
                       }}
                     >
@@ -661,7 +667,7 @@ export function ChaosScannerDrawer({
                       <span
                         className="mono"
                         style={{
-                          fontSize: 11,
+                          fontSize: 'var(--fs-2xs)',
                           opacity: active ? 0.9 : 0.75,
                         }}
                       >
@@ -697,16 +703,17 @@ export function ChaosScannerDrawer({
               >
                 <Space size={8} wrap>
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                    已勾选 <strong className="mono" style={{ color: 'var(--text-primary)' }}>{selectedRiskIds.length}</strong> / {report.totalRisks} 项
+                    已勾选 <strong className="mono" style={{ color: 'var(--text-primary)' }}>{selectedRiskIds.length}</strong> /{' '}
+                    <span className="mono">{report.totalRisks}</span> 项
                   </span>
                   {totalFixableCount > 0 && (
                     <Button size="small" onClick={() => handleSelectPreset('FIXABLE')}>
-                      全选可规则加固 ({totalFixableCount})
+                      全选可规则加固 (<span className="mono">{totalFixableCount}</span>)
                     </Button>
                   )}
                   {totalWidenableCount > 0 && (
                     <Button size="small" onClick={() => handleSelectPreset('WIDENABLE')}>
-                      全选需扩容列 ({totalWidenableCount})
+                      全选需扩容列 (<span className="mono">{totalWidenableCount}</span>)
                     </Button>
                   )}
                   {selectedRiskIds.length > 0 && (
@@ -788,7 +795,9 @@ export function ChaosScannerDrawer({
                 全库长尾雷区预体检零告警通过
               </div>
               <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', marginTop: 6 }}>
-                已完成 {report.scannedTables} 张源表、{report.scannedColumns} 个映射列、{report.scannedRows.toLocaleString()} 行数据的极值核验，可安全启动正式迁移。
+                已完成 <span className="mono">{report.scannedTables.toLocaleString()}</span> 张源表、
+                <span className="mono">{report.scannedColumns.toLocaleString()}</span> 个映射列、
+                <span className="mono">{report.scannedRows.toLocaleString()}</span> 行数据的极值核验，可安全启动正式迁移。
               </div>
               {report.scanMode === 'FAST_SAMPLE' && (
                 <div style={{ marginTop: 14 }}>
@@ -840,7 +849,10 @@ export function ChaosScannerDrawer({
       <Modal
         open={ddlModalOpen}
         onCancel={() => setDdlModalOpen(false)}
-        width={860}
+        centered
+        destroyOnHidden
+        width="min(860px, 94vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
         title={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Code2 size={16} />

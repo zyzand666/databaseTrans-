@@ -203,8 +203,10 @@ export default function JobImportModal({
     <Modal
       open={open}
       onCancel={handleClose}
-      width={860}
-      destroyOnClose
+      centered
+      width="min(860px, 94vw)"
+      destroyOnHidden
+      styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
       title={
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <UploadIcon size={16} strokeWidth={1.9} />
@@ -231,7 +233,7 @@ export default function JobImportModal({
                 <span className="mono">{bundle.jobs.length}</span> 条任务
                 {conflictCountSelected > 0 && (
                   <span style={{ color: 'var(--status-amber-text)', marginLeft: 8 }}>
-                    （含 {conflictCountSelected} 条同名或同编码冲突）
+                    （含 <span className="mono">{conflictCountSelected}</span> 条同名或同编码冲突）
                   </span>
                 )}
               </span>
@@ -250,7 +252,13 @@ export default function JobImportModal({
               disabled={!bundle || selectedIndices.length === 0}
               onClick={() => void handleConfirmImport()}
             >
-              确认导入{bundle && selectedIndices.length > 0 ? ` (${selectedIndices.length})` : ''}
+              确认导入
+              {bundle && selectedIndices.length > 0 ? (
+                <>
+                  {' '}
+                  (<span className="mono">{selectedIndices.length}</span>)
+                </>
+              ) : null}
             </Button>
           </Space>
         </div>
@@ -399,7 +407,7 @@ export default function JobImportModal({
                   <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                     自动适配当前批次 Schema
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: 28 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 'var(--ctrl-h-sm)' }}>
                     <Switch size="small" checked={rewriteSchema} onChange={setRewriteSchema} />
                     <Tooltip
                       title={`开启后将把导入任务中的源/目标 Schema 自动改写为当前批次配置：${project.sourceSchema || '-'} → ${project.targetSchema || '-'}`}
@@ -424,7 +432,7 @@ export default function JobImportModal({
                   <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                     关联码表字典
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, height: 28 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 'var(--ctrl-h-sm)' }}>
                     <Switch
                       size="small"
                       disabled={bundle.dicts.length === 0}

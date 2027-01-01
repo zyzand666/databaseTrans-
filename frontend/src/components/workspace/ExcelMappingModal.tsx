@@ -771,7 +771,8 @@ export default function ExcelMappingModal({
             persistedCount === 0
               ? '本次导入未写入任何任务（全部失败或被安全拦截）'
               : 'Excel 映射导入完成（部分条目存在异常）',
-          width: 560,
+          centered: true,
+          width: 'min(560px, 92vw)',
           content: (
             <div style={{ marginTop: 8 }}>
               <div style={{ marginBottom: 8, color: 'var(--text-secondary)' }}>{summary}</div>
@@ -1495,14 +1496,7 @@ export default function ExcelMappingModal({
   const renderTemplateTab = () => (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {/* Section 1: Standard Excel template download + 6-Sheet guide */}
-      <div
-        style={{
-          padding: '14px 16px',
-          borderRadius: 10,
-          background: 'var(--bg-canvas)',
-          border: '1px solid var(--border-default)',
-        }}
-      >
+      <div className="form-section-group" style={{ marginBottom: 0 }}>
         <div
           style={{
             display: 'flex',
@@ -1917,8 +1911,10 @@ export default function ExcelMappingModal({
     <Modal
       open={open}
       onCancel={handleClose}
+      centered
       width="min(980px, 94vw)"
       destroyOnHidden
+      styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
       maskClosable={!committing && !previewing}
       closable={!committing && !previewing}
       keyboard={!committing && !previewing}

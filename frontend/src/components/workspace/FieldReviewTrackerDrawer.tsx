@@ -1,4 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import { useNavigate } from 'react-router-dom';
 import {
   Button,
@@ -1016,7 +1017,7 @@ export default function FieldReviewTrackerDrawer({
       }
     >
       {/* Top 4 KPI Summary Cards */}
-      <div className="geist-kpi-grid" style={{ marginBottom: 14 }}>
+      <div className="geist-kpi-grid is-compact">
         <KpiCard
           label={isSingleJobScoped ? '待确认字段（当前任务）' : '待确认字段数'}
           value={data ? displayPendingCount.toLocaleString() : '-'}
@@ -1347,15 +1348,11 @@ export default function FieldReviewTrackerDrawer({
                     <Tooltip title="就地标为已确认（完整保留原有批注）">
                       <Button
                         size="small"
+                        className="geist-btn-green"
                         loading={resolvingKey === rowKey}
                         disabled={isBusy && resolvingKey !== rowKey}
                         icon={<Check size={12} strokeWidth={2.2} />}
-                        style={{
-                          background: '#ecfdf5',
-                          borderColor: '#a7f3d0',
-                          color: '#059669',
-                          fontWeight: 550,
-                        }}
+                        style={{ fontWeight: 550 }}
                         onClick={() => void handleQuickConfirm(r)}
                       >
                         已确认

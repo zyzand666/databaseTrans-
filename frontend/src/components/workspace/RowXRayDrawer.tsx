@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import {
   Alert,
   Button,
@@ -52,6 +53,7 @@ export interface RowXRayDrawerProps {
   initialTargetTable?: string;
   initialPkValue?: string;
   initialLookupBy?: 'SOURCE_PK' | 'TARGET_PK';
+  zIndex?: number;
   onClose: () => void;
 }
 
@@ -129,6 +131,7 @@ export function RowXRayDrawer({
   initialTargetTable,
   initialPkValue,
   initialLookupBy,
+  zIndex = 1060,
   onClose,
 }: RowXRayDrawerProps) {
   const [targetsLoading, setTargetsLoading] = useState(false);
@@ -318,17 +321,17 @@ export function RowXRayDrawer({
         render: (_: unknown, row: RowXRayFieldTraceItem) => (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 13 }}>
+              <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 'var(--fs-xs)' }}>
                 {row.targetCol}
               </span>
               {row.truncated && (
-                <StatusPill tone="amber" style={{ fontSize: 11, padding: '0 6px' }}>
+                <StatusPill tone="amber" style={{ fontSize: 'var(--fs-2xs)', padding: '0 6px' }}>
                   截断
                 </StatusPill>
               )}
             </div>
             {row.targetType && (
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                 {row.targetType}
               </span>
             )}
@@ -344,21 +347,21 @@ export function RowXRayDrawer({
           return (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <StatusPill tone={meta.tone} style={{ fontSize: 11, padding: '1px 7px' }}>
+                <StatusPill tone={meta.tone} style={{ fontSize: 'var(--fs-2xs)', padding: '1px 7px' }}>
                   {meta.label}
                 </StatusPill>
                 {row.mode === 'DICT' && row.dictCode && (
                   <StatusPill
                     tone={row.dictHit ? 'green' : row.dictDefaultUsed ? 'amber' : 'red'}
                     mono
-                    style={{ fontSize: 11, padding: '1px 6px' }}
+                    style={{ fontSize: 'var(--fs-2xs)', padding: '1px 6px' }}
                   >
                     {row.dictCode}
                   </StatusPill>
                 )}
               </div>
               {row.sourceCol && (
-                <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
+                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
                   {row.sourceCol}
                 </span>
               )}
@@ -367,7 +370,7 @@ export function RowXRayDrawer({
                   <code
                     className="mono"
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 'var(--fs-2xs)',
                       color: 'var(--status-violet-text)',
                       background: 'var(--status-violet-soft)',
                       border: '1px solid var(--status-violet-border)',
@@ -385,7 +388,7 @@ export function RowXRayDrawer({
                 </Tooltip>
               )}
               {row.mode === 'CONST' && (
-                <span className="mono" style={{ fontSize: 12, color: 'var(--status-amber-text)' }}>
+                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--status-amber-text)' }}>
                   &quot;{row.constVal ?? ''}&quot;
                 </span>
               )}
@@ -400,11 +403,11 @@ export function RowXRayDrawer({
         width: 135,
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.mode === 'EXPR' && !row.sourceCol && val == null) {
-            return <span style={{ color: 'var(--text-subtle)', fontSize: 12 }}>—</span>;
+            return <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>—</span>;
           }
           if (val == null) {
             return (
-              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 12, fontStyle: 'italic' }}>
+              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)', fontStyle: 'italic' }}>
                 NULL
               </span>
             );
@@ -414,7 +417,7 @@ export function RowXRayDrawer({
               <div
                 className="mono"
                 style={{
-                  fontSize: 12.5,
+                  fontSize: 'var(--fs-xs)',
                   color: 'var(--text-secondary)',
                   maxWidth: 122,
                   overflow: 'hidden',
@@ -435,7 +438,7 @@ export function RowXRayDrawer({
         render: (_: unknown, row: RowXRayFieldTraceItem) => {
           if (!row.transformSteps || row.transformSteps.length === 0) {
             return (
-              <span style={{ color: 'var(--text-subtle)', fontSize: 12 }}>
+              <span style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)' }}>
                 直通无变换
               </span>
             );
@@ -452,7 +455,7 @@ export function RowXRayDrawer({
                       alignItems: 'center',
                       gap: 5,
                       flexWrap: 'wrap',
-                      fontSize: 11.5,
+                      fontSize: 'var(--fs-2xs)',
                       lineHeight: 1.4,
                       padding: '2px 6px',
                       borderRadius: 5,
@@ -502,7 +505,7 @@ export function RowXRayDrawer({
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.dynamicKind) {
             return (
-              <StatusPill tone="violet" mono style={{ fontSize: 11.5 }}>
+              <StatusPill tone="violet" mono style={{ fontSize: 'var(--fs-2xs)' }}>
                 {val || '<运行时序列分配>'}
               </StatusPill>
             );
@@ -510,7 +513,7 @@ export function RowXRayDrawer({
           if (row.evalError) {
             return (
               <Tooltip title={row.evalError}>
-                <span style={{ color: 'var(--status-red-text)', fontSize: 12, fontWeight: 500 }}>
+                <span style={{ color: 'var(--status-red-text)', fontSize: 'var(--fs-xs)', fontWeight: 500 }}>
                   校验拦截
                 </span>
               </Tooltip>
@@ -518,7 +521,7 @@ export function RowXRayDrawer({
           }
           if (val == null) {
             return (
-              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 12, fontStyle: 'italic' }}>
+              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)', fontStyle: 'italic' }}>
                 NULL
               </span>
             );
@@ -528,7 +531,7 @@ export function RowXRayDrawer({
               <div
                 className="mono"
                 style={{
-                  fontSize: 12.5,
+                  fontSize: 'var(--fs-xs)',
                   fontWeight: 500,
                   color: 'var(--text-primary)',
                   maxWidth: 132,
@@ -550,11 +553,11 @@ export function RowXRayDrawer({
         width: 155,
         render: (val: string | null | undefined, row: RowXRayFieldTraceItem) => {
           if (row.status === 'TARGET_MISSING') {
-            return <span style={{ color: 'var(--status-amber-text)', fontSize: 12 }}>未落盘</span>;
+            return <span style={{ color: 'var(--status-amber-text)', fontSize: 'var(--fs-xs)' }}>未落盘</span>;
           }
           if (val == null) {
             return (
-              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 12, fontStyle: 'italic' }}>
+              <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-xs)', fontStyle: 'italic' }}>
                 NULL
               </span>
             );
@@ -565,7 +568,7 @@ export function RowXRayDrawer({
               <div
                 className="mono"
                 style={{
-                  fontSize: 12.5,
+                  fontSize: 'var(--fs-xs)',
                   fontWeight: isMismatch ? 650 : 500,
                   color: isMismatch ? 'var(--status-red-text)' : 'var(--text-primary)',
                   maxWidth: 142,
@@ -608,7 +611,7 @@ export function RowXRayDrawer({
         key: 'batchNo',
         width: 165,
         render: (v: string | null | undefined, r: RowXRayDirtyHistoryItem) => (
-          <span className="mono" style={{ fontSize: 12 }}>{v || r.batchId}</span>
+          <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>{v || r.batchId}</span>
         ),
       },
       {
@@ -616,7 +619,7 @@ export function RowXRayDrawer({
         dataIndex: 'targetTable',
         key: 'targetTable',
         width: 150,
-        render: (v: string | null | undefined) => <span className="mono" style={{ fontSize: 12 }}>{v || '-'}</span>,
+        render: (v: string | null | undefined) => <span className="mono" style={{ fontSize: 'var(--fs-xs)' }}>{v || '-'}</span>,
       },
       {
         title: '错误类型',
@@ -624,7 +627,7 @@ export function RowXRayDrawer({
         key: 'errorType',
         width: 135,
         render: (v: string | null | undefined) => (
-          <StatusPill tone="red" mono style={{ fontSize: 11 }}>
+          <StatusPill tone="red" mono style={{ fontSize: 'var(--fs-2xs)' }}>
             {v || 'UNKNOWN'}
           </StatusPill>
         ),
@@ -651,7 +654,7 @@ export function RowXRayDrawer({
           <Tooltip title={v}>
             <div
               style={{
-                fontSize: 12,
+                fontSize: 'var(--fs-xs)',
                 color: 'var(--text-secondary)',
                 maxWidth: 340,
                 overflow: 'hidden',
@@ -670,7 +673,7 @@ export function RowXRayDrawer({
         key: 'createdAt',
         width: 155,
         render: (v: string | null | undefined) => (
-          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
+          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
             {v ? v.replace('T', ' ').slice(0, 19) : '-'}
           </span>
         ),
@@ -685,31 +688,20 @@ export function RowXRayDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      width={1180}
-      destroyOnClose={false}
+      width="min(1120px, 92vw)"
+      zIndex={zIndex}
+      destroyOnHidden
       title={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingRight: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div
-              style={{
-                width: 30,
-                height: 30,
-                borderRadius: 8,
-                background: 'var(--brand-primary)',
-                color: '#fafafa',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
-            >
+            <div className="wo-drawer-icon">
               <ScanSearch size={16} strokeWidth={1.85} />
             </div>
             <div>
-              <div style={{ fontSize: 15, fontWeight: 650, color: 'var(--text-primary)', lineHeight: 1.25 }}>
+              <div style={{ fontSize: 'var(--fs-md)', fontWeight: 650, color: 'var(--text-primary)', lineHeight: 1.25 }}>
                 单条数据 X 光追踪器
               </div>
-              <div style={{ fontSize: 12, fontWeight: 400, color: 'var(--text-muted)', marginTop: 2 }}>
+              <div style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-muted)', marginTop: 2 }}>
                 O(1) 主键毫秒级穿透 · 老库原值 → 逐字段清洗/字典/公式重演 → 新库实盘 Diff · 零写库副作用
               </div>
             </div>
@@ -779,21 +771,21 @@ export function RowXRayDrawer({
                 return (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-primary)' }}>
                         {t.sourceTable || t.sourceMode}
                       </span>
                       <ArrowRight size={11} style={{ margin: '0 6px', verticalAlign: 'middle', color: 'var(--text-subtle)' }} />
-                      <span className="mono" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--accent-blue-text)' }}>
+                      <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--accent-blue-text)' }}>
                         {t.targetTable}
                       </span>
                     </div>
                     <Space size={4}>
                       {t.idMappingEnabled && (
-                        <StatusPill tone="violet" style={{ fontSize: 10.5, padding: '0 5px' }}>
+                        <StatusPill tone="violet" style={{ fontSize: 'var(--fs-2xs)', padding: '0 5px' }}>
                           IdMap
                         </StatusPill>
                       )}
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                      <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                         {t.jobCode}
                       </span>
                     </Space>
@@ -833,11 +825,7 @@ export function RowXRayDrawer({
               loading={tracing}
               onClick={() => executeTrace()}
               icon={<ScanSearch size={14} />}
-              style={{
-                background: 'var(--brand-primary)',
-                borderColor: 'var(--brand-primary)',
-                fontWeight: 500,
-              }}
+              style={{ fontWeight: 500 }}
             >
               X 光穿透
             </Button>
@@ -860,7 +848,7 @@ export function RowXRayDrawer({
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
               description={
-                <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                <div style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-xs)' }}>
                   选择目标表并输入老库或新库主键值，点击「X 光穿透」即可在毫秒内追踪单条数据的完整转换链路与落盘比对
                 </div>
               }
@@ -897,7 +885,7 @@ export function RowXRayDrawer({
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 6,
-                      fontSize: 12.5,
+                      fontSize: 'var(--fs-xs)',
                       padding: '3px 10px',
                       borderRadius: 6,
                       background: 'var(--bg-subtle)',
@@ -927,7 +915,7 @@ export function RowXRayDrawer({
               </div>
 
               {/* Metadata Pills Row */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--fs-xs)' }}>
                 <StatusPill tone="neutral">
                   定位方式：{formatPkResolution(result.pkResolutionMode)}
                 </StatusPill>
@@ -978,8 +966,8 @@ export function RowXRayDrawer({
                       justifyContent: 'space-between',
                     }}
                   >
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>映射字段总数</span>
-                    <span className="mono" style={{ fontSize: 16, fontWeight: 650, color: 'var(--text-primary)' }}>
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>映射字段总数</span>
+                    <span className="mono" style={{ fontSize: 'var(--fs-md)', fontWeight: 650, color: 'var(--text-primary)' }}>
                       {result.summary.totalFields}
                     </span>
                   </div>
@@ -996,11 +984,11 @@ export function RowXRayDrawer({
                       justifyContent: 'space-between',
                     }}
                   >
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <CheckCircle2 size={13} style={{ color: 'var(--status-green)' }} />
                       严格一致
                     </span>
-                    <span className="mono" style={{ fontSize: 16, fontWeight: 650, color: 'var(--status-green-text)' }}>
+                    <span className="mono" style={{ fontSize: 'var(--fs-md)', fontWeight: 650, color: 'var(--status-green-text)' }}>
                       {result.summary.matchCount}
                     </span>
                   </div>
@@ -1017,14 +1005,14 @@ export function RowXRayDrawer({
                       justifyContent: 'space-between',
                     }}
                   >
-                    <span style={{ fontSize: 12, color: result.summary.mismatchCount > 0 ? 'var(--status-red-text)' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ fontSize: 'var(--fs-xs)', color: result.summary.mismatchCount > 0 ? 'var(--status-red-text)' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <GitCompare size={13} />
                       字段差异
                     </span>
                     <span
                       className="mono"
                       style={{
-                        fontSize: 16,
+                        fontSize: 'var(--fs-md)',
                         fontWeight: 650,
                         color: result.summary.mismatchCount > 0 ? 'var(--status-red-text)' : 'var(--text-primary)',
                       }}
@@ -1045,14 +1033,14 @@ export function RowXRayDrawer({
                       justifyContent: 'space-between',
                     }}
                   >
-                    <span style={{ fontSize: 12, color: result.summary.dirtyHistoryCount > 0 ? 'var(--status-amber-text)' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ fontSize: 'var(--fs-xs)', color: result.summary.dirtyHistoryCount > 0 ? 'var(--status-amber-text)' : 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <History size={13} />
                       历史脏数据
                     </span>
                     <span
                       className="mono"
                       style={{
-                        fontSize: 16,
+                        fontSize: 'var(--fs-md)',
                         fontWeight: 650,
                         color: result.summary.dirtyHistoryCount > 0 ? 'var(--status-amber-text)' : 'var(--text-primary)',
                       }}
@@ -1068,7 +1056,7 @@ export function RowXRayDrawer({
                   type="info"
                   showIcon
                   message={
-                    <span style={{ fontSize: 12.5 }}>
+                    <span style={{ fontSize: 'var(--fs-xs)' }}>
                       源表存在该主键记录，但未满足任务过滤条件{' '}
                       <code className="mono">{result.sourceWhereClause}</code>，因此在正式迁移时被跳过。
                     </span>
@@ -1109,7 +1097,7 @@ export function RowXRayDrawer({
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Sparkles size={14} style={{ color: 'var(--text-secondary)' }} />
-                  <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-primary)' }}>
+                  <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
                     字段级转换流水线与实盘 Diff
                   </span>
                 </div>
@@ -1168,13 +1156,13 @@ export function RowXRayDrawer({
                   label: (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <History size={14} style={{ color: 'var(--text-secondary)' }} />
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                      <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
                         关联历史脏数据与修复重放记录
                       </span>
                       <StatusPill
                         tone={result.dirtyRecords.length > 0 ? 'amber' : 'neutral'}
                         mono
-                        style={{ fontSize: 11 }}
+                        style={{ fontSize: 'var(--fs-2xs)' }}
                       >
                         {result.dirtyRecords.length} 条
                       </StatusPill>
@@ -1182,7 +1170,7 @@ export function RowXRayDrawer({
                   ),
                   children:
                     result.dirtyRecords.length === 0 ? (
-                      <div style={{ color: 'var(--text-muted)', fontSize: 12.5, padding: '6px 0' }}>
+                      <div style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-xs)', padding: '6px 0' }}>
                         该主键在本项目历史迁移批次中无脏数据拦截记录。
                       </div>
                     ) : (
@@ -1196,10 +1184,10 @@ export function RowXRayDrawer({
                           rowExpandable: (r) => Boolean(r.fixedRowJson),
                           expandedRowRender: (r) => (
                             <div>
-                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+                              <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)', marginBottom: 4 }}>
                                 人工修正后重放快照（fixedRowJson）：
                               </div>
-                              <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 11.5 }}>
+                              <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 'var(--fs-2xs)' }}>
                                 {r.fixedRowJson}
                               </pre>
                             </div>
@@ -1213,7 +1201,7 @@ export function RowXRayDrawer({
                   label: (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <FileJson size={14} style={{ color: 'var(--text-secondary)' }} />
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                      <span style={{ fontWeight: 600, fontSize: 'var(--fs-sm)' }}>
                         原始行快照对比（老库源行 vs 新库落盘行 &amp; $ctx 上下文变量）
                       </span>
                     </div>
@@ -1231,7 +1219,7 @@ export function RowXRayDrawer({
                             alignItems: 'center',
                             gap: 10,
                             flexWrap: 'wrap',
-                            fontSize: 12,
+                            fontSize: 'var(--fs-xs)',
                           }}
                         >
                           <span style={{ fontWeight: 600, color: 'var(--status-violet-text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -1248,7 +1236,7 @@ export function RowXRayDrawer({
                       <Row gutter={16}>
                         <Col span={12}>
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-secondary)' }}>
                               老库源行快照 ({result.sourceTable || result.sourceMode})
                             </span>
                             {result.sourceRow && (
@@ -1262,13 +1250,13 @@ export function RowXRayDrawer({
                               </Button>
                             )}
                           </div>
-                          <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 260, overflow: 'auto', fontSize: 11.5 }}>
+                          <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 260, overflow: 'auto', fontSize: 'var(--fs-2xs)' }}>
                             {result.sourceRow ? JSON.stringify(result.sourceRow, null, 2) : '// 未在老库查到匹配行'}
                           </pre>
                         </Col>
                         <Col span={12}>
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 600, color: 'var(--text-secondary)' }}>
                               新库实际落盘快照 ({result.targetTable})
                             </span>
                             {result.targetRow && (
@@ -1282,7 +1270,7 @@ export function RowXRayDrawer({
                               </Button>
                             )}
                           </div>
-                          <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 260, overflow: 'auto', fontSize: 11.5 }}>
+                          <pre className="terminal-box mono" style={{ margin: 0, maxHeight: 260, overflow: 'auto', fontSize: 'var(--fs-2xs)' }}>
                             {result.targetRow ? JSON.stringify(result.targetRow, null, 2) : '// 未在新库查到匹配行'}
                           </pre>
                         </Col>

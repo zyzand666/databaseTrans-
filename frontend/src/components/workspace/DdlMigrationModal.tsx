@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import {
   Alert,
   Button,
@@ -58,6 +59,15 @@ interface Props {
 
 interface ExecDetailRow extends DdlExecEntry {
   _rowKey: string;
+}
+
+interface PendingDropConfirm {
+  title: string;
+  alertMessage: string;
+  seqTargets: string[];
+  tableTargets: string[];
+  okText: string;
+  onConfirm: () => void;
 }
 
 type SqlExportMode = 'full' | 'tables' | 'indexes' | 'sequences';
@@ -232,6 +242,8 @@ export default function DdlMigrationModal({
   const [includeComments, setIncludeComments] = useState<boolean>(true);
   const [includeIndexes, setIncludeIndexes] = useState<boolean>(true);
   const [dropIfExists, setDropIfExists] = useState<boolean>(false);
+  const [dropConfirmState, setDropConfirmState] = useState<PendingDropConfirm | null>(null);
+  const [dropConfirmInput, setDropConfirmInput] = useState<string>('');
 
   const [previewing, setPreviewing] = useState(false);
   const [previews, setPreviews] = useState<DdlTablePreview[]>([]);
@@ -897,57 +909,17 @@ export default function DdlMigrationModal({
       const existDescParts: string[] = [];
       if (existingTargetPreviews.length > 0) existDescParts.push(`${existingTargetPreviews.length} 张已存在表`);
       if (existingTargetSeqPreviews.length > 0) existDescParts.push(`${existingTargetSeqPreviews.length} 条已存在序列`);
-      Modal.confirm({
-        title: (
-          <Space size={8} style={{ color: 'var(--status-red-text)' }}>
-            <AlertTriangle size={16} strokeWidth={2} />
-            <span>高危操作确认：将先 DROP 目标对象再重建</span>
-          </Space>
-        ),
-        icon: null,
-        width: 'min(580px, 92vw)',
+      setDropConfirmInput('');
+      setDropConfirmState({
+        title: '高危操作确认：将先 DROP 目标对象再重建',
+        alertMessage:
+          existingCount > 0
+            ? `已开启「存在则先 DROP」，目标 Schema（${project.targetSchema}）中以下 ${existDescParts.join('、')} 将被删除并重建（不可回滚）！`
+            : `已开启「存在则先 DROP」，若目标 Schema（${project.targetSchema}）中存在同名表或序列将被直接删除并重建（不可回滚），请确认无误！`,
+        seqTargets: existingTargetSeqPreviews.map((s) => s.targetSequence),
+        tableTargets: existingTargetPreviews.map((p) => p.targetTable),
         okText: '确认 DROP 并重建',
-        okButtonProps: { danger: true },
-        cancelText: '取消',
-        content: (
-          <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={10}>
-            <Alert
-              type="error"
-              showIcon
-              message={
-                existingCount > 0
-                  ? `已开启「存在则先 DROP」，目标 Schema（${project.targetSchema}）中以下 ${existDescParts.join('、')} 将被删除并重建（不可回滚）！`
-                  : `已开启「存在则先 DROP」，若目标 Schema（${project.targetSchema}）中存在同名表或序列将被直接删除并重建（不可回滚），请确认无误！`
-              }
-            />
-            {existingCount > 0 && (
-              <div
-                style={{
-                  maxHeight: 180,
-                  overflowY: 'auto',
-                  border: '1px solid var(--border-default)',
-                  borderRadius: 8,
-                  padding: '8px 10px',
-                  background: 'var(--bg-canvas)',
-                }}
-              >
-                <Space size={6} wrap>
-                  {existingTargetSeqPreviews.map((s) => (
-                    <StatusPill key={`seq-${s.sourceSequence}`} tone="red" mono>
-                      DROP SEQUENCE {project.targetSchema}.{s.targetSequence}
-                    </StatusPill>
-                  ))}
-                  {existingTargetPreviews.map((p) => (
-                    <StatusPill key={`tbl-${p.sourceTable}`} tone="red" mono>
-                      DROP TABLE {project.targetSchema}.{p.targetTable}
-                    </StatusPill>
-                  ))}
-                </Space>
-              </div>
-            )}
-          </Space>
-        ),
-        onOk: () => runExecuteItems(items, ddlType, true, 'DROP 并重建'),
+        onConfirm: () => void runExecuteItems(items, ddlType, true, 'DROP 并重建'),
       });
       return;
     }
@@ -1015,51 +987,14 @@ export default function DdlMigrationModal({
           : seqTargets.length > 0
             ? '创建序列'
             : '建表';
-      Modal.confirm({
-        title: (
-          <Space size={8} style={{ color: 'var(--status-red-text)' }}>
-            <AlertTriangle size={16} strokeWidth={2} />
-            <span>重试失败项（当前已开启存在则先 DROP）</span>
-          </Space>
-        ),
-        icon: null,
-        width: 'min(540px, 92vw)',
+      setDropConfirmInput('');
+      setDropConfirmState({
+        title: '重试失败项（当前已开启存在则先 DROP）',
+        alertMessage: `将对以下 ${targetDescParts.join('、')} 执行 DROP 后重试${retryActionText}（不可回滚），请确认无误：`,
+        seqTargets,
+        tableTargets,
         okText: '确认 DROP 并重试',
-        okButtonProps: { danger: true },
-        cancelText: '取消',
-        content: (
-          <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={8}>
-            <Alert
-              type="error"
-              showIcon
-              message={`将对以下 ${targetDescParts.join('、')} 执行 DROP 后重试${retryActionText}，请确认无误：`}
-            />
-            <div
-              style={{
-                maxHeight: 180,
-                overflowY: 'auto',
-                border: '1px solid var(--border-default)',
-                borderRadius: 8,
-                padding: '8px 10px',
-                background: 'var(--bg-canvas)',
-              }}
-            >
-              <Space size={6} wrap>
-                {seqTargets.map((s) => (
-                  <StatusPill key={`seq-${s}`} tone="red" mono>
-                    DROP SEQUENCE {project.targetSchema}.{s}
-                  </StatusPill>
-                ))}
-                {tableTargets.map((t) => (
-                  <StatusPill key={`tbl-${t}`} tone="red" mono>
-                    DROP TABLE {project.targetSchema}.{t}
-                  </StatusPill>
-                ))}
-              </Space>
-            </div>
-          </Space>
-        ),
-        onOk: () => runExecuteItems(retryItems, ddlType, true, '重试失败 DDL'),
+        onConfirm: () => void runExecuteItems(retryItems, ddlType, true, '重试失败 DDL'),
       });
       return;
     }
@@ -1577,62 +1512,66 @@ export default function DdlMigrationModal({
           <div className="form-section-group" style={{ marginBottom: 0 }}>
             <div className="form-section-title">字段转换策略与生成选项</div>
             <Row gutter={16} align="bottom">
-            <Col xs={12} sm={4}>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>
-                VARCHAR 扩容倍数
-              </div>
-              <InputNumber
-                min={1}
-                max={4}
-                step={0.5}
-                style={{ width: '100%' }}
-                value={varcharScale}
-                onChange={(v) => {
-                  setVarcharScale(v === null ? null : v);
-                  markDirtyIfPreviewExists();
-                }}
-                onBlur={() => {
-                  if (varcharScale === null || !Number.isFinite(varcharScale)) {
-                    setVarcharScale(1.5);
-                  } else {
-                    const clamped = Math.min(4, Math.max(1, varcharScale));
-                    if (clamped !== varcharScale) {
-                      setVarcharScale(clamped);
+              <Col xs={12} sm={6}>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>
+                  VARCHAR 扩容倍数
+                </div>
+                <InputNumber
+                  min={1}
+                  max={4}
+                  step={0.5}
+                  style={{ width: '100%' }}
+                  value={varcharScale}
+                  onChange={(v) => {
+                    setVarcharScale(v === null ? null : v);
+                    markDirtyIfPreviewExists();
+                  }}
+                  onBlur={() => {
+                    if (varcharScale === null || !Number.isFinite(varcharScale)) {
+                      setVarcharScale(1.5);
+                    } else {
+                      const clamped = Math.min(4, Math.max(1, varcharScale));
+                      if (clamped !== varcharScale) {
+                        setVarcharScale(clamped);
+                      }
                     }
-                  }
-                }}
-              />
-            </Col>
-            <Col xs={12} sm={5}>
-              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>
-                命名大小写
-              </div>
-              <Select
-                allowClear
-                style={{ width: '100%' }}
-                placeholder="按目标库默认"
-                value={casePolicy}
-                onChange={(v) => {
-                  setCasePolicy(v);
-                  markDirtyIfPreviewExists();
-                }}
-                options={[
-                  { value: 'UPPER', label: '全大写（达梦推荐）' },
-                  { value: 'LOWER', label: '全小写（openGauss 推荐）' },
-                  { value: 'KEEP', label: '保持源库原样' },
-                ]}
-              />
-            </Col>
-            <Col xs={24} sm={11}>
-              <div
-                style={{
-                  minHeight: 'var(--ctrl-h)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: '6px 14px',
-                }}
-              >
+                  }}
+                />
+              </Col>
+              <Col xs={12} sm={10}>
+                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginBottom: 4, whiteSpace: 'nowrap' }}>
+                  命名大小写
+                </div>
+                <Select
+                  allowClear
+                  style={{ width: '100%' }}
+                  placeholder="按目标库默认"
+                  value={casePolicy}
+                  onChange={(v) => {
+                    setCasePolicy(v);
+                    markDirtyIfPreviewExists();
+                  }}
+                  options={[
+                    { value: 'UPPER', label: '全大写（达梦推荐）' },
+                    { value: 'LOWER', label: '全小写（openGauss 推荐）' },
+                    { value: 'KEEP', label: '保持源库原样' },
+                  ]}
+                />
+              </Col>
+              <Col xs={24} sm={8} style={{ textAlign: 'right' }}>
+                <Button
+                  type={!hasAnyPreview || previewDirty ? 'primary' : 'default'}
+                  loading={previewing}
+                  icon={<Code2 size={14} strokeWidth={1.8} />}
+                  onClick={() => handlePreview(false)}
+                >
+                  {hasAnyPreview && previewDirty ? '重新生成预览' : '生成 DDL 预览'}
+                </Button>
+              </Col>
+            </Row>
+
+            <div className="wo-ddl-toggle-bar">
+              <div className="wo-ddl-toggle-group">
                 <Checkbox
                   checked={includeComments}
                   onChange={(e) => {
@@ -1647,31 +1586,20 @@ export default function DdlMigrationModal({
                     同步重建二级索引
                   </Checkbox>
                 </Tooltip>
-                <Space size={6}>
-                  <Switch size="small" checked={dropIfExists} onChange={setDropIfExists} />
-                  <span
-                    style={{
-                      fontSize: 'var(--fs-xs)',
-                      fontWeight: dropIfExists ? 600 : 400,
-                      color: dropIfExists ? 'var(--status-red-text)' : 'var(--text-muted)',
-                    }}
-                  >
-                    存在则先 DROP
-                  </span>
-                </Space>
               </div>
-            </Col>
-            <Col xs={24} sm={4} style={{ textAlign: 'right' }}>
-              <Button
-                type={!hasAnyPreview || previewDirty ? 'primary' : 'default'}
-                loading={previewing}
-                icon={<Code2 size={14} strokeWidth={1.8} />}
-                onClick={() => handlePreview(false)}
-              >
-                {hasAnyPreview && previewDirty ? '重新生成预览' : '生成 DDL 预览'}
-              </Button>
-            </Col>
-          </Row>
+              <div className={`wo-ddl-drop-toggle${dropIfExists ? ' is-danger' : ''}`}>
+                <Switch size="small" checked={dropIfExists} onChange={setDropIfExists} />
+                <span
+                  style={{
+                    fontSize: 'var(--fs-xs)',
+                    fontWeight: dropIfExists ? 600 : 500,
+                    color: dropIfExists ? 'var(--status-red-text)' : 'var(--text-secondary)',
+                  }}
+                >
+                  存在则先 DROP（高危 · 执行前需输入 DROP 确认）
+                </span>
+              </div>
+            </div>
           </div>
 
           {previewDirty && hasAnyPreview && (
@@ -2653,44 +2581,128 @@ export default function DdlMigrationModal({
     },
   ];
 
+  const handleConfirmDropAction = () => {
+    if (!dropConfirmState || dropConfirmInput.trim() !== 'DROP') return;
+    const action = dropConfirmState.onConfirm;
+    setDropConfirmState(null);
+    setDropConfirmInput('');
+    action();
+  };
+
   return (
-    <Drawer
-      title={
-        <Space size={8} wrap>
-          <Database size={16} strokeWidth={1.8} />
-          <span>结构迁移（建表、默认值、二级索引与序列）</span>
-          <StatusPill tone="neutral" mono>
-            {project.sourceSchema} → {project.targetSchema}
-          </StatusPill>
-        </Space>
-      }
-      open={open}
-      onClose={onClose}
-      width="min(1120px, 94vw)"
-      destroyOnHidden={false}
-      extra={
-        <Space size={8}>
-          <Tooltip title="强制穿透 15 分钟缓存，立即从源库与目标库重新拉取最新表结构、默认值、索引与序列">
-            <Button
-              size="small"
-              icon={<RefreshCw size={12} strokeWidth={1.8} />}
-              loading={refreshingMeta}
-              onClick={handleForceRefreshMetadata}
-            >
-              刷新库结构
+    <>
+      <Drawer
+        title={
+          <Space size={8} wrap>
+            <Database size={16} strokeWidth={1.8} />
+            <span>结构迁移（建表、默认值、二级索引与序列）</span>
+            <StatusPill tone="neutral" mono>
+              {project.sourceSchema} → {project.targetSchema}
+            </StatusPill>
+          </Space>
+        }
+        open={open}
+        onClose={onClose}
+        width="min(1120px, 94vw)"
+        destroyOnHidden={false}
+        extra={
+          <Space size={8}>
+            <Tooltip title="强制穿透 15 分钟缓存，立即从源库与目标库重新拉取最新表结构、默认值、索引与序列">
+              <Button
+                size="small"
+                icon={<RefreshCw size={12} strokeWidth={1.8} />}
+                loading={refreshingMeta}
+                onClick={handleForceRefreshMetadata}
+              >
+                刷新库结构
+              </Button>
+            </Tooltip>
+            <Button size="small" onClick={onClose}>
+              关闭
             </Button>
-          </Tooltip>
-          <Button size="small" onClick={onClose}>
-            关闭
-          </Button>
-        </Space>
-      }
-    >
-      <Tabs
-        activeKey={activeTab}
-        onChange={(k) => setActiveTab(k as 'preview' | 'result' | 'history')}
-        items={tabItems}
-      />
-    </Drawer>
+          </Space>
+        }
+      >
+        <Tabs
+          activeKey={activeTab}
+          onChange={(k) => setActiveTab(k as 'preview' | 'result' | 'history')}
+          items={tabItems}
+        />
+      </Drawer>
+
+      <Modal
+        open={Boolean(dropConfirmState)}
+        centered
+        destroyOnHidden
+        width="min(580px, 92vw)"
+        styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
+        title={
+          <Space size={8} style={{ color: 'var(--status-red-text)' }}>
+            <AlertTriangle size={16} strokeWidth={2} />
+            <span>{dropConfirmState?.title}</span>
+          </Space>
+        }
+        okText={dropConfirmState?.okText || '确认 DROP 并执行'}
+        okButtonProps={{
+          danger: true,
+          disabled: dropConfirmInput.trim() !== 'DROP',
+        }}
+        cancelText="取消"
+        onCancel={() => {
+          setDropConfirmState(null);
+          setDropConfirmInput('');
+        }}
+        onOk={handleConfirmDropAction}
+      >
+        {dropConfirmState && (
+          <Space direction="vertical" style={{ width: '100%', marginTop: 8 }} size={12}>
+            <Alert type="error" showIcon message={dropConfirmState.alertMessage} />
+            {(dropConfirmState.seqTargets.length > 0 || dropConfirmState.tableTargets.length > 0) && (
+              <div
+                style={{
+                  maxHeight: 180,
+                  overflowY: 'auto',
+                  border: '1px solid var(--border-default)',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  background: 'var(--bg-canvas)',
+                }}
+              >
+                <Space size={6} wrap>
+                  {dropConfirmState.seqTargets.map((s) => (
+                    <StatusPill key={`seq-${s}`} tone="red" mono>
+                      DROP SEQUENCE {project.targetSchema}.{s}
+                    </StatusPill>
+                  ))}
+                  {dropConfirmState.tableTargets.map((t) => (
+                    <StatusPill key={`tbl-${t}`} tone="red" mono>
+                      DROP TABLE {project.targetSchema}.{t}
+                    </StatusPill>
+                  ))}
+                </Space>
+              </div>
+            )}
+            <div className="wo-drop-confirm-box">
+              <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', marginBottom: 8 }}>
+                为防止误删目标库已有数据，请输入大写确认词 <span className="code-inline">DROP</span> 以解锁执行按钮：
+              </div>
+              <Input
+                className="mono"
+                autoFocus
+                placeholder="输入 DROP 后按回车或点击确认按钮"
+                value={dropConfirmInput}
+                status={
+                  dropConfirmInput.length > 0 && dropConfirmInput.trim() !== 'DROP'
+                    ? 'error'
+                    : undefined
+                }
+                onChange={(e) => setDropConfirmInput(e.target.value)}
+                onPressEnter={handleConfirmDropAction}
+              />
+            </div>
+          </Space>
+        )}
+      </Modal>
+    </>
   );
 }

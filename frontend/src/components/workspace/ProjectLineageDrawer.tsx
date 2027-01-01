@@ -231,7 +231,7 @@ const LineageTableCard = React.memo(function LineageTableCard({ id, data }: Node
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
                   {col.nativeType && (
-                    <span className="mono" style={{ fontSize: 10, color: 'var(--text-subtle)' }}>
+                    <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                       {col.nativeType}
                     </span>
                   )}
@@ -245,7 +245,7 @@ const LineageTableCard = React.memo(function LineageTableCard({ id, data }: Node
             );
           })}
           {table.columns.length > 40 && (
-            <div style={{ padding: '4px 8px', fontSize: 11, color: 'var(--text-subtle)', textAlign: 'center' }}>
+            <div style={{ padding: '4px 8px', fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', textAlign: 'center' }}>
               仅展示前 40 列（共 {table.columns.length} 列），可顶部搜索精确定位
             </div>
           )}
@@ -319,34 +319,34 @@ const LineageJobCard = React.memo(function LineageJobCard({ data }: NodeProps<No
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
-        <StatusPill tone={topologyTone} style={{ padding: '0 6px', fontSize: 11 }}>
+        <StatusPill tone={topologyTone} style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
           {job.sourceMode}
         </StatusPill>
-        <StatusPill tone="neutral" mono style={{ padding: '0 6px', fontSize: 11 }}>
+        <StatusPill tone="neutral" mono style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
           {job.fieldCount} 字段
         </StatusPill>
         {!job.enabled && (
-          <StatusPill tone="neutral" style={{ padding: '0 6px', fontSize: 11 }}>
+          <StatusPill tone="neutral" style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
             已停用
           </StatusPill>
         )}
         {job.idMapDomain && (
-          <StatusPill tone="blue" mono style={{ padding: '0 6px', fontSize: 11 }}>
+          <StatusPill tone="blue" mono style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
             idMap:{job.idMapDomain}
           </StatusPill>
         )}
         {job.hasRouteCondition && (
-          <StatusPill tone="amber" style={{ padding: '0 6px', fontSize: 11 }}>
+          <StatusPill tone="amber" style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
             路由
           </StatusPill>
         )}
         {job.hasRowExplode && (
-          <StatusPill tone="violet" style={{ padding: '0 6px', fontSize: 11 }}>
+          <StatusPill tone="violet" style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
             拆行
           </StatusPill>
         )}
         {job.dictCodes.length > 0 && (
-          <StatusPill tone="blue" style={{ padding: '0 6px', fontSize: 11 }}>
+          <StatusPill tone="blue" style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
             {job.dictCodes.length} 字典
           </StatusPill>
         )}
@@ -796,7 +796,7 @@ export default function ProjectLineageDrawer({
           label: !compactEdges && cnt > 0 ? `${cnt} 列` : undefined,
           labelStyle: compactEdges
             ? undefined
-            : { fontSize: 11, fontFamily: 'var(--font-mono)', fill: isHl ? 'var(--brand-primary)' : 'var(--text-subtle)' },
+            : { fontSize: 'var(--fs-2xs)', fontFamily: 'var(--font-mono)', fill: isHl ? 'var(--brand-primary)' : 'var(--text-subtle)' },
           labelBgStyle: compactEdges ? undefined : { fill: 'var(--bg-surface)', fillOpacity: 0.9 },
           style: {
             stroke: isHl ? 'var(--accent-blue)' : 'var(--border-strong)',
@@ -831,7 +831,7 @@ export default function ProjectLineageDrawer({
           label: !compactEdges && info && info.total > 0 ? `${info.total} 映射` : undefined,
           labelStyle: compactEdges
             ? undefined
-            : { fontSize: 11, fontFamily: 'var(--font-mono)', fill: isHl ? 'var(--status-violet-text)' : 'var(--text-muted)' },
+            : { fontSize: 'var(--fs-2xs)', fontFamily: 'var(--font-mono)', fill: isHl ? 'var(--status-violet-text)' : 'var(--text-muted)' },
           labelBgStyle: compactEdges ? undefined : { fill: 'var(--bg-surface)', fillOpacity: 0.92 },
           style: {
             stroke: strokeColor,
@@ -862,7 +862,7 @@ export default function ProjectLineageDrawer({
         targetHandle: 'top',
         animated: !compactEdges || isHl,
         label: !compactEdges || isHl ? cl.detail || cl.kind : undefined,
-        labelStyle: { fontSize: 10, fontFamily: 'var(--font-mono)', fill: stroke, fontWeight: 600 },
+        labelStyle: { fontSize: 'var(--fs-2xs)', fontFamily: 'var(--font-mono)', fill: stroke, fontWeight: 600 },
         labelBgStyle: { fill: 'var(--bg-surface)', fillOpacity: 0.95 },
         style: {
           stroke,
@@ -960,6 +960,7 @@ export default function ProjectLineageDrawer({
       open={open}
       onClose={onClose}
       width="min(1440px, 96vw)"
+      destroyOnHidden
       title={
         <Space size={10} wrap>
           <ScanEye size={17} color="var(--accent-blue)" strokeWidth={2} />
@@ -1329,14 +1330,14 @@ export default function ProjectLineageDrawer({
                               )}
                               {e.dictCode && (
                                 <div style={{ marginTop: 4 }}>
-                                  <StatusPill tone="blue" mono style={{ fontSize: 11 }}>
+                                  <StatusPill tone="blue" mono style={{ fontSize: 'var(--fs-2xs)' }}>
                                     字典: {e.dictCode}
                                     {e.defaultVal ? ` · 默认:${e.defaultVal}` : ''}
                                   </StatusPill>
                                 </div>
                               )}
                               {e.routeCondition && (
-                                <div style={{ marginTop: 4, fontSize: 11, color: 'var(--status-amber-text)' }}>
+                                <div style={{ marginTop: 4, fontSize: 'var(--fs-2xs)', color: 'var(--status-amber-text)' }}>
                                   路由条件：<span className="mono">{e.routeCondition}</span>
                                 </div>
                               )}

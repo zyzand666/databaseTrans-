@@ -492,9 +492,15 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
       }
       open={open}
       onCancel={onClose}
-      style={{ top: 24 }}
+      centered
+      destroyOnHidden
       width="min(1000px, 94vw)"
-      okText={`批量生成 ${validSelectedCount} 个任务`}
+      styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
+      okText={
+        <span>
+          批量生成 <span className="mono">{validSelectedCount}</span> 个任务
+        </span>
+      }
       okButtonProps={{
         loading: generating,
         disabled: validSelectedCount === 0,
@@ -512,7 +518,7 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
         <div className="form-section-group" style={{ marginBottom: 0, padding: '12px 14px' }}>
           <div className="form-section-title">批量生成策略与筛选</div>
           <Row gutter={12} align="middle">
-            <Col span={6}>
+            <Col span={5}>
               <Input
                 allowClear
                 placeholder="搜索源表名 / 注释 / 目标表名"
@@ -523,29 +529,40 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
             <Col span={5}>
               <Select
                 style={{ width: '100%' }}
+                popupMatchSelectWidth={false}
                 value={writeMode}
                 onChange={setWriteMode}
                 options={[
-                  { value: 'AUTO', label: '写入模式：自动最优' },
-                  { value: 'UPSERT', label: '写入模式：主键冲突覆盖 (UPSERT)' },
-                  { value: 'SKIP_DUPLICATE', label: '写入模式：主键冲突跳过 (SKIP)' },
-                  { value: 'JDBC_BATCH', label: '写入模式：标准 JDBC 批量写' },
+                  { value: 'AUTO', label: '写入：自动最优' },
+                  { value: 'UPSERT', label: '写入：主键覆盖 (UPSERT)' },
+                  { value: 'SKIP_DUPLICATE', label: '写入：冲突跳过 (SKIP)' },
+                  { value: 'JDBC_BATCH', label: '写入：JDBC 批量写' },
                 ]}
               />
             </Col>
-            <Col span={4}>
+            <Col span={5}>
               <Select
                 style={{ width: '100%' }}
+                popupMatchSelectWidth={false}
                 value={preCleanMode}
                 onChange={setPreCleanMode}
                 options={[
                   { value: 'NONE', label: '写入前：保留追加' },
-                  { value: 'TRUNCATE', label: '写入前：清空目标表 (TRUNCATE)' },
+                  { value: 'TRUNCATE', label: '写入前：清空目标表' },
                 ]}
               />
             </Col>
-            <Col span={9} style={{ textAlign: 'right' }}>
-              <Space size={10} wrap>
+            <Col span={9}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 10,
+                  minHeight: 'var(--ctrl-h)',
+                  flexWrap: 'wrap',
+                }}
+              >
                 <Tooltip title="开启后，目标表所有非空（非主键）列自动附带「空值按类型兜底」清洗规则：文本→空格、数值→0、布尔→false、日期→1970-01-01">
                   <Space size={5}>
                     <Switch size="small" checked={defaultNullFallback} onChange={setDefaultNullFallback} />
@@ -562,7 +579,6 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
                 </Space>
                 <Tooltip title="强制清空元数据缓存并重新扫描源库与目标库最新表清单">
                   <Button
-                    size="small"
                     loading={loading}
                     icon={<RefreshCw size={13} strokeWidth={1.8} />}
                     onClick={() => void loadPreview(true)}
@@ -570,7 +586,7 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
                     刷新库表
                   </Button>
                 </Tooltip>
-              </Space>
+              </div>
             </Col>
           </Row>
         </div>
@@ -637,27 +653,27 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
           <Space size={10} wrap>
             {stats.highCount > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectHighOnly}>
-                仅选高置信 ({stats.highCount})
+                仅选高置信 (<span className="mono">{stats.highCount}</span>)
               </Button>
             )}
             {stats.fuzzyCount > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectFuzzyToo}>
-                一并勾选疑似推荐 ({stats.fuzzyCount})
+                一并勾选疑似推荐 (<span className="mono">{stats.fuzzyCount}</span>)
               </Button>
             )}
             {stats.unmatchedCount > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectUnmatchedToo}>
-                一并勾选未匹配 ({stats.unmatchedCount})
+                一并勾选未匹配 (<span className="mono">{stats.unmatchedCount}</span>)
               </Button>
             )}
             {stats.allUnmappedCount > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleSelectAllUnmapped}>
-                全选未建表 ({stats.allUnmappedCount})
+                全选未建表 (<span className="mono">{stats.allUnmappedCount}</span>)
               </Button>
             )}
             {selectedSources.length > 0 && (
               <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={handleClearSelection}>
-                清空勾选
+                清空勾选 (<span className="mono">{validSelectedCount}</span>)
               </Button>
             )}
           </Space>
@@ -820,7 +836,7 @@ export default function BatchGenerateModal({ open, project, initialTargetTables,
                       value={currentTarget}
                       filterOption={filterDualOption}
                       optionRender={renderDualOption}
-                      onDropdownVisibleChange={(visible) =>
+                      onOpenChange={(visible) =>
                         setActiveRowKey((prev) =>
                           visible ? r.sourceTable : prev === r.sourceTable ? null : prev
                         )

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import {
   Alert,
   Button,
@@ -484,7 +485,7 @@ export function ImplicitFkDrawer({
                   }}
                 />
               </div>
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
                 采样 {rel.sampleChildDistinct} 值 · 命名 {formatPct(rel.namingScore)}
               </span>
             </div>
@@ -522,7 +523,7 @@ export function ImplicitFkDrawer({
                 <span
                   className="mono"
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--fs-2xs)',
                     color: 'var(--status-red-text)',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -833,23 +834,11 @@ export function ImplicitFkDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      width={1180}
-      destroyOnClose={false}
+      width="min(1180px, 94vw)"
+      destroyOnHidden
       title={
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <div
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              background: 'var(--brand-primary)',
-              color: '#ffffff',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}
-          >
+          <div className="wo-drawer-icon">
             <GitBranch size={15} strokeWidth={2} />
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -897,7 +886,7 @@ export function ImplicitFkDrawer({
       }
     >
       {/* 4-cell Geist KPI Grid */}
-      <div className="geist-kpi-grid" style={{ marginBottom: 14 }}>
+      <div className="geist-kpi-grid is-compact">
         <KpiCard
           label="发现隐式/物理关系数"
           value={report ? report.discoveredCount.toLocaleString() : '-'}

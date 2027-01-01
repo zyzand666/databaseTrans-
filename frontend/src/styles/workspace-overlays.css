@@ -1,0 +1,92 @@
+/* =========================================================
+   Workspace Overlays (Modals & Drawers) 1080p Hardening
+   Linear / Catalyst · Cool Slate + Indigo Design System
+   ========================================================= */
+
+/* Compact KPI Grid fallback for Drawers (harmonized with design-system styles.css) */
+.geist-kpi-grid.is-compact {
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-card {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-head {
+  margin-bottom: 4px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-label {
+  font-size: var(--fs-xs);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-value {
+  font-size: var(--fs-kpi-compact, 22px);
+  line-height: 1.2;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-sub {
+  font-size: var(--fs-2xs);
+  margin-top: 3px;
+  line-height: 1.35;
+}
+
+/* Soft Indigo Drawer Header Icon Badge (replaces heavy solid squares) */
+.wo-drawer-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* DDL Migration Modal: aligned toggle bar below InputNumber/Select row */
+.wo-ddl-toggle-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-muted);
+}
+
+.wo-ddl-toggle-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: var(--ctrl-h-sm);
+}
+
+.wo-ddl-drop-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--ctrl-h-sm);
+  padding: 2px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.wo-ddl-drop-toggle.is-danger {
+  background: var(--status-red-soft);
+  border-color: var(--status-red-border);
+}
+
+/* High-risk DROP keyword confirmation box */
+.wo-drop-confirm-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-group);
+  border: 1px solid var(--status-red-border);
+}

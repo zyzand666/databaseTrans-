@@ -81,7 +81,7 @@ function ColorTonePicker({ value, onChange }: ColorTonePickerProps) {
                 padding: 0,
                 outline: 'none',
                 boxShadow: selected
-                  ? `0 0 0 2px #ffffff, 0 0 0 4px ${item.hex}44`
+                  ? `0 0 0 2px var(--bg-surface), 0 0 0 4px ${item.hex}44`
                   : 'inset 0 0 0 1px rgba(15, 23, 42, 0.08)',
                 transition: 'transform 0.14s ease, box-shadow 0.14s ease',
                 transform: selected ? 'scale(1.06)' : 'scale(1)',
@@ -475,9 +475,9 @@ export default function BusinessModuleModal({
       }
       open={open}
       centered
-      width={660}
+      width="min(660px, 94vw)"
       destroyOnHidden
-      styles={{ body: { maxHeight: 'calc(100vh - 210px)', overflowY: 'auto', paddingRight: 4 } }}
+      styles={{ body: { maxHeight: 'calc(100vh - 190px)', overflowY: 'auto', paddingRight: 4 } }}
       okText={editingModule ? '保存修改' : '创建模块'}
       cancelText="取消"
       confirmLoading={saving}

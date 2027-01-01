@@ -39,6 +39,7 @@ import { copyTextToClipboard } from '../../utils/clipboard';
 interface Props {
   open: boolean;
   project: MigProject | null;
+  zIndex?: number;
   onClose: () => void;
   onSaved?: (config: TableSequenceConfig, entries: TableSequenceEntry[]) => void;
 }
@@ -185,10 +186,13 @@ function formatSeqPreview(
   return `${safePrefix}${zeros}${raw}`;
 }
 
-export default function TableSequenceModal({ open, project, onClose, onSaved }: Props) {
+export default function TableSequenceModal({ open, project, zIndex = 1120, onClose, onSaved }: Props) {
   const [config, setConfig] = useState<TableSequenceConfig>(DEFAULT_CONFIG);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [missingRequiredFields, setMissingRequiredFields] = useState<Set<'tableName' | 'codeColumn' | 'valueColumn'>>(
+    () => new Set()
+  );
 
   const [targetTables, setTargetTables] = useState<TableSummary[]>([]);
   const [tablesLoading, setTablesLoading] = useState(false);
@@ -337,7 +341,14 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     async (draft: TableSequenceConfig, silent = false) => {
       if (!project?.id) return null;
       if (!draft.tableName?.trim() || !draft.codeColumn?.trim() || !draft.valueColumn?.trim()) {
-        if (!silent) message.warning('请先选择序列表、序列编码列与当前值列');
+        if (!silent) {
+          const missing = new Set<'tableName' | 'codeColumn' | 'valueColumn'>();
+          if (!draft.tableName?.trim()) missing.add('tableName');
+          if (!draft.codeColumn?.trim()) missing.add('codeColumn');
+          if (!draft.valueColumn?.trim()) missing.add('valueColumn');
+          setMissingRequiredFields(missing);
+          message.warning('请先选择序列表、序列编码列与当前值列');
+        }
         return null;
       }
       const conflicts = detectSeqColumnConflicts(draft);
@@ -396,6 +407,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
     setPreviewRes(null);
     setPreviewStale(false);
     setCodeFilter('');
+    setMissingRequiredFields(new Set());
 
     api
       .getTableSequenceConfig(project.id)
@@ -436,6 +448,14 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
   const handleTableChange = (tbl: string) => {
     setPreviewRes(null);
     setPreviewStale(true);
+    if (tbl) {
+      setMissingRequiredFields((prev) => {
+        if (!prev.has('tableName')) return prev;
+        const next = new Set(prev);
+        next.delete('tableName');
+        return next;
+      });
+    }
     setConfig((prev) => ({
       ...prev,
       enabled: tbl ? true : prev.enabled,
@@ -474,22 +494,26 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
   const handleSave = async () => {
     if (!project?.id) return;
     if (config.enabled) {
-      if (!config.tableName?.trim()) {
-        message.warning('启用后请选择新库序列表');
+      const missing = new Set<'tableName' | 'codeColumn' | 'valueColumn'>();
+      if (!config.tableName?.trim()) missing.add('tableName');
+      if (!config.codeColumn?.trim()) missing.add('codeColumn');
+      if (!config.valueColumn?.trim()) missing.add('valueColumn');
+      if (missing.size > 0) {
+        setMissingRequiredFields(missing);
+        const missingLabels: string[] = [];
+        if (missing.has('tableName')) missingLabels.push('新库序列表');
+        if (missing.has('codeColumn')) missingLabels.push('序列编码列');
+        if (missing.has('valueColumn')) missingLabels.push('当前值列');
+        message.warning(`启用后请先补全必填项：${missingLabels.join('、')}`);
         return;
       }
-      if (!config.codeColumn?.trim()) {
-        message.warning('启用后请选择序列编码列');
-        return;
-      }
-      if (!config.valueColumn?.trim()) {
-        message.warning('启用后请选择当前值列');
-        return;
-      }
+      setMissingRequiredFields(new Set());
       if (hasColumnConflict) {
         message.error(`请先修正列配置冲突：${columnConflictState.messages.join('；')}`);
         return;
       }
+    } else {
+      setMissingRequiredFields(new Set());
     }
     setSaving(true);
     try {
@@ -567,7 +591,8 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
       }
       open={open}
       onClose={onClose}
-      width={860}
+      width="min(860px, 94vw)"
+      zIndex={zIndex}
       destroyOnHidden={false}
       extra={
         <Space size={8}>
@@ -606,7 +631,10 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                 <Space size={10}>
                   <Switch
                     checked={config.enabled}
-                    onChange={(v) => setConfig((prev) => ({ ...prev, enabled: v }))}
+                    onChange={(v) => {
+                      if (!v) setMissingRequiredFields(new Set());
+                      setConfig((prev) => ({ ...prev, enabled: v }));
+                    }}
                   />
                   <span style={{ fontWeight: 550, color: 'var(--text-primary)' }}>
                     启用项目业务序列表（<span className="mono">tableSeq</span>）
@@ -687,6 +715,7 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   showSearch
                   allowClear
                   className="mono"
+                  status={missingRequiredFields.has('tableName') ? 'error' : undefined}
                   style={{ width: '100%' }}
                   loading={tablesLoading}
                   placeholder="选择目标库中的公共序列表（如 SYS_SEQ_TABLE）"
@@ -699,6 +728,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   styles={{ popup: { root: { minWidth: 340, maxWidth: 480 } } }}
                   options={tableSelectOptions}
                 />
+                {missingRequiredFields.has('tableName') && (
+                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-red-text)', marginTop: 4 }}>
+                    请选择新库序列表
+                  </div>
+                )}
               </Col>
             </Row>
 
@@ -724,12 +758,25 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   showSearch
                   allowClear
                   className="mono"
-                  status={columnConflictState.conflictingFields.has('codeColumn') ? 'error' : undefined}
+                  status={
+                    columnConflictState.conflictingFields.has('codeColumn') ||
+                    missingRequiredFields.has('codeColumn')
+                      ? 'error'
+                      : undefined
+                  }
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="选择编码列（如 SEQ_CODE）"
                   value={config.codeColumn || undefined}
                   onChange={(v) => {
+                    if (v) {
+                      setMissingRequiredFields((prev) => {
+                        if (!prev.has('codeColumn')) return prev;
+                        const next = new Set(prev);
+                        next.delete('codeColumn');
+                        return next;
+                      });
+                    }
                     setConfig((prev) => ({ ...prev, codeColumn: v || '' }));
                     setPreviewRes(null);
                     setPreviewStale(true);
@@ -740,6 +787,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
                   options={columnSelectOptions}
                 />
+                {missingRequiredFields.has('codeColumn') && (
+                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-red-text)', marginTop: 4 }}>
+                    请选择序列编码列
+                  </div>
+                )}
               </Col>
               <Col span={12}>
                 <div
@@ -762,12 +814,25 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   showSearch
                   allowClear
                   className="mono"
-                  status={columnConflictState.conflictingFields.has('valueColumn') ? 'error' : undefined}
+                  status={
+                    columnConflictState.conflictingFields.has('valueColumn') ||
+                    missingRequiredFields.has('valueColumn')
+                      ? 'error'
+                      : undefined
+                  }
                   style={{ width: '100%' }}
                   loading={columnsLoading}
                   placeholder="选择数值列（如 CUR_VAL）"
                   value={config.valueColumn || undefined}
                   onChange={(v) => {
+                    if (v) {
+                      setMissingRequiredFields((prev) => {
+                        if (!prev.has('valueColumn')) return prev;
+                        const next = new Set(prev);
+                        next.delete('valueColumn');
+                        return next;
+                      });
+                    }
                     setConfig((prev) => ({ ...prev, valueColumn: v || '' }));
                     setPreviewRes(null);
                     setPreviewStale(true);
@@ -778,6 +843,11 @@ export default function TableSequenceModal({ open, project, onClose, onSaved }: 
                   styles={{ popup: { root: { minWidth: 320, maxWidth: 460 } } }}
                   options={columnSelectOptions}
                 />
+                {missingRequiredFields.has('valueColumn') && (
+                  <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-red-text)', marginTop: 4 }}>
+                    请选择当前值列
+                  </div>
+                )}
               </Col>
             </Row>
 

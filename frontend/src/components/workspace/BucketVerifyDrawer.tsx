@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import '../../styles/workspace-overlays.css';
 import {
   Alert,
   Button,
@@ -340,7 +341,7 @@ export function BucketVerifyDrawer({
                       key={k}
                       className="mono"
                       style={{
-                        fontSize: 12,
+                        fontSize: 'var(--fs-xs)',
                         padding: '1px 6px',
                         borderRadius: 4,
                         background: 'var(--bg-subtle)',
@@ -368,7 +369,7 @@ export function BucketVerifyDrawer({
                       key={k}
                       className="mono"
                       style={{
-                        fontSize: 12,
+                        fontSize: 'var(--fs-xs)',
                         padding: '1px 6px',
                         borderRadius: 4,
                         background: 'var(--status-violet-soft)',
@@ -393,7 +394,7 @@ export function BucketVerifyDrawer({
                     alignItems: 'center',
                     flexWrap: 'wrap',
                     gap: 6,
-                    fontSize: 12,
+                    fontSize: 'var(--fs-xs)',
                     padding: '4px 8px',
                     borderRadius: 6,
                     background: 'var(--bg-canvas)',
@@ -485,22 +486,11 @@ export function BucketVerifyDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      width={1180}
-      destroyOnClose={false}
+      width="min(1180px, 94vw)"
+      destroyOnHidden
       title={
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              background: 'var(--brand-primary)',
-              color: '#ffffff',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
+          <span className="wo-drawer-icon">
             <Layers size={15} strokeWidth={2} />
           </span>
           <span style={{ fontWeight: 650, fontSize: 'var(--fs-md)', color: 'var(--text-primary)' }}>
@@ -555,7 +545,7 @@ export function BucketVerifyDrawer({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             {/* 1. 4-Card KPI Summary */}
-            <div className="geist-kpi-grid" style={{ marginBottom: 0 }}>
+            <div className="geist-kpi-grid is-compact" style={{ marginBottom: 0 }}>
               <KpiCard
                 label="核对目标表"
                 value={`${result.passedTableCount} / ${result.verifiedTableCount}`}
@@ -655,7 +645,7 @@ export function BucketVerifyDrawer({
                           style={{
                             padding: '0 5px',
                             borderRadius: 999,
-                            fontSize: 11,
+                            fontSize: 'var(--fs-2xs)',
                             background: isActive ? 'rgba(239, 68, 68, 0.25)' : 'var(--status-red-soft)',
                             color: isActive ? 'var(--status-red-border)' : 'var(--status-red-text)',
                           }}
@@ -815,15 +805,15 @@ export function BucketVerifyDrawer({
                                 }
                               }}
                             >
-                              <span style={{ fontSize: 12 }}>
+                              <span style={{ fontSize: 'var(--fs-xs)' }}>
                                 #{b.bucketIndex + 1} {b.status === 'MISMATCH' ? '!' : ''}
                               </span>
-                              <span style={{ fontSize: 11, fontWeight: 500, opacity: 0.9 }}>
+                              <span style={{ fontSize: 'var(--fs-2xs)', fontWeight: 500, opacity: 0.9 }}>
                                 {b.sourceCount.toLocaleString()} / {b.targetCount.toLocaleString()}
                               </span>
                               <span
                                 style={{
-                                  fontSize: 10,
+                                  fontSize: 'var(--fs-2xs)',
                                   fontWeight: 400,
                                   opacity: 0.78,
                                   maxWidth: '100%',
@@ -941,7 +931,7 @@ export function BucketVerifyDrawer({
                                       borderRadius: 6,
                                       background: 'var(--bg-surface)',
                                       border: '1px solid var(--border-default)',
-                                      fontSize: 12,
+                                      fontSize: 'var(--fs-xs)',
                                     }}
                                   >
                                     <span className="mono" style={{ color: 'var(--text-subtle)' }}>
@@ -950,7 +940,7 @@ export function BucketVerifyDrawer({
                                     <span className="mono" style={{ color: 'var(--text-primary)' }}>
                                       {st.rangeLabel}
                                     </span>
-                                    <StatusPill tone={actMeta.tone} style={{ padding: '0 6px', fontSize: 11 }}>
+                                    <StatusPill tone={actMeta.tone} style={{ padding: '0 6px', fontSize: 'var(--fs-2xs)' }}>
                                       {actMeta.label}
                                       {st.action === 'LEAF_INSPECT' ? ` (${st.foundDiffs}异)` : ''}
                                     </StatusPill>
