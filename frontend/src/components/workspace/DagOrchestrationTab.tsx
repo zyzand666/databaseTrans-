@@ -2948,19 +2948,17 @@ export default function DagOrchestrationTab({
               </Tooltip>
             )}
 
-            <Tooltip title="打开全屏任务执行流程图 (DAG 依赖编排与拖拽连线)">
+            <Tooltip title="全链路血缘 X-Ray：按表或字段穿透查看来源去向与转换规则">
               <Button
                 size="small"
                 disabled={jobs.length === 0}
-                icon={<GitBranch size={13} strokeWidth={1.8} />}
+                icon={<ScanEye size={13} strokeWidth={1.85} color={jobs.length > 0 ? 'var(--brand-primary)' : undefined} />}
                 onClick={() => {
                   setToolsMenuOpen(false);
-                  if (!isDagCanvasVisible) {
-                    toggleDagCanvas();
-                  }
+                  setLineageOpen(true);
                 }}
               >
-                DAG 流程图
+                血缘 X-Ray
               </Button>
             </Tooltip>
 
@@ -3000,16 +2998,6 @@ export default function DagOrchestrationTab({
                     },
                   },
                   {
-                    key: 'lineage',
-                    icon: <ScanEye size={14} strokeWidth={1.8} />,
-                    label: '全链路血缘 X-Ray',
-                    disabled: jobs.length === 0,
-                    onClick: () => {
-                      setToolsMenuOpen(false);
-                      setLineageOpen(true);
-                    },
-                  },
-                  {
                     key: 'ddl',
                     icon: <Database size={14} strokeWidth={1.8} />,
                     label: 'DDL 结构迁移（建表与索引）',
@@ -3026,6 +3014,18 @@ export default function DagOrchestrationTab({
                     onClick: () => {
                       setToolsMenuOpen(false);
                       void handleRunBatchLint();
+                    },
+                  },
+                  {
+                    key: 'dag-canvas',
+                    icon: <GitBranch size={14} strokeWidth={1.8} />,
+                    label: 'DAG 执行流程图',
+                    disabled: jobs.length === 0,
+                    onClick: () => {
+                      setToolsMenuOpen(false);
+                      if (!isDagCanvasVisible) {
+                        toggleDagCanvas();
+                      }
                     },
                   },
                   { type: 'divider' },
