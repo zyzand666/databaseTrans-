@@ -55,6 +55,7 @@
 .ov5-stage-pill:focus-visible,
 .ov5-batch-item:focus-visible,
 .ov5-domain-more-btn:focus-visible,
+.ov5-domain-collapse-btn:focus-visible,
 .ov5-mini-kpi.is-action:focus-visible,
 .ov5-chip-x:focus-visible,
 .ov5-link-btn:focus-visible,
@@ -802,6 +803,43 @@
   background: var(--status-amber-soft);
   color: var(--status-amber-text);
   border: 1px solid var(--status-amber-border);
+}
+
+.ov5-foot-badge.is-info {
+  background: var(--status-blue-soft);
+  color: var(--status-blue-text);
+  border: 1px solid var(--status-blue-border);
+}
+
+.ov5-domain-collapse-bar {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-muted);
+  display: flex;
+  justify-content: center;
+}
+
+.ov5-domain-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 6px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-group);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.ov5-domain-collapse-btn:hover {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-text);
 }
 
 .ov5-planned-empty {

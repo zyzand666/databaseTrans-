@@ -18,6 +18,8 @@ import {
   Activity,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FolderKanban,
   Monitor,
   RefreshCw,
@@ -33,6 +35,7 @@ import { getModuleColorMeta } from '../components/modules/moduleColors';
 import '../styles/overview-v5.css';
 
 const UNGROUPED_KEY = 'UNGROUPED';
+const MAX_VISIBLE_DOMAINS = 8;
 const MAX_VISIBLE_DOMAIN_BATCHES = 5;
 
 type DetailScope = 'all' | 'attention';
@@ -363,6 +366,7 @@ interface DomainBucket {
   writeRows: number;
   pendingDirty: number;
   blockedCount: number;
+  runningCount: number;
   segClean: number;
   segDirtyDone: number;
   segRunDone: number;
@@ -398,6 +402,7 @@ export default function OverviewMonitorPage() {
   const [detailScope, setDetailScope] = useState<DetailScope>('all');
   const [keyword, setKeyword] = useState<string>('');
   const [expandedDomains, setExpandedDomains] = useState<Set<string>>(() => new Set());
+  const [showAllDomains, setShowAllDomains] = useState<boolean>(false);
 
   const detailSectionRef = useRef<HTMLDivElement | null>(null);
   const inFlightRef = useRef(false);
@@ -653,6 +658,7 @@ export default function OverviewMonitorPage() {
       let writeRows = 0;
       let pendingDirty = 0;
       let blockedCount = 0;
+      let runningCount = 0;
       let doneBatches = 0;
 
       for (const it of ordered) {
@@ -661,6 +667,7 @@ export default function OverviewMonitorPage() {
         pendingDirty += it.pendingDirtyRows ?? 0;
         const bk = classifyBucket(it);
         if (bk === 'BLOCKED') blockedCount++;
+        if (bk === 'RUNNING') runningCount++;
         if (bk === 'CLEAN_DONE' || bk === 'DONE_WITH_DIRTY') doneBatches++;
       }
 
@@ -682,6 +689,7 @@ export default function OverviewMonitorPage() {
         writeRows,
         pendingDirty,
         blockedCount,
+        runningCount,
         segClean: segs.pClean,
         segDirtyDone: segs.pDirtyDone,
         segRunDone: segs.pRunDone,
@@ -1244,12 +1252,51 @@ export default function OverviewMonitorPage() {
   const hasAnyBlockerOrIssue =
     metrics.bBlocked > 0 || totalPendingDirty > 0 || metrics.diffVerifyBatches > 0 || totalPendingReviews > 0;
 
+  const hasOverflowDomains = domainBuckets.length > MAX_VISIBLE_DOMAINS;
+  const focusedDomainKey = useMemo(() => {
+    if (batchFocusId) {
+      const target = allItems.find((i) => String(i.projectId) === batchFocusId);
+      if (target) return normalizeId(target.moduleId) ?? UNGROUPED_KEY;
+    }
+    if (moduleFilter !== 'ALL') return moduleFilter;
+    return null;
+  }, [batchFocusId, allItems, moduleFilter]);
+
+  const focusedDomainInOverflow =
+    hasOverflowDomains &&
+    focusedDomainKey !== null &&
+    (domainOrderIndex.get(focusedDomainKey) ?? -1) >= MAX_VISIBLE_DOMAINS;
+
+  const isDomainsExpanded = !hasOverflowDomains || showAllDomains || focusedDomainInOverflow;
+  const visibleDomainBuckets = isDomainsExpanded
+    ? domainBuckets
+    : domainBuckets.slice(0, MAX_VISIBLE_DOMAINS);
+  const hiddenDomainBuckets = isDomainsExpanded
+    ? []
+    : domainBuckets.slice(MAX_VISIBLE_DOMAINS);
+  const hiddenIssueDomainCount = hiddenDomainBuckets.filter(
+    (d) => d.blockedCount > 0 || d.pendingDirty > 0
+  ).length;
+  const hiddenRunningDomainCount = hiddenDomainBuckets.filter((d) => d.runningCount > 0).length;
+
+  const handleToggleAllDomains = () => {
+    if (isDomainsExpanded) {
+      setShowAllDomains(false);
+      if (focusedDomainInOverflow) {
+        setBatchFocusId(null);
+        setModuleFilter('ALL');
+      }
+    } else {
+      setShowAllDomains(true);
+    }
+  };
+
   const domainGridClass =
-    domainBuckets.length <= 1
+    visibleDomainBuckets.length <= 1
       ? 'ov5-domain-grid is-cols-1'
-      : domainBuckets.length === 2
+      : visibleDomainBuckets.length === 2
         ? 'ov5-domain-grid is-cols-2'
-        : domainBuckets.length === 3
+        : visibleDomainBuckets.length === 3
           ? 'ov5-domain-grid is-cols-3'
           : 'ov5-domain-grid';
 
@@ -1604,6 +1651,13 @@ export default function OverviewMonitorPage() {
               <div className="ov5-section-title-group">
                 <span className="ov5-accent-bar" />
                 <span className="ov5-section-title">业务域进度总览</span>
+                {hasOverflowDomains && (
+                  <StatusPill tone="neutral" mono>
+                    {isDomainsExpanded
+                      ? `共 ${domainBuckets.length} 个`
+                      : `已显 ${MAX_VISIBLE_DOMAINS} / ${domainBuckets.length}`}
+                  </StatusPill>
+                )}
                 <span className="ov5-section-hint">悬停批次查看编码与读写详情，点击批次定位下方明细</span>
               </div>
 
@@ -1632,7 +1686,7 @@ export default function OverviewMonitorPage() {
             </div>
 
             <div className={domainGridClass}>
-              {domainBuckets.map((dom) => {
+              {visibleDomainBuckets.map((dom) => {
                 const isPlanned = dom.items.length === 0;
                 const isSelected = moduleFilter === dom.key;
 
@@ -1882,6 +1936,38 @@ export default function OverviewMonitorPage() {
                 );
               })}
             </div>
+
+            {hasOverflowDomains && (
+              <div className="ov5-domain-collapse-bar">
+                <button
+                  type="button"
+                  className="ov5-domain-collapse-btn"
+                  onClick={handleToggleAllDomains}
+                >
+                  {isDomainsExpanded ? (
+                    <>
+                      <ChevronUp size={14} strokeWidth={2} />
+                      <span>收起业务域，仅看前 {MAX_VISIBLE_DOMAINS} 个</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown size={14} strokeWidth={2} />
+                      <span>展开其余 {hiddenDomainBuckets.length} 个业务域</span>
+                      {hiddenIssueDomainCount > 0 && (
+                        <span className="ov5-foot-badge is-danger mono">
+                          含 {hiddenIssueDomainCount} 个异常域
+                        </span>
+                      )}
+                      {hiddenRunningDomainCount > 0 && (
+                        <span className="ov5-foot-badge is-info mono">
+                          {hiddenRunningDomainCount} 个运行中
+                        </span>
+                      )}
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
