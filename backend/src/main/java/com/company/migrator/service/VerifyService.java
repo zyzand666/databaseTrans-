@@ -373,12 +373,12 @@ public class VerifyService {
         if (oc == null) {
             return;
         }
-        oc.invalidateCache();
+        oc.invalidateRuntimeCache();
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    oc.invalidateCache();
+                    oc.invalidateRuntimeCache();
                 }
             });
         }

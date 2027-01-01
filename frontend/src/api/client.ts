@@ -394,7 +394,7 @@ export const api = {
   getOverviewBatchesProgress: (forceRefresh = false) =>
     dedupedGet(
       'overview:batches-progress',
-      1000,
+      2000,
       () =>
         unwrap<OverviewProgressPayload>(
           http.get('/overview/batches-progress', {

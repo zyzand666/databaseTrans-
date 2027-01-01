@@ -45,11 +45,23 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.annotation.PreDestroy;
 import lombok.Data;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -61,8 +73,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/overview")
 public class OverviewController {
-    private static final long OVERVIEW_CACHE_TTL_MS = 1_500L;
+    private static final Logger log = LoggerFactory.getLogger(OverviewController.class);
+    private static final long OVERVIEW_CACHE_TTL_RUNNING_MS = 2_000L;
+    private static final long OVERVIEW_CACHE_TTL_IDLE_MS = 15_000L;
     private static final int IN_CLAUSE_CHUNK_SIZE = 500;
+    private static final int QUERY_PARALLELISM = 6;
     private static final List<String> ACTIVE_RUN_STATUSES = Collections.unmodifiableList(
             Arrays.asList("RUNNING", "PENDING"));
     private static final List<String> TERMINAL_FULL_VERIFY_STATUSES = Collections.unmodifiableList(
@@ -88,7 +103,36 @@ public class OverviewController {
     private final Object overviewCacheLock = new Object();
     private final AtomicLong cacheEpoch = new AtomicLong(0L);
     private final Map<String, ProjectAssetSummary> assetSummaryCache = new ConcurrentHashMap<String, ProjectAssetSummary>();
+    private final ExecutorService queryExecutor = createQueryExecutor();
     private volatile OverviewCacheSnapshot cachedOverview;
+
+    private static ExecutorService createQueryExecutor() {
+        final AtomicInteger seq = new AtomicInteger(1);
+        return Executors.newFixedThreadPool(QUERY_PARALLELISM, new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "overview-query-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        });
+    }
+
+    @PreDestroy
+    public void shutdownExecutor() {
+        queryExecutor.shutdownNow();
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUpOnReady() {
+        queryExecutor.submit(() -> {
+            try {
+                batchesProgress(false);
+            } catch (Exception e) {
+                log.debug("Overview cache warm-up skipped: {}", e.getMessage());
+            }
+        });
+    }
 
     public OverviewController(MigBusinessModuleMapper moduleMapper,
                               MigProjectMapper projectMapper,
@@ -115,12 +159,20 @@ public class OverviewController {
     }
 
     /**
-     * 业务模块或批次归属/排序/状态变更后无锁失效总览短缓存与资产摘要缓存，确保写事务不阻塞于 DB/CLOB 加载且刷新立即可见最新数据。
+     * 业务模块或批次归属/排序/DSL变更后无锁失效总览短缓存与资产摘要缓存，确保写事务不阻塞于 DB/CLOB 加载且刷新立即可见最新数据。
      */
     public void invalidateCache() {
         cacheEpoch.incrementAndGet();
         cachedOverview = null;
         assetSummaryCache.clear();
+    }
+
+    /**
+     * 运行态变更（执行批次/修脏数据/核验完成）仅失效总览快照缓存，保留按指纹校验的 DSL 资产摘要缓存，避免远程管控库重复拉取大 CLOB。
+     */
+    public void invalidateRuntimeCache() {
+        cacheEpoch.incrementAndGet();
+        cachedOverview = null;
     }
 
     int getAssetSummaryCacheSize() {
@@ -150,17 +202,54 @@ public class OverviewController {
             }
             OverviewProgressPayload payload = loadOverviewProgressPayload(storeKey, startEpoch);
             if (cacheEpoch.get() == startEpoch) {
+                boolean hasRunning = payload != null && payload.getSummary() != null && payload.getSummary().isHasRunning();
+                long ttlMs = hasRunning ? OVERVIEW_CACHE_TTL_RUNNING_MS : OVERVIEW_CACHE_TTL_IDLE_MS;
                 cachedOverview = new OverviewCacheSnapshot(
-                        payload, storeKey, System.currentTimeMillis() + OVERVIEW_CACHE_TTL_MS, startEpoch);
+                        payload, storeKey, System.currentTimeMillis() + ttlMs, startEpoch);
             }
             return Result.ok(payload);
         }
     }
 
+    private <T> CompletableFuture<T> supplyQuery(Supplier<T> supplier) {
+        return CompletableFuture.supplyAsync(supplier, queryExecutor);
+    }
+
+    private static <T> T awaitFuture(CompletableFuture<T> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while loading overview metrics", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new IllegalStateException("Failed loading overview metrics", cause != null ? cause : e);
+        }
+    }
+
     private OverviewProgressPayload loadOverviewProgressPayload(String storeKey, long startEpoch) {
-        List<MigBusinessModule> allModules = moduleMapper.selectList(
-                new LambdaQueryWrapper<MigBusinessModule>()
-                        .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId));
+        // Stage 1 (1 RTT): parallel fetch of modules, projects, and datasources
+        CompletableFuture<List<MigBusinessModule>> modulesFuture = supplyQuery(() ->
+                moduleMapper.selectList(
+                        new LambdaQueryWrapper<MigBusinessModule>()
+                                .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId)));
+        CompletableFuture<List<MigProject>> projectsFuture = supplyQuery(() ->
+                projectMapper.selectList(
+                        new LambdaQueryWrapper<MigProject>()
+                                .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()))
+                                .orderByDesc(MigProject::getUpdatedAt, MigProject::getId)));
+        CompletableFuture<List<MigDatasource>> datasourcesFuture = supplyQuery(() ->
+                datasourceMapper.selectList(
+                        new LambdaQueryWrapper<MigDatasource>()
+                                .select(MigDatasource::getId, MigDatasource::getName, MigDatasource::getDbType)));
+
+        List<MigBusinessModule> allModules = awaitFuture(modulesFuture);
+        List<MigProject> rawProjects = awaitFuture(projectsFuture);
+        List<MigDatasource> datasources = awaitFuture(datasourcesFuture);
+
         List<OverviewModuleMeta> moduleMetas = new ArrayList<OverviewModuleMeta>();
         Map<Long, MigBusinessModule> moduleMap = new HashMap<Long, MigBusinessModule>();
         if (allModules != null) {
@@ -181,19 +270,14 @@ public class OverviewController {
             }
         }
 
-        List<MigProject> rawProjects = projectMapper.selectList(
-                new LambdaQueryWrapper<MigProject>()
-                        .select(MigProject.class, info -> !"global_config_json".equalsIgnoreCase(info.getColumn()))
-                        .orderByDesc(MigProject::getUpdatedAt, MigProject::getId));
-
         if (rawProjects == null || rawProjects.isEmpty()) {
             assetSummaryCache.clear();
             return buildEmptyPayload(moduleMetas);
         }
 
-        List<MigProject> projects = new ArrayList<MigProject>(rawProjects.size());
-        List<Long> activeProjectIds = new ArrayList<Long>(rawProjects.size());
-        Set<Long> activeProjectIdSet = new HashSet<Long>(rawProjects.size() * 2);
+        final List<MigProject> projects = new ArrayList<MigProject>(rawProjects.size());
+        final List<Long> activeProjectIds = new ArrayList<Long>(rawProjects.size());
+        final Set<Long> activeProjectIdSet = new HashSet<Long>(rawProjects.size() * 2);
         for (MigProject p : rawProjects) {
             if (p != null && p.getId() != null && activeProjectIdSet.add(p.getId())) {
                 projects.add(p);
@@ -205,9 +289,6 @@ public class OverviewController {
             return buildEmptyPayload(moduleMetas);
         }
 
-        List<MigDatasource> datasources = datasourceMapper.selectList(
-                new LambdaQueryWrapper<MigDatasource>()
-                        .select(MigDatasource::getId, MigDatasource::getName, MigDatasource::getDbType));
         Map<Long, MigDatasource> dsMap = new HashMap<Long, MigDatasource>(
                 datasources != null ? Math.max(16, datasources.size() * 2) : 16);
         if (datasources != null) {
@@ -218,203 +299,234 @@ public class OverviewController {
             }
         }
 
-        // 1. GROUP BY query for job counts + lightweight DSL change fingerprint (ZERO CLOB reads on cache hit!)
-        Map<Long, int[]> jobCountsByProject = new HashMap<Long, int[]>();
-        Map<Long, String> jobFingerprintByProject = new HashMap<Long, String>();
-        for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-            List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-            List<Map<String, Object>> jobStats = jobMapper.selectMaps(
-                    new QueryWrapper<MigMappingJob>()
-                            .select("project_id, COUNT(*) AS total_cnt, "
-                                    + "SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_cnt, "
-                                    + "SUM(COALESCE(version, 0)) AS ver_sum, "
-                                    + "MAX(updated_at) AS max_upd")
-                            .in("project_id", chunk)
-                            .groupBy("project_id"));
-            if (jobStats != null) {
-                for (Map<String, Object> row : jobStats) {
-                    Long pid = toLong(getIgnoreCase(row, "project_id"));
-                    if (pid == null || !activeProjectIdSet.contains(pid)) continue;
-                    int totalCnt = (int) toLongPrimitive(getIgnoreCase(row, "total_cnt"));
-                    int enabledCnt = (int) toLongPrimitive(getIgnoreCase(row, "enabled_cnt"));
-                    long verSum = toLongPrimitive(getIgnoreCase(row, "ver_sum"));
-                    Object maxUpd = getIgnoreCase(row, "max_upd");
-                    jobCountsByProject.put(pid, new int[]{totalCnt, enabledCnt});
-                    jobFingerprintByProject.put(pid,
-                            totalCnt + "|" + enabledCnt + "|" + verSum + "|" + normalizeTimestampFingerprint(maxUpd));
+        // Stage 2 (1 RTT): parallel GROUP BY queries for job counts/fingerprints, batch run aggregates, and active runs
+        CompletableFuture<List<Map<String, Object>>> jobStatsFuture = supplyQuery(() -> {
+            List<Map<String, Object>> merged = new ArrayList<Map<String, Object>>();
+            for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                List<Map<String, Object>> part = jobMapper.selectMaps(
+                        new QueryWrapper<MigMappingJob>()
+                                .select("project_id, COUNT(*) AS total_cnt, "
+                                        + "SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_cnt, "
+                                        + "SUM(COALESCE(version, 0)) AS ver_sum, "
+                                        + "MAX(updated_at) AS max_upd")
+                                .in("project_id", chunk)
+                                .groupBy("project_id"));
+                if (part != null) {
+                    merged.addAll(part);
                 }
             }
+            return merged;
+        });
+
+        CompletableFuture<List<Map<String, Object>>> batchAggFuture = supplyQuery(() -> {
+            List<Map<String, Object>> merged = new ArrayList<Map<String, Object>>();
+            for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                List<Map<String, Object>> part = batchMapper.selectMaps(
+                        new QueryWrapper<MigExecBatch>()
+                                .select("project_id, COUNT(*) AS run_cnt, MAX(id) AS latest_id")
+                                .in("project_id", chunk)
+                                .groupBy("project_id"));
+                if (part != null) {
+                    merged.addAll(part);
+                }
+            }
+            return merged;
+        });
+
+        CompletableFuture<List<MigExecBatch>> activeRunsFuture = supplyQuery(() -> {
+            List<MigExecBatch> merged = new ArrayList<MigExecBatch>();
+            for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                List<MigExecBatch> part = batchMapper.selectList(
+                        new LambdaQueryWrapper<MigExecBatch>()
+                                .select(MigExecBatch::getId)
+                                .in(MigExecBatch::getProjectId, chunk)
+                                .in(MigExecBatch::getStatus, ACTIVE_RUN_STATUSES));
+                if (part != null) {
+                    merged.addAll(part);
+                }
+            }
+            return merged;
+        });
+
+        List<Map<String, Object>> allJobStats = awaitFuture(jobStatsFuture);
+        List<Map<String, Object>> allBatchAggRows = awaitFuture(batchAggFuture);
+        List<MigExecBatch> allActiveRuns = awaitFuture(activeRunsFuture);
+
+        Map<Long, int[]> jobCountsByProject = new HashMap<Long, int[]>();
+        final Map<Long, String> jobFingerprintByProject = new HashMap<Long, String>();
+        for (Map<String, Object> row : allJobStats) {
+            Long pid = toLong(getIgnoreCase(row, "project_id"));
+            if (pid == null || !activeProjectIdSet.contains(pid)) continue;
+            int totalCnt = (int) toLongPrimitive(getIgnoreCase(row, "total_cnt"));
+            int enabledCnt = (int) toLongPrimitive(getIgnoreCase(row, "enabled_cnt"));
+            long verSum = toLongPrimitive(getIgnoreCase(row, "ver_sum"));
+            Object maxUpd = getIgnoreCase(row, "max_upd");
+            jobCountsByProject.put(pid, new int[]{totalCnt, enabledCnt});
+            jobFingerprintByProject.put(pid,
+                    totalCnt + "|" + enabledCnt + "|" + verSum + "|" + normalizeTimestampFingerprint(maxUpd));
         }
 
-        // Incremental asset summary cache refresh (only parses CLOB dsl_json for projects whose fingerprint changed)
-        Map<Long, ProjectAssetSummary> assetByProject = resolveProjectAssetSummaries(
-                storeKey, projects, activeProjectIdSet, jobFingerprintByProject, startEpoch);
-
-        // 2. Aggregate run count & latest batch ID per active project via GROUP BY (excludes soft-deleted projects)
         Map<Long, Integer> runCountByProject = new HashMap<Long, Integer>();
         LinkedHashSet<Long> targetBatchIds = new LinkedHashSet<Long>();
         int totalRunCount = 0;
-        for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-            List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-            List<Map<String, Object>> batchAggRows = batchMapper.selectMaps(
-                    new QueryWrapper<MigExecBatch>()
-                            .select("project_id, COUNT(*) AS run_cnt, MAX(id) AS latest_id")
-                            .in("project_id", chunk)
-                            .groupBy("project_id"));
-            if (batchAggRows != null) {
-                for (Map<String, Object> row : batchAggRows) {
-                    Long pid = toLong(getIgnoreCase(row, "project_id"));
-                    if (pid == null || !activeProjectIdSet.contains(pid)) continue;
-                    int cnt = (int) toLongPrimitive(getIgnoreCase(row, "run_cnt"));
-                    runCountByProject.put(pid, cnt);
-                    totalRunCount += cnt;
-                    Long latestId = toLong(getIgnoreCase(row, "latest_id"));
-                    if (latestId != null) {
-                        targetBatchIds.add(latestId);
-                    }
-                }
+        for (Map<String, Object> row : allBatchAggRows) {
+            Long pid = toLong(getIgnoreCase(row, "project_id"));
+            if (pid == null || !activeProjectIdSet.contains(pid)) continue;
+            int cnt = (int) toLongPrimitive(getIgnoreCase(row, "run_cnt"));
+            runCountByProject.put(pid, cnt);
+            totalRunCount += cnt;
+            Long latestId = toLong(getIgnoreCase(row, "latest_id"));
+            if (latestId != null) {
+                targetBatchIds.add(latestId);
+            }
+        }
+        for (MigExecBatch rb : allActiveRuns) {
+            if (rb != null && rb.getId() != null) {
+                targetBatchIds.add(rb.getId());
             }
         }
 
-        // Also pin any actively RUNNING or PENDING batch belonging to active projects
-        for (int i = 0; i < activeProjectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-            List<Long> chunk = activeProjectIds.subList(i, Math.min(activeProjectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-            List<MigExecBatch> activeRuns = batchMapper.selectList(
-                    new LambdaQueryWrapper<MigExecBatch>()
-                            .select(MigExecBatch::getId)
-                            .in(MigExecBatch::getProjectId, chunk)
-                            .in(MigExecBatch::getStatus, ACTIVE_RUN_STATUSES));
-            if (activeRuns != null) {
-                for (MigExecBatch rb : activeRuns) {
-                    if (rb != null && rb.getId() != null) {
-                        targetBatchIds.add(rb.getId());
-                    }
-                }
-            }
-        }
+        final List<Long> targetBatchIdList = new ArrayList<Long>(targetBatchIds);
 
-        Map<Long, MigExecBatch> latestRunByProject = new HashMap<Long, MigExecBatch>();
-        if (!targetBatchIds.isEmpty()) {
-            List<Long> idList = new ArrayList<Long>(targetBatchIds);
-            List<MigExecBatch> fetchedRuns = new ArrayList<MigExecBatch>(idList.size());
-            for (int i = 0; i < idList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = idList.subList(i, Math.min(idList.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<MigExecBatch> part = batchMapper.selectList(
-                        new LambdaQueryWrapper<MigExecBatch>()
-                                .select(MigExecBatch.class, info ->
-                                        !"selected_jobs_json".equalsIgnoreCase(info.getColumn())
-                                                && !"idmap_dir".equalsIgnoreCase(info.getColumn()))
-                                .in(MigExecBatch::getId, chunk)
-                                .orderByDesc(MigExecBatch::getCreatedAt, MigExecBatch::getId));
-                if (part != null) {
-                    fetchedRuns.addAll(part);
-                }
-            }
-            for (MigExecBatch run : fetchedRuns) {
-                if (run == null || run.getProjectId() == null || !activeProjectIdSet.contains(run.getProjectId())) {
-                    continue;
-                }
-                Long pid = run.getProjectId();
-                MigExecBatch cur = latestRunByProject.get(pid);
-                if (cur == null || shouldPreferRun(run, cur)) {
-                    latestRunByProject.put(pid, run);
-                }
-            }
-        }
+        // Stage 3 (1 RTT): parallel incremental asset summary refresh + batch details + dirty counts + verify reports + full verify
+        CompletableFuture<Map<Long, ProjectAssetSummary>> assetFuture = supplyQuery(() ->
+                resolveProjectAssetSummaries(storeKey, projects, activeProjectIdSet, jobFingerprintByProject, startEpoch));
 
-        // 3. Single GROUP BY query for UNFIXED dirty record counts on latest runs of active projects only
-        List<Long> latestRunIds = new ArrayList<Long>(latestRunByProject.size());
-        for (MigExecBatch run : latestRunByProject.values()) {
-            if (run != null && run.getId() != null) {
-                latestRunIds.add(run.getId());
-            }
-        }
-        Map<Long, Long> pendingDirtyByRun = new HashMap<Long, Long>();
-        if (!latestRunIds.isEmpty()) {
-            for (int i = 0; i < latestRunIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = latestRunIds.subList(i, Math.min(latestRunIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<Map<String, Object>> dirtyStats = dirtyMapper.selectMaps(
-                        new QueryWrapper<MigDirtyRecord>()
-                                .select("batch_id, COUNT(*) AS cnt")
-                                .in("batch_id", chunk)
-                                .eq("fix_status", "UNFIXED")
-                                .groupBy("batch_id"));
-                if (dirtyStats != null) {
-                    for (Map<String, Object> row : dirtyStats) {
-                        Long bid = toLong(getIgnoreCase(row, "batch_id"));
-                        if (bid != null) {
-                            pendingDirtyByRun.put(bid, toLongPrimitive(getIgnoreCase(row, "cnt")));
+        CompletableFuture<Map<Long, MigExecBatch>> latestRunsFuture = targetBatchIdList.isEmpty()
+                ? CompletableFuture.completedFuture(Collections.<Long, MigExecBatch>emptyMap())
+                : supplyQuery(() -> {
+                    List<MigExecBatch> fetchedRuns = new ArrayList<MigExecBatch>(targetBatchIdList.size());
+                    for (int i = 0; i < targetBatchIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = targetBatchIdList.subList(i, Math.min(targetBatchIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<MigExecBatch> part = batchMapper.selectList(
+                                new LambdaQueryWrapper<MigExecBatch>()
+                                        .select(MigExecBatch.class, info ->
+                                                !"selected_jobs_json".equalsIgnoreCase(info.getColumn())
+                                                        && !"idmap_dir".equalsIgnoreCase(info.getColumn()))
+                                        .in(MigExecBatch::getId, chunk)
+                                        .orderByDesc(MigExecBatch::getCreatedAt, MigExecBatch::getId));
+                        if (part != null) {
+                            fetchedRuns.addAll(part);
                         }
                     }
-                }
-            }
-        }
+                    Map<Long, MigExecBatch> map = new HashMap<Long, MigExecBatch>();
+                    for (MigExecBatch run : fetchedRuns) {
+                        if (run == null || run.getProjectId() == null || !activeProjectIdSet.contains(run.getProjectId())) {
+                            continue;
+                        }
+                        Long pid = run.getProjectId();
+                        MigExecBatch cur = map.get(pid);
+                        if (cur == null || shouldPreferRun(run, cur)) {
+                            map.put(pid, run);
+                        }
+                    }
+                    return map;
+                });
 
-        // 3b. Single GROUP BY query for MigVerifyReport on latest runs + latest MigFullVerifyRun per project (ZERO N+1)
-        Map<Long, int[]> verifyReportByRun = new HashMap<Long, int[]>();
-        if (!latestRunIds.isEmpty() && verifyReportMapper != null) {
-            for (int i = 0; i < latestRunIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = latestRunIds.subList(i, Math.min(latestRunIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<Map<String, Object>> vrStats = verifyReportMapper.selectMaps(
-                        new QueryWrapper<MigVerifyReport>()
-                                .select("batch_id, COUNT(*) AS total_cnt, SUM(CASE WHEN passed = 1 THEN 1 ELSE 0 END) AS pass_cnt")
-                                .in("batch_id", chunk)
-                                .groupBy("batch_id"));
-                if (vrStats != null) {
-                    for (Map<String, Object> row : vrStats) {
-                        Long bid = toLong(getIgnoreCase(row, "batch_id"));
-                        if (bid != null) {
-                            verifyReportByRun.put(bid, new int[]{
-                                    (int) toLongPrimitive(getIgnoreCase(row, "total_cnt")),
-                                    (int) toLongPrimitive(getIgnoreCase(row, "pass_cnt"))
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Map<Long, MigFullVerifyRun> latestFullVerifyByBatch = new HashMap<Long, MigFullVerifyRun>();
-        if (!latestRunIds.isEmpty() && fullVerifyRunMapper != null) {
-            LinkedHashSet<Long> latestFvIds = new LinkedHashSet<Long>();
-            for (int i = 0; i < latestRunIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = latestRunIds.subList(i, Math.min(latestRunIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<Map<String, Object>> fvAgg = fullVerifyRunMapper.selectMaps(
-                        new QueryWrapper<MigFullVerifyRun>()
-                                .select("batch_id, MAX(id) AS latest_id")
-                                .in("batch_id", chunk)
-                                .in("status", TERMINAL_FULL_VERIFY_STATUSES)
-                                .groupBy("batch_id"));
-                if (fvAgg != null) {
-                    for (Map<String, Object> row : fvAgg) {
-                        Long fvId = toLong(getIgnoreCase(row, "latest_id"));
-                        if (fvId != null) {
-                            latestFvIds.add(fvId);
-                        }
-                    }
-                }
-            }
-            if (!latestFvIds.isEmpty()) {
-                List<Long> fvIdList = new ArrayList<Long>(latestFvIds);
-                for (int i = 0; i < fvIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                    List<Long> chunk = fvIdList.subList(i, Math.min(fvIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                    List<MigFullVerifyRun> fvRuns = fullVerifyRunMapper.selectList(
-                            new LambdaQueryWrapper<MigFullVerifyRun>()
-                                    .select(MigFullVerifyRun::getId, MigFullVerifyRun::getProjectId,
-                                            MigFullVerifyRun::getBatchId, MigFullVerifyRun::getStatus,
-                                            MigFullVerifyRun::getTableTotal, MigFullVerifyRun::getTablePassed,
-                                            MigFullVerifyRun::getTableDiff, MigFullVerifyRun::getTableFailed,
-                                            MigFullVerifyRun::getDiffRows)
-                                    .in(MigFullVerifyRun::getId, chunk));
-                    if (fvRuns != null) {
-                        for (MigFullVerifyRun fv : fvRuns) {
-                            if (fv != null && fv.getBatchId() != null) {
-                                latestFullVerifyByBatch.put(fv.getBatchId(), fv);
+        CompletableFuture<Map<Long, Long>> dirtyFuture = targetBatchIdList.isEmpty()
+                ? CompletableFuture.completedFuture(Collections.<Long, Long>emptyMap())
+                : supplyQuery(() -> {
+                    Map<Long, Long> map = new HashMap<Long, Long>();
+                    for (int i = 0; i < targetBatchIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = targetBatchIdList.subList(i, Math.min(targetBatchIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<Map<String, Object>> dirtyStats = dirtyMapper.selectMaps(
+                                new QueryWrapper<MigDirtyRecord>()
+                                        .select("batch_id, COUNT(*) AS cnt")
+                                        .in("batch_id", chunk)
+                                        .eq("fix_status", "UNFIXED")
+                                        .groupBy("batch_id"));
+                        if (dirtyStats != null) {
+                            for (Map<String, Object> row : dirtyStats) {
+                                Long bid = toLong(getIgnoreCase(row, "batch_id"));
+                                if (bid != null) {
+                                    map.put(bid, toLongPrimitive(getIgnoreCase(row, "cnt")));
+                                }
                             }
                         }
                     }
-                }
-            }
-        }
+                    return map;
+                });
+
+        CompletableFuture<Map<Long, int[]>> verifyReportFuture = (targetBatchIdList.isEmpty() || verifyReportMapper == null)
+                ? CompletableFuture.completedFuture(Collections.<Long, int[]>emptyMap())
+                : supplyQuery(() -> {
+                    Map<Long, int[]> map = new HashMap<Long, int[]>();
+                    for (int i = 0; i < targetBatchIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = targetBatchIdList.subList(i, Math.min(targetBatchIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<Map<String, Object>> vrStats = verifyReportMapper.selectMaps(
+                                new QueryWrapper<MigVerifyReport>()
+                                        .select("batch_id, COUNT(*) AS total_cnt, SUM(CASE WHEN passed = 1 THEN 1 ELSE 0 END) AS pass_cnt")
+                                        .in("batch_id", chunk)
+                                        .groupBy("batch_id"));
+                        if (vrStats != null) {
+                            for (Map<String, Object> row : vrStats) {
+                                Long bid = toLong(getIgnoreCase(row, "batch_id"));
+                                if (bid != null) {
+                                    map.put(bid, new int[]{
+                                            (int) toLongPrimitive(getIgnoreCase(row, "total_cnt")),
+                                            (int) toLongPrimitive(getIgnoreCase(row, "pass_cnt"))
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    return map;
+                });
+
+        CompletableFuture<Map<Long, MigFullVerifyRun>> fullVerifyFuture = (targetBatchIdList.isEmpty() || fullVerifyRunMapper == null)
+                ? CompletableFuture.completedFuture(Collections.<Long, MigFullVerifyRun>emptyMap())
+                : supplyQuery(() -> {
+                    LinkedHashSet<Long> latestFvIds = new LinkedHashSet<Long>();
+                    for (int i = 0; i < targetBatchIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = targetBatchIdList.subList(i, Math.min(targetBatchIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<Map<String, Object>> fvAgg = fullVerifyRunMapper.selectMaps(
+                                new QueryWrapper<MigFullVerifyRun>()
+                                        .select("batch_id, MAX(id) AS latest_id")
+                                        .in("batch_id", chunk)
+                                        .in("status", TERMINAL_FULL_VERIFY_STATUSES)
+                                        .groupBy("batch_id"));
+                        if (fvAgg != null) {
+                            for (Map<String, Object> row : fvAgg) {
+                                Long fvId = toLong(getIgnoreCase(row, "latest_id"));
+                                if (fvId != null) {
+                                    latestFvIds.add(fvId);
+                                }
+                            }
+                        }
+                    }
+                    Map<Long, MigFullVerifyRun> map = new HashMap<Long, MigFullVerifyRun>();
+                    if (!latestFvIds.isEmpty()) {
+                        List<Long> fvIdList = new ArrayList<Long>(latestFvIds);
+                        for (int i = 0; i < fvIdList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                            List<Long> chunk = fvIdList.subList(i, Math.min(fvIdList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                            List<MigFullVerifyRun> fvRuns = fullVerifyRunMapper.selectList(
+                                    new LambdaQueryWrapper<MigFullVerifyRun>()
+                                            .select(MigFullVerifyRun::getId, MigFullVerifyRun::getProjectId,
+                                                    MigFullVerifyRun::getBatchId, MigFullVerifyRun::getStatus,
+                                                    MigFullVerifyRun::getTableTotal, MigFullVerifyRun::getTablePassed,
+                                                    MigFullVerifyRun::getTableDiff, MigFullVerifyRun::getTableFailed,
+                                                    MigFullVerifyRun::getDiffRows)
+                                            .in(MigFullVerifyRun::getId, chunk));
+                            if (fvRuns != null) {
+                                for (MigFullVerifyRun fv : fvRuns) {
+                                    if (fv != null && fv.getBatchId() != null) {
+                                        map.put(fv.getBatchId(), fv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return map;
+                });
+
+        Map<Long, ProjectAssetSummary> assetByProject = awaitFuture(assetFuture);
+        Map<Long, MigExecBatch> latestRunByProject = awaitFuture(latestRunsFuture);
+        Map<Long, Long> pendingDirtyByRun = awaitFuture(dirtyFuture);
+        Map<Long, int[]> verifyReportByRun = awaitFuture(verifyReportFuture);
+        Map<Long, MigFullVerifyRun> latestFullVerifyByBatch = awaitFuture(fullVerifyFuture);
 
         OverviewSummary summary = new OverviewSummary();
         summary.setTotalBatches(projects.size());

@@ -370,15 +370,24 @@ interface DomainBucket {
   segBlocked: number;
 }
 
+interface CachedOverviewSnapshot {
+  data: OverviewProgressPayload;
+  refreshedAt: string;
+  clockOffsetMs: number;
+}
+
+// Module-level SWR snapshot so revisiting OverviewMonitorPage renders instantaneously with zero spinner flash
+let lastOverviewSnapshot: CachedOverviewSnapshot | null = null;
+
 export default function OverviewMonitorPage() {
   const navigate = useNavigate();
-  const [data, setData] = useState<OverviewProgressPayload | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [data, setData] = useState<OverviewProgressPayload | null>(() => lastOverviewSnapshot?.data ?? null);
+  const [loading, setLoading] = useState<boolean>(() => lastOverviewSnapshot === null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<string>('');
-  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string>(() => lastOverviewSnapshot?.refreshedAt ?? '');
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(() => lastOverviewSnapshot?.clockOffsetMs ?? 0);
   const [presentationMode, setPresentationMode] = useState<boolean>(false);
 
   // Interactive Cross-Filtering State
@@ -404,9 +413,11 @@ export default function OverviewMonitorPage() {
     };
   }, []);
 
-  const fetchOverview = useCallback(async (silent = false) => {
+  const fetchOverview = useCallback(async (opts?: { silent?: boolean; forceRefresh?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    const forceRefresh = Boolean(opts?.forceRefresh);
     if (inFlightRef.current) {
-      if (!silent) {
+      if (forceRefresh) {
         pendingForceRefreshRef.current = true;
         if (mountedRef.current) setRefreshing(true);
       }
@@ -417,20 +428,26 @@ export default function OverviewMonitorPage() {
     abortControllerRef.current = controller;
     if (!silent && mountedRef.current) setRefreshing(true);
     try {
-      const res = await api.getOverviewBatchesProgress(!silent);
+      const res = await api.getOverviewBatchesProgress(forceRefresh);
       if (!mountedRef.current || controller.signal.aborted) return;
+      const serverMs = parseTsMs(res?.summary?.serverTime);
+      const nextOffset = serverMs !== null ? serverMs - Date.now() : (lastOverviewSnapshot?.clockOffsetMs ?? 0);
+      const now = new Date();
+      const refreshedAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(
+        2,
+        '0'
+      )}:${String(now.getSeconds()).padStart(2, '0')}`;
+      lastOverviewSnapshot = {
+        data: res,
+        refreshedAt,
+        clockOffsetMs: nextOffset,
+      };
       setData(res);
       setLoadError(null);
-      const serverMs = parseTsMs(res?.summary?.serverTime);
       if (serverMs !== null) {
-        setServerClockOffsetMs(serverMs - Date.now());
+        setServerClockOffsetMs(nextOffset);
       }
-      const now = new Date();
-      setLastRefreshedAt(
-        `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(
-          now.getSeconds()
-        ).padStart(2, '0')}`
-      );
+      setLastRefreshedAt(refreshedAt);
     } catch (e: unknown) {
       if (!mountedRef.current || controller.signal.aborted) return;
       const errMsg = e instanceof Error ? e.message : '加载迁移总览监控失败';
@@ -445,7 +462,7 @@ export default function OverviewMonitorPage() {
       }
       if (pendingForceRefreshRef.current && mountedRef.current && !controller.signal.aborted) {
         pendingForceRefreshRef.current = false;
-        void fetchOverview(false);
+        void fetchOverview({ silent: false, forceRefresh: true });
       } else if (!silent && mountedRef.current) {
         setRefreshing(false);
       }
@@ -453,7 +470,7 @@ export default function OverviewMonitorPage() {
   }, []);
 
   useEffect(() => {
-    void fetchOverview(false);
+    void fetchOverview({ silent: lastOverviewSnapshot !== null, forceRefresh: false });
   }, [fetchOverview]);
 
   const hasRunning = Boolean(data?.summary?.hasRunning);
@@ -463,12 +480,12 @@ export default function OverviewMonitorPage() {
     const intervalMs = hasRunning ? 4000 : 15000;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void fetchOverview(true);
+        void fetchOverview({ silent: true, forceRefresh: false });
       }
     }, intervalMs);
     const onVisibilityChange = () => {
       if (!document.hidden) {
-        void fetchOverview(true);
+        void fetchOverview({ silent: true, forceRefresh: false });
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1200,7 +1217,11 @@ export default function OverviewMonitorPage() {
               title="迁移总览数据加载失败"
               subTitle={loadError}
               extra={
-                <Button type="primary" loading={refreshing} onClick={() => void fetchOverview(false)}>
+                <Button
+                  type="primary"
+                  loading={refreshing}
+                  onClick={() => void fetchOverview({ silent: false, forceRefresh: true })}
+                >
                   重新加载
                 </Button>
               }
@@ -1302,7 +1323,7 @@ export default function OverviewMonitorPage() {
                   size="small"
                   icon={<RefreshCw size={13} strokeWidth={1.85} />}
                   loading={refreshing}
-                  onClick={() => void fetchOverview(false)}
+                  onClick={() => void fetchOverview({ silent: false, forceRefresh: true })}
                 >
                   刷新
                 </Button>
@@ -1331,7 +1352,7 @@ export default function OverviewMonitorPage() {
                   size="small"
                   icon={<RefreshCw size={13} strokeWidth={1.85} />}
                   loading={refreshing}
-                  onClick={() => void fetchOverview(false)}
+                  onClick={() => void fetchOverview({ silent: false, forceRefresh: true })}
                 >
                   刷新数据
                 </Button>
