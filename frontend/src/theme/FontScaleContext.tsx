@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { ConfigProvider, Tooltip } from 'antd';
+import { App as AntdApp, ConfigProvider, Tooltip } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { ALargeSmall } from 'lucide-react';
 import {
@@ -52,7 +52,7 @@ export function FontScaleProvider({ children }: { children: React.ReactNode }) {
   return (
     <FontScaleContext.Provider value={value}>
       <ConfigProvider locale={zhCN} theme={theme}>
-        {children}
+        <AntdApp style={{ height: '100%' }}>{children}</AntdApp>
       </ConfigProvider>
     </FontScaleContext.Provider>
   );

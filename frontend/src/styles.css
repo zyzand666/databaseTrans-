@@ -12,6 +12,7 @@
   --border-subtle: #e8ecf4;
   --border-strong: #c2cad8;
   --border-input: #c5cedd;
+  --border-input-hover: #6366f1;
 
   --text-primary: #0f172a;
   --text-secondary: #334155;
@@ -57,6 +58,13 @@
   --status-violet-border: #ddd6fe;
   --status-violet-text: #6d28d9;
 
+  --pool-idle-bar: #93c5fd;
+
+  --z-sticky: 20;
+  --z-floating: 950;
+  --z-popover: 1160;
+  --z-overlay: 1250;
+
   --terminal-bg: #09090b;
   --terminal-border: #27272a;
   --terminal-fg: #e4e4e7;
@@ -83,6 +91,7 @@
   --fs-lg: 20px;
   --fs-xl: 24px;
   --fs-kpi: 30px;
+  --fs-kpi-compact: 22px;
   --ctrl-h: 38px;
   --ctrl-h-sm: 32px;
   --header-h: 58px;
@@ -97,6 +106,7 @@
   --fs-lg: 18px;
   --fs-xl: 22px;
   --fs-kpi: 26px;
+  --fs-kpi-compact: 20px;
   --ctrl-h: 36px;
   --ctrl-h-sm: 30px;
   --header-h: 56px;
@@ -111,6 +121,7 @@
   --fs-lg: 20px;
   --fs-xl: 24px;
   --fs-kpi: 30px;
+  --fs-kpi-compact: 22px;
   --ctrl-h: 38px;
   --ctrl-h-sm: 32px;
   --header-h: 58px;
@@ -125,6 +136,7 @@
   --fs-lg: 22px;
   --fs-xl: 26px;
   --fs-kpi: 34px;
+  --fs-kpi-compact: 24px;
   --ctrl-h: 42px;
   --ctrl-h-sm: 36px;
   --header-h: 62px;
@@ -181,6 +193,11 @@ body,
 .geist-shell {
   min-height: 100vh;
   background: var(--bg-canvas);
+  --sider-w: 244px;
+}
+
+.geist-shell:has(> .geist-sider.ant-layout-sider-collapsed) {
+  --sider-w: 64px;
 }
 
 .geist-sider {
@@ -189,7 +206,7 @@ body,
   position: sticky !important;
   top: 0;
   height: 100vh;
-  z-index: 20;
+  z-index: var(--z-sticky);
 }
 
 .geist-sider .ant-layout-sider-children {
@@ -197,10 +214,20 @@ body,
   flex-direction: column;
   justify-content: space-between;
   height: 100%;
+  overflow: hidden;
+}
+
+.geist-sider .ant-layout-sider-children > div:not(.geist-sider-footer):not(.geist-logo) {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .geist-logo {
   height: var(--header-h);
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -292,6 +319,9 @@ body,
 
 .geist-nav-section {
   padding: 14px 10px 8px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .geist-nav-label {
@@ -351,6 +381,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .geist-engine-card {
@@ -719,6 +750,7 @@ body,
 .geist-dot-amber { background: var(--status-amber); }
 .geist-dot-red { background: var(--status-red); }
 .geist-dot-violet { background: var(--status-violet); }
+.geist-dot-indigo { background: var(--brand-primary); }
 
 .geist-kpi-value {
   font-size: var(--fs-kpi);
@@ -733,6 +765,7 @@ body,
 .geist-val-red { color: var(--status-red-text); }
 .geist-val-blue { color: var(--accent-blue-text); }
 .geist-val-amber { color: var(--status-amber-text); }
+.geist-val-indigo { color: var(--brand-text); }
 
 .geist-kpi-sub {
   font-size: var(--fs-xs);
@@ -741,6 +774,52 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Compact KPI Variant (drawers & workspace tabs: ~62-68px height at 1080p) */
+.geist-kpi-grid.is-compact {
+  gap: 10px;
+  margin-bottom: 10px;
+  --fs-kpi: var(--fs-kpi-compact);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-card,
+.geist-kpi-card.is-compact {
+  padding: 9px 12px;
+  --fs-kpi: var(--fs-kpi-compact);
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-head,
+.geist-kpi-card.is-compact .geist-kpi-head {
+  margin-bottom: 4px;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-label,
+.geist-kpi-card.is-compact .geist-kpi-label {
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-body,
+.geist-kpi-card.is-compact .geist-kpi-body {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-value,
+.geist-kpi-card.is-compact .geist-kpi-value {
+  flex-shrink: 0;
+}
+
+.geist-kpi-grid.is-compact .geist-kpi-sub,
+.geist-kpi-card.is-compact .geist-kpi-sub {
+  margin-top: 0;
+  font-size: var(--fs-2xs);
+  min-width: 0;
+  text-align: right;
 }
 
 /* Status Pills (Restrained shadcn badges) */
@@ -791,6 +870,12 @@ body,
   background: var(--status-violet-soft);
   border-color: var(--status-violet-border);
   color: var(--status-violet-text);
+}
+
+.geist-pill-indigo {
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand-text);
 }
 
 .geist-pill-dot {
@@ -917,7 +1002,7 @@ body,
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
-  margin-bottom: 16px;
+  margin-bottom: 10px;
 }
 
 @media (max-width: 1200px) {
@@ -936,7 +1021,7 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 8px 12px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
@@ -961,8 +1046,8 @@ body,
 }
 
 .geist-step-num {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
@@ -989,16 +1074,17 @@ body,
 }
 
 .geist-step-title {
-  font-size: var(--fs-base);
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--text-primary);
-  line-height: 1.3;
+  line-height: 1.25;
 }
 
 .geist-step-desc {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-2xs);
   color: var(--text-muted);
-  margin-top: 2px;
+  margin-top: 1px;
+  line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1059,9 +1145,23 @@ body,
   .monitor-split-sidebar {
     width: 296px;
   }
+}
 
+@media (max-width: 1200px) and (min-width: 1161px) {
+  .geist-kpi-grid.monitor-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1160px) {
   .monitor-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+
+@media (max-width: 576px) {
+  .monitor-kpi-grid {
+    grid-template-columns: 1fr !important;
   }
 }
 
@@ -1119,7 +1219,7 @@ body,
 .dag-node-run-btn:hover:not(:disabled) {
   background: var(--brand-primary);
   border-color: var(--brand-primary);
-  color: #fafafa;
+  color: #ffffff;
 }
 
 .dag-node-run-btn:disabled {
@@ -1313,7 +1413,7 @@ button.shard-cell {
 .editor-topbar {
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: var(--z-sticky);
   flex-shrink: 0;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(8px);
@@ -2330,7 +2430,20 @@ button.shard-cell {
 }
 
 /* Inner input/textarea inside affix wrapper & InputNumber inner input stay transparent & borderless */
-.ant-input-affix-wrapper > input.ant-input,
+.ant-input-affix-wrapper > input.ant-input {
+  height: 100% !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.ant-input-number .ant-input-number-input {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  font-variant-numeric: tabular-nums;
+}
+
 .ant-input-affix-wrapper > input.ant-input:hover,
 .ant-input-affix-wrapper > input.ant-input:focus,
 .ant-input-affix-wrapper > input.ant-input.ant-input-focused,
@@ -2338,7 +2451,6 @@ button.shard-cell {
 .ant-input-affix-wrapper > textarea.ant-input:hover,
 .ant-input-affix-wrapper > textarea.ant-input:focus,
 .ant-input-affix-wrapper > textarea.ant-input.ant-input-focused,
-.ant-input-number .ant-input-number-input,
 .ant-input-number .ant-input-number-input:hover,
 .ant-input-number .ant-input-number-input:focus {
   background: transparent !important;
@@ -2495,7 +2607,7 @@ button.shard-cell {
   border-radius: 11px !important;
   background-color: #ffffff !important;
   border: 1px solid var(--border-default) !important;
-  box-shadow: 0 14px 36px -8px rgba(9, 9, 11, 0.14), 0 2px 6px rgba(9, 9, 11, 0.05) !important;
+  box-shadow: 0 14px 36px -8px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.05) !important;
 }
 
 .ant-select-dropdown .ant-select-item {
@@ -2509,7 +2621,7 @@ button.shard-cell {
 }
 
 .ant-select-dropdown .ant-select-item-option-active:not(.ant-select-item-option-disabled) {
-  background-color: #f4f4f5 !important;
+  background-color: var(--bg-hover) !important;
 }
 
 .ant-select-dropdown .ant-select-item-option-selected:not(.ant-select-item-option-disabled) {
@@ -2532,11 +2644,7 @@ button.shard-cell {
   color: #1d4ed8 !important;
 }
 
-/* InputNumber Enhanced Stepper Handle & Tabular Numbers */
-.ant-input-number .ant-input-number-input {
-  font-variant-numeric: tabular-nums;
-}
-
+/* InputNumber Enhanced Stepper Handle */
 .ant-input-number .ant-input-number-handler-wrap {
   opacity: 0.72;
   background: transparent;
@@ -2705,10 +2813,6 @@ button.shard-cell {
 
 .ant-input-textarea-show-count {
   margin-bottom: 20px;
-}
-
-.ant-input-affix-wrapper > input.ant-input {
-  height: 100% !important;
 }
 
 .ant-input-number:not(.ant-input-number-sm):not(.ant-input-number-lg) {
@@ -3458,7 +3562,7 @@ button.shard-cell {
 
 /* CodeMirror 6 Autocomplete Popup (Mounted on document.body) */
 .cm-tooltip {
-  z-index: 1150 !important;
+  z-index: var(--z-popover) !important;
   border: 1px solid var(--border-default) !important;
   background: var(--bg-surface) !important;
   border-radius: var(--radius-md) !important;
@@ -4127,7 +4231,7 @@ button.shard-cell {
   left: 50%;
   bottom: 22px;
   transform: translateX(-50%);
-  z-index: 950;
+  z-index: var(--z-floating);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -4156,7 +4260,7 @@ button.shard-cell {
   border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(255, 255, 255, 0.08);
-  color: #fafafa;
+  color: #f8fafc;
   font-size: var(--fs-xs);
   font-weight: 500;
   cursor: pointer;
@@ -4376,7 +4480,7 @@ button.shard-cell {
   flex: 1 1 0;
   min-height: 240px;
   background-color: var(--bg-canvas);
-  background-image: radial-gradient(#d4d4d8 1px, transparent 1px);
+  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
   background-size: 16px 16px;
   overflow: hidden;
   user-select: none;
@@ -5528,7 +5632,7 @@ button.shard-cell {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
@@ -5654,7 +5758,7 @@ button.shard-cell {
 }
 
 .settings-row:hover {
-  background: rgba(250, 250, 250, 0.7);
+  background: rgba(244, 246, 250, 0.75);
 }
 
 .settings-row.is-modified {
@@ -5721,14 +5825,14 @@ button.shard-cell {
   text-decoration: underline;
 }
 
-/* Sticky Floating Save / Diff Bar */
+/* Sticky Floating Save / Diff Bar (centered within main content pane, clear of sidebar) */
 .settings-save-bar {
   position: fixed;
-  left: 50%;
+  left: calc(50% + var(--sider-w, 244px) / 2);
   bottom: 22px;
   transform: translateX(-50%);
-  z-index: 950;
-  width: min(680px, calc(100vw - 32px));
+  z-index: var(--z-floating);
+  width: min(680px, calc(100vw - var(--sider-w, 244px) - 32px));
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -5881,26 +5985,26 @@ button.shard-cell {
   display: flex;
   align-items: stretch;
   width: 100%;
-  min-height: 28px;
-  border-radius: 6px;
-  border: 1px solid #c5cedd;
+  min-height: var(--ctrl-h-sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-input);
   background: var(--bg-surface);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  box-shadow: var(--shadow-input);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .sql-clause-shell:hover {
-  border-color: #6366f1;
+  border-color: var(--border-input-hover);
 }
 
 .sql-clause-shell:focus-within {
-  border-color: #4f46e5;
+  border-color: var(--brand-primary);
   box-shadow: 0 0 0 3.5px rgba(79, 70, 229, 0.16);
 }
 
 .sql-clause-shell.is-disabled {
   background: var(--bg-subtle);
-  border-color: #e2e8f0;
+  border-color: var(--border-default);
   box-shadow: none;
   opacity: 0.78;
 }
@@ -5914,7 +6018,7 @@ button.shard-cell {
   border-right: 1px solid var(--border-default);
   border-radius: 5px 0 0 5px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   letter-spacing: 0.02em;
   user-select: none;
@@ -5954,7 +6058,7 @@ button.shard-cell {
   border-radius: 6px;
   background: var(--status-amber-soft, #fffbeb);
   border: 1px solid var(--status-amber-border, #fde68a);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   line-height: 1.45;
   display: flex;
   flex-direction: column;
@@ -6892,10 +6996,10 @@ button.shard-cell {
   width: 100%;
   min-height: var(--ctrl-h-sm);
   padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid #c5cedd;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-input);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-input);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -6906,8 +7010,8 @@ button.shard-cell {
 }
 
 .fm-light-box:hover {
-  border-color: #6366f1;
-  background: #ffffff;
+  border-color: var(--border-input-hover);
+  background: var(--bg-surface);
   box-shadow: 0 2px 6px rgba(79, 70, 229, 0.12);
 }
 
@@ -6916,7 +7020,7 @@ button.shard-cell {
 }
 
 .fm-light-box.fm-light-src:hover {
-  border-left-color: #6366f1;
+  border-left-color: var(--border-input-hover);
 }
 
 .fm-light-box.fm-light-tgt {
@@ -6939,13 +7043,13 @@ button.shard-cell {
 }
 
 .fm-light-box.fm-light-const {
-  background: #ffffff;
-  border-color: #c5cedd;
+  background: var(--bg-surface);
+  border-color: var(--border-input);
 }
 
 .fm-light-box.fm-light-const:hover {
-  background: #ffffff;
-  border-color: #6366f1;
+  background: var(--bg-surface);
+  border-color: var(--border-input-hover);
   box-shadow: 0 2px 6px rgba(79, 70, 229, 0.12);
 }
 
@@ -6962,13 +7066,13 @@ button.shard-cell {
 }
 
 .fm-light-expr {
-  background: #faf9ff;
-  border-color: #e4dff8;
+  background: var(--status-violet-soft);
+  border-color: var(--status-violet-border);
 }
 
 .fm-light-expr:hover {
-  border-color: #c4b5fd;
-  background: #f5f3ff;
+  border-color: var(--status-violet);
+  background: var(--status-violet-soft);
 }
 
 .fm-light-icon {
@@ -7208,7 +7312,7 @@ button.shard-cell {
 
 .fm-review-popover .ant-input-data-count {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   color: var(--text-subtle);
   line-height: 18px;
   bottom: -20px;
@@ -7244,7 +7348,7 @@ button.shard-cell {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   color: var(--text-subtle);
   flex-shrink: 0;
 }
@@ -7283,7 +7387,7 @@ button.shard-cell {
   border: 1px solid var(--border-default);
   background: var(--bg-canvas);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   line-height: 18px;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
@@ -7312,7 +7416,7 @@ button.shard-cell {
   padding: 0 5px;
   height: 18px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   font-weight: 550;
   line-height: 16px;
   flex-shrink: 0;
@@ -7436,7 +7540,7 @@ button.shard-cell {
   padding: 0 5px;
   border-radius: 999px;
   font-family: var(--font-sans);
-  font-size: 10.5px;
+  font-size: var(--fs-2xs);
   font-weight: 550;
   line-height: 16px;
   flex-shrink: 0;
@@ -8073,7 +8177,7 @@ button.shard-cell {
 
 /* Ensure Popconfirm always renders above AntD Tooltip (z-index 1200) so hover tooltips never occlude confirm buttons */
 .ant-popconfirm {
-  z-index: 1250 !important;
+  z-index: var(--z-overlay) !important;
 }
 
 .ssp-upgrade-bar {
@@ -8279,7 +8383,7 @@ button.shard-cell {
   align-items: center;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   font-weight: 500;
   line-height: 1.55;
   background: var(--brand-soft);
@@ -8296,7 +8400,7 @@ button.shard-cell {
   align-items: center;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--fs-2xs);
   font-weight: 600;
   line-height: 1.55;
   background: var(--status-red-soft);

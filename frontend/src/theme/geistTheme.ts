@@ -13,6 +13,8 @@ export interface FontScalePreset {
   heading3: number;
   cardHeader: number;
   cardHeaderSM: number;
+  cardHeaderHeight: number;
+  cardHeaderHeightSM: number;
   modalTitle: number;
   controlHeight: number;
   controlHeightSM: number;
@@ -34,6 +36,8 @@ export const FONT_SCALE_PRESETS: Record<FontScaleKey, FontScalePreset> = {
     heading3: 16,
     cardHeader: 15,
     cardHeaderSM: 14,
+    cardHeaderHeight: 44,
+    cardHeaderHeightSM: 40,
     modalTitle: 16,
     controlHeight: 36,
     controlHeightSM: 30,
@@ -53,6 +57,8 @@ export const FONT_SCALE_PRESETS: Record<FontScaleKey, FontScalePreset> = {
     heading3: 17,
     cardHeader: 16,
     cardHeaderSM: 15,
+    cardHeaderHeight: 48,
+    cardHeaderHeightSM: 44,
     modalTitle: 17,
     controlHeight: 38,
     controlHeightSM: 32,
@@ -72,6 +78,8 @@ export const FONT_SCALE_PRESETS: Record<FontScaleKey, FontScalePreset> = {
     heading3: 18,
     cardHeader: 17,
     cardHeaderSM: 16,
+    cardHeaderHeight: 52,
+    cardHeaderHeightSM: 48,
     modalTitle: 18,
     controlHeight: 42,
     controlHeightSM: 36,
@@ -129,10 +137,10 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
       fontSizeHeading2: p.heading2,
       fontSizeHeading3: p.heading3,
 
-      // Geometry & Elevation
-      borderRadius: 7,
+      // Geometry & Elevation (aligned with styles.css --radius-sm/md/lg)
+      borderRadius: 8,
       borderRadiusLG: 10,
-      borderRadiusSM: 5,
+      borderRadiusSM: 6,
       controlHeight: p.controlHeight,
       controlHeightSM: p.controlHeightSM,
       controlHeightLG: p.controlHeightLG,
@@ -153,16 +161,16 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
         headerBg: 'transparent',
         headerFontSize: p.cardHeader,
         headerFontSizeSM: p.cardHeaderSM,
-        headerHeight: 48,
-        headerHeightSM: 44,
+        headerHeight: p.cardHeaderHeight,
+        headerHeightSM: p.cardHeaderHeightSM,
         paddingLG: 20,
         boxShadowTertiary: '0 1px 2px rgba(15, 23, 42, 0.04)',
       },
       Button: {
         fontWeight: 500,
-        borderRadius: 7,
+        borderRadius: 8,
         borderRadiusSM: 6,
-        borderRadiusLG: 8,
+        borderRadiusLG: 10,
         primaryShadow: '0 1px 2px rgba(79, 70, 229, 0.24)',
         defaultShadow: '0 1px 2px rgba(15, 23, 42, 0.04)',
         defaultBorderColor: '#dde2eb',
@@ -191,7 +199,7 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
       },
       Input: {
         borderRadius: 8,
-        borderRadiusSM: 7,
+        borderRadiusSM: 6,
         colorBgContainer: '#ffffff',
         hoverBg: '#ffffff',
         activeBg: '#ffffff',
@@ -203,7 +211,7 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
       },
       InputNumber: {
         borderRadius: 8,
-        borderRadiusSM: 7,
+        borderRadiusSM: 6,
         colorBgContainer: '#ffffff',
         hoverBg: '#ffffff',
         activeBg: '#ffffff',
@@ -218,7 +226,7 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
       },
       Select: {
         borderRadius: 8,
-        borderRadiusSM: 7,
+        borderRadiusSM: 6,
         selectorBg: '#ffffff',
         activeBorderColor: '#4f46e5',
         hoverBorderColor: '#6366f1',
@@ -226,14 +234,14 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
         optionSelectedBg: '#eff6ff',
         optionSelectedColor: '#1d4ed8',
         optionSelectedFontWeight: 600,
-        optionActiveBg: '#f4f4f5',
+        optionActiveBg: '#f4f6fa',
         optionPadding: '7px 10px',
         multipleItemBg: '#ffffff',
-        multipleItemBorderColor: '#bfdbfe',
+        multipleItemBorderColor: '#c7d2fe',
       },
       DatePicker: {
         borderRadius: 8,
-        borderRadiusSM: 7,
+        borderRadiusSM: 6,
         colorBgContainer: '#ffffff',
         hoverBg: '#ffffff',
         activeBg: '#ffffff',
@@ -255,7 +263,7 @@ export function buildGeistTheme(scale: FontScaleKey = DEFAULT_FONT_SCALE): Theme
         itemSelectedColor: '#0f172a',
         itemColor: '#475569',
         itemHoverColor: '#0f172a',
-        borderRadius: 7,
+        borderRadius: 8,
         borderRadiusSM: 6,
       },
       Tabs: {

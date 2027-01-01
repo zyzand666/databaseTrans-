@@ -200,7 +200,7 @@ export function buildGroupedTargetColumnOptions(
     groups.push({
       title: '未映射 · 必填列',
       label: (
-        <span style={{ color: 'var(--status-red-text)', fontWeight: 600, fontSize: 11 }}>
+        <span style={{ color: 'var(--status-red-text)', fontWeight: 600, fontSize: 'var(--fs-2xs)' }}>
           未映射 · 必填列 ({unmappedReq.length})
         </span>
       ),
@@ -211,7 +211,7 @@ export function buildGroupedTargetColumnOptions(
     groups.push({
       title: '未映射 · 可选列',
       label: (
-        <span style={{ color: 'var(--text-secondary)', fontWeight: 600, fontSize: 11 }}>
+        <span style={{ color: 'var(--text-secondary)', fontWeight: 600, fontSize: 'var(--fs-2xs)' }}>
           未映射 · 可选列 ({unmappedOpt.length})
         </span>
       ),
@@ -222,7 +222,7 @@ export function buildGroupedTargetColumnOptions(
     groups.push({
       title: '已映射列',
       label: (
-        <span style={{ color: 'var(--text-subtle)', fontWeight: 500, fontSize: 11 }}>
+        <span style={{ color: 'var(--text-subtle)', fontWeight: 500, fontSize: 'var(--fs-2xs)' }}>
           已映射列 ({mapped.length})
         </span>
       ),

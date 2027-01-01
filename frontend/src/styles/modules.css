@@ -561,7 +561,7 @@
 
 .module-badge-pill-order {
   opacity: 0.78;
-  font-size: 11px;
+  font-size: var(--fs-2xs);
 }
 
 .batch-bulk-bar {
@@ -990,7 +990,7 @@
 
 .projects-overview-cell-val {
   margin-top: 4px;
-  font-size: 22px;
+  font-size: var(--fs-kpi-compact);
   font-weight: 700;
   line-height: 1.2;
   color: var(--text-primary);

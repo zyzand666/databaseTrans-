@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type PillTone = 'neutral' | 'blue' | 'green' | 'amber' | 'red' | 'violet';
+export type PillTone = 'neutral' | 'blue' | 'green' | 'amber' | 'red' | 'violet' | 'indigo';
 
 interface StatusPillProps {
   tone?: PillTone;
@@ -41,7 +41,8 @@ interface KpiCardProps {
   sub?: React.ReactNode;
   dotTone?: PillTone;
   icon?: React.ReactNode;
-  valueTone?: 'default' | 'green' | 'red' | 'blue' | 'amber';
+  valueTone?: 'default' | 'green' | 'red' | 'blue' | 'amber' | 'indigo';
+  compact?: boolean;
   className?: string;
 }
 
@@ -52,10 +53,13 @@ export function KpiCard({
   dotTone = 'neutral',
   icon,
   valueTone = 'default',
+  compact = false,
   className,
 }: KpiCardProps) {
   return (
-    <div className={`geist-kpi-card${className ? ` ${className}` : ''}`}>
+    <div
+      className={`geist-kpi-card${compact ? ' is-compact' : ''}${className ? ` ${className}` : ''}`}
+    >
       <div className="geist-kpi-head">
         <span className="geist-kpi-label">{label}</span>
         {icon ? (
@@ -64,8 +68,10 @@ export function KpiCard({
           <span className={`geist-kpi-dot geist-dot-${dotTone}`} />
         )}
       </div>
-      <div className={`geist-kpi-value mono geist-val-${valueTone}`}>{value}</div>
-      {sub && <div className="geist-kpi-sub">{sub}</div>}
+      <div className="geist-kpi-body">
+        <div className={`geist-kpi-value mono geist-val-${valueTone}`}>{value}</div>
+        {sub && <div className="geist-kpi-sub">{sub}</div>}
+      </div>
     </div>
   );
 }
