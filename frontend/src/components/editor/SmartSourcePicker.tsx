@@ -601,6 +601,7 @@ export default function SmartSourcePicker({
   const [genSeqCode, setGenSeqCode] = useState('');
   const [genPadWidth, setGenPadWidth] = useState<number | null>(null);
   const [genSeqTargetTable, setGenSeqTargetTable] = useState('');
+  const [showCustomSeqTable, setShowCustomSeqTable] = useState(false);
   const [genExpose, setGenExpose] = useState(false);
   const [genOldKeyCol, setGenOldKeyCol] = useState('');
   const [genTrimOldKey, setGenTrimOldKey] = useState(false);
@@ -826,10 +827,18 @@ export default function SmartSourcePicker({
     // Init ID_GEN
     const bestSeq = sortedSeqEntries[0]?.code || '';
     if (it.kind === 'ID_GEN') {
+      const resolvedSeqTbl = it.seqTargetTable || targetTableName;
       setGenType(it.genType);
       setGenSeqCode(it.seqCode || bestSeq);
       setGenPadWidth(it.padWidth && it.padWidth > 0 ? it.padWidth : null);
-      setGenSeqTargetTable(it.seqTargetTable || targetTableName);
+      setGenSeqTargetTable(resolvedSeqTbl);
+      setShowCustomSeqTable(
+        Boolean(
+          resolvedSeqTbl &&
+            targetTableName &&
+            resolvedSeqTbl.trim().toLowerCase() !== targetTableName.trim().toLowerCase()
+        )
+      );
       setGenExpose(isCurrentTargetRowExplode ? false : it.exposeForChildren);
       setGenOldKeyCol(it.oldKeyCol || defaultSourcePk);
       setGenTrimOldKey(Boolean(it.trimOldKey));
@@ -839,6 +848,7 @@ export default function SmartSourcePicker({
       setGenSeqCode(bestSeq);
       setGenPadWidth(null);
       setGenSeqTargetTable(targetTableName);
+      setShowCustomSeqTable(false);
       setGenExpose(false);
       setGenOldKeyCol(defaultSourcePk);
       setGenTrimOldKey(false);
@@ -4282,22 +4292,70 @@ export default function SmartSourcePicker({
                   />
                 )
               ) : genType === 'SEQ_NEXT' ? (
-                <div className="form-section-group" style={{ padding: '10px 12px', marginBottom: 0 }}>
-                  <div className="ssp-field-label">目标表名</div>
-                  <Select
-                    showSearch
-                    allowClear
-                    style={{ width: '100%' }}
-                    placeholder={`搜索目标表名或注释（默认 ${targetTableName}）`}
-                    value={genSeqTargetTable || undefined}
-                    filterOption={filterDualOption}
-                    optionRender={renderDualOption}
-                    labelRender={targetTableLabelRender}
-                    popupMatchSelectWidth={false}
-                    styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
-                    options={targetTableDualOptions}
-                    onChange={(v) => setGenSeqTargetTable(v || '')}
-                  />
+                <div
+                  className="form-section-group"
+                  style={{
+                    padding: '10px 12px',
+                    marginBottom: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 'var(--fs-xs)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      自动按新表{' '}
+                      <span className="code-inline">{genSeqTargetTable || targetTableName || '当前新表'}</span>{' '}
+                      连续递增发号
+                    </span>
+                    <Button
+                      size="small"
+                      type="link"
+                      style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                      onClick={() => {
+                        if (showCustomSeqTable) {
+                          setGenSeqTargetTable(targetTableName);
+                          setShowCustomSeqTable(false);
+                        } else {
+                          setShowCustomSeqTable(true);
+                        }
+                      }}
+                    >
+                      {showCustomSeqTable ? '恢复默认当前新表' : '改用其他表号段（可选）'}
+                    </Button>
+                  </div>
+                  <div style={{ lineHeight: 1.55, color: 'var(--text-muted)' }}>
+                    迁移前自动探测该表当前最大主键与自增序列，从 <span className="mono">max + 1</span> 起按号段并发递增发号，迁完自动推进数据库自增序列，常规场景无需额外配置。
+                  </div>
+                  {showCustomSeqTable && (
+                    <div style={{ marginTop: 2 }}>
+                      <div className="ssp-field-label">借用哪张新表的自增号段</div>
+                      <Select
+                        showSearch
+                        allowClear
+                        style={{ width: '100%' }}
+                        placeholder={`搜索新表名或注释（默认 ${targetTableName}）`}
+                        value={genSeqTargetTable || undefined}
+                        filterOption={filterDualOption}
+                        optionRender={renderDualOption}
+                        labelRender={targetTableLabelRender}
+                        popupMatchSelectWidth={false}
+                        styles={{ popup: { root: { minWidth: 340, maxWidth: 460 } } }}
+                        options={targetTableDualOptions}
+                        onChange={(v) => setGenSeqTargetTable(v || targetTableName)}
+                      />
+                    </div>
+                  )}
                 </div>
               ) : genType === 'UUID7_32' || genType === 'UUID7' ? (
                 <div
