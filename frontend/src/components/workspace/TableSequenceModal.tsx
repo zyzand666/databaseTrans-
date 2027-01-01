@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -55,6 +55,19 @@ const DEFAULT_CONFIG: TableSequenceConfig = {
   valueMode: 'LAST_USED',
   autoSync: true,
 };
+
+function parseLocalTableSequenceConfig(globalConfigJson?: string): Partial<TableSequenceConfig> | null {
+  if (!globalConfigJson) return null;
+  try {
+    const parsed = JSON.parse(globalConfigJson) as { tableSequence?: Partial<TableSequenceConfig> };
+    if (parsed && parsed.tableSequence && typeof parsed.tableSequence === 'object') {
+      return parsed.tableSequence;
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return null;
+}
 
 function guessColumn(columns: ColumnMeta[], patterns: RegExp[], excludeNames: string[] = []): string | undefined {
   const excluded = new Set(excludeNames.filter(Boolean).map((n) => n.toLowerCase()));
@@ -198,6 +211,10 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
   const [tablesLoading, setTablesLoading] = useState(false);
   const [tableColumns, setTableColumns] = useState<ColumnMeta[]>([]);
   const [columnsLoading, setColumnsLoading] = useState(false);
+  const tablesReqSeqRef = useRef(0);
+  const columnsReqSeqRef = useRef(0);
+  const globalConfigJsonRef = useRef<string | undefined>(project?.globalConfigJson);
+  globalConfigJsonRef.current = project?.globalConfigJson;
 
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewRes, setPreviewRes] = useState<TableSequencePreviewRes | null>(null);
@@ -246,14 +263,19 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
   const loadTargetTables = useCallback(
     async (schemaName: string, forceRefresh = false) => {
       if (!project?.targetDsId) return;
+      const reqSeq = ++tablesReqSeqRef.current;
       setTablesLoading(true);
       try {
         const list = await api.listTables(project.targetDsId, schemaName || project.targetSchema, forceRefresh);
+        if (reqSeq !== tablesReqSeqRef.current) return;
         setTargetTables(list || []);
       } catch {
+        if (reqSeq !== tablesReqSeqRef.current) return;
         setTargetTables([]);
       } finally {
-        setTablesLoading(false);
+        if (reqSeq === tablesReqSeqRef.current) {
+          setTablesLoading(false);
+        }
       }
     },
     [project?.targetDsId, project?.targetSchema]
@@ -262,12 +284,15 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
   const loadColumnsForTable = useCallback(
     async (schemaName: string, tableName: string, autoFillEmpty: boolean) => {
       if (!project?.targetDsId || !tableName.trim()) {
+        columnsReqSeqRef.current += 1;
         setTableColumns([]);
         return;
       }
+      const reqSeq = ++columnsReqSeqRef.current;
       setColumnsLoading(true);
       try {
         const meta = await api.inspectTable(project.targetDsId, tableName.trim(), schemaName || project.targetSchema);
+        if (reqSeq !== columnsReqSeqRef.current) return;
         const cols = meta?.columns || [];
         setTableColumns(cols);
         if (autoFillEmpty && cols.length > 0) {
@@ -329,9 +354,12 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
           });
         }
       } catch {
+        if (reqSeq !== columnsReqSeqRef.current) return;
         setTableColumns([]);
       } finally {
-        setColumnsLoading(false);
+        if (reqSeq === columnsReqSeqRef.current) {
+          setColumnsLoading(false);
+        }
       }
     },
     [project?.targetDsId, project?.targetSchema]
@@ -400,8 +428,21 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
   useEffect(() => {
     if (!open || !project?.id) return;
     let cancelled = false;
+
+    const localCfg = parseLocalTableSequenceConfig(globalConfigJsonRef.current);
+    const initialConfig: TableSequenceConfig = localCfg
+      ? {
+          ...DEFAULT_CONFIG,
+          ...localCfg,
+          valueMode: localCfg.valueMode === 'NEXT_VALUE' ? 'NEXT_VALUE' : 'LAST_USED',
+          autoSync: localCfg.autoSync !== false,
+        }
+      : DEFAULT_CONFIG;
+    const initialSchema = (initialConfig.schema || '').trim() || project.targetSchema || '';
+    const initialTable = (initialConfig.tableName || '').trim();
+
     setLoading(true);
-    setConfig(DEFAULT_CONFIG);
+    setConfig(initialConfig);
     setTargetTables([]);
     setTableColumns([]);
     setPreviewRes(null);
@@ -409,9 +450,15 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
     setCodeFilter('');
     setMissingRequiredFields(new Set());
 
+    // Launch target table list and known table column inspection in parallel with getTableSequenceConfig
+    void loadTargetTables(initialSchema, false);
+    if (initialTable) {
+      void loadColumnsForTable(initialSchema, initialTable, false);
+    }
+
     api
       .getTableSequenceConfig(project.id)
-      .then(async (cfg) => {
+      .then((cfg) => {
         if (cancelled) return;
         const normalized: TableSequenceConfig = {
           ...DEFAULT_CONFIG,
@@ -420,14 +467,23 @@ export default function TableSequenceModal({ open, project, zIndex = 1120, onClo
           autoSync: cfg?.autoSync !== false,
         };
         setConfig(normalized);
-        const effSchema = normalized.schema?.trim() || project.targetSchema;
-        void loadTargetTables(effSchema, false);
-        if (normalized.tableName?.trim()) {
-          void loadColumnsForTable(effSchema, normalized.tableName.trim(), false);
+        const effSchema = (normalized.schema || '').trim() || project.targetSchema || '';
+        const effTable = (normalized.tableName || '').trim();
+        const schemaChanged = effSchema.toLowerCase() !== initialSchema.toLowerCase();
+        const tableChanged = effTable.toLowerCase() !== initialTable.toLowerCase();
+
+        if (schemaChanged) {
+          void loadTargetTables(effSchema, false);
+        }
+        if (effTable) {
+          if (schemaChanged || tableChanged) {
+            void loadColumnsForTable(effSchema, effTable, false);
+          }
           if (normalized.codeColumn?.trim() && normalized.valueColumn?.trim()) {
             void runPreview(normalized, true);
           }
         } else {
+          columnsReqSeqRef.current += 1;
           setTableColumns([]);
         }
       })

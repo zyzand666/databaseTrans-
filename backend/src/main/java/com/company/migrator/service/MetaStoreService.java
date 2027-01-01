@@ -66,6 +66,12 @@ public class MetaStoreService {
     @Autowired(required = false)
     private ObjectProvider<SystemController> systemControllerProvider;
 
+    @Autowired(required = false)
+    private ObjectProvider<MappingJobService> mappingJobServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectProvider<BusinessModuleService> businessModuleServiceProvider;
+
     public MetaStoreService(HotSwappableControlDataSource controlDs,
                             ControlPlaneDataSourceConfig cpConfig,
                             DynamicDataSourceManager dsManager,
@@ -462,13 +468,24 @@ public class MetaStoreService {
                 ? overviewControllerProvider.getIfAvailable() : null;
         final SystemController sc = systemControllerProvider != null
                 ? systemControllerProvider.getIfAvailable() : null;
+        final MappingJobService mjs = mappingJobServiceProvider != null
+                ? mappingJobServiceProvider.getIfAvailable() : null;
+        final BusinessModuleService bms = businessModuleServiceProvider != null
+                ? businessModuleServiceProvider.getIfAvailable() : null;
         if (oc != null) {
             oc.invalidateCache();
         }
         if (sc != null) {
             sc.invalidateCountsCache();
         }
-        if ((oc != null || sc != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
+        if (mjs != null) {
+            mjs.refreshSchemaCapabilitiesAndClearCaches();
+        }
+        if (bms != null) {
+            bms.invalidateCache();
+        }
+        if ((oc != null || sc != null || mjs != null || bms != null)
+                && TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
@@ -477,6 +494,12 @@ public class MetaStoreService {
                     }
                     if (sc != null) {
                         sc.invalidateCountsCache();
+                    }
+                    if (mjs != null) {
+                        mjs.refreshSchemaCapabilitiesAndClearCaches();
+                    }
+                    if (bms != null) {
+                        bms.invalidateCache();
                     }
                 }
             });

@@ -32,8 +32,9 @@ public class CoverageController {
     public Result<CoverageAuditService.TableCoverageReport> getTableCoverage(
             @PathVariable Long projectId,
             @RequestParam(defaultValue = "false") boolean refresh,
-            @RequestParam(defaultValue = "false") boolean summaryOnly) {
-        return Result.ok(coverageAuditService.getTableCoverage(projectId, refresh, summaryOnly));
+            @RequestParam(defaultValue = "false") boolean summaryOnly,
+            @RequestParam(defaultValue = "false") boolean cacheOnly) {
+        return Result.ok(coverageAuditService.getTableCoverage(projectId, refresh, summaryOnly, cacheOnly));
     }
 
     @PutMapping("/ignore")

@@ -221,9 +221,49 @@ public class McpSemanticAnalyzer {
     }
 
     /**
+     * 批量体检场景下的项目级只读预加载上下文（线程安全，供并发 lintDsl 复用，避免重复查询字典表/ID 映射域/解析序列表配置）。
+     */
+    public static final class PreloadedLintContext {
+        private final Set<String> availableDictCodesUpper;
+        private final Set<String> availableIdDomainsUpper;
+        private final TableSequenceConfig tableSeqCfg;
+
+        public PreloadedLintContext(Set<String> availableDictCodesUpper,
+                                    Set<String> availableIdDomainsUpper,
+                                    TableSequenceConfig tableSeqCfg) {
+            this.availableDictCodesUpper = availableDictCodesUpper != null
+                    ? Collections.unmodifiableSet(new HashSet<String>(availableDictCodesUpper))
+                    : null;
+            this.availableIdDomainsUpper = availableIdDomainsUpper != null
+                    ? Collections.unmodifiableSet(new HashSet<String>(availableIdDomainsUpper))
+                    : null;
+            this.tableSeqCfg = tableSeqCfg;
+        }
+
+        public Set<String> getAvailableDictCodesUpper() {
+            return availableDictCodesUpper;
+        }
+
+        public Set<String> getAvailableIdDomainsUpper() {
+            return availableIdDomainsUpper;
+        }
+
+        public TableSequenceConfig getTableSeqCfg() {
+            return tableSeqCfg;
+        }
+    }
+
+    /**
      * 基于缓存元数据、字典表与项目 ID 映射域执行 Schema-Aware 静态语义体检（零额外重查询）。
      */
     public Map<String, Object> lintDsl(MigProject project, MappingJobDsl dsl) {
+        return lintDsl(project, dsl, null);
+    }
+
+    /**
+     * 支持复用预加载上下文（字典码表、ID 映射域、业务序列表配置）的静态语义体检，线程安全，适合并发批量体检。
+     */
+    public Map<String, Object> lintDsl(MigProject project, MappingJobDsl dsl, PreloadedLintContext preloaded) {
         Map<String, Object> report = new LinkedHashMap<String, Object>();
         List<String> allWarnings = new ArrayList<String>();
         List<String> missingTargetTables = new ArrayList<String>();
@@ -245,27 +285,54 @@ public class McpSemanticAnalyzer {
         Set<String> unionOutputColsLower = new HashSet<String>();
         collectSourceMetadata(project, dsl, srcMode, srcColByQualifiedLower, bareColToQualified, unionOutputColsLower, warnings);
 
-        // 2. 收集项目/全局字典与项目 ID 映射域（轻量列投影，不加载字典明细表）
-        Set<String> availableDictCodesUpper = new HashSet<String>();
-        try {
-            availableDictCodesUpper.addAll(dictService.listDictCodesUpper(project.getId()));
-        } catch (Exception ignored) {
-        }
-        Set<String> availableIdDomainsUpper = new HashSet<String>();
-        try {
-            for (String dom : mappingJobService.listIdMappingDomains(project.getId())) {
-                if (!isBlank(dom)) availableIdDomainsUpper.add(dom.trim().toUpperCase(Locale.ROOT));
+        // 2. 收集项目/全局字典与项目 ID 映射域（优先复用预加载只读集合，零重复查库）
+        Set<String> availableDictCodesUpper;
+        if (preloaded != null && preloaded.getAvailableDictCodesUpper() != null) {
+            availableDictCodesUpper = preloaded.getAvailableDictCodesUpper();
+        } else {
+            Set<String> loadedDicts = new HashSet<String>();
+            try {
+                loadedDicts.addAll(dictService.listDictCodesUpper(project.getId()));
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
-        }
-        if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()
-                && !isBlank(dsl.getIdMappingOutput().getDomain())) {
-            availableIdDomainsUpper.add(dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
+            availableDictCodesUpper = loadedDicts;
         }
 
-        // 2.5 解析项目业务序列表配置（供 tableSeq(...) 静态校验）
-        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(
-                project.getGlobalConfigJson(), OBJECT_MAPPER);
+        Set<String> availableIdDomainsUpper;
+        if (preloaded != null && preloaded.getAvailableIdDomainsUpper() != null) {
+            Set<String> baseDomains = preloaded.getAvailableIdDomainsUpper();
+            if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()
+                    && !isBlank(dsl.getIdMappingOutput().getDomain())) {
+                String ownDom = dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT);
+                if (baseDomains.contains(ownDom)) {
+                    availableIdDomainsUpper = baseDomains;
+                } else {
+                    Set<String> extended = new HashSet<String>(baseDomains);
+                    extended.add(ownDom);
+                    availableIdDomainsUpper = extended;
+                }
+            } else {
+                availableIdDomainsUpper = baseDomains;
+            }
+        } else {
+            Set<String> loadedDomains = new HashSet<String>();
+            try {
+                for (String dom : mappingJobService.listIdMappingDomains(project.getId())) {
+                    if (!isBlank(dom)) loadedDomains.add(dom.trim().toUpperCase(Locale.ROOT));
+                }
+            } catch (Exception ignored) {
+            }
+            if (dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()
+                    && !isBlank(dsl.getIdMappingOutput().getDomain())) {
+                loadedDomains.add(dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
+            }
+            availableIdDomainsUpper = loadedDomains;
+        }
+
+        // 2.5 解析项目业务序列表配置（供 tableSeq(...) 静态校验，优先复用预加载解析结果）
+        TableSequenceConfig tableSeqCfg = preloaded != null
+                ? preloaded.getTableSeqCfg()
+                : TableSequenceConfig.fromGlobalConfigJson(project.getGlobalConfigJson(), OBJECT_MAPPER);
         boolean tableSeqReady = isTableSeqConfiguredAndEnabled(tableSeqCfg);
 
         // 3. 收集已声明的 $ctx 变量

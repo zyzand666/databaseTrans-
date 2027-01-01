@@ -126,10 +126,16 @@ export interface MigBusinessModule {
   enabledJobs?: number;
   completedJobs?: number;
   progressPct?: number;
+  maxSortOrder?: number;
   defaultSourceDsName?: string;
   defaultSourceDbType?: string;
   defaultTargetDsName?: string;
   defaultTargetDbType?: string;
+}
+
+export interface BusinessModuleSummaryPayload {
+  modules: MigBusinessModule[];
+  ungroupedCount: number;
 }
 
 export interface OverviewModuleMeta {
@@ -1309,6 +1315,7 @@ export interface TableCoverageReport {
   ignoredCount: number;
   executedSuccessCount: number;
   effectiveCoveragePct: number;
+  cached?: boolean;
   tables: SourceTableCoverageItem[];
   missingSourceTables?: MissingSourceTableAlert[];
 }

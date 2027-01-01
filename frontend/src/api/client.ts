@@ -13,6 +13,7 @@ import type {
   BatchUpdateJobConfigRequest,
   BatchUpdateJobConfigResult,
   BrandBadgeTone,
+  BusinessModuleSummaryPayload,
   CloneProjectRequest,
   ColumnCoverageDetail,
   ColumnMeta,
@@ -189,6 +190,27 @@ export function invalidateApiCache(prefix?: string) {
       apiReadCache.delete(key);
     }
   }
+}
+
+export function peekApiCache<T>(key: string): T | undefined {
+  const hit = apiReadCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.value as T;
+  }
+  return undefined;
+}
+
+export function buildProjectsPageCacheKey(params?: {
+  keyword?: string;
+  status?: string;
+  statusGroup?: string;
+  moduleId?: string;
+  ungrouped?: boolean;
+  page?: number;
+  pageSize?: number;
+}): string {
+  const p = params || {};
+  return `projects:page:${p.moduleId || ''}|${p.ungrouped ? '1' : '0'}|${p.statusGroup || ''}|${p.status || ''}|${(p.keyword || '').trim().toLowerCase()}|${p.page || 1}|${p.pageSize || 10}`;
 }
 
 export function invalidateMetadataReadCache(dsId?: string) {
@@ -541,6 +563,19 @@ export const api = {
       () => unwrap<MigBusinessModule[]>(http.get('/modules')),
       forceRefresh
     ),
+  listModulesSummary: (forceRefresh = false) =>
+    dedupedGet(
+      'modules:summary',
+      10000,
+      async () => {
+        const res = await unwrap<BusinessModuleSummaryPayload>(http.get('/modules/summary'));
+        if (Array.isArray(res?.modules)) {
+          apiReadCache.set('modules:list', { value: res.modules, expiresAt: Date.now() + 10000 });
+        }
+        return res;
+      },
+      forceRefresh
+    ),
   getModule: (id: string) =>
     unwrap<MigBusinessModule>(http.get(`/modules/${encodeURIComponent(id)}`)),
   createModule: async (payload: Partial<MigBusinessModule>) => {
@@ -566,6 +601,15 @@ export const api = {
 
   // Projects
   listProjects: () => unwrap<MigProject[]>(http.get('/projects')),
+  peekProjectsPageCache: (params?: {
+    keyword?: string;
+    status?: string;
+    statusGroup?: string;
+    moduleId?: string;
+    ungrouped?: boolean;
+    page?: number;
+    pageSize?: number;
+  }): ProjectPageResult | undefined => peekApiCache<ProjectPageResult>(buildProjectsPageCacheKey(params)),
   pageProjects: (
     params?: {
       keyword?: string;
@@ -576,10 +620,26 @@ export const api = {
       page?: number;
       pageSize?: number;
     },
-    signal?: AbortSignal
-  ) => unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })),
+    signal?: AbortSignal,
+    forceRefresh = false
+  ) => {
+    const cacheKey = buildProjectsPageCacheKey(params);
+    if (!forceRefresh) {
+      const hit = peekApiCache<ProjectPageResult>(cacheKey);
+      if (hit) {
+        return Promise.resolve(hit);
+      }
+    }
+    return unwrap<ProjectPageResult>(http.get('/projects/page', { params, signal })).then((res) => {
+      if (apiReadCache.size > 300) {
+        apiReadCache.clear();
+      }
+      apiReadCache.set(cacheKey, { value: res, expiresAt: Date.now() + 8000 });
+      return res;
+    });
+  },
   getProject: (id: string) =>
-    dedupedGet(`project:${id}:detail`, 5000, () => unwrap<MigProject>(http.get(`/projects/${id}`))),
+    dedupedGet(`project:${id}:detail`, 15000, () => unwrap<MigProject>(http.get(`/projects/${id}`))),
   createProject: async (payload: Partial<MigProject>) => {
     const res = await unwrap<MigProject>(http.post('/projects', payload));
     invalidateModuleProjectCaches();
@@ -639,24 +699,43 @@ export const api = {
     unwrap<{ importedJobs: number }>(http.post(`/projects/${projectId}/template/import`, tpl, HEAVY_TIMEOUT)),
 
   // Dicts
-  listDicts: (projectId?: string) => unwrap<DictGroupVo[]>(http.get('/dicts', { params: projectId ? { projectId } : {} })),
+  listDicts: (projectId?: string, forceRefresh = false) =>
+    dedupedGet(
+      `dicts:list:${projectId || 'all'}`,
+      30000,
+      () => unwrap<DictGroupVo[]>(http.get('/dicts', { params: projectId ? { projectId } : {} })),
+      forceRefresh
+    ),
   pageDicts: (params?: { projectId?: string; keyword?: string; scope?: string; page?: number; pageSize?: number }) =>
     unwrap<DictPageResult>(http.get('/dicts/page', { params })),
-  createDict: (payload: DictGroupVo) => unwrap<DictGroupVo>(http.post('/dicts', payload)),
-  updateDict: (id: string, payload: DictGroupVo) => unwrap<DictGroupVo>(http.put(`/dicts/${id}`, payload)),
-  deleteDict: (id: string) => unwrap<void>(http.delete(`/dicts/${id}`)),
+  createDict: async (payload: DictGroupVo) => {
+    const res = await unwrap<DictGroupVo>(http.post('/dicts', payload));
+    invalidateApiCache('dicts:');
+    return res;
+  },
+  updateDict: async (id: string, payload: DictGroupVo) => {
+    const res = await unwrap<DictGroupVo>(http.put(`/dicts/${id}`, payload));
+    invalidateApiCache('dicts:');
+    return res;
+  },
+  deleteDict: async (id: string) => {
+    await unwrap<void>(http.delete(`/dicts/${id}`));
+    invalidateApiCache('dicts:');
+  },
   getDictReferences: (id: string) =>
     unwrap<DictReferenceResult>(http.get(`/dicts/${id}/references`)),
   exportDicts: (projectId?: string) =>
     unwrap<any>(http.get('/dicts/export', { params: projectId ? { projectId } : {} })),
-  importDicts: (bundle: any, overwrite?: boolean) => {
+  importDicts: async (bundle: any, overwrite?: boolean) => {
     const dicts = Array.isArray(bundle) ? bundle : (bundle?.dicts ?? []);
     const payload = {
       ...(bundle && !Array.isArray(bundle) && typeof bundle === 'object' ? bundle : {}),
       dicts,
       ...(overwrite !== undefined ? { overwrite } : {}),
     };
-    return unwrap<DictImportResult>(http.post('/dicts/import', payload, HEAVY_TIMEOUT));
+    const res = await unwrap<DictImportResult>(http.post('/dicts/import', payload, HEAVY_TIMEOUT));
+    invalidateApiCache('dicts:');
+    return res;
   },
 
   // Pre-Import
@@ -672,7 +751,7 @@ export const api = {
   listJobs: (projectId: string, includeDsl = false, forceRefresh = false) =>
     dedupedGet(
       `project:${projectId}:jobs:${includeDsl ? 'full' : 'lite'}`,
-      3000,
+      8000,
       () =>
         unwrap<MigMappingJob[]>(
           http.get(`/projects/${projectId}/jobs`, { params: includeDsl ? { includeDsl: true } : {} })
@@ -685,8 +764,13 @@ export const api = {
   ) => unwrap<JobPageResult>(http.get(`/projects/${projectId}/jobs/page`, { params })),
   listIdMappingDomains: (projectId: string) =>
     unwrap<string[]>(http.get(`/projects/${projectId}/jobs/id-domains`)),
-  listIdMapProviders: (projectId: string) =>
-    unwrap<IdMapProviderVo[]>(http.get(`/projects/${projectId}/jobs/id-map-providers`)),
+  listIdMapProviders: (projectId: string, forceRefresh = false) =>
+    dedupedGet(
+      `project:${projectId}:id-map-providers`,
+      10000,
+      () => unwrap<IdMapProviderVo[]>(http.get(`/projects/${projectId}/jobs/id-map-providers`)),
+      forceRefresh
+    ),
   enableJobIdMapping: (jobId: string, req?: EnableIdMappingReq) =>
     unwrap<IdMapProviderVo>(http.post(`/jobs/${jobId}/enable-id-mapping`, req || {})),
   checkTruncateTargets: (projectId: string, jobIds?: string[]) =>
@@ -832,16 +916,17 @@ export const api = {
         },
       })
     );
-    invalidateApiCache('project:');
+    const pid = payload.projectId || res?.projectId;
+    invalidateApiCache(pid ? `project:${pid}:` : 'project:');
     return res;
   },
-  deleteJob: async (jobId: string) => {
+  deleteJob: async (jobId: string, projectId?: string) => {
     await unwrap<void>(http.delete(`/jobs/${jobId}`));
-    invalidateApiCache('project:');
+    invalidateApiCache(projectId ? `project:${projectId}:` : 'project:');
   },
   cloneJob: async (jobId: string, body?: { jobCode?: string; jobName?: string }) => {
     const res = await unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/clone`, body || {}));
-    invalidateApiCache('project:');
+    invalidateApiCache(res?.projectId ? `project:${res.projectId}:` : 'project:');
     return res;
   },
   batchUpdateJobConfig: async (projectId: string, body: BatchUpdateJobConfigRequest) => {
@@ -866,7 +951,7 @@ export const api = {
     unwrap<MigMappingJob[]>(http.get(`/projects/${projectId}/jobs/recycle-bin`)),
   restoreJob: async (jobId: string) => {
     const res = await unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/restore`));
-    invalidateApiCache('project:');
+    invalidateApiCache(res?.projectId ? `project:${res.projectId}:` : 'project:');
     return res;
   },
   batchRestoreJobs: async (projectId: string, jobIds: string[]) => {
@@ -1003,11 +1088,16 @@ export const api = {
     unwrap<MigMappingJob>(http.post(`/jobs/${jobId}/snapshots/${snapshotId}/rollback`)),
 
   // Batches
-  listBatches: (projectId: string, forceRefresh = false) =>
+  listBatches: (projectId: string, forceRefresh = false, limit?: number) =>
     dedupedGet(
-      `project:${projectId}:batches`,
-      3000,
-      () => unwrap<MigExecBatch[]>(http.get(`/projects/${projectId}/batches`)),
+      `project:${projectId}:batches:${limit ?? 'all'}`,
+      5000,
+      () =>
+        unwrap<MigExecBatch[]>(
+          http.get(`/projects/${projectId}/batches`, {
+            params: limit && limit > 0 ? { limit } : undefined,
+          })
+        ),
       forceRefresh
     ),
   startBatch: async (projectId: string, selectedJobIds?: string[]) => {
@@ -1195,9 +1285,9 @@ export const api = {
     unwrap<AuditOperatorDirectoryView>(http.post('/audit-logs/operators/reset')),
 
   // Migration Coverage Audit (Table & Column Lineage)
-  getTableCoverage: (projectId: string, refresh = false, summaryOnly = false) =>
+  getTableCoverage: (projectId: string, refresh = false, summaryOnly = false, cacheOnly = false) =>
     dedupedGet(
-      `project:${projectId}:coverage:${summaryOnly ? 'summary' : 'full'}`,
+      `project:${projectId}:coverage:${summaryOnly ? 'summary' : 'full'}${cacheOnly ? ':cacheOnly' : ''}`,
       15000,
       () =>
         unwrap<TableCoverageReport>(
@@ -1206,6 +1296,7 @@ export const api = {
             params: {
               ...(refresh ? { refresh: true } : {}),
               ...(summaryOnly ? { summaryOnly: true } : {}),
+              ...(cacheOnly ? { cacheOnly: true } : {}),
             },
           })
         ),

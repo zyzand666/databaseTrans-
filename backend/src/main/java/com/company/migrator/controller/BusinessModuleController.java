@@ -31,6 +31,11 @@ public class BusinessModuleController {
         return Result.ok(businessModuleService.listModules());
     }
 
+    @GetMapping("/summary")
+    public Result<BusinessModuleService.BusinessModuleSummaryVo> summary() {
+        return Result.ok(businessModuleService.getModulesSummary());
+    }
+
     @GetMapping("/{id}")
     public Result<MigBusinessModule> getById(@PathVariable Long id) {
         return Result.ok(businessModuleService.getById(id));

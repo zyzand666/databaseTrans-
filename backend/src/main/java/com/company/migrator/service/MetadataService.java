@@ -287,6 +287,23 @@ public class MetadataService {
         return listTables(dsId, schema, false);
     }
 
+    /**
+     * 只读缓存探测：绝不获取任何数据库连接，仅查内存缓存；命中返回表清单，未命中返回 null。
+     */
+    @SuppressWarnings("unchecked")
+    public List<TableSummary> getCachedTablesIfPresent(Long dsId, String schema) {
+        if (dsId == null) {
+            return null;
+        }
+        String s = (schema != null && !schema.trim().isEmpty()) ? schema.trim() : "";
+        String key = dsId + "|tables|" + s.toUpperCase();
+        CacheEntry<?> hit = getFresh(key);
+        if (hit != null && hit.value instanceof List) {
+            return (List<TableSummary>) hit.value;
+        }
+        return null;
+    }
+
     @SuppressWarnings("unchecked")
     public List<TableSummary> listTables(Long dsId, String schema, boolean forceRefresh) {
         MigDatasource ds = datasourceService.getEntityRaw(dsId);

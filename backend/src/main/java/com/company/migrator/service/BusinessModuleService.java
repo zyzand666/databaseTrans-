@@ -5,6 +5,8 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.controller.OverviewController;
 import com.company.migrator.engine.BatchOrchestrator;
 import com.company.migrator.entity.MigBusinessModule;
@@ -31,8 +33,19 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import lombok.Data;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,6 +54,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 @Service
 public class BusinessModuleService {
+    private static final Logger log = LoggerFactory.getLogger(BusinessModuleService.class);
+    private static final long CACHE_TTL_RUNNING_MS = 2_000L;
+    private static final long CACHE_TTL_IDLE_MS = 15_000L;
     private static final int IN_CLAUSE_CHUNK_SIZE = 500;
     private static final List<String> ACTIVE_RUN_STATUSES = Collections.unmodifiableList(
             Arrays.asList("RUNNING", "PENDING"));
@@ -54,6 +70,31 @@ public class BusinessModuleService {
     private final ObjectProvider<BatchOrchestrator> orchestratorProvider;
     private final ObjectProvider<OverviewController> overviewControllerProvider;
     private final ObjectProvider<MetaBackupService> metaBackupServiceProvider;
+
+    @Autowired(required = false)
+    private HotSwappableControlDataSource controlDs;
+
+    @Autowired(required = false)
+    @Qualifier("controlPlaneIoExecutor")
+    private ExecutorService sharedIoExecutor;
+
+    private final Object summaryCacheLock = new Object();
+    private final AtomicLong cacheEpoch = new AtomicLong(0L);
+    private volatile ModuleSummaryCacheSnapshot cachedSummary;
+
+    private static final class ModuleSummaryCacheSnapshot {
+        final BusinessModuleSummaryVo payload;
+        final String storeKey;
+        final long expiresAtMs;
+        final long epoch;
+
+        ModuleSummaryCacheSnapshot(BusinessModuleSummaryVo payload, String storeKey, long expiresAtMs, long epoch) {
+            this.payload = payload;
+            this.storeKey = storeKey;
+            this.expiresAtMs = expiresAtMs;
+            this.epoch = epoch;
+        }
+    }
 
     public BusinessModuleService(MigBusinessModuleMapper moduleMapper,
                                  MigProjectMapper projectMapper,
@@ -75,57 +116,178 @@ public class BusinessModuleService {
         this.metaBackupServiceProvider = metaBackupServiceProvider;
     }
 
+    private void clearCacheNow() {
+        cacheEpoch.incrementAndGet();
+        cachedSummary = null;
+    }
+
     /**
-     * 查询所有未删除业务模块（按 sort_order ASC, id ASC），并批量聚合各模块的批次进度、任务进度与默认库信息（零 N+1）。
+     * 无锁失效业务模块摘要短缓存（事务内同步注册 afterCommit 再次失效），避免并发写后脏回填。
+     */
+    public void invalidateCache() {
+        clearCacheNow();
+        if (TransactionSynchronizationManager.isSynchronizationActive()
+                && TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    clearCacheNow();
+                }
+            });
+        }
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUpOnReady() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    getModulesSummary();
+                } catch (Exception e) {
+                    log.debug("BusinessModule summary cache warm-up skipped: {}", e.getMessage());
+                }
+            }
+        }, "module-summary-warmup");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private <T> CompletableFuture<T> supplyQuery(Supplier<T> supplier) {
+        ExecutorService exec = this.sharedIoExecutor;
+        if (exec == null || Thread.currentThread().getName().startsWith("cp-io-")) {
+            return CompletableFuture.completedFuture(supplier.get());
+        }
+        return CompletableFuture.supplyAsync(supplier, exec);
+    }
+
+    private static <T> T awaitFuture(CompletableFuture<T> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while loading business modules summary", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            throw new IllegalStateException("Failed loading business modules summary", cause != null ? cause : e);
+        }
+    }
+
+    private static String buildStoreKey(MetaStoreConfig ms) {
+        if (ms == null) {
+            return "H2|";
+        }
+        String url = ms.getJdbcUrl() != null ? ms.getJdbcUrl() : "";
+        String schema = ms.getSchema() != null ? ms.getSchema() : "";
+        return url + "|" + schema;
+    }
+
+    /**
+     * 查询所有未删除业务模块（按 sort_order ASC, id ASC），复用摘要短缓存快照。
      */
     public List<BusinessModuleVo> listModules() {
-        List<MigBusinessModule> modules = moduleMapper.selectList(
-                new LambdaQueryWrapper<MigBusinessModule>()
-                        .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId));
+        BusinessModuleSummaryVo summary = getModulesSummary();
+        return summary != null && summary.getModules() != null
+                ? summary.getModules()
+                : Collections.<BusinessModuleVo>emptyList();
+    }
+
+    /**
+     * 查询业务模块聚合摘要与未分组批次数，带自适应短缓存（运行态 2s / 空闲态 15s）与 3 阶段并发查库。
+     */
+    public BusinessModuleSummaryVo getModulesSummary() {
+        String storeKey = buildStoreKey(controlDs != null ? controlDs.getCurrentConfig() : null);
+        long now = System.currentTimeMillis();
+        long curEpoch = cacheEpoch.get();
+        ModuleSummaryCacheSnapshot snap = cachedSummary;
+        if (snap != null && snap.epoch == curEpoch && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+            return snap.payload;
+        }
+        synchronized (summaryCacheLock) {
+            now = System.currentTimeMillis();
+            long startEpoch = cacheEpoch.get();
+            snap = cachedSummary;
+            if (snap != null && snap.epoch == startEpoch && snap.expiresAtMs > now && storeKey.equals(snap.storeKey)) {
+                return snap.payload;
+            }
+            LoadedModuleSummary loaded = loadModulesSummary();
+            if (cacheEpoch.get() == startEpoch) {
+                long ttlMs = loaded.hasRunning ? CACHE_TTL_RUNNING_MS : CACHE_TTL_IDLE_MS;
+                cachedSummary = new ModuleSummaryCacheSnapshot(
+                        loaded.summary, storeKey, System.currentTimeMillis() + ttlMs, startEpoch);
+            }
+            return loaded.summary;
+        }
+    }
+
+    private static final class LoadedModuleSummary {
+        final BusinessModuleSummaryVo summary;
+        final boolean hasRunning;
+
+        LoadedModuleSummary(BusinessModuleSummaryVo summary, boolean hasRunning) {
+            this.summary = summary;
+            this.hasRunning = hasRunning;
+        }
+    }
+
+    private LoadedModuleSummary loadModulesSummary() {
+        // Stage 1 (1 RTT): parallel fetch of modules, datasources, assignedProjects (with sortOrder), and ungroupedCount
+        CompletableFuture<List<MigBusinessModule>> modulesFuture = supplyQuery(() ->
+                moduleMapper.selectList(
+                        new LambdaQueryWrapper<MigBusinessModule>()
+                                .orderByAsc(MigBusinessModule::getSortOrder, MigBusinessModule::getId)));
+        CompletableFuture<List<MigDatasource>> datasourcesFuture = supplyQuery(() ->
+                datasourceMapper.selectList(
+                        new LambdaQueryWrapper<MigDatasource>()
+                                .select(MigDatasource::getId, MigDatasource::getName, MigDatasource::getDbType)));
+        CompletableFuture<List<MigProject>> assignedProjectsFuture = supplyQuery(() ->
+                projectMapper.selectList(
+                        new LambdaQueryWrapper<MigProject>()
+                                .select(MigProject::getId, MigProject::getModuleId, MigProject::getStatus, MigProject::getSortOrder)
+                                .isNotNull(MigProject::getModuleId)));
+        CompletableFuture<Long> ungroupedCountFuture = supplyQuery(() ->
+                projectMapper.selectCount(
+                        new LambdaQueryWrapper<MigProject>()
+                                .isNull(MigProject::getModuleId)));
+
+        List<MigBusinessModule> modules = awaitFuture(modulesFuture);
+        List<MigDatasource> datasources = awaitFuture(datasourcesFuture);
+        List<MigProject> assignedProjects = awaitFuture(assignedProjectsFuture);
+        Long ungroupedCountObj = awaitFuture(ungroupedCountFuture);
+        long ungroupedCount = ungroupedCountObj != null ? ungroupedCountObj.longValue() : 0L;
+
         if (modules == null || modules.isEmpty()) {
-            return Collections.emptyList();
+            return new LoadedModuleSummary(
+                    new BusinessModuleSummaryVo(Collections.<BusinessModuleVo>emptyList(), ungroupedCount),
+                    false);
         }
 
-        // 1. Batch-load referenced default datasources
-        Set<Long> dsIdSet = new LinkedHashSet<Long>();
+        Set<Long> activeModuleIds = new HashSet<Long>(modules.size() * 2);
         for (MigBusinessModule m : modules) {
-            if (m.getDefaultSourceDsId() != null) {
-                dsIdSet.add(m.getDefaultSourceDsId());
-            }
-            if (m.getDefaultTargetDsId() != null) {
-                dsIdSet.add(m.getDefaultTargetDsId());
+            if (m != null && m.getId() != null) {
+                activeModuleIds.add(m.getId());
             }
         }
-        Map<Long, MigDatasource> dsMap = new HashMap<Long, MigDatasource>();
-        if (!dsIdSet.isEmpty()) {
-            List<Long> dsIds = new ArrayList<Long>(dsIdSet);
-            for (int i = 0; i < dsIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = dsIds.subList(i, Math.min(dsIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<MigDatasource> dsList = datasourceMapper.selectList(
-                        new LambdaQueryWrapper<MigDatasource>()
-                                .select(MigDatasource::getId, MigDatasource::getName, MigDatasource::getDbType)
-                                .in(MigDatasource::getId, chunk));
-                if (dsList != null) {
-                    for (MigDatasource ds : dsList) {
-                        if (ds != null && ds.getId() != null) {
-                            dsMap.put(ds.getId(), ds);
-                        }
-                    }
+
+        Map<Long, MigDatasource> dsMap = new HashMap<Long, MigDatasource>(
+                datasources != null ? Math.max(16, datasources.size() * 2) : 16);
+        if (datasources != null) {
+            for (MigDatasource ds : datasources) {
+                if (ds != null && ds.getId() != null) {
+                    dsMap.put(ds.getId(), ds);
                 }
             }
         }
 
-        // 2. Load lightweight active projects assigned to any business module
-        List<MigProject> assignedProjects = projectMapper.selectList(
-                new LambdaQueryWrapper<MigProject>()
-                        .select(MigProject::getId, MigProject::getModuleId, MigProject::getStatus)
-                        .isNotNull(MigProject::getModuleId));
         Map<Long, List<MigProject>> projectsByModule = new HashMap<Long, List<MigProject>>();
-        List<Long> projectIds = new ArrayList<Long>();
-        Set<Long> projectIdSet = new HashSet<Long>();
+        final List<Long> projectIds = new ArrayList<Long>();
+        final Set<Long> projectIdSet = new HashSet<Long>();
         if (assignedProjects != null) {
             for (MigProject p : assignedProjects) {
-                if (p == null || p.getId() == null || p.getModuleId() == null) {
+                if (p == null || p.getId() == null || p.getModuleId() == null || !activeModuleIds.contains(p.getModuleId())) {
                     continue;
                 }
                 List<MigProject> list = projectsByModule.get(p.getModuleId());
@@ -140,115 +302,147 @@ public class BusinessModuleService {
             }
         }
 
-        // 3. Batch-aggregate job counts, latest exec runs, and unfixed dirty counts across assigned projects
-        Map<Long, int[]> jobCountsByProject = new HashMap<Long, int[]>();
-        Map<Long, MigExecBatch> latestRunByProject = new HashMap<Long, MigExecBatch>();
-        Map<Long, Long> pendingDirtyByRun = new HashMap<Long, Long>();
+        Map<Long, int[]> jobCountsByProject = Collections.emptyMap();
+        Map<Long, MigExecBatch> latestRunByProject = Collections.emptyMap();
+        Map<Long, Long> pendingDirtyByRun = Collections.emptyMap();
 
         if (!projectIds.isEmpty()) {
-            for (int i = 0; i < projectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = projectIds.subList(i, Math.min(projectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<Map<String, Object>> jobStats = jobMapper.selectMaps(
-                        new QueryWrapper<MigMappingJob>()
-                                .select("project_id, COUNT(*) AS total_cnt, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_cnt")
-                                .in("project_id", chunk)
-                                .groupBy("project_id"));
-                if (jobStats != null) {
-                    for (Map<String, Object> row : jobStats) {
-                        Long pid = toLong(getIgnoreCase(row, "project_id"));
-                        if (pid == null) continue;
-                        int totalCnt = (int) toLongPrimitive(getIgnoreCase(row, "total_cnt"));
-                        int enabledCnt = (int) toLongPrimitive(getIgnoreCase(row, "enabled_cnt"));
-                        jobCountsByProject.put(pid, new int[]{totalCnt, enabledCnt});
+            // Stage 2 (1 RTT): parallel fetch of jobStats, latestBatchMaxIds, and activeRuns
+            CompletableFuture<Map<Long, int[]>> jobStatsFuture = supplyQuery(() -> {
+                Map<Long, int[]> map = new HashMap<Long, int[]>();
+                for (int i = 0; i < projectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                    List<Long> chunk = projectIds.subList(i, Math.min(projectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                    List<Map<String, Object>> jobStats = jobMapper.selectMaps(
+                            new QueryWrapper<MigMappingJob>()
+                                    .select("project_id, COUNT(*) AS total_cnt, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_cnt")
+                                    .in("project_id", chunk)
+                                    .groupBy("project_id"));
+                    if (jobStats != null) {
+                        for (Map<String, Object> row : jobStats) {
+                            Long pid = toLong(getIgnoreCase(row, "project_id"));
+                            if (pid == null) continue;
+                            int totalCnt = (int) toLongPrimitive(getIgnoreCase(row, "total_cnt"));
+                            int enabledCnt = (int) toLongPrimitive(getIgnoreCase(row, "enabled_cnt"));
+                            map.put(pid, new int[]{totalCnt, enabledCnt});
+                        }
                     }
                 }
-            }
+                return map;
+            });
+
+            CompletableFuture<List<Long>> latestBatchMaxIdsFuture = supplyQuery(() -> {
+                List<Long> ids = new ArrayList<Long>();
+                for (int i = 0; i < projectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                    List<Long> chunk = projectIds.subList(i, Math.min(projectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                    List<Map<String, Object>> batchAggRows = batchMapper.selectMaps(
+                            new QueryWrapper<MigExecBatch>()
+                                    .select("project_id, MAX(id) AS latest_id")
+                                    .in("project_id", chunk)
+                                    .groupBy("project_id"));
+                    if (batchAggRows != null) {
+                        for (Map<String, Object> row : batchAggRows) {
+                            Long latestId = toLong(getIgnoreCase(row, "latest_id"));
+                            if (latestId != null) {
+                                ids.add(latestId);
+                            }
+                        }
+                    }
+                }
+                return ids;
+            });
+
+            CompletableFuture<List<Long>> activeRunsFuture = supplyQuery(() -> {
+                List<Long> ids = new ArrayList<Long>();
+                for (int i = 0; i < projectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                    List<Long> chunk = projectIds.subList(i, Math.min(projectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                    List<MigExecBatch> activeRuns = batchMapper.selectList(
+                            new LambdaQueryWrapper<MigExecBatch>()
+                                    .select(MigExecBatch::getId)
+                                    .in(MigExecBatch::getProjectId, chunk)
+                                    .in(MigExecBatch::getStatus, ACTIVE_RUN_STATUSES));
+                    if (activeRuns != null) {
+                        for (MigExecBatch rb : activeRuns) {
+                            if (rb != null && rb.getId() != null) {
+                                ids.add(rb.getId());
+                            }
+                        }
+                    }
+                }
+                return ids;
+            });
+
+            jobCountsByProject = awaitFuture(jobStatsFuture);
+            List<Long> latestMaxIds = awaitFuture(latestBatchMaxIdsFuture);
+            List<Long> activeRunIds = awaitFuture(activeRunsFuture);
 
             LinkedHashSet<Long> targetBatchIds = new LinkedHashSet<Long>();
-            for (int i = 0; i < projectIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                List<Long> chunk = projectIds.subList(i, Math.min(projectIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                List<Map<String, Object>> batchAggRows = batchMapper.selectMaps(
-                        new QueryWrapper<MigExecBatch>()
-                                .select("project_id, MAX(id) AS latest_id")
-                                .in("project_id", chunk)
-                                .groupBy("project_id"));
-                if (batchAggRows != null) {
-                    for (Map<String, Object> row : batchAggRows) {
-                        Long latestId = toLong(getIgnoreCase(row, "latest_id"));
-                        if (latestId != null) {
-                            targetBatchIds.add(latestId);
-                        }
-                    }
-                }
-                List<MigExecBatch> activeRuns = batchMapper.selectList(
-                        new LambdaQueryWrapper<MigExecBatch>()
-                                .select(MigExecBatch::getId)
-                                .in(MigExecBatch::getProjectId, chunk)
-                                .in(MigExecBatch::getStatus, ACTIVE_RUN_STATUSES));
-                if (activeRuns != null) {
-                    for (MigExecBatch rb : activeRuns) {
-                        if (rb != null && rb.getId() != null) {
-                            targetBatchIds.add(rb.getId());
-                        }
-                    }
-                }
+            if (latestMaxIds != null) {
+                targetBatchIds.addAll(latestMaxIds);
+            }
+            if (activeRunIds != null) {
+                targetBatchIds.addAll(activeRunIds);
             }
 
             if (!targetBatchIds.isEmpty()) {
-                List<Long> idList = new ArrayList<Long>(targetBatchIds);
-                for (int i = 0; i < idList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                    List<Long> chunk = idList.subList(i, Math.min(idList.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                    List<MigExecBatch> part = batchMapper.selectList(
-                            new LambdaQueryWrapper<MigExecBatch>()
-                                    .select(MigExecBatch.class, info ->
-                                            !"selected_jobs_json".equalsIgnoreCase(info.getColumn())
-                                                    && !"idmap_dir".equalsIgnoreCase(info.getColumn()))
-                                    .in(MigExecBatch::getId, chunk)
-                                    .orderByDesc(MigExecBatch::getCreatedAt, MigExecBatch::getId));
-                    if (part != null) {
-                        for (MigExecBatch run : part) {
-                            if (run == null || run.getProjectId() == null || !projectIdSet.contains(run.getProjectId())) {
-                                continue;
-                            }
-                            MigExecBatch cur = latestRunByProject.get(run.getProjectId());
-                            if (cur == null || shouldPreferRun(run, cur)) {
-                                latestRunByProject.put(run.getProjectId(), run);
+                final List<Long> idList = new ArrayList<Long>(targetBatchIds);
+                // Stage 3 (1 RTT): parallel fetch of batchDetails and dirtyStats
+                CompletableFuture<Map<Long, MigExecBatch>> batchDetailsFuture = supplyQuery(() -> {
+                    Map<Long, MigExecBatch> map = new HashMap<Long, MigExecBatch>();
+                    for (int i = 0; i < idList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = idList.subList(i, Math.min(idList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<MigExecBatch> part = batchMapper.selectList(
+                                new LambdaQueryWrapper<MigExecBatch>()
+                                        .select(MigExecBatch.class, info ->
+                                                !"selected_jobs_json".equalsIgnoreCase(info.getColumn())
+                                                        && !"idmap_dir".equalsIgnoreCase(info.getColumn()))
+                                        .in(MigExecBatch::getId, chunk)
+                                        .orderByDesc(MigExecBatch::getCreatedAt, MigExecBatch::getId));
+                        if (part != null) {
+                            for (MigExecBatch run : part) {
+                                if (run == null || run.getProjectId() == null || !projectIdSet.contains(run.getProjectId())) {
+                                    continue;
+                                }
+                                MigExecBatch cur = map.get(run.getProjectId());
+                                if (cur == null || shouldPreferRun(run, cur)) {
+                                    map.put(run.getProjectId(), run);
+                                }
                             }
                         }
                     }
-                }
-            }
+                    return map;
+                });
 
-            List<Long> latestRunIds = new ArrayList<Long>(latestRunByProject.size());
-            for (MigExecBatch run : latestRunByProject.values()) {
-                if (run != null && run.getId() != null) {
-                    latestRunIds.add(run.getId());
-                }
-            }
-            if (!latestRunIds.isEmpty()) {
-                for (int i = 0; i < latestRunIds.size(); i += IN_CLAUSE_CHUNK_SIZE) {
-                    List<Long> chunk = latestRunIds.subList(i, Math.min(latestRunIds.size(), i + IN_CLAUSE_CHUNK_SIZE));
-                    List<Map<String, Object>> dirtyStats = dirtyMapper.selectMaps(
-                            new QueryWrapper<MigDirtyRecord>()
-                                    .select("batch_id, COUNT(*) AS cnt")
-                                    .in("batch_id", chunk)
-                                    .eq("fix_status", "UNFIXED")
-                                    .groupBy("batch_id"));
-                    if (dirtyStats != null) {
-                        for (Map<String, Object> row : dirtyStats) {
-                            Long bid = toLong(getIgnoreCase(row, "batch_id"));
-                            if (bid != null) {
-                                pendingDirtyByRun.put(bid, toLongPrimitive(getIgnoreCase(row, "cnt")));
+                CompletableFuture<Map<Long, Long>> dirtyStatsFuture = supplyQuery(() -> {
+                    Map<Long, Long> map = new HashMap<Long, Long>();
+                    for (int i = 0; i < idList.size(); i += IN_CLAUSE_CHUNK_SIZE) {
+                        List<Long> chunk = idList.subList(i, Math.min(idList.size(), i + IN_CLAUSE_CHUNK_SIZE));
+                        List<Map<String, Object>> dirtyStats = dirtyMapper.selectMaps(
+                                new QueryWrapper<MigDirtyRecord>()
+                                        .select("batch_id, COUNT(*) AS cnt")
+                                        .in("batch_id", chunk)
+                                        .eq("fix_status", "UNFIXED")
+                                        .groupBy("batch_id"));
+                        if (dirtyStats != null) {
+                            for (Map<String, Object> row : dirtyStats) {
+                                Long bid = toLong(getIgnoreCase(row, "batch_id"));
+                                if (bid != null) {
+                                    map.put(bid, toLongPrimitive(getIgnoreCase(row, "cnt")));
+                                }
                             }
                         }
                     }
-                }
+                    return map;
+                });
+
+                latestRunByProject = awaitFuture(batchDetailsFuture);
+                pendingDirtyByRun = awaitFuture(dirtyStatsFuture);
             }
         }
 
         BatchOrchestrator orchestrator = orchestratorProvider != null ? orchestratorProvider.getIfAvailable() : null;
 
         // 4. Assemble VOs
+        boolean hasRunning = false;
         List<BusinessModuleVo> result = new ArrayList<BusinessModuleVo>(modules.size());
         for (MigBusinessModule mod : modules) {
             BusinessModuleVo vo = toVo(mod);
@@ -272,8 +466,12 @@ public class BusinessModuleService {
                 int totalJobsSum = 0;
                 int totalEnabledJobsSum = 0;
                 int completedJobsSum = 0;
+                int maxSortOrder = 0;
 
                 for (MigProject p : modProjects) {
+                    if (p.getSortOrder() != null && p.getSortOrder().intValue() > maxSortOrder) {
+                        maxSortOrder = p.getSortOrder().intValue();
+                    }
                     int[] jCnts = jobCountsByProject.get(p.getId());
                     int pTotalJobs = jCnts != null ? jCnts[0] : 0;
                     int pEnabledJobs = jCnts != null ? jCnts[1] : 0;
@@ -320,6 +518,10 @@ public class BusinessModuleService {
                     }
                 }
 
+                if (runningBatchCount > 0) {
+                    hasRunning = true;
+                }
+
                 int cappedCompletedJobs = Math.min(completedJobsSum,
                         totalEnabledJobsSum > 0 ? totalEnabledJobsSum : (totalJobsSum > 0 ? totalJobsSum : completedJobsSum));
                 int progressPct = 0;
@@ -337,10 +539,13 @@ public class BusinessModuleService {
                 vo.setEnabledJobs(totalEnabledJobsSum);
                 vo.setCompletedJobs(cappedCompletedJobs);
                 vo.setProgressPct(progressPct);
+                vo.setMaxSortOrder(maxSortOrder);
             }
             result.add(vo);
         }
-        return result;
+        BusinessModuleSummaryVo summary = new BusinessModuleSummaryVo(
+                Collections.unmodifiableList(result), ungroupedCount);
+        return new LoadedModuleSummary(summary, hasRunning);
     }
 
     public MigBusinessModule getById(Long id) {
@@ -396,6 +601,7 @@ public class BusinessModuleService {
             throw new BizException(ErrorCode.INVALID_PARAM, "业务模块编码已存在，请更换其他编码", ex);
         }
 
+        invalidateCache();
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/CREATE · " + entity.getModuleCode());
         return entity;
@@ -453,6 +659,7 @@ public class BusinessModuleService {
             throw new BizException(ErrorCode.INVALID_PARAM, "业务模块编码已存在，请更换其他编码", ex);
         }
 
+        invalidateCache();
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/UPDATE · " + code);
         return getById(id);
@@ -477,6 +684,7 @@ public class BusinessModuleService {
         projectMapper.clearModuleIdByModule(id, now);
         moduleMapper.deleteById(id);
 
+        invalidateCache();
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/DELETE · " + raw);
         return existing;
@@ -504,6 +712,7 @@ public class BusinessModuleService {
                     .set(MigBusinessModule::getSortOrder, order++)
                     .set(MigBusinessModule::getUpdatedAt, now));
         }
+        invalidateCache();
         invalidateOverviewCache();
         notifyBackupChanged("MODULE/REORDER");
     }
@@ -748,10 +957,25 @@ public class BusinessModuleService {
         private int enabledJobs;
         private int completedJobs;
         private int progressPct;
+        private int maxSortOrder;
         private String defaultSourceDsName;
         private String defaultSourceDbType;
         private String defaultTargetDsName;
         private String defaultTargetDbType;
+    }
+
+    @Data
+    public static class BusinessModuleSummaryVo {
+        private List<BusinessModuleVo> modules;
+        private long ungroupedCount;
+
+        public BusinessModuleSummaryVo() {
+        }
+
+        public BusinessModuleSummaryVo(List<BusinessModuleVo> modules, long ungroupedCount) {
+            this.modules = modules;
+            this.ungroupedCount = ungroupedCount;
+        }
     }
 
     @Data

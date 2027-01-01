@@ -1,26 +1,19 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert,
-  AutoComplete,
   Button,
   Card,
-  Col,
   Drawer,
   Dropdown,
   Empty,
-  Form,
   Input,
-  InputNumber,
   Modal,
   Popconfirm,
   Popover,
-  Row,
   Segmented,
-  Select,
   Space,
   Spin,
-  Switch,
   Table,
   Tooltip,
   message,
@@ -28,7 +21,6 @@ import {
 import type { InputRef, MenuProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
-  AlertCircle,
   AlertTriangle,
   ArrowRight,
   BarChart3,
@@ -70,12 +62,23 @@ import type {
   SystemInfo,
 } from '../types/migrator';
 import { PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
-import JobImportModal from '../components/workspace/JobImportModal';
-import BusinessModuleModal from '../components/modules/BusinessModuleModal';
-import MoveModuleModal from '../components/modules/MoveModuleModal';
 import { getModuleColorMeta } from '../components/modules/moduleColors';
 import '../styles/modules.css';
 import '../styles/workspace-ux.css';
+
+const JobImportModal = lazy(() => import('../components/workspace/JobImportModal'));
+const BusinessModuleModal = lazy(() => import('../components/modules/BusinessModuleModal'));
+const MoveModuleModal = lazy(() => import('../components/modules/MoveModuleModal'));
+const ProjectUpsertModal = lazy(() => import('../components/projects/ProjectUpsertModal'));
+const ProjectCloneModal = lazy(() => import('../components/projects/ProjectCloneModal'));
+
+let workspaceChunksPrefetched = false;
+function prefetchWorkspaceChunks() {
+  if (workspaceChunksPrefetched) return;
+  workspaceChunksPrefetched = true;
+  void import('./ProjectWorkspacePage');
+  void import('../components/workspace/DagOrchestrationTab');
+}
 
 interface Props {
   onInitDemo: () => Promise<void>;
@@ -95,41 +98,6 @@ const PROJECT_STATUS_META: Record<string, { label: string; tone: PillTone; pulse
   ERROR: { label: '异常', tone: 'red' },
   PARTIAL_FAIL: { label: '部分异常', tone: 'amber' },
 };
-
-type NormalizedDsRole = 'SOURCE' | 'TARGET' | 'BOTH';
-
-const DS_ROLE_META: Record<NormalizedDsRole, { label: string; tone: PillTone }> = {
-  SOURCE: { label: '来源库', tone: 'amber' },
-  TARGET: { label: '目标库', tone: 'green' },
-  BOTH: { label: '通用库', tone: 'violet' },
-};
-
-function normalizeDsRole(role?: string): NormalizedDsRole {
-  const upper = (role || 'BOTH').trim().toUpperCase();
-  if (upper === 'SOURCE' || upper === 'TARGET' || upper === 'BOTH') {
-    return upper;
-  }
-  return 'BOTH';
-}
-
-interface DsSelectOption {
-  value: string;
-  label: string;
-  searchText: string;
-  name: string;
-  dbType: string;
-  role: NormalizedDsRole;
-  roleMismatch?: boolean;
-  deleted?: boolean;
-  disabled?: boolean;
-}
-
-interface ModuleSelectOption {
-  value: string;
-  label: string;
-  searchText: string;
-  module: MigBusinessModule;
-}
 
 const SIDER_COLLAPSED_STORAGE_KEY = 'dbm.projects.moduleSiderCollapsed';
 
@@ -170,26 +138,14 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const [metaLoaded, setMetaLoaded] = useState(false);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
-  const [importLoadingId, setImportLoadingId] = useState<string | null>(null);
   const [importModalProject, setImportModalProject] = useState<MigProject | null>(null);
   const [importModalJobs, setImportModalJobs] = useState<MigMappingJob[]>([]);
+  const [importModalJobsLoading, setImportModalJobsLoading] = useState(false);
+  const importJobsReqSeqRef = useRef(0);
 
   // Clone modal state
   const [cloneSource, setCloneSource] = useState<MigProject | null>(null);
-  const [cloning, setCloning] = useState(false);
-  const [cloneSrcSchemas, setCloneSrcSchemas] = useState<string[]>([]);
-  const [cloneTgtSchemas, setCloneTgtSchemas] = useState<string[]>([]);
-  const [cloneSrcSchemaLoading, setCloneSrcSchemaLoading] = useState(false);
-  const [cloneTgtSchemaLoading, setCloneTgtSchemaLoading] = useState(false);
-  const cloneSrcSeqRef = useRef(0);
-  const cloneTgtSeqRef = useRef(0);
-  const [cloneForm] = Form.useForm();
-  const watchedCloneSourceDsId = Form.useWatch('sourceDsId', cloneForm);
-  const watchedCloneSourceSchema = Form.useWatch('sourceSchema', cloneForm);
-  const watchedCloneTargetDsId = Form.useWatch('targetDsId', cloneForm);
-  const watchedCloneTargetSchema = Form.useWatch('targetSchema', cloneForm);
 
   // Filters & view mode
   const [keywordInput, setKeywordInput] = useState('');
@@ -207,17 +163,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   // Create / Edit batch modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<MigProject | null>(null);
-  const [inheritedTemplateModName, setInheritedTemplateModName] = useState<string | null>(null);
-  const [skippedTemplateDsIssues, setSkippedTemplateDsIssues] = useState<string[]>([]);
-  const lastSuggestedCodeRef = useRef<string>('');
-  const lastSuggestedOrderRef = useRef<number | undefined>(undefined);
-  const lastInheritedDsRef = useRef<{
-    sourceDsId?: string;
-    sourceSchema?: string;
-    targetDsId?: string;
-    targetSchema?: string;
-  }>({});
-  const nextOrderReqSeqRef = useRef(0);
   const projectsAbortRef = useRef<AbortController | null>(null);
   const projectsReqSeqRef = useRef(0);
 
@@ -238,19 +183,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const clearRecycleInputRef = useRef<InputRef>(null);
   const [recycleKeyword, setRecycleKeyword] = useState('');
   const keywordDebounceInitRef = useRef(true);
-
-  // Create / Edit modal schema options
-  const [srcSchemas, setSrcSchemas] = useState<string[]>([]);
-  const [tgtSchemas, setTgtSchemas] = useState<string[]>([]);
-  const [srcSchemaLoading, setSrcSchemaLoading] = useState(false);
-  const [tgtSchemaLoading, setTgtSchemaLoading] = useState(false);
-  const srcSchemaSeqRef = useRef(0);
-  const tgtSchemaSeqRef = useRef(0);
-  const [form] = Form.useForm();
-  const watchedSourceDsId = Form.useWatch('sourceDsId', form);
-  const watchedSourceSchema = Form.useWatch('sourceSchema', form);
-  const watchedTargetDsId = Form.useWatch('targetDsId', form);
-  const watchedTargetSchema = Form.useWatch('targetSchema', form);
 
   // Derive selectedModuleFilter from URL query ?moduleId=xxx | UNGROUPED
   const urlModuleParam = searchParams.get('moduleId');
@@ -321,12 +253,9 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   const loadModules = async (forceRefresh = false) => {
     setModulesLoading(true);
     try {
-      const [list, ungroupedRes] = await Promise.all([
-        api.listModules(forceRefresh),
-        api.pageProjects({ ungrouped: true, page: 1, pageSize: 1 }),
-      ]);
-      setModules(list);
-      setUngroupedCount(ungroupedRes.total);
+      const summary = await api.listModulesSummary(forceRefresh);
+      setModules(summary.modules ?? []);
+      setUngroupedCount(summary.ungroupedCount ?? 0);
       setModulesFetchOk(true);
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '加载业务模块失败');
@@ -341,31 +270,39 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     nextSize = pageSize,
     nextKw = keyword,
     nextStatusGroup = statusFilter,
-    nextModuleFilter = selectedModuleFilter
+    nextModuleFilter = selectedModuleFilter,
+    forceRefresh = false
   ) => {
     projectsAbortRef.current?.abort();
     const controller = new AbortController();
     projectsAbortRef.current = controller;
     const reqSeq = ++projectsReqSeqRef.current;
 
-    setLoading(true);
+    const isUngrouped = nextModuleFilter === 'UNGROUPED';
+    const modId =
+      nextModuleFilter !== 'ALL' && nextModuleFilter !== 'UNGROUPED'
+        ? nextModuleFilter
+        : undefined;
+    const queryParams = {
+      keyword: nextKw.trim() || undefined,
+      statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
+      moduleId: modId,
+      ungrouped: isUngrouped ? true : undefined,
+      page: nextPage,
+      pageSize: nextSize,
+    };
+
+    const cached = !forceRefresh ? api.peekProjectsPageCache(queryParams) : undefined;
+    if (cached) {
+      setProjects(cached.records);
+      setProjectTotal(cached.total);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const isUngrouped = nextModuleFilter === 'UNGROUPED';
-      const modId =
-        nextModuleFilter !== 'ALL' && nextModuleFilter !== 'UNGROUPED'
-          ? nextModuleFilter
-          : undefined;
-      const res = await api.pageProjects(
-        {
-          keyword: nextKw.trim() || undefined,
-          statusGroup: nextStatusGroup !== 'ALL' ? nextStatusGroup : undefined,
-          moduleId: modId,
-          ungrouped: isUngrouped ? true : undefined,
-          page: nextPage,
-          pageSize: nextSize,
-        },
-        controller.signal
-      );
+      const res = await api.pageProjects(queryParams, controller.signal, forceRefresh);
       if (reqSeq !== projectsReqSeqRef.current || controller.signal.aborted) return;
       if (res.records.length === 0 && nextPage > 1 && res.total > 0) {
         const clampedPage = Math.max(1, Math.ceil(res.total / nextSize));
@@ -373,12 +310,21 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         if (clampedPage !== page) {
           setPage(clampedPage);
         } else {
-          void loadProjectsPage(clampedPage, nextSize, nextKw, nextStatusGroup, nextModuleFilter);
+          void loadProjectsPage(
+            clampedPage,
+            nextSize,
+            nextKw,
+            nextStatusGroup,
+            nextModuleFilter,
+            forceRefresh
+          );
         }
         return;
       }
-      setProjects(res.records);
-      setProjectTotal(res.total);
+      if (res !== cached) {
+        setProjects(res.records);
+        setProjectTotal(res.total);
+      }
     } catch (e: unknown) {
       const errObj = e as { name?: string; code?: string } | null;
       if (
@@ -423,7 +369,14 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   const refreshProjectsAndStats = async (overrideModuleFilter?: string) => {
     await Promise.all([
-      loadProjectsPage(page, pageSize, keyword, statusFilter, overrideModuleFilter ?? selectedModuleFilter),
+      loadProjectsPage(
+        page,
+        pageSize,
+        keyword,
+        statusFilter,
+        overrideModuleFilter ?? selectedModuleFilter,
+        true
+      ),
       loadModules(true),
       refreshSystemInfoOnly(),
     ]);
@@ -445,7 +398,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
 
   const loadAll = async () => {
     await Promise.all([
-      loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter),
+      loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter, true),
       loadModules(true),
       loadMeta(true),
     ]);
@@ -472,576 +425,25 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
   }, [keywordInput]);
 
   useEffect(() => {
-    void loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter);
+    void loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter, false);
     setSelectedRowKeys([]);
     setSelectedProjects([]);
   }, [page, pageSize, keyword, statusFilter, selectedModuleFilter]);
 
   const dsMap = useMemo(() => new Map(datasources.map((d) => [d.id, d])), [datasources]);
 
-  const sourceDatasources = useMemo(
-    () =>
-      datasources
-        .filter((d) => {
-          const r = normalizeDsRole(d.role);
-          return r === 'SOURCE' || r === 'BOTH';
-        })
-        .sort((a, b) => {
-          const ra = normalizeDsRole(a.role) === 'SOURCE' ? 0 : 1;
-          const rb = normalizeDsRole(b.role) === 'SOURCE' ? 0 : 1;
-          return ra - rb;
-        }),
-    [datasources]
-  );
-
-  const targetDatasources = useMemo(
-    () =>
-      datasources
-        .filter((d) => {
-          const r = normalizeDsRole(d.role);
-          return r === 'TARGET' || r === 'BOTH';
-        })
-        .sort((a, b) => {
-          const ra = normalizeDsRole(a.role) === 'TARGET' ? 0 : 1;
-          const rb = normalizeDsRole(b.role) === 'TARGET' ? 0 : 1;
-          return ra - rb;
-        }),
-    [datasources]
-  );
-
-  const moduleSelectOptions = useMemo<ModuleSelectOption[]>(
-    () =>
-      modules.map((m) => ({
-        value: m.id,
-        label: m.name,
-        searchText: `${m.name} ${m.moduleCode || ''} ${m.owner || ''}`.toLowerCase(),
-        module: m,
-      })),
-    [modules]
-  );
-
-  const renderModuleOption = (oriOption: { data?: unknown }) => {
-    const data = oriOption.data as ModuleSelectOption | undefined;
-    if (!data?.module) return null;
-    const mod = data.module;
-    const color = getModuleColorMeta(mod.colorTone);
-    return (
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-          minWidth: 0,
-        }}
-      >
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            minWidth: 0,
-            flex: 1,
-          }}
-        >
-          <span className="mod-color-dot" style={{ background: color.hex }} />
-          <span
-            style={{
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              fontWeight: 500,
-              color: 'var(--text-primary)',
-            }}
-          >
-            {mod.name}
-          </span>
-          {mod.moduleCode && (
-            <span
-              className="mono"
-              style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', flexShrink: 0 }}
-            >
-              {mod.moduleCode}
-            </span>
-          )}
-        </span>
-        <StatusPill tone="neutral" mono style={{ flexShrink: 0 }}>
-          {mod.batchCount ?? 0} 批
-        </StatusPill>
-      </div>
-    );
-  };
-
-  const buildDsOptions = (side: 'source' | 'target', preservedId?: string): DsSelectOption[] => {
-    const eligible = side === 'source' ? sourceDatasources : targetDatasources;
-    const opts: DsSelectOption[] = eligible.map((d) => {
-      const role = normalizeDsRole(d.role);
-      const meta = DS_ROLE_META[role];
-      return {
-        value: d.id,
-        label: `${d.name} (${d.dbType})`,
-        searchText: `${d.name} ${d.dbType} ${meta.label}`.toLowerCase(),
-        name: d.name,
-        dbType: d.dbType,
-        role,
-      };
-    });
-    if (preservedId && !eligible.some((d) => d.id === preservedId)) {
-      const cur = dsMap.get(preservedId);
-      if (cur) {
-        const role = normalizeDsRole(cur.role);
-        const meta = DS_ROLE_META[role];
-        opts.unshift({
-          value: cur.id,
-          label: `${cur.name} (${cur.dbType})`,
-          searchText: `${cur.name} ${cur.dbType} ${meta.label}`.toLowerCase(),
-          name: cur.name,
-          dbType: cur.dbType,
-          role,
-          roleMismatch: true,
-          disabled: true,
-        });
-      } else if (metaLoaded) {
-        const deletedLabel = `已删除数据源 (#${preservedId})`;
-        opts.unshift({
-          value: preservedId,
-          label: deletedLabel,
-          searchText: `${deletedLabel} 已删除`.toLowerCase(),
-          name: deletedLabel,
-          dbType: '',
-          role: side === 'source' ? 'SOURCE' : 'TARGET',
-          deleted: true,
-          disabled: true,
-        });
-      }
-    }
-    return opts;
-  };
-
-  const modalSourceDsOptions = useMemo(
-    () => buildDsOptions('source', editing?.sourceDsId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sourceDatasources, dsMap, metaLoaded, editing?.sourceDsId]
-  );
-
-  const modalTargetDsOptions = useMemo(
-    () => buildDsOptions('target', editing?.targetDsId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [targetDatasources, dsMap, metaLoaded, editing?.targetDsId]
-  );
-
-  const cloneSourceDsOptions = useMemo(
-    () => buildDsOptions('source', cloneSource?.sourceDsId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sourceDatasources, dsMap, metaLoaded, cloneSource?.sourceDsId]
-  );
-
-  const cloneTargetDsOptions = useMemo(
-    () => buildDsOptions('target', cloneSource?.targetDsId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [targetDatasources, dsMap, metaLoaded, cloneSource?.targetDsId]
-  );
-
-  const checkDsCompat = (
-    dsId: string | undefined,
-    side: 'source' | 'target'
-  ): { status: 'empty' | 'ok' | 'deleted' | 'mismatch'; ds?: MigDatasource; role?: NormalizedDsRole } => {
-    if (!dsId) return { status: 'empty' };
-    const ds = dsMap.get(dsId);
-    if (!ds) {
-      return metaLoaded ? { status: 'deleted' } : { status: 'ok' };
-    }
-    const role = normalizeDsRole(ds.role);
-    const allowed =
-      side === 'source' ? role === 'SOURCE' || role === 'BOTH' : role === 'TARGET' || role === 'BOTH';
-    return allowed ? { status: 'ok', ds, role } : { status: 'mismatch', ds, role };
-  };
-
-  const describeDsCompatIssue = (dsId: string | undefined, side: 'source' | 'target'): string | null => {
-    const res = checkDsCompat(dsId, side);
-    const sideLabel = side === 'source' ? '来源库' : '目标库';
-    if (res.status === 'deleted') {
-      return `${sideLabel}（#${dsId}）已被删除`;
-    }
-    if (res.status === 'mismatch' && res.ds && res.role) {
-      return `${sideLabel}「${res.ds.name}」用途已变更为「${DS_ROLE_META[res.role].label}」`;
-    }
-    return null;
-  };
-
-  const formatPreviewDsName = (dsId?: string) => {
-    if (!dsId) return '';
-    const ds = dsMap.get(dsId);
-    if (ds) return ds.name;
-    return metaLoaded ? `已删除数据源 (#${dsId})` : dsId;
-  };
-
-  const activeEditSourceDsId = editing ? watchedSourceDsId ?? editing.sourceDsId : watchedSourceDsId;
-  const activeEditTargetDsId = editing ? watchedTargetDsId ?? editing.targetDsId : watchedTargetDsId;
-  const editSrcCompat = checkDsCompat(activeEditSourceDsId, 'source');
-  const editTgtCompat = checkDsCompat(activeEditTargetDsId, 'target');
-  const editCompatIssues = editing
-    ? [
-        describeDsCompatIssue(activeEditSourceDsId, 'source'),
-        describeDsCompatIssue(activeEditTargetDsId, 'target'),
-      ].filter((x): x is string => Boolean(x))
-    : [];
-
-  const activeCloneSourceDsId = cloneSource ? watchedCloneSourceDsId ?? cloneSource.sourceDsId : watchedCloneSourceDsId;
-  const activeCloneTargetDsId = cloneSource ? watchedCloneTargetDsId ?? cloneSource.targetDsId : watchedCloneTargetDsId;
-  const cloneSrcCompat = checkDsCompat(activeCloneSourceDsId, 'source');
-  const cloneTgtCompat = checkDsCompat(activeCloneTargetDsId, 'target');
-  const cloneCompatIssues = cloneSource
-    ? [
-        describeDsCompatIssue(activeCloneSourceDsId, 'source'),
-        describeDsCompatIssue(activeCloneTargetDsId, 'target'),
-      ].filter((x): x is string => Boolean(x))
-    : [];
-
-  const renderDsOption = (oriOption: { data?: unknown }) => {
-    const data = oriOption.data as DsSelectOption | undefined;
-    if (!data) return null;
-    const meta = DS_ROLE_META[data.role];
-    const pillTone: PillTone = data.deleted || data.roleMismatch ? 'red' : meta.tone;
-    const pillText = data.deleted ? '已删除' : data.roleMismatch ? `已为${meta.label}` : meta.label;
-    return (
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-          minWidth: 0,
-        }}
-      >
-        <span
-          style={{
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-            minWidth: 0,
-            flex: 1,
-          }}
-        >
-          {data.name}
-          {data.dbType && (
-            <>
-              {' '}
-              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                ({data.dbType})
-              </span>
-            </>
-          )}
-        </span>
-        <StatusPill tone={pillTone} style={{ flexShrink: 0 }}>
-          {pillText}
-        </StatusPill>
-      </div>
-    );
-  };
-
-  const renderDsNotFound = (side: 'source' | 'target') => {
-    const hasEligible = side === 'source' ? sourceDatasources.length > 0 : targetDatasources.length > 0;
-    const sideLabel = side === 'source' ? '来源库' : '目标库';
-    return (
-      <div
-        style={{
-          padding: '8px 4px',
-          fontSize: 'var(--fs-xs)',
-          color: 'var(--text-muted)',
-          textAlign: 'center',
-        }}
-      >
-        {hasEligible
-          ? `未找到匹配的${sideLabel}`
-          : `暂无「${sideLabel}」或「通用库」，请先在数据库连接管理中配置`}
-      </div>
-    );
-  };
-
-  const filterDsOption = (input: string, option?: DsSelectOption) =>
-    String(option?.searchText || '').includes(input.trim().toLowerCase());
-
-  const loadSchemasFor = async (
-    dsId: string,
-    side: 'source' | 'target',
-    preserveCurrent = false,
-    clearBeforeFetch = !preserveCurrent
-  ) => {
-    const seqRef = side === 'source' ? srcSchemaSeqRef : tgtSchemaSeqRef;
-    const reqSeq = ++seqRef.current;
-
-    if (clearBeforeFetch) {
-      if (side === 'source') setSrcSchemas([]);
-      else setTgtSchemas([]);
-    }
-    if (side === 'source') setSrcSchemaLoading(true);
-    else setTgtSchemaLoading(true);
-
-    try {
-      const list = await api.listSchemas(dsId);
-      if (reqSeq !== seqRef.current) return;
-      if (side === 'source') setSrcSchemas(list);
-      else setTgtSchemas(list);
-      if (preserveCurrent) return;
-      const ds = dsMap.get(dsId);
-      const trimmedDef = (ds?.defaultSchema || '').trim();
-      if (trimmedDef) {
-        const matched =
-          list.find((s) => s === trimmedDef) ||
-          list.find((s) => s.toLowerCase() === trimmedDef.toLowerCase()) ||
-          trimmedDef;
-        form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', matched);
-        if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
-          lastInheritedDsRef.current.sourceSchema = matched;
-        } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
-          lastInheritedDsRef.current.targetSchema = matched;
-        }
-      } else if (list.length > 0) {
-        form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', list[0]);
-        if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
-          lastInheritedDsRef.current.sourceSchema = list[0];
-        } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
-          lastInheritedDsRef.current.targetSchema = list[0];
-        }
-      }
-    } catch {
-      if (reqSeq !== seqRef.current) return;
-      if (!preserveCurrent) {
-        const ds = dsMap.get(dsId);
-        if (ds?.defaultSchema) {
-          form.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', ds.defaultSchema);
-          if (side === 'source' && lastInheritedDsRef.current.sourceDsId === dsId) {
-            lastInheritedDsRef.current.sourceSchema = ds.defaultSchema;
-          } else if (side === 'target' && lastInheritedDsRef.current.targetDsId === dsId) {
-            lastInheritedDsRef.current.targetSchema = ds.defaultSchema;
-          }
-        }
-      }
-    } finally {
-      if (reqSeq === seqRef.current) {
-        if (side === 'source') setSrcSchemaLoading(false);
-        else setTgtSchemaLoading(false);
-      }
-    }
-  };
-
-  const applyModuleDefaultsForCreate = (modId?: string | null) => {
-    const reqSeq = ++nextOrderReqSeqRef.current;
-    const mod = modId ? moduleMap.get(String(modId)) : undefined;
-
-    const resetInheritedSide = (side: 'source' | 'target') => {
-      const prev = lastInheritedDsRef.current;
-      if (side === 'source') {
-        if (prev.sourceDsId && form.getFieldValue('sourceDsId') === prev.sourceDsId) {
-          srcSchemaSeqRef.current += 1;
-          setSrcSchemas([]);
-          setSrcSchemaLoading(false);
-          form.setFieldValue('sourceDsId', undefined);
-          if (
-            prev.sourceSchema === undefined ||
-            form.getFieldValue('sourceSchema') === prev.sourceSchema
-          ) {
-            form.setFieldValue('sourceSchema', undefined);
-          }
-        }
-        prev.sourceDsId = undefined;
-        prev.sourceSchema = undefined;
-      } else {
-        if (prev.targetDsId && form.getFieldValue('targetDsId') === prev.targetDsId) {
-          tgtSchemaSeqRef.current += 1;
-          setTgtSchemas([]);
-          setTgtSchemaLoading(false);
-          form.setFieldValue('targetDsId', undefined);
-          if (
-            prev.targetSchema === undefined ||
-            form.getFieldValue('targetSchema') === prev.targetSchema
-          ) {
-            form.setFieldValue('targetSchema', undefined);
-          }
-        }
-        prev.targetDsId = undefined;
-        prev.targetSchema = undefined;
-      }
-    };
-
-    const curOrder = form.getFieldValue('sortOrder') as number | null | undefined;
-    const currentCode = String(form.getFieldValue('projectCode') || '').trim();
-
-    if (mod) {
-      const estimatedNextOrder = (mod.batchCount ?? 0) + 1;
-      if (curOrder === undefined || curOrder === null || curOrder === lastSuggestedOrderRef.current) {
-        lastSuggestedOrderRef.current = estimatedNextOrder;
-        form.setFieldValue('sortOrder', estimatedNextOrder);
-      }
-
-      if (mod.moduleCode) {
-        if (!currentCode || currentCode === lastSuggestedCodeRef.current) {
-          const suggested = `${mod.moduleCode}_B${estimatedNextOrder}`;
-          lastSuggestedCodeRef.current = suggested;
-          form.setFieldValue('projectCode', suggested);
-        }
-      } else if (currentCode && currentCode === lastSuggestedCodeRef.current) {
-        lastSuggestedCodeRef.current = '';
-        form.setFieldValue('projectCode', undefined);
-      }
-
-      void api
-        .pageProjects({ moduleId: mod.id, page: 1, pageSize: 100 })
-        .then((res) => {
-          if (reqSeq !== nextOrderReqSeqRef.current) return;
-          const maxOrder = res.records.reduce((max, item) => Math.max(max, item.sortOrder ?? 0), 0);
-          const exactNext = Math.max(maxOrder + 1, 1);
-          const latestOrder = form.getFieldValue('sortOrder') as number | null | undefined;
-          if (latestOrder === undefined || latestOrder === null || latestOrder === lastSuggestedOrderRef.current) {
-            lastSuggestedOrderRef.current = exactNext;
-            form.setFieldValue('sortOrder', exactNext);
-          }
-          const curCode = String(form.getFieldValue('projectCode') || '').trim();
-          if (mod.moduleCode && (!curCode || curCode === lastSuggestedCodeRef.current)) {
-            const suggested = `${mod.moduleCode}_B${exactNext}`;
-            lastSuggestedCodeRef.current = suggested;
-            form.setFieldValue('projectCode', suggested);
-          }
-        })
-        .catch(() => {
-          // Keep estimated order on transient error
-        });
-    } else {
-      if (curOrder !== undefined && curOrder !== null && curOrder === lastSuggestedOrderRef.current) {
-        lastSuggestedOrderRef.current = undefined;
-        form.setFieldValue('sortOrder', undefined);
-      }
-      if (currentCode && currentCode === lastSuggestedCodeRef.current) {
-        lastSuggestedCodeRef.current = '';
-        form.setFieldValue('projectCode', undefined);
-      }
-    }
-
-    const skippedIssues: string[] = [];
-    let anyApplied = false;
-
-    if (mod?.defaultSourceDsId) {
-      if (checkDsCompat(mod.defaultSourceDsId, 'source').status === 'ok') {
-        form.setFieldValue('sourceDsId', mod.defaultSourceDsId);
-        const nextSrcSchema = mod.defaultSourceSchema || undefined;
-        form.setFieldValue('sourceSchema', nextSrcSchema);
-        lastInheritedDsRef.current.sourceDsId = mod.defaultSourceDsId;
-        lastInheritedDsRef.current.sourceSchema = nextSrcSchema;
-        anyApplied = true;
-        void loadSchemasFor(mod.defaultSourceDsId, 'source', Boolean(mod.defaultSourceSchema), true);
-      } else {
-        srcSchemaSeqRef.current += 1;
-        setSrcSchemas([]);
-        setSrcSchemaLoading(false);
-        form.setFieldValue('sourceDsId', undefined);
-        form.setFieldValue('sourceSchema', undefined);
-        lastInheritedDsRef.current.sourceDsId = undefined;
-        lastInheritedDsRef.current.sourceSchema = undefined;
-        skippedIssues.push(describeDsCompatIssue(mod.defaultSourceDsId, 'source') || '默认来源库不可用');
-      }
-    } else {
-      resetInheritedSide('source');
-    }
-
-    if (mod?.defaultTargetDsId) {
-      if (checkDsCompat(mod.defaultTargetDsId, 'target').status === 'ok') {
-        form.setFieldValue('targetDsId', mod.defaultTargetDsId);
-        const nextTgtSchema = mod.defaultTargetSchema || undefined;
-        form.setFieldValue('targetSchema', nextTgtSchema);
-        lastInheritedDsRef.current.targetDsId = mod.defaultTargetDsId;
-        lastInheritedDsRef.current.targetSchema = nextTgtSchema;
-        anyApplied = true;
-        void loadSchemasFor(mod.defaultTargetDsId, 'target', Boolean(mod.defaultTargetSchema), true);
-      } else {
-        tgtSchemaSeqRef.current += 1;
-        setTgtSchemas([]);
-        setTgtSchemaLoading(false);
-        form.setFieldValue('targetDsId', undefined);
-        form.setFieldValue('targetSchema', undefined);
-        lastInheritedDsRef.current.targetDsId = undefined;
-        lastInheritedDsRef.current.targetSchema = undefined;
-        skippedIssues.push(describeDsCompatIssue(mod.defaultTargetDsId, 'target') || '默认目标库不可用');
-      }
-    } else {
-      resetInheritedSide('target');
-    }
-
-    setInheritedTemplateModName(mod && anyApplied ? mod.name : null);
-    setSkippedTemplateDsIssues(skippedIssues);
-  };
-
-  const closeProjectModal = () => {
-    nextOrderReqSeqRef.current += 1;
-    srcSchemaSeqRef.current += 1;
-    tgtSchemaSeqRef.current += 1;
-    setModalOpen(false);
-  };
-
   const openCreate = () => {
-    form.resetFields();
-    srcSchemaSeqRef.current += 1;
-    tgtSchemaSeqRef.current += 1;
-    nextOrderReqSeqRef.current += 1;
-    lastSuggestedCodeRef.current = '';
-    lastSuggestedOrderRef.current = undefined;
-    lastInheritedDsRef.current = {};
     setEditing(null);
-    setInheritedTemplateModName(null);
-    setSkippedTemplateDsIssues([]);
-    setSrcSchemas([]);
-    setTgtSchemas([]);
-    setSrcSchemaLoading(false);
-    setTgtSchemaLoading(false);
-
-    if (activeModule) {
-      form.setFieldValue('moduleId', activeModule.id);
-      applyModuleDefaultsForCreate(activeModule.id);
-    }
     setModalOpen(true);
   };
 
   const openEdit = (p: MigProject) => {
-    form.resetFields();
-    srcSchemaSeqRef.current += 1;
-    tgtSchemaSeqRef.current += 1;
-    nextOrderReqSeqRef.current += 1;
-    lastSuggestedCodeRef.current = '';
-    lastSuggestedOrderRef.current = undefined;
-    lastInheritedDsRef.current = {};
     setEditing(p);
-    setInheritedTemplateModName(null);
-    setSkippedTemplateDsIssues([]);
-    setSrcSchemas([]);
-    setTgtSchemas([]);
-    setSrcSchemaLoading(false);
-    setTgtSchemaLoading(false);
-    form.setFieldsValue({
-      ...p,
-      moduleId: p.moduleId || undefined,
-      sortOrder: p.sortOrder && p.sortOrder > 0 ? p.sortOrder : undefined,
-    });
-    if (p.sourceDsId && (!metaLoaded || dsMap.has(p.sourceDsId))) {
-      void loadSchemasFor(p.sourceDsId, 'source', true, true);
-    }
-    if (p.targetDsId && (!metaLoaded || dsMap.has(p.targetDsId))) {
-      void loadSchemasFor(p.targetDsId, 'target', true, true);
-    }
     setModalOpen(true);
   };
 
-  const handleCreateModalModuleChange = (val?: string) => {
-    if (!editing) {
-      applyModuleDefaultsForCreate(val ?? null);
-      return;
-    }
-    const nextModId = val || null;
-    const origModId = editing.moduleId || null;
-    if (nextModId !== origModId) {
-      form.setFieldValue('sortOrder', undefined);
-    } else if (editing.sortOrder && editing.sortOrder > 0) {
-      form.setFieldValue('sortOrder', editing.sortOrder);
-    }
+  const openClone = (p: MigProject) => {
+    setCloneSource(p);
   };
 
   const startInlineRename = (p: MigProject) => {
@@ -1098,55 +500,6 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
-  const handleSave = async (enterWorkspaceAfter = false) => {
-    let vals: Partial<MigProject>;
-    try {
-      vals = await form.validateFields();
-    } catch {
-      return;
-    }
-    setSaving(true);
-    try {
-      const nextModuleId = vals.moduleId || null;
-      const nextSortOrder =
-        typeof vals.sortOrder === 'number' && vals.sortOrder > 0 ? vals.sortOrder : undefined;
-
-      if (editing) {
-        const payload: Partial<MigProject> & { clearModule?: boolean } = {
-          ...vals,
-          name: vals.name?.trim(),
-          projectCode: vals.projectCode?.trim() || undefined,
-          moduleId: nextModuleId,
-          sortOrder: nextSortOrder,
-          clearModule: Boolean(editing.moduleId && !nextModuleId),
-        };
-        await api.updateProject(editing.id, payload);
-        message.success('迁移批次已更新');
-        setModalOpen(false);
-        void refreshProjectsAndStats();
-      } else {
-        const payload: Partial<MigProject> = {
-          ...vals,
-          name: vals.name?.trim(),
-          projectCode: vals.projectCode?.trim() || undefined,
-          moduleId: nextModuleId,
-          sortOrder: nextSortOrder,
-        };
-        const created = await api.createProject(payload);
-        message.success('迁移批次已创建');
-        setModalOpen(false);
-        void refreshProjectsAndStats();
-        if (enterWorkspaceAfter && created?.id) {
-          navigate(`/projects/${created.id}/workspace`);
-        }
-      }
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '保存迁移批次失败');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   // Module sidebar actions
   const handleMoveModule = async (modId: string, delta: -1 | 1, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1180,7 +533,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       } else {
         await Promise.all([
           loadModules(true),
-          loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter),
+          loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter, true),
           refreshSystemInfoOnly(),
         ]);
       }
@@ -1217,7 +570,7 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
         reordered.map((p) => p.id)
       );
       message.success(`已将「${project.name}」调整为第 ${swapIdx + 1} 批`);
-      await loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter);
+      await loadProjectsPage(page, pageSize, keyword, statusFilter, selectedModuleFilter, true);
     } catch (err: unknown) {
       message.error(err instanceof Error ? err.message : '调整批次顺序失败');
     } finally {
@@ -1244,135 +597,26 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     }
   };
 
-  const loadCloneSchemasFor = async (
-    dsId: string,
-    side: 'source' | 'target',
-    preserveCurrent = false,
-    clearBeforeFetch = !preserveCurrent
-  ) => {
-    const seqRef = side === 'source' ? cloneSrcSeqRef : cloneTgtSeqRef;
-    const reqSeq = ++seqRef.current;
-
-    if (clearBeforeFetch) {
-      if (side === 'source') setCloneSrcSchemas([]);
-      else setCloneTgtSchemas([]);
-    }
-    if (side === 'source') setCloneSrcSchemaLoading(true);
-    else setCloneTgtSchemaLoading(true);
-
-    try {
-      const list = await api.listSchemas(dsId);
-      if (reqSeq !== seqRef.current) return;
-      if (side === 'source') setCloneSrcSchemas(list);
-      else setCloneTgtSchemas(list);
-      if (preserveCurrent) return;
-      const ds = dsMap.get(dsId);
-      const trimmedDef = (ds?.defaultSchema || '').trim();
-      if (trimmedDef) {
-        const matched =
-          list.find((s) => s === trimmedDef) ||
-          list.find((s) => s.toLowerCase() === trimmedDef.toLowerCase()) ||
-          trimmedDef;
-        cloneForm.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', matched);
-      } else if (list.length > 0) {
-        cloneForm.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', list[0]);
-      }
-    } catch {
-      if (reqSeq !== seqRef.current) return;
-      if (!preserveCurrent) {
-        const ds = dsMap.get(dsId);
-        if (ds?.defaultSchema) {
-          cloneForm.setFieldValue(side === 'source' ? 'sourceSchema' : 'targetSchema', ds.defaultSchema);
+  const openImportModal = (p: MigProject) => {
+    const reqSeq = ++importJobsReqSeqRef.current;
+    setImportModalJobs([]);
+    setImportModalJobsLoading(true);
+    setImportModalProject(p);
+    void api
+      .listJobs(p.id, false, false)
+      .then((jobs) => {
+        if (reqSeq !== importJobsReqSeqRef.current) return;
+        setImportModalJobs(jobs);
+      })
+      .catch(() => {
+        if (reqSeq !== importJobsReqSeqRef.current) return;
+        setImportModalJobs([]);
+      })
+      .finally(() => {
+        if (reqSeq === importJobsReqSeqRef.current) {
+          setImportModalJobsLoading(false);
         }
-      }
-    } finally {
-      if (reqSeq === seqRef.current) {
-        if (side === 'source') setCloneSrcSchemaLoading(false);
-        else setCloneTgtSchemaLoading(false);
-      }
-    }
-  };
-
-  const openClone = (p: MigProject) => {
-    cloneForm.resetFields();
-    cloneSrcSeqRef.current += 1;
-    cloneTgtSeqRef.current += 1;
-    setCloneSource(p);
-    setCloneSrcSchemas([]);
-    setCloneTgtSchemas([]);
-    setCloneSrcSchemaLoading(false);
-    setCloneTgtSchemaLoading(false);
-    const suffix = Date.now().toString(36).slice(-4).toUpperCase();
-    cloneForm.setFieldsValue({
-      projectName: `${p.name} (副本)`,
-      projectCode: `${p.projectCode || 'PROJ'}_COPY_${suffix}`,
-      moduleId: p.moduleId || undefined,
-      sourceDsId: p.sourceDsId,
-      sourceSchema: p.sourceSchema,
-      targetDsId: p.targetDsId,
-      targetSchema: p.targetSchema,
-      includeDisabled: true,
-    });
-    if (p.sourceDsId && (!metaLoaded || dsMap.has(p.sourceDsId))) {
-      void loadCloneSchemasFor(p.sourceDsId, 'source', true, true);
-    }
-    if (p.targetDsId && (!metaLoaded || dsMap.has(p.targetDsId))) {
-      void loadCloneSchemasFor(p.targetDsId, 'target', true, true);
-    }
-  };
-
-  const handleCloneSubmit = async (enterWorkspaceAfter = false) => {
-    if (!cloneSource) return;
-    let vals: {
-      projectCode: string;
-      projectName: string;
-      moduleId?: string | null;
-      sourceDsId?: string;
-      targetDsId?: string;
-      sourceSchema?: string;
-      targetSchema?: string;
-      includeDisabled?: boolean;
-    };
-    try {
-      vals = await cloneForm.validateFields();
-    } catch {
-      return;
-    }
-    setCloning(true);
-    try {
-      const created = await api.cloneProject(cloneSource.id, {
-        projectCode: vals.projectCode.trim(),
-        projectName: vals.projectName.trim(),
-        moduleId: vals.moduleId || null,
-        clearModule: Boolean(cloneSource.moduleId && !vals.moduleId),
-        sourceDsId: vals.sourceDsId || undefined,
-        targetDsId: vals.targetDsId || undefined,
-        sourceSchema: vals.sourceSchema?.trim() || undefined,
-        targetSchema: vals.targetSchema?.trim() || undefined,
-        includeDisabled: Boolean(vals.includeDisabled),
       });
-      message.success(`已克隆迁移批次「${created.name}」`);
-      setCloneSource(null);
-      void refreshProjectsAndStats();
-      if (enterWorkspaceAfter && created?.id) {
-        navigate(`/projects/${created.id}/workspace`);
-      }
-    } catch (e: unknown) {
-      message.error(e instanceof Error ? e.message : '克隆迁移批次失败');
-    } finally {
-      setCloning(false);
-    }
-  };
-
-  const openImportModal = async (p: MigProject) => {
-    setImportLoadingId(p.id);
-    try {
-      const jobs = await api.listJobs(p.id, false, true).catch(() => [] as MigMappingJob[]);
-      setImportModalJobs(jobs);
-      setImportModalProject(p);
-    } finally {
-      setImportLoadingId(null);
-    }
   };
 
   const handleDeleteProject = async (r: MigProject) => {
@@ -1476,10 +720,9 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       },
       {
         key: 'import',
-        label: importLoadingId === r.id ? '正在打开导入向导...' : '导入迁移模板 JSON',
+        label: '导入迁移模板 JSON',
         icon: <UploadIcon size={13} strokeWidth={1.8} />,
-        disabled: importLoadingId === r.id,
-        onClick: () => void openImportModal(r),
+        onClick: () => openImportModal(r),
       },
       { type: 'divider' },
       {
@@ -1640,240 +883,284 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
     );
   };
 
-  const tableColumns: ColumnsType<MigProject> = [
-    ...(isSingleModule
-      ? [
-          {
-            title: '批次顺序',
-            key: 'sortOrder',
-            width: 118,
-            render: (_: unknown, r: MigProject, idx: number) => {
-              const globalIdx = (page - 1) * pageSize + idx;
-              const isFirst = globalIdx <= 0;
-              const isLast = globalIdx >= projectTotal - 1;
-              const orderDisplay = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : globalIdx + 1;
-              const disabledReason =
-                keyword.trim() || statusFilter !== 'ALL'
-                  ? '清空搜索与状态筛选后可调整批次顺序'
-                  : undefined;
+  const tableActionsRef = useRef({
+    handleMoveBatchOrder,
+    renderModuleBadgeForProject,
+    saveInlineRename,
+    cancelInlineRename,
+    startInlineRename,
+    buildRowMoreMenu,
+  });
+  tableActionsRef.current = {
+    handleMoveBatchOrder,
+    renderModuleBadgeForProject,
+    saveInlineRename,
+    cancelInlineRename,
+    startInlineRename,
+    buildRowMoreMenu,
+  };
 
-              return (
-                <div className="batch-order-cell">
-                  <span className="batch-order-badge mono">第 {orderDisplay} 批</span>
-                  <div className="batch-order-arrows">
-                    <Tooltip title={disabledReason || (isFirst ? '已是第一批' : '上移一批')}>
-                      <button
-                        type="button"
-                        className="batch-order-arrow-btn"
-                        disabled={!canReorderBatches || isFirst}
-                        aria-label={`将 ${r.name} 上移一批`}
-                        onClick={() => void handleMoveBatchOrder(r, -1)}
-                      >
-                        <ChevronUp size={12} strokeWidth={2.4} />
-                      </button>
-                    </Tooltip>
-                    <Tooltip title={disabledReason || (isLast ? '已是最后一批' : '下移一批')}>
-                      <button
-                        type="button"
-                        className="batch-order-arrow-btn"
-                        disabled={!canReorderBatches || isLast}
-                        aria-label={`将 ${r.name} 下移一批`}
-                        onClick={() => void handleMoveBatchOrder(r, 1)}
-                      >
-                        <ChevronDown size={12} strokeWidth={2.4} />
-                      </button>
-                    </Tooltip>
+  const tableColumns = useMemo<ColumnsType<MigProject>>(
+    () => [
+      ...(isSingleModule
+        ? [
+            {
+              title: '批次顺序',
+              key: 'sortOrder',
+              width: 118,
+              render: (_: unknown, r: MigProject, idx: number) => {
+                const globalIdx = (page - 1) * pageSize + idx;
+                const isFirst = globalIdx <= 0;
+                const isLast = globalIdx >= projectTotal - 1;
+                const orderDisplay = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : globalIdx + 1;
+                const disabledReason =
+                  keyword.trim() || statusFilter !== 'ALL'
+                    ? '清空搜索与状态筛选后可调整批次顺序'
+                    : undefined;
+
+                return (
+                  <div className="batch-order-cell">
+                    <span className="batch-order-badge mono">第 {orderDisplay} 批</span>
+                    <div className="batch-order-arrows">
+                      <Tooltip title={disabledReason || (isFirst ? '已是第一批' : '上移一批')}>
+                        <button
+                          type="button"
+                          className="batch-order-arrow-btn"
+                          disabled={!canReorderBatches || isFirst}
+                          aria-label={`将 ${r.name} 上移一批`}
+                          onClick={() => void tableActionsRef.current.handleMoveBatchOrder(r, -1)}
+                        >
+                          <ChevronUp size={12} strokeWidth={2.4} />
+                        </button>
+                      </Tooltip>
+                      <Tooltip title={disabledReason || (isLast ? '已是最后一批' : '下移一批')}>
+                        <button
+                          type="button"
+                          className="batch-order-arrow-btn"
+                          disabled={!canReorderBatches || isLast}
+                          aria-label={`将 ${r.name} 下移一批`}
+                          onClick={() => void tableActionsRef.current.handleMoveBatchOrder(r, 1)}
+                        >
+                          <ChevronDown size={12} strokeWidth={2.4} />
+                        </button>
+                      </Tooltip>
+                    </div>
                   </div>
-                </div>
-              );
+                );
+              },
             },
-          },
-        ]
-      : [
-          {
-            title: '所属业务模块',
-            key: 'module',
-            width: 176,
-            render: (_: unknown, r: MigProject) => renderModuleBadgeForProject(r),
-          },
-        ]),
-    {
-      title: '批次名称',
-      dataIndex: 'name',
-      width: 340,
-      render: (v: string, r: MigProject) => {
-        const workspaceUrl = `/projects/${r.id}/workspace`;
-        return (
-          <div style={{ minWidth: 0 }}>
-            {renamingId === r.id ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <Input
-                  size="small"
-                  autoFocus
-                  style={{ flex: 1, minWidth: 180 }}
-                  value={renameDraft}
-                  disabled={renamingSaving}
-                  maxLength={128}
-                  placeholder="输入新批次名称"
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  onPressEnter={() => void saveInlineRename(r)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') cancelInlineRename();
-                  }}
-                />
-                <Tooltip title="保存 (Enter)">
-                  <Button
+          ]
+        : [
+            {
+              title: '所属业务模块',
+              key: 'module',
+              width: 176,
+              render: (_: unknown, r: MigProject) =>
+                tableActionsRef.current.renderModuleBadgeForProject(r),
+            },
+          ]),
+      {
+        title: '批次名称',
+        dataIndex: 'name',
+        width: 340,
+        render: (v: string, r: MigProject) => {
+          const workspaceUrl = `/projects/${r.id}/workspace`;
+          return (
+            <div style={{ minWidth: 0 }}>
+              {renamingId === r.id ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <Input
                     size="small"
-                    type="primary"
-                    loading={renamingSaving}
-                    aria-label="保存批次名称"
-                    icon={<Check size={12} strokeWidth={2.2} />}
-                    onClick={() => void saveInlineRename(r)}
-                  />
-                </Tooltip>
-                <Tooltip title="取消 (Esc)">
-                  <Button
-                    size="small"
+                    autoFocus
+                    style={{ flex: 1, minWidth: 180 }}
+                    value={renameDraft}
                     disabled={renamingSaving}
-                    aria-label="取消重命名"
-                    icon={<X size={12} strokeWidth={2} />}
-                    onClick={cancelInlineRename}
-                  />
-                </Tooltip>
-              </div>
-            ) : (
-              <div className="projects-batch-name-row">
-                <a
-                  href={workspaceUrl}
-                  onClick={(e) => {
-                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
-                      e.preventDefault();
-                      navigate(workspaceUrl);
-                    }
-                  }}
-                  className="projects-batch-name-link"
-                >
-                  {v}
-                </a>
-                <Tooltip title="修改批次名称">
-                  <button
-                    type="button"
-                    className="inline-rename-btn"
-                    aria-label={`修改批次 ${v} 名称`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      startInlineRename(r);
+                    maxLength={128}
+                    placeholder="输入新批次名称"
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onPressEnter={() => void tableActionsRef.current.saveInlineRename(r)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') tableActionsRef.current.cancelInlineRename();
                     }}
+                  />
+                  <Tooltip title="保存 (Enter)">
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={renamingSaving}
+                      aria-label="保存批次名称"
+                      icon={<Check size={12} strokeWidth={2.2} />}
+                      onClick={() => void tableActionsRef.current.saveInlineRename(r)}
+                    />
+                  </Tooltip>
+                  <Tooltip title="取消 (Esc)">
+                    <Button
+                      size="small"
+                      disabled={renamingSaving}
+                      aria-label="取消重命名"
+                      icon={<X size={12} strokeWidth={2} />}
+                      onClick={() => tableActionsRef.current.cancelInlineRename()}
+                    />
+                  </Tooltip>
+                </div>
+              ) : (
+                <div className="projects-batch-name-row">
+                  <a
+                    href={workspaceUrl}
+                    onMouseEnter={prefetchWorkspaceChunks}
+                    onFocus={prefetchWorkspaceChunks}
+                    onClick={(e) => {
+                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                        e.preventDefault();
+                        navigate(workspaceUrl);
+                      }
+                    }}
+                    className="projects-batch-name-link"
                   >
-                    <Pencil size={12} strokeWidth={1.9} />
-                  </button>
+                    {v}
+                  </a>
+                  <Tooltip title="修改批次名称">
+                    <button
+                      type="button"
+                      className="inline-rename-btn"
+                      aria-label={`修改批次 ${v} 名称`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        tableActionsRef.current.startInlineRename(r);
+                      }}
+                    >
+                      <Pencil size={12} strokeWidth={1.9} />
+                    </button>
+                  </Tooltip>
+                  {r.projectCode && (
+                    <span className="projects-batch-code mono">{r.projectCode}</span>
+                  )}
+                </div>
+              )}
+              {r.remark && (
+                <Tooltip title={r.remark} placement="bottomLeft">
+                  <div className="projects-batch-remark">{r.remark}</div>
                 </Tooltip>
-                {r.projectCode && (
-                  <span className="projects-batch-code mono">{r.projectCode}</span>
-                )}
-              </div>
-            )}
-            {r.remark && (
-              <Tooltip title={r.remark} placement="bottomLeft">
-                <div className="projects-batch-remark">{r.remark}</div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        title: '迁移链路 (源库 → 目标库)',
+        key: 'pipeline',
+        render: (_: unknown, r: MigProject) => {
+          const s = dsMap.get(r.sourceDsId);
+          const t = dsMap.get(r.targetDsId);
+          const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
+          const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
+          const pillStyle: React.CSSProperties = {
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            display: 'inline-block',
+            verticalAlign: 'middle',
+          };
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+              <Tooltip title={srcLabel}>
+                <StatusPill tone="neutral" mono style={pillStyle}>
+                  {srcLabel}
+                </StatusPill>
               </Tooltip>
-            )}
-          </div>
-        );
+              <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+              <Tooltip title={tgtLabel}>
+                <StatusPill tone="green" mono style={pillStyle}>
+                  {tgtLabel}
+                </StatusPill>
+              </Tooltip>
+            </div>
+          );
+        },
       },
-    },
-    {
-      title: '迁移链路 (源库 → 目标库)',
-      key: 'pipeline',
-      render: (_: unknown, r: MigProject) => {
-        const s = dsMap.get(r.sourceDsId);
-        const t = dsMap.get(r.targetDsId);
-        const srcLabel = `${s ? `${s.name} [${s.dbType}]` : `DS#${r.sourceDsId}`} · ${r.sourceSchema}`;
-        const tgtLabel = `${t ? `${t.name} [${t.dbType}]` : `DS#${r.targetDsId}`} · ${r.targetSchema}`;
-        const pillStyle: React.CSSProperties = {
-          maxWidth: '100%',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          display: 'inline-block',
-          verticalAlign: 'middle',
-        };
-        return (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-            <Tooltip title={srcLabel}>
-              <StatusPill tone="neutral" mono style={pillStyle}>
-                {srcLabel}
-              </StatusPill>
-            </Tooltip>
-            <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
-            <Tooltip title={tgtLabel}>
-              <StatusPill tone="green" mono style={pillStyle}>
-                {tgtLabel}
-              </StatusPill>
-            </Tooltip>
-          </div>
-        );
+      {
+        title: '状态',
+        dataIndex: 'status',
+        width: 104,
+        render: (st: string) => {
+          const meta = PROJECT_STATUS_META[(st || '').toUpperCase()] || {
+            label: st || '未知',
+            tone: 'neutral' as PillTone,
+          };
+          return (
+            <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
+              {meta.label}
+            </StatusPill>
+          );
+        },
       },
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      width: 104,
-      render: (st: string) => {
-        const meta = PROJECT_STATUS_META[(st || '').toUpperCase()] || {
-          label: st || '未知',
-          tone: 'neutral' as PillTone,
-        };
-        return (
-          <StatusPill tone={meta.tone} dot pulse={meta.pulse}>
-            {meta.label}
-          </StatusPill>
-        );
-      },
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 196,
-      fixed: 'right',
-      align: 'right',
-      render: (_: unknown, r: MigProject) => (
-        <Space size={6} wrap={false}>
-          <Button
-            type="primary"
-            size="small"
-            onClick={(e) => {
-              e.stopPropagation();
-              navigate(`/projects/${r.id}/workspace`);
-            }}
-          >
-            进入工作台
-          </Button>
-          <Tooltip title="调整所属业务模块">
+      {
+        title: '操作',
+        key: 'actions',
+        width: 196,
+        fixed: 'right',
+        align: 'right',
+        render: (_: unknown, r: MigProject) => (
+          <Space size={6} wrap={false}>
             <Button
+              type="primary"
               size="small"
-              aria-label={`调整 ${r.name} 所属业务模块`}
-              icon={<FolderInput size={13} strokeWidth={1.9} />}
+              onMouseEnter={prefetchWorkspaceChunks}
+              onFocus={prefetchWorkspaceChunks}
               onClick={(e) => {
                 e.stopPropagation();
-                setMoveModalProjects([r]);
-                setMoveModalOpen(true);
+                navigate(`/projects/${r.id}/workspace`);
               }}
-            />
-          </Tooltip>
-          <Dropdown menu={buildRowMoreMenu(r)} trigger={['click']} placement="bottomRight">
-            <Button
-              size="small"
-              aria-label="更多批次操作"
-              loading={exportingId === r.id || importLoadingId === r.id}
-              icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
-              onClick={(e) => e.stopPropagation()}
-            />
-          </Dropdown>
-        </Space>
-      ),
-    },
-  ];
+            >
+              进入工作台
+            </Button>
+            <Tooltip title="调整所属业务模块">
+              <Button
+                size="small"
+                aria-label={`调整 ${r.name} 所属业务模块`}
+                icon={<FolderInput size={13} strokeWidth={1.9} />}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMoveModalProjects([r]);
+                  setMoveModalOpen(true);
+                }}
+              />
+            </Tooltip>
+            <Dropdown
+              menu={tableActionsRef.current.buildRowMoreMenu(r)}
+              trigger={['click']}
+              placement="bottomRight"
+            >
+              <Button
+                size="small"
+                aria-label="更多批次操作"
+                loading={exportingId === r.id}
+                icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
+                onClick={(e) => e.stopPropagation()}
+              />
+            </Dropdown>
+          </Space>
+        ),
+      },
+    ],
+    [
+      isSingleModule,
+      page,
+      pageSize,
+      projectTotal,
+      keyword,
+      statusFilter,
+      canReorderBatches,
+      moduleMap,
+      renamingId,
+      renameDraft,
+      renamingSaving,
+      dsMap,
+      exportingId,
+      navigate,
+    ]
+  );
 
   const showFullEmptyHero =
     allBatchesCount === 0 &&
@@ -2585,6 +1872,8 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                                 >
                                   <a
                                     href={`/projects/${r.id}/workspace`}
+                                    onMouseEnter={prefetchWorkspaceChunks}
+                                    onFocus={prefetchWorkspaceChunks}
                                     onClick={(e) => {
                                       if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
                                         e.preventDefault();
@@ -2693,13 +1982,15 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
                                 <Button
                                   size="small"
                                   aria-label="更多操作"
-                                  loading={exportingId === r.id || importLoadingId === r.id}
+                                  loading={exportingId === r.id}
                                   icon={<MoreHorizontal size={14} strokeWidth={1.9} />}
                                 />
                               </Dropdown>
                               <Button
                                 type="primary"
                                 size="small"
+                                onMouseEnter={prefetchWorkspaceChunks}
+                                onFocus={prefetchWorkspaceChunks}
                                 onClick={() => navigate(`/projects/${r.id}/workspace`)}
                               >
                                 进入工作台
@@ -2746,683 +2037,113 @@ export default function ProjectsPage({ onInitDemo, demoLoading }: Props) {
       )}
 
       {/* Create / Edit Migration Batch Modal */}
-      <Modal
-        title={editing ? '编辑迁移批次' : '新建迁移批次'}
-        open={modalOpen}
-        centered
-        destroyOnHidden
-        styles={{ body: { maxHeight: 'calc(100vh - 210px)', overflowY: 'auto', paddingRight: 4 } }}
-        onCancel={closeProjectModal}
-        footer={
-          <Space>
-            <Button onClick={closeProjectModal}>取消</Button>
-            {editing ? (
-              <Button type="primary" loading={saving} onClick={() => handleSave(false)}>
-                保存修改
-              </Button>
-            ) : (
-              <>
-                <Button loading={saving} onClick={() => handleSave(false)}>
-                  仅创建
-                </Button>
-                <Button type="primary" loading={saving} onClick={() => handleSave(true)}>
-                  创建并进入工作台
-                </Button>
-              </>
-            )}
-          </Space>
-        }
-        width={660}
-      >
-        <Form form={form} layout="vertical">
-          {editing && editCompatIssues.length > 0 && (
-            <Alert
-              type="warning"
-              showIcon
-              icon={<AlertTriangle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-              style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-              message={`当前批次原关联的${editCompatIssues.join('；')}。若仅修改名称、备注或 Schema 可保留原配置；如需更换数据源或克隆新批次，须选择合规的「来源库/目标库」或「通用库」。`}
-            />
-          )}
-
-          <div className="form-section-group">
-            <div className="form-section-title">归属业务模块与批次顺序</div>
-            <Row gutter={16}>
-              <Col span={16}>
-                <Form.Item
-                  name="moduleId"
-                  label="所属业务模块"
-                  tooltip="可将批次归入对应业务模块；新建时若模块配置了默认源/目标库模板将自动继承"
-                  style={{
-                    marginBottom:
-                      !editing && (inheritedTemplateModName || skippedTemplateDsIssues.length > 0) ? 12 : 0,
-                  }}
-                >
-                  <Select
-                    allowClear
-                    showSearch
-                    placeholder="可选，不选则归入「未分组」"
-                    options={moduleSelectOptions}
-                    optionRender={renderModuleOption}
-                    filterOption={(input, option) =>
-                      String(option?.searchText || '').includes(input.trim().toLowerCase())
-                    }
-                    onChange={(val) => handleCreateModalModuleChange(val)}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item
-                  name="sortOrder"
-                  label="模块内批次序号"
-                  tooltip="编排同一业务模块下的执行先后顺序（如第 1 批、第 2 批）"
-                  style={{
-                    marginBottom:
-                      !editing && (inheritedTemplateModName || skippedTemplateDsIssues.length > 0) ? 12 : 0,
-                  }}
-                >
-                  <InputNumber
-                    min={1}
-                    max={9999}
-                    precision={0}
-                    style={{ width: '100%' }}
-                    className="mono"
-                    placeholder="自动顺延"
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            {!editing && inheritedTemplateModName && (
-              <div
-                className="batch-inherit-banner"
-                style={{ marginBottom: skippedTemplateDsIssues.length > 0 ? 8 : 0 }}
-              >
-                <Info size={14} strokeWidth={2} style={{ marginTop: 2, flexShrink: 0 }} />
-                <span>
-                  已自动继承「<strong>{inheritedTemplateModName}</strong>」的默认源/目标库模板（可按需手动修改）
-                </span>
-              </div>
-            )}
-
-            {!editing && skippedTemplateDsIssues.length > 0 && (
-              <Alert
-                type="warning"
-                showIcon
-                icon={<AlertTriangle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-                style={{ marginBottom: 0, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-                message={`模块默认模板中的${skippedTemplateDsIssues.join('；')}，已跳过自动预填，请手动选择合规数据源。`}
-              />
-            )}
-          </div>
-
-          <div className="form-section-group">
-            <div className="form-section-title">批次基本信息</div>
-            <Row gutter={16}>
-              <Col span={14}>
-                <Form.Item
-                  name="name"
-                  label="批次名称"
-                  rules={[
-                    { required: true, whitespace: true, message: '请输入批次名称' },
-                    {
-                      validator: (_, value?: string) => {
-                        const trimmed = (value || '').trim().toLowerCase();
-                        if (!trimmed) return Promise.resolve();
-                        const dup = projects.some(
-                          (p) => p.id !== editing?.id && p.name.trim().toLowerCase() === trimmed
-                        );
-                        return dup
-                          ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
-                          : Promise.resolve();
-                      },
-                    },
-                  ]}
-                >
-                  <Input placeholder="如 第一批-核心基础档案（不可重名）" />
-                </Form.Item>
-              </Col>
-              <Col span={10}>
-                <Form.Item
-                  name="projectCode"
-                  label="批次编码"
-                  tooltip="可选，留空自动生成；选择业务模块时将友好建议前缀编码，可随时修改"
-                >
-                  <Input className="mono" placeholder="留空自动生成，如 CREDIT_B1" />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Form.Item name="remark" label="批次说明" style={{ marginBottom: 0 }}>
-              <Input.TextArea rows={2} placeholder="记录业务背景、源库字符集或注意事项" />
-            </Form.Item>
-          </div>
-
-          <div className="form-section-group" style={{ marginBottom: editing ? 14 : 0 }}>
-            <div className="form-section-title">来源库 / 目标库迁移链路配置</div>
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="sourceDsId"
-                  label="来源库（老库）"
-                  tooltip="仅筛选数据库连接管理中用途为「来源库」或「通用库」的连接"
-                  rules={[{ required: true, message: '请选择来源库' }]}
-                >
-                  <Select
-                    showSearch
-                    placeholder="请选择要迁出数据的老库"
-                    popupMatchSelectWidth={false}
-                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
-                    onChange={(id) => loadSchemasFor(id, 'source', false, true)}
-                    options={modalSourceDsOptions}
-                    filterOption={filterDsOption}
-                    optionRender={renderDsOption}
-                    notFoundContent={renderDsNotFound('source')}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="sourceSchema"
-                  label="来源模式 (Schema)"
-                  tooltip="可从下拉列表中选择，也可直接手动输入目标库未连通时的 Schema 名称"
-                  rules={[{ required: true, whitespace: true, message: '请指定来源 Schema' }]}
-                >
-                  <AutoComplete
-                    allowClear
-                    options={srcSchemas.map((s) => ({ value: s }))}
-                    filterOption={(inputValue, option) =>
-                      String(option?.value || '')
-                        .toUpperCase()
-                        .includes(inputValue.trim().toUpperCase())
-                    }
-                    notFoundContent={srcSchemaLoading ? <Spin size="small" /> : undefined}
-                    onOpenChange={(open) => {
-                      const dsId = form.getFieldValue('sourceDsId');
-                      if (open && dsId && srcSchemas.length === 0 && !srcSchemaLoading) {
-                        void loadSchemasFor(dsId, 'source', true, false);
-                      }
-                    }}
-                  >
-                    <Input
-                      className="mono"
-                      placeholder={srcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 LEGACY'}
-                      suffix={srcSchemaLoading ? <Spin size="small" /> : undefined}
-                    />
-                  </AutoComplete>
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="targetDsId"
-                  label="目标库（新库）"
-                  tooltip="仅筛选数据库连接管理中用途为「目标库」或「通用库」的连接"
-                  rules={[{ required: true, message: '请选择目标库' }]}
-                  style={{ marginBottom: 0 }}
-                >
-                  <Select
-                    showSearch
-                    placeholder="请选择要写入数据的新库"
-                    popupMatchSelectWidth={false}
-                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
-                    onChange={(id) => loadSchemasFor(id, 'target', false, true)}
-                    options={modalTargetDsOptions}
-                    filterOption={filterDsOption}
-                    optionRender={renderDsOption}
-                    notFoundContent={renderDsNotFound('target')}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="targetSchema"
-                  label="目标模式 (Schema)"
-                  tooltip="可从下拉列表中选择，也可直接手动输入自定义 Schema 名称"
-                  rules={[{ required: true, whitespace: true, message: '请指定目标 Schema' }]}
-                  style={{ marginBottom: 0 }}
-                >
-                  <AutoComplete
-                    allowClear
-                    options={tgtSchemas.map((s) => ({ value: s }))}
-                    filterOption={(inputValue, option) =>
-                      String(option?.value || '')
-                        .toUpperCase()
-                        .includes(inputValue.trim().toUpperCase())
-                    }
-                    notFoundContent={tgtSchemaLoading ? <Spin size="small" /> : undefined}
-                    onOpenChange={(open) => {
-                      const dsId = form.getFieldValue('targetDsId');
-                      if (open && dsId && tgtSchemas.length === 0 && !tgtSchemaLoading) {
-                        void loadSchemasFor(dsId, 'target', true, false);
-                      }
-                    }}
-                  >
-                    <Input
-                      className="mono"
-                      placeholder={tgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入，如 new_app'}
-                      suffix={tgtSchemaLoading ? <Spin size="small" /> : undefined}
-                    />
-                  </AutoComplete>
-                </Form.Item>
-              </Col>
-            </Row>
-
-            {(watchedSourceDsId || watchedTargetDsId) && (
-              <div
-                className="readonly-field-box"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  padding: '8px 12px',
-                  marginTop: 12,
-                  fontSize: 'var(--fs-xs)',
-                }}
-              >
-                <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>迁移链路预览</span>
-                <StatusPill
-                  tone={editSrcCompat.status === 'deleted' || editSrcCompat.status === 'mismatch' ? 'red' : 'neutral'}
-                  mono
-                >
-                  {watchedSourceDsId
-                    ? `${formatPreviewDsName(watchedSourceDsId)} · ${watchedSourceSchema || '未选 Schema'}`
-                    : '待选来源库'}
-                </StatusPill>
-                <ArrowRight size={13} color="var(--text-subtle)" />
-                <StatusPill
-                  tone={editTgtCompat.status === 'deleted' || editTgtCompat.status === 'mismatch' ? 'red' : 'green'}
-                  mono
-                >
-                  {watchedTargetDsId
-                    ? `${formatPreviewDsName(watchedTargetDsId)} · ${watchedTargetSchema || '未选 Schema'}`
-                    : '待选目标库'}
-                </StatusPill>
-              </div>
-            )}
-          </div>
-
-          {editing && (
-            <Alert
-              type="info"
-              showIcon
-              icon={<Info size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-              style={{ marginBottom: 0, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-              message="修改来源或目标 Schema 并保存后，系统将自动批量同步本批次下所有使用旧 Schema 的映射任务（跨 Schema 关联的表不受影响）。"
-            />
-          )}
-        </Form>
-      </Modal>
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <ProjectUpsertModal
+            open={modalOpen}
+            editing={editing}
+            activeModule={activeModule}
+            modules={modules}
+            datasources={datasources}
+            metaLoaded={metaLoaded}
+            existingProjects={projects}
+            onCancel={() => setModalOpen(false)}
+            onSaved={(saved, enterWorkspaceAfter) => {
+              setModalOpen(false);
+              void refreshProjectsAndStats();
+              if (enterWorkspaceAfter && saved?.id) {
+                navigate(`/projects/${saved.id}/workspace`);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Clone Migration Batch Modal */}
-      <Modal
-        title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Copy size={16} strokeWidth={1.9} />
-            <span>克隆迁移批次</span>
-          </div>
-        }
-        open={Boolean(cloneSource)}
-        centered
-        destroyOnHidden
-        width="min(640px, 94vw)"
-        styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto', paddingRight: 4 } }}
-        onCancel={() => {
-          if (!cloning) setCloneSource(null);
-        }}
-        footer={
-          <Space>
-            <Button disabled={cloning} onClick={() => setCloneSource(null)}>
-              取消
-            </Button>
-            <Button loading={cloning} onClick={() => void handleCloneSubmit(false)}>
-              仅克隆
-            </Button>
-            <Button type="primary" loading={cloning} onClick={() => void handleCloneSubmit(true)}>
-              克隆并进入工作台
-            </Button>
-          </Space>
-        }
-      >
-        {cloneSource && (
-          <Alert
-            type="info"
-            showIcon
-            icon={<Info size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-            style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-            message={
-              <span>
-                将基于「<strong>{cloneSource.name}</strong>」深拷贝其名下的映射任务配置，并自动改写为新批次的源/目标 Schema。
-              </span>
-            }
+      {Boolean(cloneSource) && (
+        <Suspense fallback={null}>
+          <ProjectCloneModal
+            open={Boolean(cloneSource)}
+            cloneSource={cloneSource}
+            modules={modules}
+            datasources={datasources}
+            metaLoaded={metaLoaded}
+            existingProjects={projects}
+            onCancel={() => setCloneSource(null)}
+            onCloned={(created, enterWorkspaceAfter) => {
+              setCloneSource(null);
+              void refreshProjectsAndStats();
+              if (enterWorkspaceAfter && created?.id) {
+                navigate(`/projects/${created.id}/workspace`);
+              }
+            }}
           />
-        )}
-        {cloneSource && cloneCompatIssues.length > 0 && (
-          <Alert
-            type="error"
-            showIcon
-            icon={<AlertCircle size={14} strokeWidth={2} style={{ marginTop: 2 }} />}
-            style={{ marginBottom: 14, borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-            message={`原批次关联的${cloneCompatIssues.join('；')}。克隆新批次必须选择合规的来源库与目标库，请重新选择后再提交。`}
-          />
-        )}
-        <Form form={cloneForm} layout="vertical">
-          <div className="form-section-group">
-            <div className="form-section-title">新批次基本信息与归属</div>
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="projectName"
-                  label="新批次名称"
-                  rules={[
-                    { required: true, whitespace: true, message: '请输入新批次名称' },
-                    {
-                      validator: (_, value?: string) => {
-                        const trimmed = (value || '').trim().toLowerCase();
-                        if (!trimmed) return Promise.resolve();
-                        const dup = projects.some((p) => p.name.trim().toLowerCase() === trimmed);
-                        return dup
-                          ? Promise.reject(new Error('批次名称已存在，请更换其他名称'))
-                          : Promise.resolve();
-                      },
-                    },
-                  ]}
-                >
-                  <Input placeholder="输入新批次名称" />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="projectCode"
-                  label="新批次编码"
-                  tooltip="唯一标识该迁移批次的编码，建议使用字母、数字与下划线"
-                  rules={[{ required: true, whitespace: true, message: '请输入新批次编码' }]}
-                >
-                  <Input className="mono" placeholder="如 BATCH_02_COPY" />
-                </Form.Item>
-              </Col>
-            </Row>
-            <Form.Item
-              name="moduleId"
-              label="目标所属业务模块"
-              tooltip="默认沿用原批次的所属业务模块，也可指定到其他业务模块或设为未分组"
-              style={{ marginBottom: 0 }}
-            >
-              <Select
-                allowClear
-                showSearch
-                placeholder="不选则归入「未分组」"
-                options={moduleSelectOptions}
-                optionRender={renderModuleOption}
-                filterOption={(input, option) =>
-                  String(option?.searchText || '').includes(input.trim().toLowerCase())
-                }
-              />
-            </Form.Item>
-          </div>
-
-          <div className="form-section-group">
-            <div className="form-section-title">来源库 / 目标库迁移链路配置</div>
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="sourceDsId"
-                  label="来源库（可选替换）"
-                  tooltip="默认沿用原批次来源库，也可切换为其他「来源库」或「通用库」"
-                  rules={[
-                    { required: true, message: '请选择合规的来源库' },
-                    {
-                      validator: (_, value?: string) => {
-                        if (!value) return Promise.resolve();
-                        const ds = dsMap.get(value);
-                        if (!ds) {
-                          if (!metaLoaded) return Promise.resolve();
-                          return Promise.reject(new Error('当前来源库已被删除，请重新选择有效的「来源库」或「通用库」'));
-                        }
-                        const role = normalizeDsRole(ds.role);
-                        if (role !== 'SOURCE' && role !== 'BOTH') {
-                          return Promise.reject(
-                            new Error(`「${ds.name}」用途为「${DS_ROLE_META[role].label}」，不可作为来源库，请更换为「来源库」或「通用库」`)
-                          );
-                        }
-                        return Promise.resolve();
-                      },
-                    },
-                  ]}
-                >
-                  <Select
-                    showSearch
-                    placeholder="沿用原来源库"
-                    popupMatchSelectWidth={false}
-                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
-                    onChange={(id) => void loadCloneSchemasFor(id, 'source', false, true)}
-                    options={cloneSourceDsOptions}
-                    filterOption={filterDsOption}
-                    optionRender={renderDsOption}
-                    notFoundContent={renderDsNotFound('source')}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="sourceSchema"
-                  label="来源模式 (Schema)"
-                  tooltip="可选择或手动输入新批次的来源 Schema"
-                >
-                  <AutoComplete
-                    allowClear
-                    options={cloneSrcSchemas.map((s) => ({ value: s }))}
-                    filterOption={(inputValue, option) =>
-                      String(option?.value || '')
-                        .toUpperCase()
-                        .includes(inputValue.trim().toUpperCase())
-                    }
-                    notFoundContent={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
-                    onOpenChange={(open) => {
-                      const dsId = cloneForm.getFieldValue('sourceDsId');
-                      if (open && dsId && cloneSrcSchemas.length === 0 && !cloneSrcSchemaLoading) {
-                        void loadCloneSchemasFor(dsId, 'source', true, false);
-                      }
-                    }}
-                  >
-                    <Input
-                      className="mono"
-                      placeholder={cloneSrcSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
-                      suffix={cloneSrcSchemaLoading ? <Spin size="small" /> : undefined}
-                    />
-                  </AutoComplete>
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  name="targetDsId"
-                  label="目标库（可选替换）"
-                  tooltip="默认沿用原批次目标库，也可切换为其他「目标库」或「通用库」"
-                  rules={[
-                    { required: true, message: '请选择合规的目标库' },
-                    {
-                      validator: (_, value?: string) => {
-                        if (!value) return Promise.resolve();
-                        const ds = dsMap.get(value);
-                        if (!ds) {
-                          if (!metaLoaded) return Promise.resolve();
-                          return Promise.reject(new Error('当前目标库已被删除，请重新选择有效的「目标库」或「通用库」'));
-                        }
-                        const role = normalizeDsRole(ds.role);
-                        if (role !== 'TARGET' && role !== 'BOTH') {
-                          return Promise.reject(
-                            new Error(`「${ds.name}」用途为「${DS_ROLE_META[role].label}」，不可作为目标库，请更换为「目标库」或「通用库」`)
-                          );
-                        }
-                        return Promise.resolve();
-                      },
-                    },
-                  ]}
-                  style={{ marginBottom: 0 }}
-                >
-                  <Select
-                    showSearch
-                    placeholder="沿用原目标库"
-                    popupMatchSelectWidth={false}
-                    styles={{ popup: { root: { minWidth: 360, maxWidth: 520 } } }}
-                    onChange={(id) => void loadCloneSchemasFor(id, 'target', false, true)}
-                    options={cloneTargetDsOptions}
-                    filterOption={filterDsOption}
-                    optionRender={renderDsOption}
-                    notFoundContent={renderDsNotFound('target')}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="targetSchema"
-                  label="目标模式 (Schema)"
-                  tooltip="可选择或手动输入新批次的目标 Schema"
-                  style={{ marginBottom: 0 }}
-                >
-                  <AutoComplete
-                    allowClear
-                    options={cloneTgtSchemas.map((s) => ({ value: s }))}
-                    filterOption={(inputValue, option) =>
-                      String(option?.value || '')
-                        .toUpperCase()
-                        .includes(inputValue.trim().toUpperCase())
-                    }
-                    notFoundContent={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
-                    onOpenChange={(open) => {
-                      const dsId = cloneForm.getFieldValue('targetDsId');
-                      if (open && dsId && cloneTgtSchemas.length === 0 && !cloneTgtSchemaLoading) {
-                        void loadCloneSchemasFor(dsId, 'target', true, false);
-                      }
-                    }}
-                  >
-                    <Input
-                      className="mono"
-                      placeholder={cloneTgtSchemaLoading ? '正在获取 Schema 列表...' : '选择或手动输入'}
-                      suffix={cloneTgtSchemaLoading ? <Spin size="small" /> : undefined}
-                    />
-                  </AutoComplete>
-                </Form.Item>
-              </Col>
-            </Row>
-
-            {(watchedCloneSourceDsId || watchedCloneTargetDsId) && (
-              <div
-                className="readonly-field-box"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  padding: '8px 12px',
-                  marginTop: 12,
-                  fontSize: 'var(--fs-xs)',
-                }}
-              >
-                <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>目标链路预览</span>
-                <StatusPill
-                  tone={cloneSrcCompat.status === 'deleted' || cloneSrcCompat.status === 'mismatch' ? 'red' : 'neutral'}
-                  mono
-                >
-                  {watchedCloneSourceDsId
-                    ? `${formatPreviewDsName(watchedCloneSourceDsId)} · ${watchedCloneSourceSchema || '沿用原 Schema'}`
-                    : '沿用原来源库'}
-                </StatusPill>
-                <ArrowRight size={13} color="var(--text-subtle)" />
-                <StatusPill
-                  tone={cloneTgtCompat.status === 'deleted' || cloneTgtCompat.status === 'mismatch' ? 'red' : 'green'}
-                  mono
-                >
-                  {watchedCloneTargetDsId
-                    ? `${formatPreviewDsName(watchedCloneTargetDsId)} · ${watchedCloneTargetSchema || '沿用原 Schema'}`
-                    : '沿用原目标库'}
-                </StatusPill>
-              </div>
-            )}
-          </div>
-
-          <div className="form-section-group" style={{ marginBottom: 0 }}>
-            <div className="form-section-title">克隆选项</div>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-              }}
-            >
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
-                  包含已禁用任务
-                </div>
-                <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                  开启后将同时复制原批次中处于禁用状态的映射任务；关闭则仅克隆已启用的任务
-                </div>
-              </div>
-              <Form.Item name="includeDisabled" valuePropName="checked" style={{ marginBottom: 0, flexShrink: 0 }}>
-                <Switch size="small" />
-              </Form.Item>
-            </div>
-          </div>
-        </Form>
-      </Modal>
+        </Suspense>
+      )}
 
       {/* Business Module Create / Edit Modal */}
-      <BusinessModuleModal
-        open={moduleModalOpen}
-        editingModule={editingModule}
-        datasources={datasources}
-        onCancel={() => {
-          setModuleModalOpen(false);
-          setEditingModule(null);
-        }}
-        onSaved={(saved) => {
-          const wasCreate = !editingModule;
-          setModuleModalOpen(false);
-          setEditingModule(null);
-          if (wasCreate && saved?.id) {
-            void loadModules(true).then(() => {
-              selectModuleFilter(saved.id);
-            });
-          } else {
-            void refreshProjectsAndStats();
-          }
-        }}
-      />
+      {moduleModalOpen && (
+        <Suspense fallback={null}>
+          <BusinessModuleModal
+            open={moduleModalOpen}
+            editingModule={editingModule}
+            datasources={datasources}
+            onCancel={() => {
+              setModuleModalOpen(false);
+              setEditingModule(null);
+            }}
+            onSaved={(saved) => {
+              const wasCreate = !editingModule;
+              setModuleModalOpen(false);
+              setEditingModule(null);
+              if (wasCreate && saved?.id) {
+                void loadModules(true).then(() => {
+                  selectModuleFilter(saved.id);
+                });
+              } else {
+                void refreshProjectsAndStats();
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Move Batch(es) to Business Module Modal */}
-      <MoveModuleModal
-        open={moveModalOpen}
-        projects={moveModalProjects}
-        modules={modules}
-        onCancel={() => setMoveModalOpen(false)}
-        onMoved={() => {
-          setMoveModalOpen(false);
-          setSelectedRowKeys([]);
-          setSelectedProjects([]);
-          void refreshProjectsAndStats();
-        }}
-      />
+      {moveModalOpen && (
+        <Suspense fallback={null}>
+          <MoveModuleModal
+            open={moveModalOpen}
+            projects={moveModalProjects}
+            modules={modules}
+            onCancel={() => setMoveModalOpen(false)}
+            onMoved={() => {
+              setMoveModalOpen(false);
+              setSelectedRowKeys([]);
+              setSelectedProjects([]);
+              void refreshProjectsAndStats();
+            }}
+          />
+        </Suspense>
+      )}
 
       {importModalProject && (
-        <JobImportModal
-          open={Boolean(importModalProject)}
-          project={importModalProject}
-          existingJobs={importModalJobs}
-          onClose={() => {
-            setImportModalProject(null);
-            setImportModalJobs([]);
-          }}
-          onImported={() => {
-            void refreshProjectsAndStats();
-          }}
-        />
+        <Suspense fallback={null}>
+          <JobImportModal
+            open={Boolean(importModalProject)}
+            project={importModalProject}
+            existingJobs={importModalJobs}
+            loadingJobs={importModalJobsLoading}
+            onClose={() => {
+              importJobsReqSeqRef.current += 1;
+              setImportModalProject(null);
+              setImportModalJobs([]);
+              setImportModalJobsLoading(false);
+            }}
+            onImported={() => {
+              void refreshProjectsAndStats();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Recycle Bin Drawer */}

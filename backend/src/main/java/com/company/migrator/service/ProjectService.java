@@ -83,6 +83,7 @@ public class ProjectService {
     private final ObjectMapper objectMapper;
     private final ObjectProvider<SystemController> systemControllerProvider;
     private final ObjectProvider<OverviewController> overviewControllerProvider;
+    private final ObjectProvider<BusinessModuleService> businessModuleServiceProvider;
 
     public ProjectService(MigProjectMapper projectMapper,
                           MigBusinessModuleMapper businessModuleMapper,
@@ -91,7 +92,8 @@ public class ProjectService {
                           SqlSessionFactory sqlSessionFactory, HotSwappableControlDataSource controlDs,
                           ObjectMapper objectMapper,
                           ObjectProvider<SystemController> systemControllerProvider,
-                          ObjectProvider<OverviewController> overviewControllerProvider) {
+                          ObjectProvider<OverviewController> overviewControllerProvider,
+                          ObjectProvider<BusinessModuleService> businessModuleServiceProvider) {
         this.projectMapper = projectMapper;
         this.businessModuleMapper = businessModuleMapper;
         this.jobMapper = jobMapper;
@@ -102,6 +104,7 @@ public class ProjectService {
         this.objectMapper = objectMapper;
         this.systemControllerProvider = systemControllerProvider;
         this.overviewControllerProvider = overviewControllerProvider;
+        this.businessModuleServiceProvider = businessModuleServiceProvider;
     }
 
     public List<MigProject> listAll() {
@@ -424,13 +427,17 @@ public class ProjectService {
     private void invalidateSystemCountsCache() {
         final SystemController sc = systemControllerProvider != null ? systemControllerProvider.getIfAvailable() : null;
         final OverviewController oc = overviewControllerProvider != null ? overviewControllerProvider.getIfAvailable() : null;
+        final BusinessModuleService bms = businessModuleServiceProvider != null ? businessModuleServiceProvider.getIfAvailable() : null;
         if (sc != null) {
             sc.invalidateCountsCache();
         }
         if (oc != null) {
             oc.invalidateCache();
         }
-        if ((sc != null || oc != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
+        if (bms != null) {
+            bms.invalidateCache();
+        }
+        if ((sc != null || oc != null || bms != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
@@ -439,6 +446,9 @@ public class ProjectService {
                     }
                     if (oc != null) {
                         oc.invalidateCache();
+                    }
+                    if (bms != null) {
+                        bms.invalidateCache();
                     }
                 }
             });

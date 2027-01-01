@@ -12,6 +12,9 @@ import com.company.migrator.common.BizException;
 import com.company.migrator.common.ClientIpUtil;
 import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.SnowflakeIdGenerator;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
+import com.company.migrator.config.MetaStoreSchemaInitializer;
 import com.company.migrator.controller.OverviewController;
 import com.company.migrator.dto.MappingJobSummaryDto;
 import com.company.migrator.dto.dsl.MappingJobDsl;
@@ -40,10 +43,16 @@ import com.company.migrator.spi.model.ColumnMeta;
 import com.company.migrator.spi.model.TableMeta;
 import com.company.migrator.spi.model.TableSummary;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.sql.Clob;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -83,10 +92,14 @@ import org.apache.poi.xssf.usermodel.XSSFCellStyle;
 import org.apache.poi.xssf.usermodel.XSSFColor;
 import org.apache.poi.xssf.usermodel.XSSFFont;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -96,6 +109,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class MappingJobService {
+    private static final Logger log = LoggerFactory.getLogger(MappingJobService.class);
     private final MigMappingJobMapper jobMapper;
     private final MigMappingSnapshotMapper snapshotMapper;
     private final ProjectService projectService;
@@ -117,9 +131,13 @@ public class MappingJobService {
     private final SqlSessionFactory sqlSessionFactory;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(2L));
     private final UnionColumnAligner unionColumnAligner = new UnionColumnAligner();
-    private final Map<Long, CachedProjectDsls> parsedProjectDslCache = new ConcurrentHashMap<Long, CachedProjectDsls>();
+    private final Map<Long, CachedJobDslEntry> jobDslCache = new ConcurrentHashMap<Long, CachedJobDslEntry>();
     private final Map<String, CachedProjectMemory> projectMemoryCache = new ConcurrentHashMap<String, CachedProjectMemory>();
     private final ConcurrentHashMap<Long, Object> jobWriteLocks = new ConcurrentHashMap<Long, Object>();
+    private volatile Boolean summaryColumnAvailable;
+
+    @Autowired(required = false)
+    private HotSwappableControlDataSource controlDataSource;
 
     @Autowired(required = false)
     @Qualifier("controlPlaneIoExecutor")
@@ -132,25 +150,85 @@ public class MappingJobService {
     private ObjectProvider<OverviewController> overviewControllerProvider;
 
     @Autowired(required = false)
+    private ObjectProvider<BusinessModuleService> businessModuleServiceProvider;
+
+    @Autowired(required = false)
     private MigAuditLogMapper auditLogMapper;
 
     @Autowired(required = false)
     private AuditOperatorDirectoryService operatorDirectoryService;
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReady() {
+        probeSummaryColumnAvailable();
+    }
+
+    /**
+     * 管控库切换或结构变更后刷新列可用性探测标志，并清空任务级 DSL 与项目记忆缓存。
+     */
+    public void refreshSchemaCapabilitiesAndClearCaches() {
+        this.summaryColumnAvailable = null;
+        jobDslCache.clear();
+        projectMemoryCache.clear();
+        probeSummaryColumnAvailable();
+    }
+
+    private boolean isSummaryColumnAvailable() {
+        Boolean cached = this.summaryColumnAvailable;
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        return probeSummaryColumnAvailable();
+    }
+
+    private boolean probeSummaryColumnAvailable() {
+        if (controlDataSource == null) {
+            this.summaryColumnAvailable = Boolean.FALSE;
+            return false;
+        }
+        try (Connection conn = controlDataSource.getConnection()) {
+            MetaStoreConfig cfg = controlDataSource.getCurrentConfig();
+            String dbType = cfg != null ? cfg.getDbType() : null;
+            String schema = cfg != null ? cfg.getSchema() : null;
+            boolean exists = MetaStoreSchemaInitializer.hasColumn(
+                    conn, dbType, schema, "migzyz_mapping_job", "summary_json");
+            this.summaryColumnAvailable = Boolean.valueOf(exists);
+            return exists;
+        } catch (Exception e) {
+            log.debug("Probing migzyz_mapping_job.summary_json failed: {}", e.getMessage());
+            this.summaryColumnAvailable = Boolean.FALSE;
+            return false;
+        }
+    }
+
+    private String resolveMappingJobTableRef(Connection conn) {
+        MetaStoreConfig cfg = controlDataSource != null ? controlDataSource.getCurrentConfig() : null;
+        String dbType = MetaStoreSchemaInitializer.normalizeDbType(cfg != null ? cfg.getDbType() : null, conn);
+        String schema = cfg != null ? cfg.getSchema() : null;
+        return MetaStoreSchemaInitializer.qualifyTable(dbType, schema, "migzyz_mapping_job");
+    }
+
     private void invalidateOverviewCache() {
-        if (overviewControllerProvider == null) {
-            return;
+        final OverviewController oc = overviewControllerProvider != null
+                ? overviewControllerProvider.getIfAvailable() : null;
+        final BusinessModuleService bms = businessModuleServiceProvider != null
+                ? businessModuleServiceProvider.getIfAvailable() : null;
+        if (oc != null) {
+            oc.invalidateCache();
         }
-        final OverviewController oc = overviewControllerProvider.getIfAvailable();
-        if (oc == null) {
-            return;
+        if (bms != null) {
+            bms.invalidateCache();
         }
-        oc.invalidateCache();
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+        if ((oc != null || bms != null) && TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    oc.invalidateCache();
+                    if (oc != null) {
+                        oc.invalidateCache();
+                    }
+                    if (bms != null) {
+                        bms.invalidateCache();
+                    }
                 }
             });
         }
@@ -171,29 +249,178 @@ public class MappingJobService {
         return action.get();
     }
 
-    private static class ParsedJobLite {
-        final Long id;
-        final String jobCode;
-        final String jobName;
-        final Integer enabled;
-        final MappingJobDsl dsl;
+    /**
+     * 轻量物化摘要结构（对应 V9 增量列 migzyz_mapping_job.summary_json，序列化约 300B）。
+     * 用于列表与分页场景免读大 CLOB dsl_json；老库无此列时自动回退至任务级解析缓存。
+     */
+    @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class MaterializedJobSummary {
+        private Integer version;
+        private String sourceSummary;
+        private List<String> targetTables = new ArrayList<String>();
+        private Integer mappedFieldCount;
+        private Integer pendingReviewFieldCount;
+        private Integer remarkedFieldCount;
+        private int preSqlCount;
+        private int postSqlCount;
+        private String configStatus;
+        private String writeModeSummary;
+        private String preCleanModeSummary;
+        private Boolean incrementalEnabled;
+    }
 
-        ParsedJobLite(Long id, String jobCode, String jobName, Integer enabled, MappingJobDsl dsl) {
+    /**
+     * 不可变任务级已解析快照，供本服务内部与 CoverageAuditService 直接共享复用，彻底消灭二次 CLOB 读取与二次反序列化。
+     */
+    public static final class ParsedJobSnapshot {
+        private final Long id;
+        private final Long projectId;
+        private final String jobCode;
+        private final String jobName;
+        private final String mappingType;
+        private final Integer enabled;
+        private final Integer version;
+        private final LocalDateTime updatedAt;
+        private final MappingJobDsl dsl;
+        private final List<String> targetTables;
+
+        public ParsedJobSnapshot(Long id, Long projectId, String jobCode, String jobName,
+                                 String mappingType, Integer enabled, Integer version,
+                                 LocalDateTime updatedAt, MappingJobDsl dsl, List<String> targetTables) {
             this.id = id;
+            this.projectId = projectId;
             this.jobCode = jobCode;
             this.jobName = jobName;
+            this.mappingType = mappingType;
             this.enabled = enabled;
+            this.version = version;
+            this.updatedAt = updatedAt;
             this.dsl = dsl;
+            this.targetTables = targetTables != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(targetTables))
+                    : Collections.<String>emptyList();
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public Long getProjectId() {
+            return projectId;
+        }
+
+        public String getJobCode() {
+            return jobCode;
+        }
+
+        public String getJobName() {
+            return jobName;
+        }
+
+        public String getMappingType() {
+            return mappingType;
+        }
+
+        public Integer getEnabled() {
+            return enabled;
+        }
+
+        public Integer getVersion() {
+            return version;
+        }
+
+        public LocalDateTime getUpdatedAt() {
+            return updatedAt;
+        }
+
+        public MappingJobDsl getDsl() {
+            return dsl;
+        }
+
+        public List<String> getTargetTables() {
+            return targetTables;
+        }
+
+        public MigMappingJob toLightweightJob() {
+            MigMappingJob j = new MigMappingJob();
+            j.setId(id);
+            j.setProjectId(projectId);
+            j.setJobCode(jobCode);
+            j.setJobName(jobName);
+            j.setMappingType(mappingType);
+            j.setEnabled(enabled);
+            j.setVersion(version);
+            j.setUpdatedAt(updatedAt);
+            return j;
         }
     }
 
-    private static class CachedProjectDsls {
-        final String fingerprint;
-        final List<ParsedJobLite> jobs;
+    private static final class CachedJobDslEntry {
+        final Long jobId;
+        final Long projectId;
+        final Integer version;
+        final LocalDateTime updatedAt;
+        final String jobCode;
+        final String jobName;
+        final String mappingType;
+        final Integer enabled;
+        final MappingJobDsl dsl;
+        final List<String> targetTables;
+        final boolean dslMatchesVersionOnly;
 
-        CachedProjectDsls(String fingerprint, List<ParsedJobLite> jobs) {
-            this.fingerprint = fingerprint;
-            this.jobs = jobs;
+        CachedJobDslEntry(Long jobId, Long projectId, Integer version, LocalDateTime updatedAt,
+                          String jobCode, String jobName, String mappingType, Integer enabled,
+                          MappingJobDsl dsl, List<String> targetTables, boolean dslMatchesVersionOnly) {
+            this.jobId = jobId;
+            this.projectId = projectId;
+            this.version = version;
+            this.updatedAt = updatedAt;
+            this.jobCode = jobCode;
+            this.jobName = jobName;
+            this.mappingType = mappingType;
+            this.enabled = enabled;
+            this.dsl = dsl;
+            this.targetTables = targetTables != null
+                    ? Collections.unmodifiableList(new ArrayList<String>(targetTables))
+                    : Collections.<String>emptyList();
+            this.dslMatchesVersionOnly = dslMatchesVersionOnly;
+        }
+
+        CachedJobDslEntry withAlignedRowMeta(MigMappingJob row) {
+            return new CachedJobDslEntry(
+                    jobId,
+                    row.getProjectId() != null ? row.getProjectId() : projectId,
+                    row.getVersion() != null ? row.getVersion() : version,
+                    row.getUpdatedAt(),
+                    row.getJobCode(),
+                    row.getJobName(),
+                    row.getMappingType(),
+                    row.getEnabled(),
+                    dsl,
+                    targetTables,
+                    false);
+        }
+
+        CachedJobDslEntry withUpdatedMeta(String nextCode, String nextName, String nextMappingType,
+                                          Integer nextEnabled, LocalDateTime nextUpdatedAt) {
+            return new CachedJobDslEntry(
+                    jobId,
+                    projectId,
+                    version,
+                    nextUpdatedAt != null ? nextUpdatedAt : updatedAt,
+                    nextCode != null ? nextCode : jobCode,
+                    nextName != null ? nextName : jobName,
+                    nextMappingType != null ? nextMappingType : mappingType,
+                    nextEnabled != null ? nextEnabled : enabled,
+                    dsl,
+                    targetTables,
+                    true);
+        }
+
+        ParsedJobSnapshot toSnapshot() {
+            return new ParsedJobSnapshot(
+                    jobId, projectId, jobCode, jobName, mappingType, enabled, version, updatedAt, dsl, targetTables);
         }
     }
 
@@ -207,53 +434,567 @@ public class MappingJobService {
         }
     }
 
-    private String computeProjectJobsFingerprint(Long projectId) {
-        List<Map<String, Object>> rows = jobMapper.selectMaps(
-                new QueryWrapper<MigMappingJob>()
-                        .select("COUNT(*) AS cnt, MAX(updated_at) AS max_upd, SUM(version) AS sum_ver, SUM(enabled) AS sum_en")
-                        .eq("project_id", projectId)
-                        .eq("deleted", 0));
-        if (rows == null || rows.isEmpty() || rows.get(0) == null) {
-            return "0|0|0|0";
+    private static List<String> extractTargetTablesFromDsl(MappingJobDsl dsl) {
+        if (dsl == null || dsl.getTargets() == null || dsl.getTargets().isEmpty()) {
+            return Collections.emptyList();
         }
-        Map<String, Object> r = rows.get(0);
-        Object cnt = r.get("cnt") != null ? r.get("cnt") : r.get("CNT");
-        Object maxUpd = r.get("max_upd") != null ? r.get("max_upd") : r.get("MAX_UPD");
-        Object sumVer = r.get("sum_ver") != null ? r.get("sum_ver") : r.get("SUM_VER");
-        Object sumEn = r.get("sum_en") != null ? r.get("sum_en") : r.get("SUM_EN");
-        return String.valueOf(cnt) + "|" + String.valueOf(maxUpd) + "|" + String.valueOf(sumVer) + "|" + String.valueOf(sumEn);
+        Set<String> set = new LinkedHashSet<String>();
+        for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
+            if (t != null && !isBlank(t.getTable())) {
+                set.add(t.getTable().trim());
+            }
+        }
+        return set.isEmpty() ? Collections.<String>emptyList()
+                : Collections.unmodifiableList(new ArrayList<String>(set));
     }
 
-    private CachedProjectDsls getCachedParsedProjectDsls(Long projectId) {
-        String fp = computeProjectJobsFingerprint(projectId);
-        CachedProjectDsls cached = parsedProjectDslCache.get(projectId);
-        if (cached != null && fp.equals(cached.fingerprint)) {
-            return cached;
+    private static boolean isCachedEntryValid(CachedJobDslEntry entry, MigMappingJob row) {
+        if (entry == null || row == null) {
+            return false;
         }
-        List<MigMappingJob> rows = jobMapper.selectList(
-                new LambdaQueryWrapper<MigMappingJob>()
-                        .select(MigMappingJob::getId, MigMappingJob::getJobCode, MigMappingJob::getJobName,
-                                MigMappingJob::getEnabled, MigMappingJob::getDslJson)
-                        .eq(MigMappingJob::getProjectId, projectId)
-                        .orderByAsc(MigMappingJob::getId));
-        List<ParsedJobLite> parsed = new ArrayList<ParsedJobLite>(rows.size());
-        for (MigMappingJob row : rows) {
-            if (row == null || isBlank(row.getDslJson())) continue;
+        if (row.getProjectId() != null && entry.projectId != null && !entry.projectId.equals(row.getProjectId())) {
+            return false;
+        }
+        if (!Objects.equals(entry.version, row.getVersion())) {
+            return false;
+        }
+        if (Objects.equals(entry.updatedAt, row.getUpdatedAt())) {
+            return true;
+        }
+        return entry.dslMatchesVersionOnly;
+    }
+
+    private static String computeSnapshotsFingerprint(List<ParsedJobSnapshot> snapshots) {
+        if (snapshots == null || snapshots.isEmpty()) {
+            return "0";
+        }
+        StringBuilder sb = new StringBuilder(snapshots.size() * 24);
+        sb.append(snapshots.size());
+        for (ParsedJobSnapshot s : snapshots) {
+            sb.append('|').append(s.getId())
+                    .append(':').append(s.getVersion())
+                    .append(':').append(s.getEnabled())
+                    .append(':').append(s.getUpdatedAt());
+        }
+        return sb.toString();
+    }
+
+    private void runAfterCommitOrNow(final Runnable action) {
+        if (action == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        action.run();
+                    } catch (Exception e) {
+                        log.debug("After-commit cache/summary hook warning: {}", e.getMessage());
+                    }
+                }
+            });
+        } else {
             try {
-                MappingJobDsl dsl = objectMapper.readValue(row.getDslJson(), MappingJobDsl.class);
-                if (dsl != null) {
-                    parsed.add(new ParsedJobLite(row.getId(), row.getJobCode(), row.getJobName(), row.getEnabled(), dsl));
+                action.run();
+            } catch (Exception e) {
+                log.debug("Post-write cache/summary hook warning: {}", e.getMessage());
+            }
+        }
+    }
+
+    private void evictProjectMemoryCache(Long projectId) {
+        if (projectId == null) {
+            return;
+        }
+        String prefix = projectId + "|";
+        for (String key : new ArrayList<String>(projectMemoryCache.keySet())) {
+            if (key != null && key.startsWith(prefix)) {
+                projectMemoryCache.remove(key);
+            }
+        }
+    }
+
+    private void putCachedJobDslAfterCommit(final MigMappingJob saved, final Long fallbackProjectId, final MappingJobDsl dsl) {
+        if (saved == null || saved.getId() == null) {
+            return;
+        }
+        final Long pid = saved.getProjectId() != null ? saved.getProjectId() : fallbackProjectId;
+        final CachedJobDslEntry entry = new CachedJobDslEntry(
+                saved.getId(),
+                pid,
+                saved.getVersion(),
+                saved.getUpdatedAt(),
+                saved.getJobCode(),
+                saved.getJobName(),
+                saved.getMappingType(),
+                saved.getEnabled(),
+                dsl,
+                extractTargetTablesFromDsl(dsl),
+                true);
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                if (jobDslCache.size() > 10000) {
+                    jobDslCache.clear();
+                    projectMemoryCache.clear();
+                }
+                jobDslCache.put(entry.jobId, entry);
+                evictProjectMemoryCache(pid);
+            }
+        });
+    }
+
+    private void putCachedJobDslsAfterCommit(final Long projectId, final List<MigMappingJob> jobs, final List<MappingJobDsl> dsls) {
+        if (jobs == null || jobs.isEmpty()) {
+            return;
+        }
+        final List<CachedJobDslEntry> entries = new ArrayList<CachedJobDslEntry>(jobs.size());
+        for (int i = 0; i < jobs.size(); i++) {
+            MigMappingJob j = jobs.get(i);
+            if (j == null || j.getId() == null) continue;
+            MappingJobDsl d = (dsls != null && i < dsls.size()) ? dsls.get(i) : null;
+            Long pid = j.getProjectId() != null ? j.getProjectId() : projectId;
+            entries.add(new CachedJobDslEntry(
+                    j.getId(), pid, j.getVersion(), j.getUpdatedAt(),
+                    j.getJobCode(), j.getJobName(), j.getMappingType(), j.getEnabled(),
+                    d, extractTargetTablesFromDsl(d), true));
+        }
+        if (entries.isEmpty()) {
+            return;
+        }
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                if (jobDslCache.size() + entries.size() > 10000) {
+                    jobDslCache.clear();
+                    projectMemoryCache.clear();
+                }
+                for (CachedJobDslEntry e : entries) {
+                    jobDslCache.put(e.jobId, e);
+                }
+                evictProjectMemoryCache(projectId);
+            }
+        });
+    }
+
+    private void updateCachedJobMetaAfterCommit(final Long jobId, final Long projectId,
+                                                final String jobCode, final String jobName,
+                                                final String mappingType, final Integer enabled,
+                                                final LocalDateTime updatedAt) {
+        if (jobId == null) {
+            return;
+        }
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                jobDslCache.computeIfPresent(jobId, (k, old) ->
+                        old.withUpdatedMeta(jobCode, jobName, mappingType, enabled, updatedAt));
+                evictProjectMemoryCache(projectId);
+            }
+        });
+    }
+
+    private void updateCachedJobsEnabledAfterCommit(final Long projectId, final List<Long> jobIds,
+                                                    final int enabled, final LocalDateTime updatedAt) {
+        if (jobIds == null || jobIds.isEmpty()) {
+            return;
+        }
+        final List<Long> copy = new ArrayList<Long>(jobIds);
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                for (Long jid : copy) {
+                    if (jid == null) continue;
+                    jobDslCache.computeIfPresent(jid, (k, old) ->
+                            old.withUpdatedMeta(null, null, null, Integer.valueOf(enabled), updatedAt));
+                }
+                evictProjectMemoryCache(projectId);
+            }
+        });
+    }
+
+    private void touchCachedJobsUpdatedAt(final Set<Long> jobIds, final LocalDateTime updatedAt) {
+        if (jobIds == null || jobIds.isEmpty()) {
+            return;
+        }
+        for (Long jid : jobIds) {
+            if (jid == null) continue;
+            jobDslCache.computeIfPresent(jid, (k, old) ->
+                    old.withUpdatedMeta(null, null, null, null, updatedAt));
+        }
+    }
+
+    private void evictCachedJobsAfterCommit(final Long projectId, final List<Long> jobIds) {
+        final List<Long> copy = jobIds != null ? new ArrayList<Long>(jobIds) : Collections.<Long>emptyList();
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                for (Long jid : copy) {
+                    if (jid != null) {
+                        jobDslCache.remove(jid);
+                    }
+                }
+                evictProjectMemoryCache(projectId);
+            }
+        });
+    }
+
+    private MaterializedJobSummary computeMaterializedSummary(MappingJobDsl dsl, Integer version) {
+        if (dsl == null) {
+            return null;
+        }
+        MappingJobSummaryDto tmp = new MappingJobSummaryDto();
+        populateDslSummaryFields(tmp, dsl);
+        MaterializedJobSummary s = new MaterializedJobSummary();
+        s.setVersion(version);
+        s.setSourceSummary(tmp.getSourceSummary());
+        s.setTargetTables(tmp.getTargetTables() != null
+                ? new ArrayList<String>(tmp.getTargetTables()) : new ArrayList<String>());
+        s.setMappedFieldCount(tmp.getMappedFieldCount());
+        s.setPendingReviewFieldCount(tmp.getPendingReviewFieldCount());
+        s.setRemarkedFieldCount(tmp.getRemarkedFieldCount());
+        s.setPreSqlCount(tmp.getPreSqlCount());
+        s.setPostSqlCount(tmp.getPostSqlCount());
+        s.setConfigStatus(tmp.getConfigStatus());
+        s.setWriteModeSummary(tmp.getWriteModeSummary());
+        s.setPreCleanModeSummary(tmp.getPreCleanModeSummary());
+        s.setIncrementalEnabled(tmp.getIncrementalEnabled());
+        return s;
+    }
+
+    private String serializeMaterializedSummary(MaterializedJobSummary summary) {
+        if (summary == null) {
+            return null;
+        }
+        try {
+            return objectMapper.writeValueAsString(summary);
+        } catch (Exception e) {
+            log.debug("Failed to serialize MaterializedJobSummary: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private static void applyMaterializedSummary(MappingJobSummaryDto dto, MaterializedJobSummary s) {
+        if (dto == null || s == null) {
+            return;
+        }
+        dto.setSourceSummary(s.getSourceSummary());
+        dto.setTargetTables(s.getTargetTables() != null
+                ? new ArrayList<String>(s.getTargetTables()) : new ArrayList<String>());
+        dto.setMappedFieldCount(s.getMappedFieldCount());
+        dto.setPendingReviewFieldCount(s.getPendingReviewFieldCount());
+        dto.setRemarkedFieldCount(s.getRemarkedFieldCount());
+        dto.setPreSqlCount(s.getPreSqlCount());
+        dto.setPostSqlCount(s.getPostSqlCount());
+        dto.setConfigStatus(s.getConfigStatus());
+        dto.setWriteModeSummary(s.getWriteModeSummary());
+        dto.setPreCleanModeSummary(s.getPreCleanModeSummary());
+        dto.setIncrementalEnabled(s.getIncrementalEnabled());
+    }
+
+    private void persistSummaryJsonAfterCommit(Long jobId, Integer version, MappingJobDsl dsl) {
+        if (jobId == null || dsl == null || !isSummaryColumnAvailable()) {
+            return;
+        }
+        String json = serializeMaterializedSummary(computeMaterializedSummary(dsl, version));
+        if (json == null) {
+            return;
+        }
+        final Map<Long, String> single = Collections.singletonMap(jobId, json);
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                writeSummaryJsonsJdbc(single);
+            }
+        });
+    }
+
+    private void persistSummaryJsonsAfterCommit(List<MigMappingJob> jobs, List<MappingJobDsl> dsls) {
+        if (jobs == null || jobs.isEmpty() || !isSummaryColumnAvailable()) {
+            return;
+        }
+        final Map<Long, String> map = new LinkedHashMap<Long, String>(jobs.size() * 2);
+        for (int i = 0; i < jobs.size(); i++) {
+            MigMappingJob j = jobs.get(i);
+            MappingJobDsl d = (dsls != null && i < dsls.size()) ? dsls.get(i) : null;
+            if (j == null || j.getId() == null || d == null) continue;
+            String json = serializeMaterializedSummary(computeMaterializedSummary(d, j.getVersion()));
+            if (json != null) {
+                map.put(j.getId(), json);
+            }
+        }
+        if (map.isEmpty()) {
+            return;
+        }
+        runAfterCommitOrNow(new Runnable() {
+            @Override
+            public void run() {
+                writeSummaryJsonsJdbc(map);
+            }
+        });
+    }
+
+    private void scheduleAsyncSummaryBackfill(final Map<Long, String> backfillJsons) {
+        if (backfillJsons == null || backfillJsons.isEmpty() || !isSummaryColumnAvailable()) {
+            return;
+        }
+        final Map<Long, String> copy = new LinkedHashMap<Long, String>(backfillJsons);
+        if (sharedIoExecutor != null) {
+            try {
+                sharedIoExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        writeSummaryJsonsJdbc(copy);
+                    }
+                });
+                return;
+            } catch (Exception e) {
+                log.debug("Submit async summary_json backfill skipped: {}", e.getMessage());
+            }
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            writeSummaryJsonsJdbc(copy);
+        }
+    }
+
+    private void writeSummaryJsonsJdbc(Map<Long, String> summaryJsonByJobId) {
+        if (controlDataSource == null || summaryJsonByJobId == null || summaryJsonByJobId.isEmpty()
+                || !isSummaryColumnAvailable()) {
+            return;
+        }
+        try (Connection conn = controlDataSource.getConnection()) {
+            String tbl = resolveMappingJobTableRef(conn);
+            String sql = "UPDATE " + tbl + " SET summary_json = ? WHERE id = ?";
+            boolean prevAutoCommit = conn.getAutoCommit();
+            boolean batchMode = summaryJsonByJobId.size() > 1;
+            if (batchMode && prevAutoCommit) {
+                conn.setAutoCommit(false);
+            }
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                int count = 0;
+                for (Map.Entry<Long, String> e : summaryJsonByJobId.entrySet()) {
+                    if (e.getKey() == null) continue;
+                    ps.setString(1, e.getValue());
+                    ps.setLong(2, e.getKey().longValue());
+                    if (batchMode) {
+                        ps.addBatch();
+                        if (++count % 200 == 0) {
+                            ps.executeBatch();
+                        }
+                    } else {
+                        ps.executeUpdate();
+                    }
+                }
+                if (batchMode && count % 200 != 0) {
+                    ps.executeBatch();
+                }
+                if (batchMode && prevAutoCommit) {
+                    conn.commit();
+                }
+            } catch (Exception ex) {
+                if (batchMode && prevAutoCommit) {
+                    try {
+                        conn.rollback();
+                    } catch (Exception ignored) {
+                    }
+                }
+                throw ex;
+            } finally {
+                if (batchMode && prevAutoCommit) {
+                    try {
+                        conn.setAutoCommit(true);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Failed to persist summary_json for {} job(s): {}", summaryJsonByJobId.size(), e.getMessage());
+        }
+    }
+
+    private Map<Long, MaterializedJobSummary> loadMaterializedSummariesJdbc(Long projectId, List<Long> jobIds) {
+        Map<Long, MaterializedJobSummary> out = new HashMap<Long, MaterializedJobSummary>();
+        if (controlDataSource == null || jobIds == null || jobIds.isEmpty() || !isSummaryColumnAvailable()) {
+            return out;
+        }
+        try (Connection conn = controlDataSource.getConnection()) {
+            String tbl = resolveMappingJobTableRef(conn);
+            if (projectId != null && jobIds.size() > 200) {
+                String sql = "SELECT id, summary_json FROM " + tbl + " WHERE project_id = ? AND deleted = 0";
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setLong(1, projectId.longValue());
+                    ps.setFetchSize(500);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        readMaterializedSummaryRows(rs, out);
+                    }
+                }
+            } else {
+                for (int start = 0; start < jobIds.size(); start += 500) {
+                    List<Long> chunk = jobIds.subList(start, Math.min(start + 500, jobIds.size()));
+                    StringBuilder sql = new StringBuilder("SELECT id, summary_json FROM ")
+                            .append(tbl).append(" WHERE id IN (");
+                    for (int i = 0; i < chunk.size(); i++) {
+                        if (i > 0) sql.append(',');
+                        sql.append('?');
+                    }
+                    sql.append(')');
+                    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+                        for (int i = 0; i < chunk.size(); i++) {
+                            ps.setLong(i + 1, chunk.get(i).longValue());
+                        }
+                        try (ResultSet rs = ps.executeQuery()) {
+                            readMaterializedSummaryRows(rs, out);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Lightweight summary_json JDBC load failed, falling back to DSL cache: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    private void readMaterializedSummaryRows(ResultSet rs, Map<Long, MaterializedJobSummary> out) throws SQLException {
+        while (rs.next()) {
+            long id = rs.getLong(1);
+            if (rs.wasNull()) continue;
+            String raw = readClobOrString(rs, 2);
+            if (isBlank(raw)) continue;
+            try {
+                MaterializedJobSummary ms = objectMapper.readValue(raw, MaterializedJobSummary.class);
+                if (ms != null) {
+                    out.put(Long.valueOf(id), ms);
                 }
             } catch (Exception ignored) {
             }
         }
-        CachedProjectDsls fresh = new CachedProjectDsls(fp, Collections.unmodifiableList(parsed));
-        if (parsedProjectDslCache.size() > 128) {
-            parsedProjectDslCache.clear();
-            projectMemoryCache.clear();
+    }
+
+    private static String readClobOrString(ResultSet rs, int colIndex) throws SQLException {
+        Object val = rs.getObject(colIndex);
+        if (val == null) {
+            return null;
         }
-        parsedProjectDslCache.put(projectId, fresh);
-        return fresh;
+        if (val instanceof String) {
+            return (String) val;
+        }
+        if (val instanceof Clob) {
+            Clob clob = (Clob) val;
+            long len = clob.length();
+            return len == 0L ? "" : clob.getSubString(1L, (int) Math.min(len, Integer.MAX_VALUE));
+        }
+        return rs.getString(colIndex);
+    }
+
+    /**
+     * 任务级精细解析缓存：先以极轻标量查询获取 (id, project_id, job_code, job_name, mapping_type, enabled, version, updated_at)，
+     * 仅对缓存缺失或 version/updatedAt 变化的少数任务批量加载 dsl_json 并更新缓存，彻底避免修改 1 个任务触发全项目 CLOB 重读。
+     */
+    public List<ParsedJobSnapshot> listParsedJobsCached(Long projectId) {
+        if (projectId == null) {
+            return Collections.emptyList();
+        }
+        List<MigMappingJob> scalarRows = jobMapper.selectList(
+                new LambdaQueryWrapper<MigMappingJob>()
+                        .select(MigMappingJob::getId,
+                                MigMappingJob::getProjectId,
+                                MigMappingJob::getJobCode,
+                                MigMappingJob::getJobName,
+                                MigMappingJob::getMappingType,
+                                MigMappingJob::getEnabled,
+                                MigMappingJob::getVersion,
+                                MigMappingJob::getUpdatedAt)
+                        .eq(MigMappingJob::getProjectId, projectId)
+                        .orderByAsc(MigMappingJob::getId));
+        if (scalarRows == null || scalarRows.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<Long> missingJobIds = new ArrayList<Long>();
+        Map<Long, CachedJobDslEntry> hitMap = new HashMap<Long, CachedJobDslEntry>(scalarRows.size() * 2);
+        for (MigMappingJob row : scalarRows) {
+            if (row == null || row.getId() == null) continue;
+            CachedJobDslEntry entry = jobDslCache.get(row.getId());
+            if (entry != null && isCachedEntryValid(entry, row)) {
+                if (entry.dslMatchesVersionOnly
+                        || !Objects.equals(entry.updatedAt, row.getUpdatedAt())
+                        || !Objects.equals(entry.jobCode, row.getJobCode())
+                        || !Objects.equals(entry.jobName, row.getJobName())
+                        || !Objects.equals(entry.mappingType, row.getMappingType())
+                        || !Objects.equals(entry.enabled, row.getEnabled())) {
+                    entry = entry.withAlignedRowMeta(row);
+                    jobDslCache.put(row.getId(), entry);
+                }
+                hitMap.put(row.getId(), entry);
+            } else {
+                missingJobIds.add(row.getId());
+            }
+        }
+
+        if (!missingJobIds.isEmpty()) {
+            Map<Long, MigMappingJob> rowById = new HashMap<Long, MigMappingJob>(scalarRows.size() * 2);
+            for (MigMappingJob row : scalarRows) {
+                if (row != null && row.getId() != null) {
+                    rowById.put(row.getId(), row);
+                }
+            }
+            Map<Long, String> loadedDslJson = new HashMap<Long, String>(missingJobIds.size() * 2);
+            for (int start = 0; start < missingJobIds.size(); start += 500) {
+                List<Long> chunk = missingJobIds.subList(start, Math.min(start + 500, missingJobIds.size()));
+                List<MigMappingJob> dslRows = jobMapper.selectList(
+                        new LambdaQueryWrapper<MigMappingJob>()
+                                .select(MigMappingJob::getId, MigMappingJob::getDslJson)
+                                .in(MigMappingJob::getId, chunk));
+                if (dslRows != null) {
+                    for (MigMappingJob dr : dslRows) {
+                        if (dr != null && dr.getId() != null) {
+                            loadedDslJson.put(dr.getId(), dr.getDslJson());
+                        }
+                    }
+                }
+            }
+            if (jobDslCache.size() + missingJobIds.size() > 10000) {
+                jobDslCache.clear();
+                projectMemoryCache.clear();
+            }
+            for (Long missingId : missingJobIds) {
+                MigMappingJob metaRow = rowById.get(missingId);
+                if (metaRow == null) continue;
+                String dslJson = loadedDslJson.get(missingId);
+                MappingJobDsl dsl = null;
+                if (!isBlank(dslJson)) {
+                    try {
+                        dsl = objectMapper.readValue(dslJson, MappingJobDsl.class);
+                    } catch (Exception ignored) {
+                    }
+                }
+                CachedJobDslEntry fresh = new CachedJobDslEntry(
+                        metaRow.getId(),
+                        metaRow.getProjectId() != null ? metaRow.getProjectId() : projectId,
+                        metaRow.getVersion(),
+                        metaRow.getUpdatedAt(),
+                        metaRow.getJobCode(),
+                        metaRow.getJobName(),
+                        metaRow.getMappingType(),
+                        metaRow.getEnabled(),
+                        dsl,
+                        extractTargetTablesFromDsl(dsl),
+                        false);
+                jobDslCache.put(missingId, fresh);
+                hitMap.put(missingId, fresh);
+            }
+        }
+
+        List<ParsedJobSnapshot> out = new ArrayList<ParsedJobSnapshot>(scalarRows.size());
+        for (MigMappingJob row : scalarRows) {
+            if (row == null || row.getId() == null) continue;
+            CachedJobDslEntry e = hitMap.get(row.getId());
+            if (e != null) {
+                out.add(e.toSnapshot());
+            }
+        }
+        return Collections.unmodifiableList(out);
     }
 
     @Value("${migrator.max-snapshots-per-job:10}")
@@ -335,22 +1076,10 @@ public class MappingJobService {
                         .orderByAsc(MigMappingJob::getId));
     }
 
-    /** Enriches lightweight MigMappingJob rows into MappingJobSummaryDto using cached parsed DSLs + single grouped latest-run query. */
+    /** Enriches lightweight MigMappingJob rows into MappingJobSummaryDto using materialized summary_json (0 CLOB reads) or job-level DSL cache fallback + single grouped latest-run query. */
     private List<MigMappingJob> enrichJobSummaries(Long projectId, List<MigMappingJob> rawJobs) {
         if (rawJobs == null || rawJobs.isEmpty()) {
             return rawJobs != null ? rawJobs : new ArrayList<MigMappingJob>();
-        }
-        Map<Long, MappingJobDsl> dslByJobId = new HashMap<Long, MappingJobDsl>();
-        if (projectId != null) {
-            try {
-                CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
-                for (ParsedJobLite pj : cached.jobs) {
-                    if (pj.id != null && pj.dsl != null) {
-                        dslByJobId.put(pj.id, pj.dsl);
-                    }
-                }
-            } catch (Exception ignored) {
-            }
         }
         List<Long> jobIds = new ArrayList<Long>(rawJobs.size());
         for (MigMappingJob j : rawJobs) {
@@ -359,6 +1088,116 @@ public class MappingJobService {
             }
         }
         Map<Long, MigExecJobRun> latestRuns = loadLatestJobRunSummaries(jobIds);
+
+        if (isSummaryColumnAvailable()) {
+            Map<Long, MaterializedJobSummary> matSummaries = loadMaterializedSummariesJdbc(projectId, jobIds);
+            List<MigMappingJob> missingJobs = new ArrayList<MigMappingJob>();
+            for (MigMappingJob j : rawJobs) {
+                if (j == null || j.getId() == null) continue;
+                MaterializedJobSummary ms = matSummaries.get(j.getId());
+                if (ms == null || (ms.getVersion() != null && j.getVersion() != null
+                        && !ms.getVersion().equals(j.getVersion()))) {
+                    missingJobs.add(j);
+                }
+            }
+
+            Map<Long, MappingJobDsl> fallbackDsls = new HashMap<Long, MappingJobDsl>();
+            Map<Long, String> backfillJsons = new LinkedHashMap<Long, String>();
+            if (!missingJobs.isEmpty()) {
+                List<Long> needDbDslIds = new ArrayList<Long>();
+                for (MigMappingJob j : missingJobs) {
+                    if (!isBlank(j.getDslJson())) {
+                        try {
+                            MappingJobDsl parsed = objectMapper.readValue(j.getDslJson(), MappingJobDsl.class);
+                            if (parsed != null) {
+                                fallbackDsls.put(j.getId(), parsed);
+                                continue;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    CachedJobDslEntry cached = jobDslCache.get(j.getId());
+                    if (cached != null && cached.dsl != null && isCachedEntryValid(cached, j)) {
+                        fallbackDsls.put(j.getId(), cached.dsl);
+                    } else {
+                        needDbDslIds.add(j.getId());
+                    }
+                }
+                if (!needDbDslIds.isEmpty()) {
+                    for (int start = 0; start < needDbDslIds.size(); start += 500) {
+                        List<Long> chunk = needDbDslIds.subList(start, Math.min(start + 500, needDbDslIds.size()));
+                        List<MigMappingJob> dslRows = jobMapper.selectList(
+                                new LambdaQueryWrapper<MigMappingJob>()
+                                        .select(MigMappingJob::getId, MigMappingJob::getDslJson)
+                                        .in(MigMappingJob::getId, chunk));
+                        if (dslRows != null) {
+                            for (MigMappingJob dr : dslRows) {
+                                if (dr == null || dr.getId() == null || isBlank(dr.getDslJson())) continue;
+                                try {
+                                    MappingJobDsl parsed = objectMapper.readValue(dr.getDslJson(), MappingJobDsl.class);
+                                    if (parsed != null) {
+                                        fallbackDsls.put(dr.getId(), parsed);
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
+                }
+                for (MigMappingJob j : missingJobs) {
+                    MappingJobDsl dsl = fallbackDsls.get(j.getId());
+                    if (dsl != null) {
+                        MaterializedJobSummary computed = computeMaterializedSummary(dsl, j.getVersion());
+                        if (computed != null) {
+                            matSummaries.put(j.getId(), computed);
+                            String json = serializeMaterializedSummary(computed);
+                            if (json != null) {
+                                backfillJsons.put(j.getId(), json);
+                            }
+                        }
+                    }
+                }
+                if (!backfillJsons.isEmpty()) {
+                    scheduleAsyncSummaryBackfill(backfillJsons);
+                }
+            }
+
+            List<MigMappingJob> enriched = new ArrayList<MigMappingJob>(rawJobs.size());
+            for (MigMappingJob j : rawJobs) {
+                if (j == null) continue;
+                MappingJobSummaryDto dto = MappingJobSummaryDto.from(j);
+                MaterializedJobSummary ms = matSummaries.get(j.getId());
+                if (ms != null) {
+                    applyMaterializedSummary(dto, ms);
+                } else {
+                    MappingJobDsl dsl = fallbackDsls.get(j.getId());
+                    if (dsl != null) {
+                        populateDslSummaryFields(dto, dsl);
+                    }
+                }
+                MigExecJobRun lr = latestRuns.get(j.getId());
+                if (lr != null) {
+                    dto.setLastRunStatus(lr.getStatus());
+                    dto.setLastWriteRows(lr.getWriteRows());
+                }
+                enriched.add(dto);
+            }
+            return enriched;
+        }
+
+        // Legacy fallback when V9 summary_json column is not yet available
+        Map<Long, MappingJobDsl> dslByJobId = new HashMap<Long, MappingJobDsl>();
+        if (projectId != null) {
+            try {
+                List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
+                for (ParsedJobSnapshot pj : snapshots) {
+                    if (pj.getId() != null && pj.getDsl() != null) {
+                        dslByJobId.put(pj.getId(), pj.getDsl());
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
 
         List<MigMappingJob> enriched = new ArrayList<MigMappingJob>(rawJobs.size());
         for (MigMappingJob j : rawJobs) {
@@ -699,12 +1538,12 @@ public class MappingJobService {
         return null;
     }
 
-    /** Cached lookup for enabled idMappingOutput domains (uses fingerprint-validated parsed DSL cache instead of CLOB LIKE scan). */
+    /** Cached lookup for enabled idMappingOutput domains (uses job-level parsed DSL cache instead of CLOB LIKE scan). */
     public List<String> listIdMappingDomains(Long projectId) {
-        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
         Set<String> domains = new LinkedHashSet<String>();
-        for (ParsedJobLite row : cached.jobs) {
-            MappingJobDsl dsl = row.dsl;
+        for (ParsedJobSnapshot row : snapshots) {
+            MappingJobDsl dsl = row.getDsl();
             if (dsl != null && dsl.getIdMappingOutput() != null && dsl.getIdMappingOutput().isEnabled()
                     && !isBlank(dsl.getIdMappingOutput().getDomain())) {
                 domains.add(dsl.getIdMappingOutput().getDomain().trim());
@@ -715,13 +1554,14 @@ public class MappingJobService {
 
     /**
      * Lists all jobs in a project as potential parent-table ID-mapping providers for the Smart Source Picker.
-     * Uses the cached parsed DSLs (zero extra DB round-trips).
+     * Uses the job-level cached parsed DSLs (zero extra CLOB round-trips).
      */
     public List<IdMapProviderDto> listIdMapProviders(Long projectId) {
-        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
-        List<IdMapProviderDto> list = new ArrayList<IdMapProviderDto>(cached.jobs.size());
-        for (ParsedJobLite row : cached.jobs) {
-            list.add(buildIdMapProviderDto(row.id, row.jobCode, row.jobName, row.enabled, row.dsl));
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
+        List<IdMapProviderDto> list = new ArrayList<IdMapProviderDto>(snapshots.size());
+        for (ParsedJobSnapshot row : snapshots) {
+            if (row.getDsl() == null) continue;
+            list.add(buildIdMapProviderDto(row.getId(), row.getJobCode(), row.getJobName(), row.getEnabled(), row.getDsl()));
         }
         return list;
     }
@@ -738,9 +1578,6 @@ public class MappingJobService {
         synchronized (getJobWriteLock(jobId)) {
             final Long[] projectIdToEvict = new Long[1];
             IdMapProviderDto result = executeInTx(() -> doEnableJobIdMappingInTx(jobId, req, projectIdToEvict));
-            if (result != null && result.isModified() && projectIdToEvict[0] != null) {
-                parsedProjectDslCache.remove(projectIdToEvict[0]);
-            }
             if (result != null && result.isModified()) {
                 invalidateOverviewCache();
             }
@@ -940,13 +1777,14 @@ public class MappingJobService {
 
         // Collect enabled domains used by OTHER jobs in the same project for conflict detection / auto-dedup
         Set<String> otherUsedDomainsUpper = new HashSet<String>();
-        CachedProjectDsls cached = getCachedParsedProjectDsls(job.getProjectId());
-        for (ParsedJobLite row : cached.jobs) {
-            if (row == null || (row.id != null && row.id.equals(job.getId()))) continue;
-            if (row.dsl != null && row.dsl.getIdMappingOutput() != null
-                    && row.dsl.getIdMappingOutput().isEnabled()
-                    && !isBlank(row.dsl.getIdMappingOutput().getDomain())) {
-                otherUsedDomainsUpper.add(row.dsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(job.getProjectId());
+        for (ParsedJobSnapshot row : snapshots) {
+            if (row == null || (row.getId() != null && row.getId().equals(job.getId()))) continue;
+            MappingJobDsl rowDsl = row.getDsl();
+            if (rowDsl != null && rowDsl.getIdMappingOutput() != null
+                    && rowDsl.getIdMappingOutput().isEnabled()
+                    && !isBlank(rowDsl.getIdMappingOutput().getDomain())) {
+                otherUsedDomainsUpper.add(rowDsl.getIdMappingOutput().getDomain().trim().toUpperCase(Locale.ROOT));
             }
         }
 
@@ -1562,22 +2400,22 @@ public class MappingJobService {
         return candidate;
     }
 
-    /** Cached pre-run check for TRUNCATE targets (uses fingerprint-validated parsed DSL cache instead of CLOB LIKE scan). */
+    /** Cached pre-run check for TRUNCATE targets (uses job-level parsed DSL cache instead of CLOB LIKE scan). */
     public List<TruncateTargetHit> checkTruncateTargets(Long projectId, List<Long> jobIds) {
-        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
         Set<Long> filterIds = (jobIds != null && !jobIds.isEmpty()) ? new HashSet<Long>(jobIds) : null;
         List<TruncateTargetHit> hits = new ArrayList<TruncateTargetHit>();
-        for (ParsedJobLite row : cached.jobs) {
-            if (row.enabled == null || row.enabled != 1) continue;
-            if (filterIds != null && !filterIds.contains(row.id)) continue;
-            MappingJobDsl dsl = row.dsl;
+        for (ParsedJobSnapshot row : snapshots) {
+            if (row.getEnabled() == null || row.getEnabled() != 1) continue;
+            if (filterIds != null && !filterIds.contains(row.getId())) continue;
+            MappingJobDsl dsl = row.getDsl();
             if (dsl != null && dsl.getTargets() != null) {
                 for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
                     if (t.getWriteStrategy() != null
                             && "TRUNCATE".equalsIgnoreCase(t.getWriteStrategy().getPreCleanMode())
                             && !isBlank(t.getTable())) {
                         TruncateTargetHit hit = new TruncateTargetHit();
-                        hit.setJobName(row.jobName);
+                        hit.setJobName(row.getJobName());
                         hit.setTableName(t.getTable());
                         hits.add(hit);
                     }
@@ -1633,18 +2471,12 @@ public class MappingJobService {
             synchronized (getJobWriteLock(req.getId())) {
                 MigMappingJob saved = executeInTx(() -> saveInternal(
                         req, changeNote, autoSave, strictValidate, validatePostSqls, expectedVersion));
-                if (saved != null && saved.getProjectId() != null) {
-                    parsedProjectDslCache.remove(saved.getProjectId());
-                }
                 invalidateOverviewCache();
                 return saved;
             }
         }
         MigMappingJob saved = executeInTx(() -> saveInternal(
                 req, changeNote, autoSave, strictValidate, validatePostSqls, expectedVersion));
-        if (saved != null && saved.getProjectId() != null) {
-            parsedProjectDslCache.remove(saved.getProjectId());
-        }
         invalidateOverviewCache();
         return saved;
     }
@@ -1686,6 +2518,9 @@ public class MappingJobService {
                 }
                 jobMapper.update(null, uw);
                 summary.setUpdatedAt(now);
+                updateCachedJobMetaAfterCommit(summary.getId(), summary.getProjectId(),
+                        summary.getJobCode(), summary.getJobName(), summary.getMappingType(),
+                        summary.getEnabled(), now);
                 invalidateOverviewCache();
                 return summary;
             }
@@ -1831,9 +2666,8 @@ public class MappingJobService {
             snapshotMapper.insert(snap);
             pruneOldSnapshots(saved.getId());
         }
-        if (saved.getProjectId() != null) {
-            parsedProjectDslCache.remove(saved.getProjectId());
-        }
+        putCachedJobDslAfterCommit(saved, projectId, dsl);
+        persistSummaryJsonAfterCommit(saved.getId(), saved.getVersion(), dsl);
         invalidateOverviewCache();
         return saved;
     }
@@ -2023,7 +2857,7 @@ public class MappingJobService {
     public void delete(Long id) {
         MigMappingJob existing = jobMapper.selectOne(
                 new LambdaQueryWrapper<MigMappingJob>()
-                        .select(MigMappingJob::getId, MigMappingJob::getJobCode)
+                        .select(MigMappingJob::getId, MigMappingJob::getProjectId, MigMappingJob::getJobCode)
                         .eq(MigMappingJob::getId, id));
         if (existing == null) {
             return;
@@ -2036,6 +2870,7 @@ public class MappingJobService {
                         .set(MigMappingJob::getJobCode, archivedCode)
                         .set(MigMappingJob::getUpdatedAt, LocalDateTime.now()));
         jobMapper.deleteById(id);
+        evictCachedJobsAfterCommit(existing.getProjectId(), Collections.singletonList(id));
         invalidateOverviewCache();
     }
 
@@ -2096,6 +2931,13 @@ public class MappingJobService {
                 throw new BizException(ErrorCode.ENGINE_ERR, "批量删除映射任务失败: " + e.getMessage(), e);
             }
         }
+        List<Long> deletedIds = new ArrayList<Long>(targets.size());
+        for (MigMappingJob j : targets) {
+            if (j != null && j.getId() != null) {
+                deletedIds.add(j.getId());
+            }
+        }
+        evictCachedJobsAfterCommit(projectId, deletedIds);
         invalidateOverviewCache();
         return targets.size();
     }
@@ -2122,6 +2964,7 @@ public class MappingJobService {
                             .set(MigMappingJob::getUpdatedAt, now));
         }
         if (updated > 0) {
+            updateCachedJobsEnabledAfterCommit(projectId, uniqueIds, flag, now);
             invalidateOverviewCache();
         }
         return updated;
@@ -2167,6 +3010,7 @@ public class MappingJobService {
                 throw new BizException(ErrorCode.ENGINE_ERR, "批量保存画布布局失败: " + e.getMessage(), e);
             }
         }
+        touchCachedJobsUpdatedAt(dedup.keySet(), now);
         return ops;
     }
 
@@ -2223,6 +3067,7 @@ public class MappingJobService {
         if (updated <= 0) {
             throw new BizException(ErrorCode.NOT_FOUND, "映射任务恢复失败，可能已被恢复或不存在");
         }
+        evictCachedJobsAfterCommit(projectId, Collections.singletonList(id));
         invalidateOverviewCache();
         return getSummaryById(id);
     }
@@ -2286,18 +3131,26 @@ public class MappingJobService {
                 }
                 batchSession.flushStatements();
                 batchSession.commit();
+                List<Long> restoredIds = new ArrayList<Long>(plans.size());
+                for (Object[] p : plans) {
+                    restoredIds.add((Long) p[0]);
+                }
+                evictCachedJobsAfterCommit(projectId, restoredIds);
                 invalidateOverviewCache();
                 return plans.size();
             } catch (Exception ignored) {
                 // fallback to single-statement execution inside outer transaction
             }
         }
+        List<Long> restoredIds = new ArrayList<Long>(plans.size());
         for (Object[] p : plans) {
             if (jobMapper.restoreById((Long) p[0], (String) p[1], (String) p[2], now) > 0) {
                 count++;
+                restoredIds.add((Long) p[0]);
             }
         }
         if (count > 0) {
+            evictCachedJobsAfterCommit(projectId, restoredIds);
             invalidateOverviewCache();
         }
         return count;
@@ -2421,9 +3274,6 @@ public class MappingJobService {
                 job.setDslJson(snap.getDslJson());
                 return saveInternal(job, "回滚至版本 v" + snap.getVersion(), false, false);
             });
-            if (saved != null && saved.getProjectId() != null) {
-                parsedProjectDslCache.remove(saved.getProjectId());
-            }
             invalidateOverviewCache();
             return saved;
         }
@@ -2753,19 +3603,20 @@ public class MappingJobService {
     }
 
     private ProjectMemoryIndex buildProjectMemoryIndex(Long projectId, Long excludeJobId) {
-        CachedProjectDsls cachedDsls = getCachedParsedProjectDsls(projectId);
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
+        String fingerprint = computeSnapshotsFingerprint(snapshots);
         String memKey = projectId + "|" + (excludeJobId != null ? excludeJobId : "ALL");
         CachedProjectMemory memHit = projectMemoryCache.get(memKey);
-        if (memHit != null && cachedDsls.fingerprint.equals(memHit.fingerprint)) {
+        if (memHit != null && fingerprint.equals(memHit.fingerprint)) {
             return memHit.index;
         }
         ProjectMemoryIndex index = new ProjectMemoryIndex();
         Map<String, Map<String, MemoryRecipe>> pairSigMap = new HashMap<String, Map<String, MemoryRecipe>>();
         Map<String, Map<String, MemoryRecipe>> tgtSigMap = new HashMap<String, Map<String, MemoryRecipe>>();
 
-        for (ParsedJobLite j : cachedDsls.jobs) {
-            if (excludeJobId != null && excludeJobId.equals(j.id)) continue;
-            MappingJobDsl dsl = j.dsl;
+        for (ParsedJobSnapshot j : snapshots) {
+            if (excludeJobId != null && excludeJobId.equals(j.getId())) continue;
+            MappingJobDsl dsl = j.getDsl();
             if (dsl == null || dsl.getTargets() == null) continue;
             index.analyzedJobs++;
             for (MappingJobDsl.TargetTableSpec ts : dsl.getTargets()) {
@@ -2845,7 +3696,7 @@ public class MappingJobService {
         if (projectMemoryCache.size() > 256) {
             projectMemoryCache.clear();
         }
-        projectMemoryCache.put(memKey, new CachedProjectMemory(cachedDsls.fingerprint, index));
+        projectMemoryCache.put(memKey, new CachedProjectMemory(fingerprint, index));
         return index;
     }
 
@@ -3421,7 +4272,7 @@ public class MappingJobService {
             srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh);
             tgtTables = metadataService.listTables(project.getTargetDsId(), project.getTargetSchema(), forceRefresh);
         }
-        CachedProjectDsls cachedDsls = getCachedParsedProjectDsls(projectId);
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
 
         Set<String> allSourceNamesLower = new HashSet<String>();
         for (TableSummary s : srcTables) {
@@ -3432,9 +4283,10 @@ public class MappingJobService {
 
         // Unified with CoverageAuditService: detect SINGLE, JOIN, UNION, and CUSTOM_SQL source tables (using cached parsed DSLs)
         Set<String> existingSourceTables = new HashSet<String>();
-        for (ParsedJobLite job : cachedDsls.jobs) {
+        for (ParsedJobSnapshot job : snapshots) {
+            if (job.getDsl() == null) continue;
             try {
-                existingSourceTables.addAll(CoverageAuditService.extractSourceTableRoles(job.dsl, allSourceNamesLower).keySet());
+                existingSourceTables.addAll(CoverageAuditService.extractSourceTableRoles(job.getDsl(), allSourceNamesLower).keySet());
             } catch (Exception ignored) {
             }
         }
@@ -3529,6 +4381,7 @@ public class MappingJobService {
         prefetchTableMetas(project, req.getItems(), prefetchedSrc, prefetchedTgt);
 
         List<MigMappingJob> jobsToInsert = new ArrayList<MigMappingJob>(req.getItems().size());
+        List<MappingJobDsl> dslsToInsert = new ArrayList<MappingJobDsl>(req.getItems().size());
         List<MigMappingSnapshot> snapsToInsert = new ArrayList<MigMappingSnapshot>(req.getItems().size());
         // 0 = normal ready job, 1 = 0-field skeleton (NEED_FIELDS), 2 = no-target skeleton (NEED_TARGET)
         List<Integer> jobKinds = new ArrayList<Integer>(req.getItems().size());
@@ -3719,6 +4572,7 @@ public class MappingJobService {
                 job.setUpdatedAt(batchNow);
                 job.setDeleted(0);
                 jobsToInsert.add(job);
+                dslsToInsert.add(dsl);
                 jobKinds.add(Integer.valueOf(jobKind));
 
                 MigMappingSnapshot snap = new MigMappingSnapshot();
@@ -3765,6 +4619,8 @@ public class MappingJobService {
                     }
                     batchSession.flushStatements();
                     batchSession.commit();
+                    putCachedJobDslsAfterCommit(projectId, jobsToInsert, dslsToInsert);
+                    persistSummaryJsonsAfterCommit(jobsToInsert, dslsToInsert);
                     result.setCreatedCount(jobsToInsert.size());
                     for (int i = 0; i < jobsToInsert.size(); i++) {
                         result.getCreatedJobCodes().add(jobsToInsert.get(i).getJobCode());
@@ -3778,13 +4634,18 @@ public class MappingJobService {
                 } catch (Exception batchEx) {
                     batchSession.rollback();
                     // Fallback per-row persistence so one bad row does not abort valid rows
+                    List<MigMappingJob> okJobs = new ArrayList<MigMappingJob>();
+                    List<MappingJobDsl> okDsls = new ArrayList<MappingJobDsl>();
                     for (int i = 0; i < jobsToInsert.size(); i++) {
                         MigMappingJob j = jobsToInsert.get(i);
+                        MappingJobDsl d = dslsToInsert.get(i);
                         MigMappingSnapshot s = snapsToInsert.get(i);
                         int k = jobKinds.get(i).intValue();
                         try {
                             jobMapper.insert(j);
                             snapshotMapper.insert(s);
+                            okJobs.add(j);
+                            okDsls.add(d);
                             result.setCreatedCount(result.getCreatedCount() + 1);
                             result.getCreatedJobCodes().add(j.getJobCode());
                             if (k == 1) {
@@ -3796,6 +4657,10 @@ public class MappingJobService {
                             result.setFailedCount(result.getFailedCount() + 1);
                             result.getErrors().add(j.getJobName() + ": " + rowEx.getMessage());
                         }
+                    }
+                    if (!okJobs.isEmpty()) {
+                        putCachedJobDslsAfterCommit(projectId, okJobs, okDsls);
+                        persistSummaryJsonsAfterCommit(okJobs, okDsls);
                     }
                 }
             }
@@ -4301,6 +5166,8 @@ public class MappingJobService {
         result.setTotalInFile(allRawJobs.size());
         Set<String> referencedDictKeysUpper = new LinkedHashSet<String>();
         boolean hasAnyDeps = false;
+        List<MigMappingJob> persistedJobs = new ArrayList<MigMappingJob>();
+        List<MappingJobDsl> persistedDsls = new ArrayList<MappingJobDsl>();
 
         for (PlannedImportJob plan : plannedList) {
             ImportJobItemResult itemRes = new ImportJobItemResult();
@@ -4373,6 +5240,7 @@ public class MappingJobService {
             if ("OVERWRITTEN".equals(plan.action) && plan.existingTarget != null) {
                 MigMappingJob upd = new MigMappingJob();
                 upd.setId(plan.existingTarget.getId());
+                upd.setProjectId(projectId);
                 int nextVer = (plan.existingTarget.getVersion() != null ? plan.existingTarget.getVersion() : 1) + 1;
                 upd.setJobCode(plan.finalCode);
                 upd.setJobName(plan.finalName);
@@ -4422,6 +5290,8 @@ public class MappingJobService {
             if (shouldPrune) {
                 pruneOldSnapshots(saved.getId());
             }
+            persistedJobs.add(saved);
+            persistedDsls.add(dsl);
 
             itemRes.setFinalJobId(saved.getId());
             itemRes.setFinalJobCode(saved.getJobCode());
@@ -4477,7 +5347,10 @@ public class MappingJobService {
             }
         }
         result.setImportedDictsCount(dictsImported);
-        parsedProjectDslCache.remove(projectId);
+        if (!persistedJobs.isEmpty()) {
+            putCachedJobDslsAfterCommit(projectId, persistedJobs, persistedDsls);
+            persistSummaryJsonsAfterCommit(persistedJobs, persistedDsls);
+        }
         if (result.getCreatedCount() > 0 || result.getOverwrittenCount() > 0) {
             invalidateOverviewCache();
         }
@@ -4507,6 +5380,8 @@ public class MappingJobService {
         String writeMode = !isBlank(req.getWriteMode()) ? req.getWriteMode().trim().toUpperCase() : null;
         String preCleanMode = !isBlank(req.getPreCleanMode()) ? req.getPreCleanMode().trim().toUpperCase() : null;
         String onExceedLen = !isBlank(req.getOnExceedLen()) ? req.getOnExceedLen().trim().toUpperCase() : null;
+        List<MigMappingJob> updatedJobs = new ArrayList<MigMappingJob>();
+        List<MappingJobDsl> updatedDsls = new ArrayList<MappingJobDsl>();
 
         for (MigMappingJob job : jobs) {
             if (job == null || isBlank(job.getDslJson())) {
@@ -4596,13 +5471,18 @@ public class MappingJobService {
                 snap.setCreatedAt(now);
                 snapshotMapper.insert(snap);
                 pruneOldSnapshots(job.getId());
+                updatedJobs.add(job);
+                updatedDsls.add(dsl);
                 result.setUpdatedCount(result.getUpdatedCount() + 1);
             } catch (Exception ex) {
                 result.setSkippedCount(result.getSkippedCount() + 1);
                 result.getErrors().add(job.getJobName() + ": " + ex.getMessage());
             }
         }
-        parsedProjectDslCache.remove(projectId);
+        if (!updatedJobs.isEmpty()) {
+            putCachedJobDslsAfterCommit(projectId, updatedJobs, updatedDsls);
+            persistSummaryJsonsAfterCommit(updatedJobs, updatedDsls);
+        }
         if (result.getUpdatedCount() > 0) {
             invalidateOverviewCache();
         }
@@ -4650,6 +5530,7 @@ public class MappingJobService {
 
         boolean preserveFieldReviews = req != null && Boolean.TRUE.equals(req.getPreserveFieldReviews());
         String clonedDslJson = orig.getDslJson();
+        MappingJobDsl clonedDsl = null;
         if (!isBlank(clonedDslJson)) {
             try {
                 MappingJobDsl dsl = objectMapper.readValue(clonedDslJson, MappingJobDsl.class);
@@ -4668,6 +5549,7 @@ public class MappingJobService {
                         }
                     }
                 }
+                clonedDsl = dsl;
                 clonedDslJson = objectMapper.writeValueAsString(dsl);
             } catch (Exception ignored) {
             }
@@ -4699,7 +5581,8 @@ public class MappingJobService {
         snap.setCreatedAt(now);
         snapshotMapper.insert(snap);
 
-        parsedProjectDslCache.remove(projectId);
+        putCachedJobDslAfterCommit(cloned, projectId, clonedDsl);
+        persistSummaryJsonAfterCommit(cloned.getId(), cloned.getVersion(), clonedDsl);
         invalidateOverviewCache();
         return cloned;
     }
@@ -4891,27 +5774,28 @@ public class MappingJobService {
         projectService.getById(projectId);
         String normScope = normalizeFieldReviewScope(scope);
         String kwLower = !isBlank(keyword) ? keyword.trim().toLowerCase(Locale.ROOT) : null;
-        CachedProjectDsls cached = getCachedParsedProjectDsls(projectId);
+        List<ParsedJobSnapshot> snapshots = listParsedJobsCached(projectId);
         ProjectFieldReviewResponse resp = new ProjectFieldReviewResponse();
         int totalPendingCount = 0;
         int totalAiDraftCount = 0;
         int totalRemarkedCount = 0;
         Set<Long> matchedJobIds = new LinkedHashSet<Long>();
 
-        for (ParsedJobLite pj : cached.jobs) {
-            if (pj == null || pj.dsl == null || pj.dsl.getTargets() == null) {
+        for (ParsedJobSnapshot pj : snapshots) {
+            if (pj == null || pj.getDsl() == null || pj.getDsl().getTargets() == null) {
                 continue;
             }
-            if (jobId != null && !jobId.equals(pj.id)) {
+            if (jobId != null && !jobId.equals(pj.getId())) {
                 continue;
             }
-            String jobCode = !isBlank(pj.jobCode) ? pj.jobCode.trim()
-                    : (!isBlank(pj.dsl.getJobCode()) ? pj.dsl.getJobCode().trim() : "");
-            String jobName = !isBlank(pj.jobName) ? pj.jobName.trim()
-                    : (!isBlank(pj.dsl.getJobName()) ? pj.dsl.getJobName().trim() : "");
-            int enabled = pj.enabled != null ? pj.enabled.intValue() : 1;
+            MappingJobDsl pjDsl = pj.getDsl();
+            String jobCode = !isBlank(pj.getJobCode()) ? pj.getJobCode().trim()
+                    : (!isBlank(pjDsl.getJobCode()) ? pjDsl.getJobCode().trim() : "");
+            String jobName = !isBlank(pj.getJobName()) ? pj.getJobName().trim()
+                    : (!isBlank(pjDsl.getJobName()) ? pjDsl.getJobName().trim() : "");
+            int enabled = pj.getEnabled() != null ? pj.getEnabled().intValue() : 1;
 
-            List<MappingJobDsl.TargetTableSpec> targets = pj.dsl.getTargets();
+            List<MappingJobDsl.TargetTableSpec> targets = pjDsl.getTargets();
             for (int tIdx = 0; tIdx < targets.size(); tIdx++) {
                 MappingJobDsl.TargetTableSpec ts = targets.get(tIdx);
                 if (ts == null || ts.getFieldMappings() == null) {
@@ -4952,7 +5836,7 @@ public class MappingJobService {
                         continue;
                     }
                     ProjectFieldReviewItem item = new ProjectFieldReviewItem();
-                    item.setJobId(pj.id);
+                    item.setJobId(pj.getId());
                     item.setJobCode(jobCode);
                     item.setJobName(jobName);
                     item.setEnabled(enabled);
@@ -4969,8 +5853,8 @@ public class MappingJobService {
                         continue;
                     }
                     resp.getItems().add(item);
-                    if (pj.id != null) {
-                        matchedJobIds.add(pj.id);
+                    if (pj.getId() != null) {
+                        matchedJobIds.add(pj.getId());
                     }
                 }
             }
@@ -4985,7 +5869,7 @@ public class MappingJobService {
 
     /**
      * In-place updates reviewStatus / remark for one or more field mappings of a job,
-     * bumps version, records a MigMappingSnapshot, and invalidates parsedProjectDslCache.
+     * bumps version, records a MigMappingSnapshot, and refreshes jobDslCache + summary_json.
      */
     public FieldReviewResolveResult resolveJobFieldReviews(Long jobId, List<FieldReviewResolveItemReq> items) {
         return resolveJobFieldReviews(jobId, items, null, null);
@@ -5000,9 +5884,6 @@ public class MappingJobService {
             final Long[] projectIdToEvict = new Long[1];
             FieldReviewResolveResult result = executeInTx(() ->
                     doResolveJobFieldReviewsInTx(jobId, items, projectId, expectedVersion, projectIdToEvict));
-            if (result != null && result.getUpdatedCount() > 0 && projectIdToEvict[0] != null) {
-                parsedProjectDslCache.remove(projectIdToEvict[0]);
-            }
             if (result != null && result.getUpdatedCount() > 0) {
                 invalidateOverviewCache();
             }
@@ -5116,8 +5997,9 @@ public class MappingJobService {
 
             if (job.getProjectId() != null) {
                 projectIdToEvict[0] = job.getProjectId();
-                parsedProjectDslCache.remove(job.getProjectId());
             }
+            putCachedJobDslAfterCommit(job, projectId, dsl);
+            persistSummaryJsonAfterCommit(job.getId(), job.getVersion(), dsl);
             invalidateOverviewCache();
             currentVersion = nextVer;
         }

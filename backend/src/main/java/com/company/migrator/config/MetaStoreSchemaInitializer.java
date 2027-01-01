@@ -537,7 +537,13 @@ public final class MetaStoreSchemaInitializer {
                     MigrationKind.ADD_COLUMN, "migzyz_exec_job_run", "profile_json", "{TEXT}"),
             new IncrementalChange(
                     "V8", "2027-01-01", "流水线 X 光剖析：为分片断点续传表新增单分片 5 段耗时剖析结果列 profile_json",
-                    MigrationKind.ADD_COLUMN, "migzyz_exec_shard", "profile_json", "{TEXT}")
+                    MigrationKind.ADD_COLUMN, "migzyz_exec_shard", "profile_json", "{TEXT}"),
+            new IncrementalChange(
+                    "V9", "2027-01-02", "性能优化：为映射任务表新增轻量物化摘要列 summary_json，避免列表查询读取大 CLOB dsl_json",
+                    MigrationKind.ADD_COLUMN, "migzyz_mapping_job", "summary_json", "{TEXT}"),
+            new IncrementalChange(
+                    "V9", "2027-01-02", "性能优化：为迁移项目表补充状态分组筛选排序复合索引",
+                    MigrationKind.ADD_INDEX, "migzyz_project", "idx_migzyz_prj_del_st_upd", "(deleted, status, updated_at, id)")
     ));
 
     private static final List<TableDef> ALL_MANAGED_TABLES = buildAllManagedTables();
@@ -680,6 +686,19 @@ public final class MetaStoreSchemaInitializer {
             }
         }
         return incrementalCreatedTables;
+    }
+
+    /**
+     * 安全探测管控表指定列是否存在（复用内部 columnExists 探测逻辑，供服务层运行时兼容性降级使用）。
+     */
+    public static boolean hasColumn(Connection conn, String dbType, String schema, String tableName, String colName) {
+        if (conn == null || tableName == null || tableName.trim().isEmpty()
+                || colName == null || colName.trim().isEmpty()) {
+            return false;
+        }
+        String dt = normalizeDbType(dbType, conn);
+        String cleanSchema = sanitizeSchema(schema);
+        return columnExists(conn, dt, cleanSchema, tableName.trim(), colName.trim());
     }
 
     private static boolean columnExists(Connection conn, String dbType, String schema, String tableName, String colName) {

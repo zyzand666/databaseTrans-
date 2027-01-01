@@ -66,16 +66,14 @@ import {
   Trash2,
   Undo2,
   Unlock,
-  Upload as UploadIcon,
   Users,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
-import { api, isVersionConflictError } from '../api/client';
+import { api, isVersionConflictError, peekApiCache } from '../api/client';
 import type { CollabJobUpdatedEvent, VersionConflictPayload } from '../api/collabApi';
 import { useCollabActions, useJobCollabSnapshot } from '../context/CollabContext';
-import CollabConflictMergeModal from '../components/collab/CollabConflictMergeModal';
 import type {
   ColumnMeta,
   DictGroupVo,
@@ -104,7 +102,6 @@ import type {
   EnableIdMappingReq,
   IdMapProviderVo,
 } from '../types/migrator';
-import TruncateConfirmModal from '../components/workspace/TruncateConfirmModal';
 import EditorTopBar from '../components/editor/EditorTopBar';
 import type { ExpressionValidationReport } from '../components/editor/ExpressionEditor';
 import FieldMappingGrid, { type FieldMappingGridHandle } from '../components/editor/FieldMappingGrid';
@@ -117,7 +114,6 @@ import type {
   ExpressionCompletionContextData,
   ExprSourceColumn,
 } from '../components/editor/expressionCompletions';
-import FieldRuleTemplatesPopover from '../components/editor/FieldRuleTemplatesPopover';
 import InlineDictControl from '../components/editor/InlineDictControl';
 import InlineSampleCell from '../components/editor/InlineSampleCell';
 import type { QuickDictSeedItem } from '../components/editor/QuickDictCreateModal';
@@ -133,8 +129,11 @@ import {
   type SourceIntent,
 } from '../components/editor/sourceIntentCodec';
 
+const CollabConflictMergeModal = lazy(() => import('../components/collab/CollabConflictMergeModal'));
 const DryRunDrawer = lazy(() => import('../components/editor/DryRunDrawer'));
+const EditorImportJobModal = lazy(() => import('../components/editor/EditorImportJobModal'));
 const ExpressionEditor = lazy(() => import('../components/editor/ExpressionEditor'));
+const FieldRuleTemplatesPopover = lazy(() => import('../components/editor/FieldRuleTemplatesPopover'));
 const JsonCodeEditor = lazy(() => import('../components/editor/JsonCodeEditor'));
 const PostSqlSection = lazy(() => import('../components/editor/PostSqlSection'));
 const QuickDictCreateModal = lazy(() => import('../components/editor/QuickDictCreateModal'));
@@ -142,6 +141,8 @@ const RouteConditionInput = lazy(() => import('../components/editor/RouteConditi
 const SmartSourcePicker = lazy(() => import('../components/editor/SmartSourcePicker'));
 const SnapshotHistoryDrawer = lazy(() => import('../components/editor/SnapshotHistoryDrawer'));
 const SqlCodeEditor = lazy(() => import('../components/editor/SqlCodeEditor'));
+const TableSequenceModal = lazy(() => import('../components/workspace/TableSequenceModal'));
+const TruncateConfirmModal = lazy(() => import('../components/workspace/TruncateConfirmModal'));
 const UnionAlignModal = lazy(() => import('../components/editor/UnionAlignModal'));
 const UnmappedSourceDrawer = lazy(() => import('../components/editor/UnmappedSourceDrawer'));
 const VisualFieldMapper = lazy(() => import('../components/editor/VisualFieldMapper'));
@@ -271,7 +272,6 @@ import {
 import { StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { ModeSelectionGuideModalTrigger } from '../components/ui/ModeSelectionGuide';
 import { ContextVarGuideModalTrigger } from '../components/ui/ContextVarGuide';
-import TableSequenceModal from '../components/workspace/TableSequenceModal';
 import {
   buildColumnSelectOptions,
   buildGroupedTargetColumnOptions,
@@ -283,12 +283,21 @@ import {
   type DualSelectOption,
 } from '../components/ui/MetaSelectOptions';
 import { copyTextToClipboard } from '../utils/clipboard';
-import {
-  downloadJsonFile,
-  parseImportedJobPayload,
-  sanitizeDownloadFileName,
-  type ParsedJobBundle,
-} from '../utils/jobPortability';
+import type { ParsedJobBundle } from '../utils/jobPortability';
+
+function tableSummariesEqual(a: TableSummary[], b: TableSummary[]) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].tableName !== b[i].tableName ||
+      a[i].comment !== b[i].comment ||
+      a[i].estimatedRows !== b[i].estimatedRows
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 interface SourceColItem {
   name: string;
@@ -1080,6 +1089,7 @@ export default function MappingEditorPage() {
   const [deleteTargetPopOpen, setDeleteTargetPopOpen] = useState(false);
   const [extraFilterOpen, setExtraFilterOpen] = useState(false);
   const [ruleTemplatesOpen, setRuleTemplatesOpen] = useState(false);
+  const [ruleTemplatesMounted, setRuleTemplatesMounted] = useState(false);
   const [sampleControlOpen, setSampleControlOpen] = useState(false);
   const [noticeQueueOpen, setNoticeQueueOpen] = useState(false);
   const [recentDirtyDismissed, setRecentDirtyDismissed] = useState(false);
@@ -1200,6 +1210,7 @@ export default function MappingEditorPage() {
   const [inlineSampleIdx, setInlineSampleIdx] = useState(0);
   const inlineSampleSeqRef = useRef(0);
   const inlineSampleInitRef = useRef(false);
+  const lastInlineSampleSigRef = useRef<string>('');
 
   // Phase 2 UX states: Unmapped source drawer, Server semantic lint, Inline enable toggle, Batch power tools
   const [unmappedSourceOpen, setUnmappedSourceOpen] = useState(false);
@@ -1646,23 +1657,8 @@ export default function MappingEditorPage() {
     let srcErr: string | undefined;
     let tgtErr: string | undefined;
 
+    // High-priority L2: immediately inspect only current job's source & target columns to unblock validateExprBatch & inline dry-run ASAP
     await Promise.all([
-      api
-        .listTables(p.sourceDsId, p.sourceSchema, forceRefresh)
-        .then((list) => {
-          if (loadSeqRef.current === seq) setSrcTables(list);
-        })
-        .catch((e: unknown) => {
-          srcErr = e instanceof Error ? e.message : '来源库连接超时或失败';
-        }),
-      api
-        .listTables(p.targetDsId, p.targetSchema, forceRefresh)
-        .then((list) => {
-          if (loadSeqRef.current === seq) setTgtTables(list);
-        })
-        .catch((e: unknown) => {
-          tgtErr = e instanceof Error ? e.message : '目标库连接超时或失败';
-        }),
       refreshSourceColumns(p, currentDsl, forceRefresh).then((err) => {
         if (err && !srcErr) srcErr = err;
       }),
@@ -1675,42 +1671,180 @@ export default function MappingEditorPage() {
       setMetaError({ source: srcErr, target: tgtErr });
       setMetaLoading(false);
     }
+
+    // Low-priority L2: only re-fetch full-schema table lists on explicit forceRefresh (initial warmup runs once per projectId)
+    if (forceRefresh) {
+      lastSrcFetchRef.current = Date.now();
+      lastTgtFetchRef.current = Date.now();
+      void Promise.all([
+        api
+          .listTables(p.sourceDsId, p.sourceSchema, true)
+          .then((list) => {
+            if (loadSeqRef.current === seq) {
+              setSrcTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+            }
+          })
+          .catch(() => {}),
+        api
+          .listTables(p.targetDsId, p.targetSchema, true)
+          .then((list) => {
+            if (loadSeqRef.current === seq) {
+              setTgtTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+            }
+          })
+          .catch(() => {}),
+      ]);
+    }
   };
 
+  // L1: Project-level shared data & low-priority full-schema table warmup (reused with 0 duplicate requests when switching jobs in the same project)
   useEffect(() => {
-    if (!projectId || !jobId) return;
-    api
-      .listWatermarks(projectId)
-      .then((list) => {
-        const hit = list.find((w) => w.jobId === jobId);
-        setJobWatermark(hit || null);
-      })
-      .catch(() => {});
-    setSourceProfile(null);
-    setProjectMemory(null);
-    setServerLintResult(null);
-    setServerLintLoading(false);
-    setDirtySampleMode(false);
-    setDirtySampleIdx(0);
-    setRecentDirty(null);
-    setCustomSqlError(null);
-    api
-      .getRecentDirtySamples(jobId, 10)
-      .then((res) => {
-        if (res && res.totalDirtyRows > 0 && res.samples && res.samples.length > 0) {
-          setRecentDirty(res);
-        }
-      })
-      .catch(() => {});
-  }, [projectId, jobId]);
+    if (!projectId) return;
+    let cancelled = false;
+    let tablesWarmupTimer: number | null = null;
 
-  useEffect(() => {
-    if (!projectId || !jobId) return;
     targetTableColsCacheRef.current.clear();
     targetTableColsInFlightRef.current.clear();
     sourceTableColsCacheRef.current.clear();
     sourceTableColsInFlightRef.current.clear();
     setMetaRefreshVersion((v) => v + 1);
+    setBusinessModule(null);
+    setAllJobs([]);
+    setDicts([]);
+    setProjectIdDomains([]);
+    setIdMapProviders([]);
+    setSrcTables([]);
+    setTgtTables([]);
+    setSourceDbType('');
+    setTargetDsName(undefined);
+    setTableSeqEnabled(false);
+    setTableSeqEntries([]);
+    lastSrcFetchRef.current = 0;
+    lastTgtFetchRef.current = 0;
+
+    api
+      .listJobs(projectId)
+      .then((jobsList) => {
+        if (!cancelled) setAllJobs(jobsList);
+      })
+      .catch(() => {});
+
+    api
+      .listDicts(projectId)
+      .then((dList) => {
+        if (!cancelled) setDicts(dList);
+      })
+      .catch(() => {});
+
+    api
+      .listIdMapProviders(projectId)
+      .then((providerList) => {
+        if (cancelled) return;
+        const domainList = Array.from(
+          new Set(
+            providerList
+              .filter((item) => item.idMappingEnabled && item.domain?.trim())
+              .map((item) => item.domain!.trim())
+          )
+        );
+        setIdMapProviders(providerList);
+        setProjectIdDomains(domainList);
+      })
+      .catch(() => {});
+
+    const datasourcesPromise = api.listDatasources().catch(() => []);
+
+    // Coalesces in-flight with L0 api.getProject(projectId) via dedupedGet (0 extra HTTP requests)
+    api
+      .getProject(projectId)
+      .then((p) => {
+        if (cancelled) return;
+
+        // Module name on-demand: hit modules:list memory cache first, else single lightweight getModule(id) (avoid 8-SQL listModules)
+        if (p.moduleId) {
+          const cachedModules = peekApiCache<MigBusinessModule[]>('modules:list');
+          const cachedHit = cachedModules?.find((m) => m.id === p.moduleId);
+          if (cachedHit) {
+            setBusinessModule(cachedHit);
+          } else {
+            api
+              .getModule(p.moduleId)
+              .then((mod) => {
+                if (!cancelled) setBusinessModule(mod || null);
+              })
+              .catch(() => {});
+          }
+        } else {
+          setBusinessModule(null);
+        }
+
+        try {
+          const gCfg = p.globalConfigJson
+            ? (JSON.parse(p.globalConfigJson) as { tableSequence?: TableSequenceConfig })
+            : null;
+          const tsEnabled = Boolean(gCfg?.tableSequence?.enabled);
+          setTableSeqEnabled(tsEnabled);
+          if (tsEnabled) {
+            api
+              .previewTableSequence(p.id)
+              .then((res) => {
+                if (!cancelled && res?.valid) setTableSeqEntries(res.entries || []);
+              })
+              .catch(() => {});
+          } else {
+            setTableSeqEntries([]);
+          }
+        } catch {
+          setTableSeqEnabled(false);
+          setTableSeqEntries([]);
+        }
+
+        datasourcesPromise.then((dsList) => {
+          if (cancelled) return;
+          const srcDs = dsList.find((ds) => ds.id === p.sourceDsId);
+          if (srcDs?.dbType) setSourceDbType(srcDs.dbType);
+          const tgtDs = dsList.find((ds) => ds.id === p.targetDsId);
+          setTargetDsName(tgtDs?.name);
+        });
+
+        // Low-priority L2 background warmup for full-schema table lists (cached across job switches, never blocks metaLoading)
+        tablesWarmupTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          lastSrcFetchRef.current = Date.now();
+          lastTgtFetchRef.current = Date.now();
+          api
+            .listTables(p.sourceDsId, p.sourceSchema, false)
+            .then((list) => {
+              if (!cancelled) {
+                setSrcTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+              }
+            })
+            .catch(() => {});
+          api
+            .listTables(p.targetDsId, p.targetSchema, false)
+            .then((list) => {
+              if (!cancelled) {
+                setTgtTables((prev) => (tableSummariesEqual(prev, list) ? prev : list));
+              }
+            })
+            .catch(() => {});
+        }, 180);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (tablesWarmupTimer !== null) {
+        window.clearTimeout(tablesWarmupTimer);
+      }
+    };
+  }, [projectId]);
+
+  // L0 critical path (2 core APIs -> instant render) + L1b non-blocking job secondary data
+  useEffect(() => {
+    if (!projectId || !jobId) return;
+    let cancelled = false;
+
     pendingAutoMatchAfterSwitchRef.current = false;
     deepLinkConsumedRef.current = false;
     userOverrideParallelRef.current = false;
@@ -1721,53 +1855,24 @@ export default function MappingEditorPage() {
     setConflictModalOpen(false);
     setPendingRemoteUpdate(null);
     setTakeoverSentToName(null);
+    setSourceProfile(null);
+    setProjectMemory(null);
+    setServerLintResult(null);
+    setServerLintLoading(false);
+    setDirtySampleMode(false);
+    setDirtySampleIdx(0);
+    setRecentDirty(null);
+    setCustomSqlError(null);
+    setJobWatermark(null);
     setLoading(true);
-    Promise.all([
-      api.getProject(projectId),
-      api.getJob(jobId),
-      api.listJobs(projectId),
-      api.listDicts(projectId),
-      api.listDatasources().catch(() => []),
-      api.listIdMapProviders(projectId).catch(() => []),
-      api.listModules().catch(() => [] as MigBusinessModule[]),
-    ])
-      .then(([p, j, jobsList, dList, dsList, providerList, modList]) => {
-        const domainList = Array.from(
-          new Set(
-            providerList
-              .filter((item) => item.idMappingEnabled && item.domain?.trim())
-              .map((item) => item.domain!.trim())
-          )
-        );
+
+    Promise.all([api.getProject(projectId), api.getJob(jobId)])
+      .then(([p, j]) => {
+        if (cancelled) return;
         setProject(p);
-        setBusinessModule(p.moduleId ? modList.find((m) => m.id === p.moduleId) || null : null);
+        jobRef.current = j;
         setJob(j);
-        setAllJobs(jobsList);
-        setProjectIdDomains(domainList);
-        setIdMapProviders(providerList);
-        setDicts(dList);
-        try {
-          const gCfg = p.globalConfigJson ? (JSON.parse(p.globalConfigJson) as { tableSequence?: TableSequenceConfig }) : null;
-          const tsEnabled = Boolean(gCfg?.tableSequence?.enabled);
-          setTableSeqEnabled(tsEnabled);
-          if (tsEnabled) {
-            api
-              .previewTableSequence(p.id)
-              .then((res) => {
-                if (res?.valid) setTableSeqEntries(res.entries || []);
-              })
-              .catch(() => {});
-          } else {
-            setTableSeqEntries([]);
-          }
-        } catch {
-          setTableSeqEnabled(false);
-          setTableSeqEntries([]);
-        }
-        const srcDs = dsList.find((ds) => ds.id === p.sourceDsId);
-        if (srcDs?.dbType) setSourceDbType(srcDs.dbType);
-        const tgtDs = dsList.find((ds) => ds.id === p.targetDsId);
-        setTargetDsName(tgtDs?.name);
+
         const parsed = normalizeJobDsl(JSON.parse(j.dslJson || '{}'));
         const originalCanonicalJson = JSON.stringify(parsed, null, 2);
         let healedUnionAliases = 0;
@@ -1802,6 +1907,7 @@ export default function MappingEditorPage() {
         setFieldFilterStatus('all');
         setFieldSortMode('default');
         setFieldTablePage(1);
+        setActiveTargetIdx(0);
         setNewlyMatchedUids(new Set());
         setRecentDirtyDismissed(false);
         setNoticeQueueOpen(false);
@@ -1823,15 +1929,43 @@ export default function MappingEditorPage() {
           setPendingDraft(null);
         }
 
-        // Render editor immediately (< 100ms), then load external DB metadata asynchronously in parallel
+        // Open editor immediately once L0 (project + job) is ready, then load L2 column metadata & L1b secondary data asynchronously
         setSchemaMismatchDismissed(false);
         setLoading(false);
-        loadAllMetadata(p, parsed, false);
+        void loadAllMetadata(p, parsed, false);
+
+        // L1b: Watermarks fetched ONLY when incremental mode is enabled on this job
+        if (parsed.source?.incremental?.enabled) {
+          api
+            .listWatermarks(projectId)
+            .then((list) => {
+              if (cancelled) return;
+              const hit = list.find((w) => w.jobId === jobId);
+              setJobWatermark(hit || null);
+            })
+            .catch(() => {});
+        }
+
+        // L1b: Recent dirty samples fetched asynchronously without blocking initial render
+        api
+          .getRecentDirtySamples(jobId, 10)
+          .then((res) => {
+            if (cancelled) return;
+            if (res && res.totalDirtyRows > 0 && res.samples && res.samples.length > 0) {
+              setRecentDirty(res);
+            }
+          })
+          .catch(() => {});
       })
       .catch((e) => {
+        if (cancelled) return;
         message.error(e instanceof Error ? e.message : '加载映射任务失败');
         setLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [projectId, jobId]);
 
   const syncHistoryMeta = useCallback(() => {
@@ -2230,6 +2364,7 @@ export default function MappingEditorPage() {
       overrideWhere?: string
     ) => {
       if (!canFetchInlineSample(dslSnap)) return;
+      inlineSampleInitRef.current = true;
       const effectiveWhere = overrideWhere !== undefined ? overrideWhere : sampleSniperWhere;
       const reqSeq = ++inlineSampleSeqRef.current;
       setInlineSampleLoading(true);
@@ -2507,6 +2642,7 @@ export default function MappingEditorPage() {
 
   useEffect(() => {
     inlineSampleInitRef.current = false;
+    lastInlineSampleSigRef.current = '';
     setInlineSampleResult(null);
     setInlineSampleError(null);
     setInlineSampleIdx(0);
@@ -2547,21 +2683,30 @@ export default function MappingEditorPage() {
   }, [dirtySampleMode, job?.id, debouncedDsl, recentDirty]);
 
   useEffect(() => {
-    if (!inlineSampleEnabled || !job?.id || !dsl || !inlineSampleServerSig) return;
+    if (loading || !inlineSampleEnabled || !job?.id || !dsl || !inlineSampleServerSig) return;
     if (!canFetchInlineSample(dsl)) return;
     if (!inlineSampleInitRef.current) {
-      inlineSampleInitRef.current = true;
-      void fetchInlineSample(job.id, dsl, false);
-      return;
+      // Stagger initial auto dry-run: wait for high-priority source/target column metadata first, then +250ms to avoid DB connection pool contention
+      if (metaLoading) return;
+      const initTimer = window.setTimeout(() => {
+        if (dslRef.current && jobRef.current?.id === job.id) {
+          inlineSampleInitRef.current = true;
+          lastInlineSampleSigRef.current = inlineSampleServerSig;
+          void fetchInlineSample(job.id, dslRef.current, false);
+        }
+      }, 250);
+      return () => window.clearTimeout(initTimer);
     }
+    if (lastInlineSampleSigRef.current === inlineSampleServerSig) return;
     const timer = window.setTimeout(() => {
-      if (dslRef.current) {
+      if (dslRef.current && jobRef.current?.id === job.id) {
+        lastInlineSampleSigRef.current = inlineSampleServerSig;
         void fetchInlineSample(job.id, dslRef.current, false);
       }
     }, 1100);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inlineSampleEnabled, job?.id, inlineSampleServerSig, canFetchInlineSample, fetchInlineSample]);
+  }, [loading, inlineSampleEnabled, job?.id, inlineSampleServerSig, metaLoading, canFetchInlineSample, fetchInlineSample]);
 
   const activeSampleSourceRow = dirtySampleMode
     ? recentDirty?.samples?.[dirtySampleIdx]?.sourceRow
@@ -5707,16 +5852,6 @@ export default function MappingEditorPage() {
     }
   };
 
-  const tableSummariesEqual = (a: TableSummary[], b: TableSummary[]) => {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (a[i].tableName !== b[i].tableName || a[i].comment !== b[i].comment || a[i].estimatedRows !== b[i].estimatedRows) {
-        return false;
-      }
-    }
-    return true;
-  };
-
   const refreshSrcTables = async (force = false, bypassCache = false) => {
     if (!project) return;
     const now = Date.now();
@@ -5890,6 +6025,7 @@ export default function MappingEditorPage() {
           dependsOnJson: JSON.stringify(dsl.dependsOn || []),
         };
       }
+      const { downloadJsonFile, sanitizeDownloadFileName } = await import('../utils/jobPortability');
       const baseName = sanitizeDownloadFileName(dsl.jobName || job.jobName || job.jobCode || 'mapping_job');
       downloadJsonFile(bundle, `${baseName}_job.json`);
       const dictCount = bundle.dicts?.length || 0;
@@ -5909,6 +6045,7 @@ export default function MappingEditorPage() {
     try {
       const text = await file.text();
       const json = JSON.parse(text);
+      const { parseImportedJobPayload } = await import('../utils/jobPortability');
       const parsed = parseImportedJobPayload(json);
       setEditorImportFileName(file.name);
       setEditorImportBundle(parsed);
@@ -11810,92 +11947,107 @@ export default function MappingEditorPage() {
                           </div>
 
                           <div className="editor-cmd-bar-right">
-                            {/* Split Auto-Match Button + Controlled Rule Templates Popover */}
-                            <FieldRuleTemplatesPopover
-                              open={ruleTemplatesOpen}
-                              onOpenChange={setRuleTemplatesOpen}
-                              memory={projectMemory}
-                              loadingMemory={loadingMemory}
-                              targetCols={currentTargetColMetas}
-                              existingTargetCols={mappedTargetColSet}
-                              onOpenLoadMemory={() => void handleLoadProjectMemory()}
-                              onApplyTemplates={handleApplyRuleTemplates}
-                            >
-                              <span style={{ display: 'inline-flex' }}>
-                                <Space.Compact size="small">
-                                  <Button
-                                    size="small"
-                                    type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
-                                    icon={<Sparkles size={13} strokeWidth={1.8} />}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setRuleTemplatesOpen(false);
-                                      void handleAutoMatch();
-                                    }}
-                                  >
-                                    智能匹配
-                                  </Button>
-                                  <Dropdown
-                                    trigger={['click']}
-                                    placement="bottomRight"
-                                    menu={{
-                                      items: [
-                                        ...(currentMissingNotNullCols.length > 0
-                                          ? [
-                                              {
-                                                key: 'fill-missing-required',
-                                                icon: <AlertTriangle size={13} strokeWidth={2} color="var(--status-amber-text)" />,
-                                                label: (
-                                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                                                    <span style={{ color: 'var(--status-amber-text)', fontWeight: 550 }}>
-                                                      补齐缺失必填列
-                                                    </span>
-                                                    <StatusPill tone="amber" mono>
-                                                      缺 {currentMissingNotNullCols.length}
-                                                    </StatusPill>
-                                                  </div>
-                                                ),
-                                                onClick: () => handleFillMissingNotNull(activeTargetIdx),
-                                              },
-                                              { type: 'divider' as const },
-                                            ]
-                                          : []),
-                                        {
-                                          key: 'open-rule-templates',
-                                          icon: <Brain size={13} strokeWidth={1.8} color="var(--brand-primary)" />,
-                                          label: '记忆与规则模板（审计列 / 历史高频）',
-                                          onClick: () => {
-                                            void handleLoadProjectMemory();
-                                            setRuleTemplatesOpen(true);
-                                          },
-                                        },
-                                      ],
-                                    }}
-                                  >
-                                    <Tooltip
-                                      title={
-                                        currentMissingNotNullCols.length > 0
-                                          ? `缺失 ${currentMissingNotNullCols.length} 个必填列（${currentMissingNotNullCols.map((c) => c.name).join('、')}）· 点击一键补齐或打开规则模板`
-                                          : '打开项目映射记忆与通用审计列规则模板'
-                                      }
+                            {/* Split Auto-Match Button + Lazy-Loaded Rule Templates Popover */}
+                            {(() => {
+                              const splitAutoMatchTrigger = (
+                                <span style={{ display: 'inline-flex' }}>
+                                  <Space.Compact size="small">
+                                    <Button
+                                      size="small"
+                                      type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
+                                      icon={<Sparkles size={13} strokeWidth={1.8} />}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setRuleTemplatesOpen(false);
+                                        void handleAutoMatch();
+                                      }}
                                     >
-                                      <Button
-                                        size="small"
-                                        type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
-                                        aria-label="更多智能匹配与模板选项"
-                                        style={{ paddingInline: 6, position: 'relative' }}
-                                        onClick={(e) => e.stopPropagation()}
-                                        icon={<ChevronDown size={12} strokeWidth={2} />}
+                                      智能匹配
+                                    </Button>
+                                    <Dropdown
+                                      trigger={['click']}
+                                      placement="bottomRight"
+                                      menu={{
+                                        items: [
+                                          ...(currentMissingNotNullCols.length > 0
+                                            ? [
+                                                {
+                                                  key: 'fill-missing-required',
+                                                  icon: <AlertTriangle size={13} strokeWidth={2} color="var(--status-amber-text)" />,
+                                                  label: (
+                                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                                                      <span style={{ color: 'var(--status-amber-text)', fontWeight: 550 }}>
+                                                        补齐缺失必填列
+                                                      </span>
+                                                      <StatusPill tone="amber" mono>
+                                                        缺 {currentMissingNotNullCols.length}
+                                                      </StatusPill>
+                                                    </div>
+                                                  ),
+                                                  onClick: () => handleFillMissingNotNull(activeTargetIdx),
+                                                },
+                                                { type: 'divider' as const },
+                                              ]
+                                            : []),
+                                          {
+                                            key: 'open-rule-templates',
+                                            icon: <Brain size={13} strokeWidth={1.8} color="var(--brand-primary)" />,
+                                            label: '记忆与规则模板（审计列 / 历史高频）',
+                                            onClick: () => {
+                                              void handleLoadProjectMemory();
+                                              setRuleTemplatesMounted(true);
+                                              setRuleTemplatesOpen(true);
+                                            },
+                                          },
+                                        ],
+                                      }}
+                                    >
+                                      <Tooltip
+                                        title={
+                                          currentMissingNotNullCols.length > 0
+                                            ? `缺失 ${currentMissingNotNullCols.length} 个必填列（${currentMissingNotNullCols.map((c) => c.name).join('、')}）· 点击一键补齐或打开规则模板`
+                                            : '打开项目映射记忆与通用审计列规则模板'
+                                        }
                                       >
-                                        {currentMissingNotNullCols.length > 0 && (
-                                          <span className="editor-btn-corner-dot" />
-                                        )}
-                                      </Button>
-                                    </Tooltip>
-                                  </Dropdown>
-                                </Space.Compact>
-                              </span>
-                            </FieldRuleTemplatesPopover>
+                                        <Button
+                                          size="small"
+                                          type={currentTarget.fieldMappings.length === 0 ? 'primary' : 'default'}
+                                          aria-label="更多智能匹配与模板选项"
+                                          style={{ paddingInline: 6, position: 'relative' }}
+                                          onClick={(e) => e.stopPropagation()}
+                                          icon={<ChevronDown size={12} strokeWidth={2} />}
+                                        >
+                                          {currentMissingNotNullCols.length > 0 && (
+                                            <span className="editor-btn-corner-dot" />
+                                          )}
+                                        </Button>
+                                      </Tooltip>
+                                    </Dropdown>
+                                  </Space.Compact>
+                                </span>
+                              );
+
+                              if (!ruleTemplatesMounted && !ruleTemplatesOpen) {
+                                return splitAutoMatchTrigger;
+                              }
+
+                              return (
+                                <Suspense fallback={splitAutoMatchTrigger}>
+                                  <FieldRuleTemplatesPopover
+                                    open={ruleTemplatesOpen}
+                                    onOpenChange={setRuleTemplatesOpen}
+                                    memory={projectMemory}
+                                    loadingMemory={loadingMemory}
+                                    targetCols={currentTargetColMetas}
+                                    existingTargetCols={mappedTargetColSet}
+                                    onOpenLoadMemory={() => void handleLoadProjectMemory()}
+                                    onApplyTemplates={handleApplyRuleTemplates}
+                                  >
+                                    {splitAutoMatchTrigger}
+                                  </FieldRuleTemplatesPopover>
+                                </Suspense>
+                              );
+                            })()}
 
                             <Button
                               size="small"
@@ -13385,120 +13537,26 @@ export default function MappingEditorPage() {
         }}
       />
 
-      <Modal
-        open={!!editorImportBundle}
-        onCancel={() => !applyingEditorImport && setEditorImportBundle(null)}
-        onOk={() => void handleApplyEditorImport()}
-        confirmLoading={applyingEditorImport}
-        okText="套用到当前编辑画布"
-        cancelText="取消"
-        width={580}
-        title={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <UploadIcon size={16} strokeWidth={1.9} />
-            <span>导入任务 JSON 套用到当前任务</span>
-          </div>
-        }
-      >
-        {editorImportBundle && (() => {
-          const picked = editorImportBundle.jobs[editorImportJobIndex] || editorImportBundle.jobs[0];
-          return (
-            <Space direction="vertical" size={14} style={{ width: '100%' }}>
-              <Alert
-                type="info"
-                showIcon
-                style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
-                message="套用后会替换当前画布的源表、目标表与字段映射规则（保留当前任务编码与名称），支持 Ctrl+Z 撤销，需点击「保存版本」才会正式落库。"
-              />
-              <div
-                className="form-section-group"
-                style={{
-                  padding: '12px 14px',
-                  marginBottom: 0,
-                  fontSize: 'var(--fs-xs)',
-                }}
-              >
-                <div className="form-section-title">导入文件与目标任务选择</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                    {editorImportFileName}
-                  </span>
-                  <StatusPill tone="blue" mono>
-                    含 {editorImportBundle.jobs.length} 条任务
-                  </StatusPill>
-                </div>
-                {editorImportBundle.jobs.length > 1 && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ color: 'var(--text-muted)', marginBottom: 4 }}>
-                      选择要套用的具体映射任务：
-                    </div>
-                    <Select
-                      size="small"
-                      showSearch
-                      style={{ width: '100%' }}
-                      value={editorImportJobIndex}
-                      onChange={setEditorImportJobIndex}
-                      optionFilterProp="label"
-                      options={editorImportBundle.jobs.map((j, idx) => ({
-                        value: idx,
-                        label: `${j.jobName}${j.jobCode ? ` (${j.jobCode})` : ''} · ${j.sourceLabel || '-'} → ${j.targetLabels.join(', ') || '-'}`,
-                      }))}
-                    />
-                  </div>
-                )}
-                {picked && (
-                  <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                    <StatusPill tone="neutral" mono>
-                      {picked.sourceLabel || '-'}
-                    </StatusPill>
-                    <ArrowRight size={12} color="var(--text-subtle)" />
-                    <StatusPill tone="green" mono>
-                      {picked.targetLabels.join(', ') || '-'}
-                    </StatusPill>
-                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                      共 {picked.fieldCount} 条字段映射
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="form-section-group" style={{ padding: '12px 14px', marginBottom: 0 }}>
-                <div className="form-section-title">批次 Schema 与字典适配</div>
-                <Row gutter={16}>
-                  <Col span={13}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Switch
-                        size="small"
-                        checked={editorImportRewriteSchema}
-                        onChange={setEditorImportRewriteSchema}
-                      />
-                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                        自动适配当前批次 Schema（<span className="mono">{project.sourceSchema}</span> →{' '}
-                        <span className="mono">{project.targetSchema}</span>）
-                      </span>
-                    </div>
-                  </Col>
-                  <Col span={11}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Switch
-                        size="small"
-                        disabled={editorImportBundle.dicts.length === 0}
-                        checked={editorImportDicts && editorImportBundle.dicts.length > 0}
-                        onChange={setEditorImportDicts}
-                      />
-                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                        {editorImportBundle.dicts.length > 0
-                          ? `补齐缺失关联字典 (${editorImportBundle.dicts.length})`
-                          : '文件无附带字典'}
-                      </span>
-                    </div>
-                  </Col>
-                </Row>
-              </div>
-            </Space>
-          );
-        })()}
-      </Modal>
+      {Boolean(editorImportBundle) && (
+        <Suspense fallback={null}>
+          <EditorImportJobModal
+            open={Boolean(editorImportBundle)}
+            bundle={editorImportBundle!}
+            fileName={editorImportFileName}
+            jobIndex={editorImportJobIndex}
+            onChangeJobIndex={setEditorImportJobIndex}
+            rewriteSchema={editorImportRewriteSchema}
+            onChangeRewriteSchema={setEditorImportRewriteSchema}
+            importDicts={editorImportDicts}
+            onChangeImportDicts={setEditorImportDicts}
+            applying={applyingEditorImport}
+            sourceSchema={project.sourceSchema}
+            targetSchema={project.targetSchema}
+            onCancel={() => !applyingEditorImport && setEditorImportBundle(null)}
+            onOk={() => void handleApplyEditorImport()}
+          />
+        </Suspense>
+      )}
 
       {/* Version Snapshot Drawer */}
       {snapOpen && (
@@ -13618,20 +13676,24 @@ export default function MappingEditorPage() {
       </Modal>
 
       {/* High-risk TRUNCATE confirmation modal */}
-      <TruncateConfirmModal
-        open={!!truncateGuard}
-        hits={truncateGuard?.hits || []}
-        loading={runningCurrentJob}
-        projectName={project.name}
-        targetDsName={targetDsName}
-        targetSchema={project.targetSchema}
-        onCancel={() => setTruncateGuard(null)}
-        onConfirm={() => {
-          if (truncateGuard) {
-            void runCurrentBatchConfirmed(truncateGuard.jobIds);
-          }
-        }}
-      />
+      {Boolean(truncateGuard) && (
+        <Suspense fallback={null}>
+          <TruncateConfirmModal
+            open={Boolean(truncateGuard)}
+            hits={truncateGuard?.hits || []}
+            loading={runningCurrentJob}
+            projectName={project.name}
+            targetDsName={targetDsName}
+            targetSchema={project.targetSchema}
+            onCancel={() => setTruncateGuard(null)}
+            onConfirm={() => {
+              if (truncateGuard) {
+                void runCurrentBatchConfirmed(truncateGuard.jobIds);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Target Column Safe Widen ALTER DDL Modal (Black-Tech 3) */}
       <Modal
@@ -13856,34 +13918,42 @@ export default function MappingEditorPage() {
           </Suspense>
         );
       })()}
-      <TableSequenceModal
-        open={tableSeqOpen}
-        project={project}
-        onClose={() => setTableSeqOpen(false)}
-        onSaved={(saved, entries) => {
-          setTableSeqEnabled(Boolean(saved.enabled));
-          setTableSeqEntries(saved.enabled ? entries : []);
-          setProject((prev) => {
-            if (!prev) return prev;
-            try {
-              const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
-              parsed.tableSequence = saved;
-              return { ...prev, globalConfigJson: JSON.stringify(parsed) };
-            } catch {
-              return prev;
-            }
-          });
-        }}
-      />
-      <CollabConflictMergeModal
-        open={conflictModalOpen}
-        conflict={versionConflict}
-        localDsl={dsl}
-        baseDsl={baseDslForConflict}
-        merging={conflictMerging}
-        onCancel={() => setConflictModalOpen(false)}
-        onConfirmMerge={handleConfirmConflictMerge}
-      />
+      {tableSeqOpen && (
+        <Suspense fallback={null}>
+          <TableSequenceModal
+            open={tableSeqOpen}
+            project={project}
+            onClose={() => setTableSeqOpen(false)}
+            onSaved={(saved, entries) => {
+              setTableSeqEnabled(Boolean(saved.enabled));
+              setTableSeqEntries(saved.enabled ? entries : []);
+              setProject((prev) => {
+                if (!prev) return prev;
+                try {
+                  const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
+                  parsed.tableSequence = saved;
+                  return { ...prev, globalConfigJson: JSON.stringify(parsed) };
+                } catch {
+                  return prev;
+                }
+              });
+            }}
+          />
+        </Suspense>
+      )}
+      {conflictModalOpen && (
+        <Suspense fallback={null}>
+          <CollabConflictMergeModal
+            open={conflictModalOpen}
+            conflict={versionConflict}
+            localDsl={dsl}
+            baseDsl={baseDslForConflict}
+            merging={conflictMerging}
+            onCancel={() => setConflictModalOpen(false)}
+            onConfirmMerge={handleConfirmConflictMerge}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

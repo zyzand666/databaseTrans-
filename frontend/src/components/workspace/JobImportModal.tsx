@@ -38,6 +38,7 @@ interface Props {
   open: boolean;
   project: MigProject;
   existingJobs: MigMappingJob[];
+  loadingJobs?: boolean;
   onClose: () => void;
   onImported: (result: ImportJobsResult) => void;
 }
@@ -68,6 +69,7 @@ export default function JobImportModal({
   open,
   project,
   existingJobs,
+  loadingJobs = false,
   onClose,
   onImported,
 }: Props) {
@@ -231,14 +233,23 @@ export default function JobImportModal({
               <span>
                 已选择 <strong className="mono">{selectedIndices.length}</strong> /{' '}
                 <span className="mono">{bundle.jobs.length}</span> 条任务
-                {conflictCountSelected > 0 && (
-                  <span style={{ color: 'var(--status-amber-text)', marginLeft: 8 }}>
-                    （含 <span className="mono">{conflictCountSelected}</span> 条同名或同编码冲突）
+                {loadingJobs ? (
+                  <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>
+                    （正在后台同步当前批次既有任务以校验冲突...）
                   </span>
+                ) : (
+                  conflictCountSelected > 0 && (
+                    <span style={{ color: 'var(--status-amber-text)', marginLeft: 8 }}>
+                      （含 <span className="mono">{conflictCountSelected}</span> 条同名或同编码冲突）
+                    </span>
+                  )
                 )}
               </span>
             ) : (
-              <span>支持单任务 JSON、多任务导出包或整批项目模板 JSON（可勾选部分任务导入）</span>
+              <span>
+                支持单任务 JSON、多任务导出包或整批项目模板 JSON（可勾选部分任务导入）
+                {loadingJobs ? ' · 正在后台加载既有任务基准...' : ''}
+              </span>
             )}
           </div>
           <Space size={8}>
@@ -447,7 +458,16 @@ export default function JobImportModal({
               </Row>
             </div>
 
-            {conflictStrategy === 'OVERWRITE' && conflictCountSelected > 0 && (
+            {loadingJobs && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ borderRadius: 8, fontSize: 'var(--fs-xs)' }}
+                message="正在后台加载当前批次已有映射任务清单，加载完成后将自动刷新下方的冲突检测结果。"
+              />
+            )}
+
+            {!loadingJobs && conflictStrategy === 'OVERWRITE' && conflictCountSelected > 0 && (
               <Alert
                 type="warning"
                 showIcon
@@ -557,6 +577,13 @@ export default function JobImportModal({
                   width: 150,
                   align: 'right',
                   render: (_: unknown, r) => {
+                    if (loadingJobs) {
+                      return (
+                        <StatusPill tone="neutral" dot pulse>
+                          检测中...
+                        </StatusPill>
+                      );
+                    }
                     const info = getConflictInfo(r);
                     if (!info.conflict) {
                       return <StatusPill tone="green">新增任务</StatusPill>;

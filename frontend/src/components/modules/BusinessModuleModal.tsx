@@ -294,10 +294,18 @@ export default function BusinessModuleModal({
         defaultTargetDsId: editingModule.defaultTargetDsId || undefined,
         defaultTargetSchema: editingModule.defaultTargetSchema || undefined,
       });
-      if (editingModule.defaultSourceDsId && dsMap.has(editingModule.defaultSourceDsId)) {
+      if (
+        editingModule.defaultSourceDsId &&
+        !editingModule.defaultSourceSchema?.trim() &&
+        dsMap.has(editingModule.defaultSourceDsId)
+      ) {
         void loadSchemasFor(editingModule.defaultSourceDsId, 'source', true, true);
       }
-      if (editingModule.defaultTargetDsId && dsMap.has(editingModule.defaultTargetDsId)) {
+      if (
+        editingModule.defaultTargetDsId &&
+        !editingModule.defaultTargetSchema?.trim() &&
+        dsMap.has(editingModule.defaultTargetDsId)
+      ) {
         void loadSchemasFor(editingModule.defaultTargetDsId, 'target', true, true);
       }
     } else {

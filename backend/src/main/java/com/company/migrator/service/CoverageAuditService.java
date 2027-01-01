@@ -67,13 +67,13 @@ public class CoverageAuditService {
     private final MigProjectMapper projectMapper;
     private final MetadataService metadataService;
     private final MappingJobService mappingJobService;
+    @SuppressWarnings("unused")
     private final MigMappingJobMapper jobMapper;
     @SuppressWarnings("unused")
     private final MigExecBatchMapper batchMapper;
     private final MigExecJobRunMapper jobRunMapper;
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<Long, Object> ignoreLocks = new ConcurrentHashMap<Long, Object>();
-    private final ConcurrentHashMap<Long, CachedProjectJobs> parsedJobCache = new ConcurrentHashMap<Long, CachedProjectJobs>();
     private final ConcurrentHashMap<String, Pattern> aliasPatternCache = new ConcurrentHashMap<String, Pattern>();
 
     public CoverageAuditService(ProjectService projectService,
@@ -95,26 +95,48 @@ public class CoverageAuditService {
     }
 
     public TableCoverageReport getTableCoverage(Long projectId) {
-        return getTableCoverage(projectId, false, false);
+        return getTableCoverage(projectId, false, false, false);
     }
 
     public TableCoverageReport getTableCoverage(Long projectId, boolean forceRefresh) {
-        return getTableCoverage(projectId, forceRefresh, false);
+        return getTableCoverage(projectId, forceRefresh, false, false);
     }
 
     public TableCoverageReport getTableCoverage(Long projectId, boolean forceRefresh, boolean summaryOnly) {
+        return getTableCoverage(projectId, forceRefresh, summaryOnly, false);
+    }
+
+    public TableCoverageReport getTableCoverage(Long projectId, boolean forceRefresh, boolean summaryOnly, boolean cacheOnly) {
         MigProject project = projectService.getById(projectId);
-        List<TableSummary> srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh);
-        List<ParsedJobEntry> parsedJobs = loadParsedJobs(projectId);
+        List<TableSummary> srcTables;
+        if (cacheOnly && !forceRefresh) {
+            srcTables = metadataService.getCachedTablesIfPresent(project.getSourceDsId(), project.getSourceSchema());
+            if (srcTables == null) {
+                TableCoverageReport empty = new TableCoverageReport();
+                empty.setProjectId(String.valueOf(projectId));
+                empty.setSourceSchema(project.getSourceSchema());
+                empty.setTargetSchema(project.getTargetSchema());
+                empty.setCached(false);
+                return empty;
+            }
+        } else {
+            srcTables = metadataService.listTables(project.getSourceDsId(), project.getSourceSchema(), forceRefresh);
+        }
+        List<MappingJobService.ParsedJobSnapshot> parsedJobs = mappingJobService.listParsedJobsCached(projectId);
         Map<String, IgnoredTableEntry> ignoredMap = loadIgnoredTables(project);
 
-        List<Long> jobIds = new ArrayList<Long>(parsedJobs.size());
-        for (ParsedJobEntry pe : parsedJobs) {
-            if (pe.job.getId() != null) {
-                jobIds.add(pe.job.getId());
+        Map<Long, MigExecJobRun> latestRunByJob;
+        if (summaryOnly) {
+            latestRunByJob = Collections.emptyMap();
+        } else {
+            List<Long> jobIds = new ArrayList<Long>(parsedJobs.size());
+            for (MappingJobService.ParsedJobSnapshot pe : parsedJobs) {
+                if (pe.getId() != null) {
+                    jobIds.add(pe.getId());
+                }
             }
+            latestRunByJob = loadLatestJobRuns(jobIds);
         }
-        Map<Long, MigExecJobRun> latestRunByJob = loadLatestJobRuns(jobIds);
 
         Set<String> allSourceNamesLower = new HashSet<String>();
         for (TableSummary s : srcTables) {
@@ -126,24 +148,23 @@ public class CoverageAuditService {
         // Map lower(sourceTable) -> list of job references, plus preserve raw table name for missing-source detection
         Map<String, List<TableJobRef>> refsByTable = new HashMap<String, List<TableJobRef>>();
         Map<String, String> rawTableNameByLower = new LinkedHashMap<String, String>();
-        for (ParsedJobEntry pe : parsedJobs) {
-            MigMappingJob job = pe.job;
-            MappingJobDsl dsl = pe.dsl;
+        for (MappingJobService.ParsedJobSnapshot pe : parsedJobs) {
+            MappingJobDsl dsl = pe.getDsl();
             if (dsl == null || dsl.getSource() == null) continue;
 
-            List<String> targetNames = pe.targetTables;
-            MigExecJobRun lastRun = latestRunByJob.get(job.getId());
+            List<String> targetNames = pe.getTargetTables();
+            MigExecJobRun lastRun = latestRunByJob.get(pe.getId());
             Map<String, String> srcTableRoles = extractSourceTableRoles(dsl, allSourceNamesLower, project.getSourceSchema());
             collectRawSourceTableNames(dsl, project.getSourceSchema(), rawTableNameByLower);
 
             for (Map.Entry<String, String> entry : srcTableRoles.entrySet()) {
                 String tblLower = entry.getKey();
                 TableJobRef ref = new TableJobRef();
-                ref.setJobId(String.valueOf(job.getId()));
-                ref.setJobCode(job.getJobCode());
-                ref.setJobName(job.getJobName());
-                ref.setMappingType(job.getMappingType());
-                ref.setEnabled(job.getEnabled() != null && job.getEnabled() == 1);
+                ref.setJobId(String.valueOf(pe.getId()));
+                ref.setJobCode(pe.getJobCode());
+                ref.setJobName(pe.getJobName());
+                ref.setMappingType(pe.getMappingType());
+                ref.setEnabled(pe.getEnabled() != null && pe.getEnabled() == 1);
                 ref.setSourceRole(entry.getValue());
                 ref.setTargetTables(targetNames);
                 if (lastRun != null) {
@@ -276,70 +297,10 @@ public class CoverageAuditService {
         report.setIgnoredCount(ignoredCount);
         report.setExecutedSuccessCount(executedSuccessCount);
         report.setEffectiveCoveragePct(pct);
+        report.setCached(true);
         report.setTables(items);
         report.setMissingSourceTables(missingSources);
         return report;
-    }
-
-    /**
-     * Loads and caches parsed MappingJobDsl entries for a project, validated cheaply on every call
-     * via an aggregate fingerprint query on migzyz_mapping_job so any create/update/delete/toggle
-     * immediately invalidates the cache without re-reading/re-parsing hundreds of dsl_json CLOBs.
-     */
-    private List<ParsedJobEntry> loadParsedJobs(Long projectId) {
-        String fingerprint = computeJobsFingerprint(projectId);
-        CachedProjectJobs cached = parsedJobCache.get(projectId);
-        if (cached != null && cached.fingerprint.equals(fingerprint)) {
-            return cached.entries;
-        }
-        List<MigMappingJob> rawJobs = mappingJobService.listByProject(projectId);
-        List<ParsedJobEntry> parsed = new ArrayList<ParsedJobEntry>(rawJobs != null ? rawJobs.size() : 0);
-        if (rawJobs != null) {
-            for (MigMappingJob job : rawJobs) {
-                MappingJobDsl dsl = tryParseDsl(job.getDslJson());
-                List<String> targetNames = dsl != null ? extractTargetTables(dsl) : Collections.<String>emptyList();
-                parsed.add(new ParsedJobEntry(job, dsl, targetNames));
-            }
-        }
-        List<ParsedJobEntry> unmodifiable = Collections.unmodifiableList(parsed);
-        if (parsedJobCache.size() > 64) {
-            parsedJobCache.clear();
-        }
-        parsedJobCache.put(projectId, new CachedProjectJobs(fingerprint, unmodifiable));
-        return unmodifiable;
-    }
-
-    private String computeJobsFingerprint(Long projectId) {
-        try {
-            List<Map<String, Object>> rows = jobMapper.selectMaps(
-                    new QueryWrapper<MigMappingJob>()
-                            .select("COUNT(*) AS cnt, MAX(updated_at) AS max_upd, MAX(id) AS max_id, "
-                                    + "SUM(COALESCE(version, 0)) AS sum_ver, SUM(COALESCE(enabled, 0)) AS sum_en")
-                            .eq("project_id", projectId));
-            if (rows == null || rows.isEmpty() || rows.get(0) == null) {
-                return "0|null|null|null|null";
-            }
-            Map<String, Object> row = rows.get(0);
-            return String.valueOf(getMapValIgnoreCase(row, "cnt"))
-                    + "|" + String.valueOf(getMapValIgnoreCase(row, "max_upd"))
-                    + "|" + String.valueOf(getMapValIgnoreCase(row, "max_id"))
-                    + "|" + String.valueOf(getMapValIgnoreCase(row, "sum_ver"))
-                    + "|" + String.valueOf(getMapValIgnoreCase(row, "sum_en"));
-        } catch (Exception e) {
-            log.debug("Fallback fingerprint for project {}: {}", projectId, e.getMessage());
-            return "nocache-" + System.nanoTime();
-        }
-    }
-
-    private static Object getMapValIgnoreCase(Map<String, Object> map, String key) {
-        if (map == null || key == null) return null;
-        if (map.containsKey(key)) return map.get(key);
-        for (Map.Entry<String, Object> e : map.entrySet()) {
-            if (e.getKey() != null && e.getKey().equalsIgnoreCase(key)) {
-                return e.getValue();
-            }
-        }
-        return null;
     }
 
     private static void collectRawSourceTableNames(MappingJobDsl dsl, String projectSourceSchema, Map<String, String> out) {
@@ -462,12 +423,11 @@ public class CoverageAuditService {
     private Set<String> collectActiveMappedTables(Long projectId) {
         Set<String> mapped = new HashSet<String>();
         MigProject project = projectService.getById(projectId);
-        List<ParsedJobEntry> jobs = loadParsedJobs(projectId);
+        List<MappingJobService.ParsedJobSnapshot> jobs = mappingJobService.listParsedJobsCached(projectId);
         if (jobs == null) return mapped;
-        for (ParsedJobEntry pe : jobs) {
-            MigMappingJob job = pe.job;
-            if (job.getEnabled() == null || job.getEnabled() != 1) continue;
-            MappingJobDsl dsl = pe.dsl;
+        for (MappingJobService.ParsedJobSnapshot pe : jobs) {
+            if (pe.getEnabled() == null || pe.getEnabled() != 1) continue;
+            MappingJobDsl dsl = pe.getDsl();
             if (dsl == null || dsl.getSource() == null) continue;
             mapped.addAll(extractSourceTableRoles(dsl, null, project.getSourceSchema()).keySet());
         }
@@ -492,7 +452,7 @@ public class CoverageAuditService {
         }
         List<ColumnMeta> srcCols = srcMeta.getColumns();
 
-        List<ParsedJobEntry> allJobs = loadParsedJobs(projectId);
+        List<MappingJobService.ParsedJobSnapshot> allJobs = mappingJobService.listParsedJobsCached(projectId);
         Map<String, List<ColumnUsageRef>> usagesByCol = new LinkedHashMap<String, List<ColumnUsageRef>>();
         Set<String> srcColNamesLower = new HashSet<String>();
         for (ColumnMeta c : srcCols) {
@@ -504,13 +464,13 @@ public class CoverageAuditService {
         // First pass: find matched jobs and pre-warm all required target tables in ONE batch call per target schema
         List<MatchedJobBinding> matchedJobs = new ArrayList<MatchedJobBinding>();
         Map<String, Set<String>> neededTargetsBySchema = new LinkedHashMap<String, Set<String>>();
-        for (ParsedJobEntry pe : allJobs) {
-            MappingJobDsl dsl = pe.dsl;
+        for (MappingJobService.ParsedJobSnapshot pe : allJobs) {
+            MappingJobDsl dsl = pe.getDsl();
             if (dsl == null || dsl.getSource() == null) continue;
             JobSourceBinding binding = findTableBinding(dsl, tableLower, project.getSourceSchema());
             if (binding == null) continue;
-            matchedJobs.add(new MatchedJobBinding(pe.job, dsl, binding));
-            boolean jobEnabled = pe.job.getEnabled() != null && pe.job.getEnabled() == 1;
+            matchedJobs.add(new MatchedJobBinding(pe.toLightweightJob(), dsl, binding));
+            boolean jobEnabled = pe.getEnabled() != null && pe.getEnabled() == 1;
             if (jobEnabled && dsl.getTargets() != null) {
                 for (MappingJobDsl.TargetTableSpec tgt : dsl.getTargets()) {
                     if (tgt == null || isBlank(tgt.getTable())) continue;
@@ -1005,26 +965,6 @@ public class CoverageAuditService {
         }
     }
 
-    private static class ParsedJobEntry {
-        final MigMappingJob job;
-        final MappingJobDsl dsl;
-        final List<String> targetTables;
-        ParsedJobEntry(MigMappingJob job, MappingJobDsl dsl, List<String> targetTables) {
-            this.job = job;
-            this.dsl = dsl;
-            this.targetTables = targetTables;
-        }
-    }
-
-    private static class CachedProjectJobs {
-        final String fingerprint;
-        final List<ParsedJobEntry> entries;
-        CachedProjectJobs(String fingerprint, List<ParsedJobEntry> entries) {
-            this.fingerprint = fingerprint;
-            this.entries = entries;
-        }
-    }
-
     private static class MatchedJobBinding {
         final MigMappingJob job;
         final MappingJobDsl dsl;
@@ -1346,18 +1286,6 @@ public class CoverageAuditService {
         }
     }
 
-    private List<String> extractTargetTables(MappingJobDsl dsl) {
-        Set<String> set = new LinkedHashSet<String>();
-        if (dsl.getTargets() != null) {
-            for (MappingJobDsl.TargetTableSpec t : dsl.getTargets()) {
-                if (t != null && !isBlank(t.getTable())) {
-                    set.add(t.getTable().trim());
-                }
-            }
-        }
-        return new ArrayList<String>(set);
-    }
-
     /**
      * Fetches the single latest execution run per job across ALL historical batches (no 20-batch cap)
      * while excluding the heavy dsl_snapshot_json CLOB column.
@@ -1440,15 +1368,6 @@ public class CoverageAuditService {
         } catch (Exception ignored) {
         }
         return res;
-    }
-
-    private MappingJobDsl tryParseDsl(String dslJson) {
-        if (isBlank(dslJson)) return null;
-        try {
-            return objectMapper.readValue(dslJson, MappingJobDsl.class);
-        } catch (Exception e) {
-            return null;
-        }
     }
 
     private void addUsage(Map<String, List<ColumnUsageRef>> map,
@@ -1580,6 +1499,7 @@ public class CoverageAuditService {
         private int ignoredCount;
         private int executedSuccessCount;
         private double effectiveCoveragePct;
+        private boolean cached = true;
         private List<SourceTableCoverageItem> tables = new ArrayList<SourceTableCoverageItem>();
         private List<MissingSourceTableAlert> missingSourceTables = new ArrayList<MissingSourceTableAlert>();
     }

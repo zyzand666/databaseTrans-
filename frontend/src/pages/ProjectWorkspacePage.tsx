@@ -205,7 +205,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     try {
       const [jobs, batches] = await Promise.all([
         api.listJobs(id, false).catch(() => [] as MigMappingJob[]),
-        api.listBatches(id).catch(() => [] as MigExecBatch[]),
+        api.listBatches(id, false, 1).catch(() => [] as MigExecBatch[]),
       ]);
       if (seq !== telemetrySeqRef.current) return;
       const enabledJobs = jobs.filter((j) => j.enabled === 1).length;
@@ -282,6 +282,11 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
 
   useEffect(() => {
     telemetrySeqRef.current += 1;
+    setProject(null);
+    setCurrentModule(null);
+    setSiblings([]);
+    setSourceDs(null);
+    setTargetDs(null);
     setTelemetry({ loaded: false, totalJobs: 0, enabledJobs: 0, latestBatch: null, jobNameByCode: {} });
     setGuideDismissed(false);
     setWatermarkOpen(false);
@@ -461,16 +466,9 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     [setSearchParams]
   );
 
-  if (loading) {
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, padding: 96 }}>
-        <Spin size="large" />
-        <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>加载批次工作台...</span>
-      </div>
-    );
-  }
+  const activeProject = project && project.id === projectId ? project : null;
 
-  if (loadError || !project) {
+  if (!projectId || loadError || (!loading && !activeProject)) {
     return (
       <Result
         status="error"
@@ -488,21 +486,34 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     );
   }
 
-  const srcMetaLabel = `${sourceDs?.name || project.sourceDsId}${sourceDs?.dbType ? ` (${sourceDs.dbType})` : ''} · ${project.sourceSchema}`;
-  const tgtMetaLabel = `${targetDs?.name || project.targetDsId}${targetDs?.dbType ? ` (${targetDs.dbType})` : ''} · ${project.targetSchema}`;
+  if (loading && !activeProject && activeTab !== 'dag') {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, padding: 96 }}>
+        <Spin size="large" />
+        <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>加载批次工作台...</span>
+      </div>
+    );
+  }
+
+  const srcMetaLabel = activeProject
+    ? `${sourceDs?.name || activeProject.sourceDsId}${sourceDs?.dbType ? ` (${sourceDs.dbType})` : ''} · ${activeProject.sourceSchema}`
+    : '';
+  const tgtMetaLabel = activeProject
+    ? `${targetDs?.name || activeProject.targetDsId}${targetDs?.dbType ? ` (${targetDs.dbType})` : ''} · ${activeProject.targetSchema}`
+    : '';
   const moduleColor = currentModule ? getModuleColorMeta(currentModule.colorTone) : null;
   const moduleBackUrl = currentModule
     ? `/projects?moduleId=${encodeURIComponent(currentModule.id)}`
     : '/projects?moduleId=UNGROUPED';
-  const currentSiblingIdx = siblings.findIndex((s) => s.id === project.id);
+  const currentSiblingIdx = activeProject ? siblings.findIndex((s) => s.id === activeProject.id) : -1;
   const prevSibling = currentSiblingIdx > 0 ? siblings[currentSiblingIdx - 1] : null;
   const nextSibling =
     currentSiblingIdx >= 0 && currentSiblingIdx < siblings.length - 1
       ? siblings[currentSiblingIdx + 1]
       : null;
   const currentBatchOrder =
-    project.sortOrder && project.sortOrder > 0
-      ? project.sortOrder
+    activeProject && activeProject.sortOrder && activeProject.sortOrder > 0
+      ? activeProject.sortOrder
       : currentSiblingIdx >= 0
         ? currentSiblingIdx + 1
         : null;
@@ -511,6 +522,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
     {
       key: 'table-seq',
       icon: <Hash size={14} strokeWidth={1.9} />,
+      disabled: !activeProject,
       label: (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, minWidth: 210 }}>
           <span>业务序列表配置</span>
@@ -523,7 +535,9 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           )}
         </div>
       ),
-      onClick: () => setTableSeqOpen(true),
+      onClick: () => {
+        if (activeProject) setTableSeqOpen(true);
+      },
     },
     {
       key: 'watermarks',
@@ -545,180 +559,198 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
           >
             批次列表
           </Button>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            {currentModule && moduleColor ? (
-              <Tooltip
-                title={`所属业务模块：${currentModule.name}${
-                  currentModule.owner ? ` · 负责人：${currentModule.owner}` : ''
-                }（点击查看该模块全部批次）`}
-              >
-                <button
-                  type="button"
-                  className="module-badge-pill is-clickable"
-                  style={{
-                    background: moduleColor.soft,
-                    color: moduleColor.text,
-                    borderColor: moduleColor.border,
-                  }}
-                  onClick={() => navigate(moduleBackUrl)}
-                >
-                  <span className="mod-color-dot" style={{ background: moduleColor.hex }} />
-                  <span className="module-badge-pill-name" style={{ maxWidth: 160 }}>
-                    {currentModule.name}
-                  </span>
-                </button>
-              </Tooltip>
-            ) : (
-              <Tooltip title="该批次尚未归入业务模块（点击查看未分组批次）">
-                <button
-                  type="button"
-                  className="module-badge-pill is-clickable"
-                  onClick={() => navigate('/projects?moduleId=UNGROUPED')}
-                >
-                  未分组
-                </button>
-              </Tooltip>
-            )}
-            {Boolean(currentModule && currentBatchOrder !== null) && (
-              <span className="workspace-batch-order-pill mono">第 {currentBatchOrder} 批</span>
-            )}
-            {renamingProject ? (
-              <Space size={6}>
-                <Input
-                  size="small"
-                  autoFocus
-                  style={{ width: 260, fontWeight: 600 }}
-                  value={projectNameDraft}
-                  disabled={savingProjectName}
-                  maxLength={128}
-                  placeholder="输入新的批次名称"
-                  onChange={(e) => setProjectNameDraft(e.target.value)}
-                  onPressEnter={() => void handleSaveProjectName()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setRenamingProject(false);
-                    }
-                  }}
-                />
-                <Tooltip title="保存批次名称 (Enter)">
-                  <Button
-                    size="small"
-                    type="primary"
-                    loading={savingProjectName}
-                    aria-label="保存批次名称"
-                    icon={<Check size={13} strokeWidth={2.2} />}
-                    onClick={() => void handleSaveProjectName()}
-                  />
-                </Tooltip>
-                <Tooltip title="取消 (Esc)">
-                  <Button
-                    size="small"
-                    disabled={savingProjectName}
-                    aria-label="取消重命名"
-                    icon={<X size={13} strokeWidth={2} />}
-                    onClick={() => setRenamingProject(false)}
-                  />
-                </Tooltip>
-              </Space>
-            ) : (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span
-                  style={{ fontSize: 'var(--fs-lg)', fontWeight: 650, letterSpacing: '-0.02em', cursor: 'text' }}
-                  title="双击或点击右侧铅笔图标修改批次名称"
-                  onDoubleClick={handleStartRenameProject}
-                >
-                  {project.name}
-                </span>
-                <Tooltip title="修改批次名称">
-                  <button
-                    type="button"
-                    className="inline-rename-btn"
-                    aria-label="修改批次名称"
-                    onClick={handleStartRenameProject}
-                  >
-                    <Pencil size={13} strokeWidth={1.9} />
-                  </button>
-                </Tooltip>
-              </span>
-            )}
-            {project.projectCode && (
-              <StatusPill tone="neutral" mono>
-                {project.projectCode}
-              </StatusPill>
-            )}
-            {siblings.length > 1 && (
-              <div className="ws-batch-switcher" role="group" aria-label="同模块批次快切">
+          {activeProject ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {currentModule && moduleColor ? (
                 <Tooltip
-                  title={
-                    prevSibling
-                      ? `上一批：${prevSibling.name}`
-                      : '已是当前分组第一批'
-                  }
+                  title={`所属业务模块：${currentModule.name}${
+                    currentModule.owner ? ` · 负责人：${currentModule.owner}` : ''
+                  }（点击查看该模块全部批次）`}
                 >
                   <button
                     type="button"
-                    className="ws-batch-switcher-nav"
-                    aria-label="切换至上一批"
-                    disabled={!prevSibling}
-                    onClick={() => prevSibling && handleSwitchSibling(prevSibling.id)}
+                    className="module-badge-pill is-clickable"
+                    style={{
+                      background: moduleColor.soft,
+                      color: moduleColor.text,
+                      borderColor: moduleColor.border,
+                    }}
+                    onClick={() => navigate(moduleBackUrl)}
                   >
-                    <ChevronLeft size={14} strokeWidth={2} />
-                  </button>
-                </Tooltip>
-                <Dropdown trigger={['click']} menu={{ items: siblingMenuItems }}>
-                  <button
-                    type="button"
-                    className="ws-batch-switcher-trigger"
-                    title={`当前为同模块第 ${currentSiblingIdx + 1} / ${siblings.length} 批，点击展开切换`}
-                  >
-                    <span className="ws-batch-switcher-idx mono">
-                      #{currentBatchOrder ?? currentSiblingIdx + 1}/{siblings.length}
+                    <span className="mod-color-dot" style={{ background: moduleColor.hex }} />
+                    <span className="module-badge-pill-name" style={{ maxWidth: 160 }}>
+                      {currentModule.name}
                     </span>
-                    <span className="ws-batch-switcher-name">切换批次</span>
-                    <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, color: 'var(--text-subtle)' }} />
-                  </button>
-                </Dropdown>
-                <Tooltip
-                  title={
-                    nextSibling
-                      ? `下一批：${nextSibling.name}`
-                      : '已是当前分组最后一批'
-                  }
-                >
-                  <button
-                    type="button"
-                    className="ws-batch-switcher-nav"
-                    aria-label="切换至下一批"
-                    disabled={!nextSibling}
-                    onClick={() => nextSibling && handleSwitchSibling(nextSibling.id)}
-                  >
-                    <ChevronRight size={14} strokeWidth={2} />
                   </button>
                 </Tooltip>
-              </div>
-            )}
-          </div>
+              ) : (
+                <Tooltip title="该批次尚未归入业务模块（点击查看未分组批次）">
+                  <button
+                    type="button"
+                    className="module-badge-pill is-clickable"
+                    onClick={() => navigate('/projects?moduleId=UNGROUPED')}
+                  >
+                    未分组
+                  </button>
+                </Tooltip>
+              )}
+              {Boolean(currentModule && currentBatchOrder !== null) && (
+                <span className="workspace-batch-order-pill mono">第 {currentBatchOrder} 批</span>
+              )}
+              {renamingProject ? (
+                <Space size={6}>
+                  <Input
+                    size="small"
+                    autoFocus
+                    style={{ width: 260, fontWeight: 600 }}
+                    value={projectNameDraft}
+                    disabled={savingProjectName}
+                    maxLength={128}
+                    placeholder="输入新的批次名称"
+                    onChange={(e) => setProjectNameDraft(e.target.value)}
+                    onPressEnter={() => void handleSaveProjectName()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setRenamingProject(false);
+                      }
+                    }}
+                  />
+                  <Tooltip title="保存批次名称 (Enter)">
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={savingProjectName}
+                      aria-label="保存批次名称"
+                      icon={<Check size={13} strokeWidth={2.2} />}
+                      onClick={() => void handleSaveProjectName()}
+                    />
+                  </Tooltip>
+                  <Tooltip title="取消 (Esc)">
+                    <Button
+                      size="small"
+                      disabled={savingProjectName}
+                      aria-label="取消重命名"
+                      icon={<X size={13} strokeWidth={2} />}
+                      onClick={() => setRenamingProject(false)}
+                    />
+                  </Tooltip>
+                </Space>
+              ) : (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    style={{ fontSize: 'var(--fs-lg)', fontWeight: 650, letterSpacing: '-0.02em', cursor: 'text' }}
+                    title="双击或点击右侧铅笔图标修改批次名称"
+                    onDoubleClick={handleStartRenameProject}
+                  >
+                    {activeProject.name}
+                  </span>
+                  <Tooltip title="修改批次名称">
+                    <button
+                      type="button"
+                      className="inline-rename-btn"
+                      aria-label="修改批次名称"
+                      onClick={handleStartRenameProject}
+                    >
+                      <Pencil size={13} strokeWidth={1.9} />
+                    </button>
+                  </Tooltip>
+                </span>
+              )}
+              {activeProject.projectCode && (
+                <StatusPill tone="neutral" mono>
+                  {activeProject.projectCode}
+                </StatusPill>
+              )}
+              {siblings.length > 1 && (
+                <div className="ws-batch-switcher" role="group" aria-label="同模块批次快切">
+                  <Tooltip
+                    title={
+                      prevSibling
+                        ? `上一批：${prevSibling.name}`
+                        : '已是当前分组第一批'
+                    }
+                  >
+                    <button
+                      type="button"
+                      className="ws-batch-switcher-nav"
+                      aria-label="切换至上一批"
+                      disabled={!prevSibling}
+                      onClick={() => prevSibling && handleSwitchSibling(prevSibling.id)}
+                    >
+                      <ChevronLeft size={14} strokeWidth={2} />
+                    </button>
+                  </Tooltip>
+                  <Dropdown trigger={['click']} menu={{ items: siblingMenuItems }}>
+                    <button
+                      type="button"
+                      className="ws-batch-switcher-trigger"
+                      title={`当前为同模块第 ${currentSiblingIdx + 1} / ${siblings.length} 批，点击展开切换`}
+                    >
+                      <span className="ws-batch-switcher-idx mono">
+                        #{currentBatchOrder ?? currentSiblingIdx + 1}/{siblings.length}
+                      </span>
+                      <span className="ws-batch-switcher-name">切换批次</span>
+                      <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, color: 'var(--text-subtle)' }} />
+                    </button>
+                  </Dropdown>
+                  <Tooltip
+                    title={
+                      nextSibling
+                        ? `下一批：${nextSibling.name}`
+                        : '已是当前分组最后一批'
+                    }
+                  >
+                    <button
+                      type="button"
+                      className="ws-batch-switcher-nav"
+                      aria-label="切换至下一批"
+                      disabled={!nextSibling}
+                      onClick={() => nextSibling && handleSwitchSibling(nextSibling.id)}
+                    >
+                      <ChevronRight size={14} strokeWidth={2} />
+                    </button>
+                  </Tooltip>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <Spin size="small" />
+              <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
+                正在加载批次信息...
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="ws-header-right">
-          <Tooltip title={`来源库：${srcMetaLabel}`}>
-            <span style={{ display: 'inline-flex' }}>
-              <StatusPill tone="neutral" mono className="ws-ds-pill">
-                <span className="ws-ds-pill-text">源 · {srcMetaLabel}</span>
-              </StatusPill>
-            </span>
-          </Tooltip>
-          <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
-          <Tooltip title={`目标库：${tgtMetaLabel}`}>
-            <span style={{ display: 'inline-flex' }}>
-              <StatusPill tone="green" mono className="ws-ds-pill">
-                <span className="ws-ds-pill-text">目 · {tgtMetaLabel}</span>
-              </StatusPill>
-            </span>
-          </Tooltip>
+          {activeProject ? (
+            <>
+              <Tooltip title={`来源库：${srcMetaLabel}`}>
+                <span style={{ display: 'inline-flex' }}>
+                  <StatusPill tone="neutral" mono className="ws-ds-pill">
+                    <span className="ws-ds-pill-text">源 · {srcMetaLabel}</span>
+                  </StatusPill>
+                </span>
+              </Tooltip>
+              <ArrowRight size={13} color="var(--text-subtle)" style={{ flexShrink: 0 }} />
+              <Tooltip title={`目标库：${tgtMetaLabel}`}>
+                <span style={{ display: 'inline-flex' }}>
+                  <StatusPill tone="green" mono className="ws-ds-pill">
+                    <span className="ws-ds-pill-text">目 · {tgtMetaLabel}</span>
+                  </StatusPill>
+                </span>
+              </Tooltip>
+            </>
+          ) : (
+            <StatusPill tone="neutral" mono>
+              正在加载数据源...
+            </StatusPill>
+          )}
           <Tooltip title="输入任意老表或新表主键，毫秒级点查全链路清洗/字典/公式变换轨迹与理论值/实际值 Diff">
             <Button
               size="small"
+              disabled={!activeProject}
               icon={<ScanSearch size={13} strokeWidth={1.9} />}
               onClick={() => handleOpenRowXRay()}
               style={{
@@ -731,7 +763,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               单条数据 X 光
             </Button>
           </Tooltip>
-          <Dropdown trigger={['click']} placement="bottomRight" menu={{ items: batchToolMenuItems }}>
+          <Dropdown trigger={['click']} placement="bottomRight" disabled={!activeProject} menu={{ items: batchToolMenuItems }}>
             <Tooltip
               title={
                 tableSeqEnabled
@@ -739,7 +771,7 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
                   : '批次工具：配置业务序列表与管理增量同步水位线'
               }
             >
-              <Button size="small" icon={<Wrench size={13} strokeWidth={1.8} />}>
+              <Button size="small" disabled={!activeProject} icon={<Wrench size={13} strokeWidth={1.8} />}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <span>批次工具</span>
                   {tableSeqEnabled && (
@@ -842,39 +874,44 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
       {/* Active Workspace Surface (keep prepare & dag alive after first visit to preserve precheck/filter state) */}
       <div style={{ width: '100%' }}>
         <Suspense fallback={<TabLoadingFallback />}>
-          {visitedTabs.prepare && (
+          {visitedTabs.prepare && activeProject && (
             <div style={{ display: activeTab === 'prepare' ? 'block' : 'none' }}>
               <PreImportTab
-                project={project}
+                project={activeProject}
                 sourceDs={sourceDs}
                 active={activeTab === 'prepare'}
                 onGoToDag={() => switchTab('dag')}
               />
             </div>
           )}
+          {activeTab === 'prepare' && !activeProject && <TabLoadingFallback />}
           {visitedTabs.dag && (
             <div style={{ display: activeTab === 'dag' ? 'block' : 'none' }}>
               <DagOrchestrationTab
-                project={project}
+                projectId={projectId}
+                project={activeProject}
                 targetDsName={targetDs?.name}
                 onBatchStarted={handleBatchStarted}
                 onJobsChanged={() => void refreshTelemetry()}
               />
             </div>
           )}
-          {activeTab === 'monitor' && (
-            <ExecutionMonitorTab
-              project={project}
-              targetDsName={targetDs?.name}
-              selectedBatchId={activeBatchId}
-              onSelectBatch={handleSelectMonitorBatch}
-              onOpenDirtyAndVerify={handleOpenDirtyAndVerify}
-            />
-          )}
-          {visitedTabs.verify && (
+          {activeTab === 'monitor' &&
+            (activeProject ? (
+              <ExecutionMonitorTab
+                project={activeProject}
+                targetDsName={targetDs?.name}
+                selectedBatchId={activeBatchId}
+                onSelectBatch={handleSelectMonitorBatch}
+                onOpenDirtyAndVerify={handleOpenDirtyAndVerify}
+              />
+            ) : (
+              <TabLoadingFallback />
+            ))}
+          {visitedTabs.verify && activeProject && (
             <div style={{ display: activeTab === 'verify' ? 'block' : 'none' }}>
               <DirtyAndVerifyTab
-                project={project}
+                project={activeProject}
                 selectedBatchId={activeBatchId}
                 onSelectBatch={handleSelectVerifyBatch}
                 initialTableFilter={dirtyTargetTableHint}
@@ -884,14 +921,15 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
               />
             </div>
           )}
+          {activeTab === 'verify' && !activeProject && <TabLoadingFallback />}
         </Suspense>
       </div>
 
-      {rowXRayOpen && (
+      {rowXRayOpen && activeProject && (
         <Suspense fallback={null}>
           <RowXRayDrawer
             open={rowXRayOpen}
-            projectId={project.id}
+            projectId={activeProject.id}
             initialTargetTable={rowXRayInit.targetTable}
             initialPkValue={rowXRayInit.pkValue}
             initialLookupBy={rowXRayInit.lookupBy}
@@ -1025,27 +1063,29 @@ export default function ProjectWorkspacePage({ onProjectLoaded }: Props) {
         )}
       </Drawer>
 
-      <Suspense fallback={null}>
-        <TableSequenceModal
-          open={tableSeqOpen}
-          project={project}
-          onClose={() => setTableSeqOpen(false)}
-          onSaved={(saved) => {
-            setTableSeqEnabled(Boolean(saved.enabled));
-            setTableSeqTableName(saved.tableName || '');
-            setProject((prev) => {
-              if (!prev) return prev;
-              try {
-                const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
-                parsed.tableSequence = saved;
-                return { ...prev, globalConfigJson: JSON.stringify(parsed) };
-              } catch {
-                return prev;
-              }
-            });
-          }}
-        />
-      </Suspense>
+      {tableSeqOpen && activeProject && (
+        <Suspense fallback={null}>
+          <TableSequenceModal
+            open={tableSeqOpen}
+            project={activeProject}
+            onClose={() => setTableSeqOpen(false)}
+            onSaved={(saved) => {
+              setTableSeqEnabled(Boolean(saved.enabled));
+              setTableSeqTableName(saved.tableName || '');
+              setProject((prev) => {
+                if (!prev) return prev;
+                try {
+                  const parsed = prev.globalConfigJson ? JSON.parse(prev.globalConfigJson) : {};
+                  parsed.tableSequence = saved;
+                  return { ...prev, globalConfigJson: JSON.stringify(parsed) };
+                } catch {
+                  return prev;
+                }
+              });
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

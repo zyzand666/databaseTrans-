@@ -5,6 +5,8 @@ import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.company.migrator.common.BizException;
 import com.company.migrator.common.ErrorCode;
+import com.company.migrator.config.HotSwappableControlDataSource;
+import com.company.migrator.config.MetaStoreConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.entity.MigDictGroup;
 import com.company.migrator.entity.MigDictItem;
@@ -26,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
@@ -35,6 +39,8 @@ import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class DictService {
@@ -46,7 +52,10 @@ public class DictService {
     private final MigDictGroupMapper groupMapper;
     private final MigDictItemMapper itemMapper;
     private final SqlSessionFactory sqlSessionFactory;
-    private final Map<String, DictCacheEntry> projectDictCache = new java.util.concurrent.ConcurrentHashMap<String, DictCacheEntry>();
+    private final AtomicLong cacheEpoch = new AtomicLong(0L);
+    private final Map<String, DictCacheEntry> projectDictCache = new ConcurrentHashMap<String, DictCacheEntry>();
+    private final Map<String, CachedDictGroups> dictGroupsCache = new ConcurrentHashMap<String, CachedDictGroups>();
+    private final Map<String, CachedDictCodes> dictCodesCache = new ConcurrentHashMap<String, CachedDictCodes>();
 
     @Autowired(required = false)
     private MigMappingJobMapper mappingJobMapper;
@@ -57,18 +66,73 @@ public class DictService {
     @Autowired(required = false)
     private ObjectMapper objectMapper;
 
+    @Autowired(required = false)
+    private HotSwappableControlDataSource controlDs;
+
+    private String buildCacheKey(String suffix) {
+        MetaStoreConfig ms = controlDs != null ? controlDs.getCurrentConfig() : null;
+        if (ms == null) {
+            return "H2||" + suffix;
+        }
+        String url = ms.getJdbcUrl() != null ? ms.getJdbcUrl() : "";
+        String schema = ms.getSchema() != null ? ms.getSchema() : "";
+        return url + "|" + schema + "|" + suffix;
+    }
+
     private static class DictCacheEntry {
         final Map<String, Map<String, String>> data;
         final long expiresAt;
+        final long epoch;
 
-        DictCacheEntry(Map<String, Map<String, String>> data, long expiresAt) {
+        DictCacheEntry(Map<String, Map<String, String>> data, long expiresAt, long epoch) {
             this.data = data;
             this.expiresAt = expiresAt;
+            this.epoch = epoch;
         }
     }
 
-    public void evictDictCache() {
+    private static class CachedDictGroups {
+        final List<DictGroupVo> groups;
+        final long expiresAt;
+        final long epoch;
+
+        CachedDictGroups(List<DictGroupVo> groups, long expiresAt, long epoch) {
+            this.groups = groups;
+            this.expiresAt = expiresAt;
+            this.epoch = epoch;
+        }
+    }
+
+    private static class CachedDictCodes {
+        final Set<String> codesUpper;
+        final long expiresAt;
+        final long epoch;
+
+        CachedDictCodes(Set<String> codesUpper, long expiresAt, long epoch) {
+            this.codesUpper = codesUpper;
+            this.expiresAt = expiresAt;
+            this.epoch = epoch;
+        }
+    }
+
+    private void clearAllCachesNow() {
+        cacheEpoch.incrementAndGet();
         projectDictCache.clear();
+        dictGroupsCache.clear();
+        dictCodesCache.clear();
+    }
+
+    public void evictDictCache() {
+        clearAllCachesNow();
+        if (TransactionSynchronizationManager.isSynchronizationActive()
+                && TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    clearAllCachesNow();
+                }
+            });
+        }
     }
 
     public DictService(MigDictGroupMapper groupMapper, MigDictItemMapper itemMapper,
@@ -79,6 +143,14 @@ public class DictService {
     }
 
     public List<DictGroupVo> listGroups(Long projectId) {
+        String key = buildCacheKey(projectId == null ? "ALL" : String.valueOf(projectId));
+        long now = System.currentTimeMillis();
+        long startEpoch = cacheEpoch.get();
+        CachedDictGroups cached = dictGroupsCache.get(key);
+        if (cached != null && cached.epoch == startEpoch && cached.expiresAt > now) {
+            return copyGroupVos(cached.groups);
+        }
+
         LambdaQueryWrapper<MigDictGroup> qw = new LambdaQueryWrapper<MigDictGroup>()
                 .orderByDesc(MigDictGroup::getUpdatedAt)
                 .orderByDesc(MigDictGroup::getId);
@@ -86,7 +158,67 @@ public class DictService {
             qw.and(w -> w.isNull(MigDictGroup::getProjectId).or().eq(MigDictGroup::getProjectId, projectId));
         }
         List<MigDictGroup> groups = groupMapper.selectList(qw);
-        return assembleGroupVos(groups);
+        List<DictGroupVo> assembled = assembleGroupVos(groups);
+        if (cacheEpoch.get() == startEpoch) {
+            long expiresAt = System.currentTimeMillis() + DICT_CACHE_TTL_MS;
+            List<DictGroupVo> frozen = Collections.unmodifiableList(copyGroupVos(assembled));
+            if (dictGroupsCache.size() > 256) {
+                dictGroupsCache.clear();
+            }
+            dictGroupsCache.put(key, new CachedDictGroups(frozen, expiresAt, startEpoch));
+
+            Set<String> codes = new HashSet<String>();
+            for (DictGroupVo vo : assembled) {
+                if (vo.getDictCode() != null && !vo.getDictCode().trim().isEmpty()) {
+                    codes.add(vo.getDictCode().trim().toUpperCase());
+                }
+            }
+            if (dictCodesCache.size() > 256) {
+                dictCodesCache.clear();
+            }
+            dictCodesCache.put(key, new CachedDictCodes(Collections.unmodifiableSet(codes), expiresAt, startEpoch));
+        }
+        return assembled;
+    }
+
+    private static List<DictGroupVo> copyGroupVos(List<DictGroupVo> src) {
+        if (src == null || src.isEmpty()) {
+            return new ArrayList<DictGroupVo>();
+        }
+        List<DictGroupVo> out = new ArrayList<DictGroupVo>(src.size());
+        for (DictGroupVo g : src) {
+            if (g == null) {
+                continue;
+            }
+            DictGroupVo copy = new DictGroupVo();
+            copy.setId(g.getId());
+            copy.setProjectId(g.getProjectId());
+            copy.setDictCode(g.getDictCode());
+            copy.setDictName(g.getDictName());
+            copy.setRemark(g.getRemark());
+            List<MigDictItem> srcItems = g.getItems();
+            if (srcItems != null && !srcItems.isEmpty()) {
+                List<MigDictItem> itemsCopy = new ArrayList<MigDictItem>(srcItems.size());
+                for (MigDictItem it : srcItems) {
+                    if (it == null) {
+                        continue;
+                    }
+                    MigDictItem ic = new MigDictItem();
+                    ic.setId(it.getId());
+                    ic.setGroupId(it.getGroupId());
+                    ic.setSourceVal(it.getSourceVal());
+                    ic.setTargetVal(it.getTargetVal());
+                    ic.setSortOrder(it.getSortOrder());
+                    ic.setRemark(it.getRemark());
+                    itemsCopy.add(ic);
+                }
+                copy.setItems(itemsCopy);
+            } else {
+                copy.setItems(new ArrayList<MigDictItem>());
+            }
+            out.add(copy);
+        }
+        return out;
     }
 
     public DictPageResult pageGroups(Long projectId, String keyword, int page, int pageSize) {
@@ -166,6 +298,31 @@ public class DictService {
 
     /** Lightweight projection of existing dict codes (upper-cased) without loading migzyz_dict_item rows. */
     public Set<String> listDictCodesUpper(Long projectId) {
+        String key = buildCacheKey(projectId == null ? "ALL" : String.valueOf(projectId));
+        long now = System.currentTimeMillis();
+        long startEpoch = cacheEpoch.get();
+        CachedDictCodes cachedCodes = dictCodesCache.get(key);
+        if (cachedCodes != null && cachedCodes.epoch == startEpoch && cachedCodes.expiresAt > now) {
+            return new HashSet<String>(cachedCodes.codesUpper);
+        }
+        CachedDictGroups cachedGroups = dictGroupsCache.get(key);
+        if (cachedGroups != null && cachedGroups.epoch == startEpoch && cachedGroups.expiresAt > now) {
+            Set<String> derived = new HashSet<String>();
+            for (DictGroupVo g : cachedGroups.groups) {
+                if (g != null && g.getDictCode() != null && !g.getDictCode().trim().isEmpty()) {
+                    derived.add(g.getDictCode().trim().toUpperCase());
+                }
+            }
+            if (cacheEpoch.get() == startEpoch) {
+                if (dictCodesCache.size() > 256) {
+                    dictCodesCache.clear();
+                }
+                dictCodesCache.put(key, new CachedDictCodes(
+                        Collections.unmodifiableSet(derived), cachedGroups.expiresAt, startEpoch));
+            }
+            return new HashSet<String>(derived);
+        }
+
         LambdaQueryWrapper<MigDictGroup> qw = new LambdaQueryWrapper<MigDictGroup>()
                 .select(MigDictGroup::getDictCode);
         if (projectId != null) {
@@ -177,6 +334,15 @@ public class DictService {
             if (g.getDictCode() != null && !g.getDictCode().trim().isEmpty()) {
                 codes.add(g.getDictCode().trim().toUpperCase());
             }
+        }
+        if (cacheEpoch.get() == startEpoch) {
+            if (dictCodesCache.size() > 256) {
+                dictCodesCache.clear();
+            }
+            dictCodesCache.put(key, new CachedDictCodes(
+                    Collections.unmodifiableSet(new HashSet<String>(codes)),
+                    System.currentTimeMillis() + DICT_CACHE_TTL_MS,
+                    startEpoch));
         }
         return codes;
     }
@@ -305,10 +471,11 @@ public class DictService {
 
     /** Loads merged dicts (global + project override) for ETL runtime lookup with short TTL write-invalidated cache. */
     public Map<String, Map<String, String>> loadProjectDicts(Long projectId) {
-        String key = projectId == null ? "GLOBAL" : String.valueOf(projectId);
+        String key = buildCacheKey(projectId == null ? "GLOBAL" : String.valueOf(projectId));
         long now = System.currentTimeMillis();
+        long startEpoch = cacheEpoch.get();
         DictCacheEntry cached = projectDictCache.get(key);
-        if (cached != null && cached.expiresAt > now) {
+        if (cached != null && cached.epoch == startEpoch && cached.expiresAt > now) {
             return cached.data;
         }
         Map<String, Map<String, String>> result = new HashMap<String, Map<String, String>>();
@@ -325,10 +492,12 @@ public class DictService {
             }
         }
         Map<String, Map<String, String>> unmodifiable = java.util.Collections.unmodifiableMap(result);
-        if (projectDictCache.size() > 256) {
-            projectDictCache.clear();
+        if (cacheEpoch.get() == startEpoch) {
+            if (projectDictCache.size() > 256) {
+                projectDictCache.clear();
+            }
+            projectDictCache.put(key, new DictCacheEntry(unmodifiable, System.currentTimeMillis() + DICT_CACHE_TTL_MS, startEpoch));
         }
-        projectDictCache.put(key, new DictCacheEntry(unmodifiable, now + DICT_CACHE_TTL_MS));
         return unmodifiable;
     }
 
@@ -604,6 +773,9 @@ public class DictService {
                 existingByScopeAndCode.put(scopeKey, inserted);
                 res.setImported(res.getImported() + 1);
             }
+        }
+        if (res.getImported() > 0 || res.getUpdated() > 0) {
+            evictDictCache();
         }
         return res;
     }

@@ -34,6 +34,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -77,8 +78,13 @@ public class BatchController {
     }
 
     @GetMapping("/api/projects/{projectId}/batches")
-    public Result<List<MigExecBatch>> listByProject(@PathVariable Long projectId) {
-        Page<MigExecBatch> page = new Page<MigExecBatch>(1, BATCH_LIST_LIMIT, false);
+    public Result<List<MigExecBatch>> listByProject(
+            @PathVariable Long projectId,
+            @RequestParam(required = false) Integer limit) {
+        int pageSize = (limit != null && limit.intValue() > 0)
+                ? Math.min(BATCH_LIST_LIMIT, Math.max(1, limit.intValue()))
+                : BATCH_LIST_LIMIT;
+        Page<MigExecBatch> page = new Page<MigExecBatch>(1, pageSize, false);
         LambdaQueryWrapper<MigExecBatch> qw = new LambdaQueryWrapper<MigExecBatch>()
                 .select(MigExecBatch.class, info ->
                         !"selected_jobs_json".equalsIgnoreCase(info.getColumn())

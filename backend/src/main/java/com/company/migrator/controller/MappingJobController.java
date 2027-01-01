@@ -7,6 +7,7 @@ import com.company.migrator.common.ErrorCode;
 import com.company.migrator.common.Result;
 import com.company.migrator.common.SnowflakeIdGenerator;
 import com.company.migrator.datasource.DynamicDataSourceManager;
+import com.company.migrator.dto.TableSequenceConfig;
 import com.company.migrator.dto.dsl.MappingJobDsl;
 import com.company.migrator.engine.DryRunExecutor;
 import com.company.migrator.engine.PostSqlExecutor;
@@ -24,9 +25,11 @@ import com.company.migrator.mcp.McpSemanticAnalyzer;
 import com.company.migrator.service.AuditLogService;
 import com.company.migrator.service.CollabPresenceService;
 import com.company.migrator.service.DatasourceService;
+import com.company.migrator.service.DictService;
 import com.company.migrator.service.MappingJobService;
 import com.company.migrator.service.MetadataService;
 import com.company.migrator.service.ProjectService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.company.migrator.spi.DbDialect;
 import com.company.migrator.spi.DialectRegistry;
 import com.company.migrator.spi.SqlQuoter;
@@ -43,14 +46,18 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.Data;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -77,6 +84,13 @@ public class MappingJobController {
     private final PostSqlExecutor postSqlExecutor;
     @Autowired(required = false)
     private CollabPresenceService collabPresenceService;
+    @Autowired(required = false)
+    private DictService dictService;
+    @Autowired(required = false)
+    private ObjectMapper objectMapper;
+    @Autowired(required = false)
+    @Qualifier("controlPlaneIoExecutor")
+    private ExecutorService sharedIoExecutor;
     private final TransformEngine exprValidator = new TransformEngine(new SnowflakeIdGenerator(1L));
     private static final MediaType XLSX_MEDIA_TYPE = MediaType.parseMediaType(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -388,83 +402,202 @@ public class MappingJobController {
         return Result.ok(res);
     }
 
+    private static final class BatchLintJobInput {
+        final MigMappingJob job;
+        final MappingJobDsl dsl;
+        final Exception parseError;
+
+        BatchLintJobInput(MigMappingJob job, MappingJobDsl dsl, Exception parseError) {
+            this.job = job;
+            this.dsl = dsl;
+            this.parseError = parseError;
+        }
+    }
+
+    private static final class BatchLintJobOutcome {
+        final Map<String, Object> jobRes;
+        final boolean passed;
+        final int errCount;
+
+        BatchLintJobOutcome(Map<String, Object> jobRes, boolean passed, int errCount) {
+            this.jobRes = jobRes;
+            this.passed = passed;
+            this.errCount = errCount;
+        }
+    }
+
     @PostMapping("/api/projects/{projectId}/jobs/batch-lint")
     public Result<Map<String, Object>> batchLintJobs(
             @PathVariable Long projectId,
             @RequestBody(required = false) BatchIdsReq req) {
-        MigProject project = projectService.getById(projectId);
+        final MigProject project = projectService.getById(projectId);
         List<MigMappingJob> allJobs = mappingJobService.listByProject(projectId);
-        java.util.Set<Long> filterIds = (req != null && req.getJobIds() != null && !req.getJobIds().isEmpty())
-                ? new java.util.LinkedHashSet<Long>(req.getJobIds()) : null;
+        Set<Long> filterIds = (req != null && req.getJobIds() != null && !req.getJobIds().isEmpty())
+                ? new LinkedHashSet<Long>(req.getJobIds()) : null;
 
-        // Build domain -> producer jobCode map for missingDependsOnJobId hints
-        Map<String, String> idDomainProducerCode = buildIdDomainProducerCodeMap(allJobs);
+        // 1. Single pass over all project jobs: parse DSL once, build idDomainProducerCode + availableIdDomainsUpper,
+        //    collect target jobs to lint and aggregate all source/target tables grouped by schema for batch metadata prewarm.
+        final Map<String, String> idDomainProducerCode = new HashMap<String, String>();
+        Set<String> availableIdDomainsUpper = new HashSet<String>();
+        List<BatchLintJobInput> lintInputs = new ArrayList<BatchLintJobInput>();
+        Map<String, Set<String>> srcTablesBySchema = new LinkedHashMap<String, Set<String>>();
+        Map<String, Set<String>> tgtTablesBySchema = new LinkedHashMap<String, Set<String>>();
+        String defaultSrcSchema = project.getSourceSchema() != null ? project.getSourceSchema().trim() : "";
+        String defaultTgtSchema = project.getTargetSchema() != null ? project.getTargetSchema().trim() : "";
 
-        List<Map<String, Object>> results = new ArrayList<Map<String, Object>>();
-        int totalJobs = 0;
+        if (allJobs != null) {
+            for (MigMappingJob job : allJobs) {
+                if (job == null) continue;
+                boolean selected = (filterIds == null || filterIds.contains(job.getId()));
+                MappingJobDsl parsedDsl = null;
+                Exception parseErr = null;
+                try {
+                    parsedDsl = mappingJobService.parseDsl(job.getDslJson());
+                } catch (Exception ex) {
+                    parseErr = ex;
+                }
+                if (parsedDsl != null && parsedDsl.getIdMappingOutput() != null
+                        && parsedDsl.getIdMappingOutput().isEnabled()
+                        && parsedDsl.getIdMappingOutput().getDomain() != null
+                        && !parsedDsl.getIdMappingOutput().getDomain().trim().isEmpty()) {
+                    String dom = parsedDsl.getIdMappingOutput().getDomain().trim();
+                    availableIdDomainsUpper.add(dom.toUpperCase(Locale.ROOT));
+                    if (job.getJobCode() != null) {
+                        idDomainProducerCode.put(dom.toLowerCase(Locale.ROOT), job.getJobCode().trim());
+                    }
+                }
+                if (!selected) {
+                    continue;
+                }
+                lintInputs.add(new BatchLintJobInput(job, parsedDsl, parseErr));
+                if (parsedDsl != null) {
+                    collectTablesForMetadataPrewarm(
+                            parsedDsl, defaultSrcSchema, defaultTgtSchema, srcTablesBySchema, tgtTablesBySchema);
+                }
+            }
+        }
+
+        if (lintInputs.isEmpty()) {
+            Map<String, Object> emptyOut = new LinkedHashMap<String, Object>();
+            emptyOut.put("totalJobs", Integer.valueOf(0));
+            emptyOut.put("passedJobs", Integer.valueOf(0));
+            emptyOut.put("errorJobs", Integer.valueOf(0));
+            emptyOut.put("warningJobs", Integer.valueOf(0));
+            emptyOut.put("results", Collections.<Map<String, Object>>emptyList());
+            return Result.ok(emptyOut);
+        }
+
+        // 2. Preload project-level dicts, ID domains, and TableSequenceConfig ONCE
+        Set<String> availableDictCodesUpper = null;
+        if (dictService != null) {
+            try {
+                availableDictCodesUpper = dictService.listDictCodesUpper(projectId);
+            } catch (Exception ignored) {
+                availableDictCodesUpper = Collections.<String>emptySet();
+            }
+        }
+        TableSequenceConfig tableSeqCfg = TableSequenceConfig.fromGlobalConfigJson(
+                project.getGlobalConfigJson(), objectMapper != null ? objectMapper : new ObjectMapper());
+        final McpSemanticAnalyzer.PreloadedLintContext preloaded =
+                new McpSemanticAnalyzer.PreloadedLintContext(availableDictCodesUpper, availableIdDomainsUpper, tableSeqCfg);
+
+        // 3. Batch prewarm all involved source and target table metadata caches in parallel (skipPerTableFallback=true)
+        boolean canParallel = sharedIoExecutor != null && !Thread.currentThread().getName().startsWith("cp-io-");
+        List<Runnable> prewarmTasks = new ArrayList<Runnable>();
+        if (project.getSourceDsId() != null) {
+            final Long srcDsId = project.getSourceDsId();
+            for (final Map.Entry<String, Set<String>> e : srcTablesBySchema.entrySet()) {
+                if (e.getValue() == null || e.getValue().isEmpty()) continue;
+                final String sc = e.getKey().isEmpty() ? null : e.getKey();
+                final List<String> tables = new ArrayList<String>(e.getValue());
+                prewarmTasks.add(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            metadataService.inspectTablesBatch(srcDsId, sc, tables, false, true);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+            }
+        }
+        if (project.getTargetDsId() != null) {
+            final Long tgtDsId = project.getTargetDsId();
+            for (final Map.Entry<String, Set<String>> e : tgtTablesBySchema.entrySet()) {
+                if (e.getValue() == null || e.getValue().isEmpty()) continue;
+                final String sc = e.getKey().isEmpty() ? null : e.getKey();
+                final List<String> tables = new ArrayList<String>(e.getValue());
+                prewarmTasks.add(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            metadataService.inspectTablesBatch(tgtDsId, sc, tables, false, true);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+            }
+        }
+        if (canParallel && prewarmTasks.size() > 1) {
+            List<CompletableFuture<Void>> prewarmFutures = new ArrayList<CompletableFuture<Void>>(prewarmTasks.size());
+            for (Runnable task : prewarmTasks) {
+                prewarmFutures.add(CompletableFuture.runAsync(task, sharedIoExecutor));
+            }
+            for (CompletableFuture<Void> f : prewarmFutures) {
+                try {
+                    f.get();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception ignored) {
+                }
+            }
+        } else {
+            for (Runnable task : prewarmTasks) {
+                task.run();
+            }
+        }
+
+        // 4. Execute lintDsl across all selected jobs in parallel (when sharedIoExecutor is available), preserving order
+        List<BatchLintJobOutcome> outcomes = new ArrayList<BatchLintJobOutcome>(lintInputs.size());
+        if (canParallel && lintInputs.size() > 1) {
+            List<CompletableFuture<BatchLintJobOutcome>> futures =
+                    new ArrayList<CompletableFuture<BatchLintJobOutcome>>(lintInputs.size());
+            for (final BatchLintJobInput input : lintInputs) {
+                futures.add(CompletableFuture.supplyAsync(
+                        () -> executeSingleBatchLint(project, input, preloaded, idDomainProducerCode),
+                        sharedIoExecutor));
+            }
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    outcomes.add(futures.get(i).get());
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    outcomes.add(buildUnexpectedLintErrorOutcome(lintInputs.get(i).job, ie));
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    outcomes.add(buildUnexpectedLintErrorOutcome(lintInputs.get(i).job, cause));
+                }
+            }
+        } else {
+            for (BatchLintJobInput input : lintInputs) {
+                outcomes.add(executeSingleBatchLint(project, input, preloaded, idDomainProducerCode));
+            }
+        }
+
+        List<Map<String, Object>> results = new ArrayList<Map<String, Object>>(outcomes.size());
+        int totalJobs = outcomes.size();
         int passedJobs = 0;
         int errorJobs = 0;
         int warningJobs = 0;
-
-        for (MigMappingJob job : allJobs) {
-            if (job == null) continue;
-            if (filterIds != null && !filterIds.contains(job.getId())) continue;
-            totalJobs++;
-            List<Map<String, Object>> issues = new ArrayList<Map<String, Object>>();
-            int errCount = 0;
-            int warnCount = 0;
-            try {
-                MappingJobDsl dsl = mappingJobService.parseDsl(job.getDslJson());
-                try {
-                    MappingJobService.validateDslStrict(dsl, exprValidator);
-                } catch (BizException be) {
-                    errCount++;
-                    Map<String, Object> strictIssue = new LinkedHashMap<String, Object>();
-                    strictIssue.put("severity", "ERROR");
-                    strictIssue.put("code", "DSL_STRICT");
-                    strictIssue.put("message", be.getMessage());
-                    issues.add(strictIssue);
-                }
-                Map<String, Object> raw = semanticAnalyzer.lintDsl(project, dsl);
-                @SuppressWarnings("unchecked")
-                List<String> rawWarnings = (List<String>) raw.get("warnings");
-                if (rawWarnings != null) {
-                    for (String msg : rawWarnings) {
-                        if (msg == null || msg.trim().isEmpty()) continue;
-                        Map<String, Object> item = toStructuredLintIssue(msg, dsl, idDomainProducerCode);
-                        if ("ERROR".equals(item.get("severity"))) {
-                            errCount++;
-                        } else {
-                            warnCount++;
-                        }
-                        issues.add(item);
-                    }
-                }
-            } catch (Exception ex) {
-                errCount++;
-                Map<String, Object> parseErr = new LinkedHashMap<String, Object>();
-                parseErr.put("severity", "ERROR");
-                parseErr.put("code", "DSL_PARSE");
-                parseErr.put("message", "DSL 解析失败: " + ex.getMessage());
-                issues.add(parseErr);
-            }
-            boolean passed = (errCount == 0 && warnCount == 0);
-            if (passed) {
+        for (BatchLintJobOutcome outcome : outcomes) {
+            if (outcome.passed) {
                 passedJobs++;
-            } else if (errCount > 0) {
+            } else if (outcome.errCount > 0) {
                 errorJobs++;
             } else {
                 warningJobs++;
             }
-            Map<String, Object> jobRes = new LinkedHashMap<String, Object>();
-            jobRes.put("jobId", job.getId());
-            jobRes.put("jobCode", job.getJobCode());
-            jobRes.put("jobName", job.getJobName());
-            jobRes.put("passed", Boolean.valueOf(passed));
-            jobRes.put("errorCount", Integer.valueOf(errCount));
-            jobRes.put("warningCount", Integer.valueOf(warnCount));
-            jobRes.put("issues", issues);
-            results.add(jobRes);
+            results.add(outcome.jobRes);
         }
 
         Map<String, Object> out = new LinkedHashMap<String, Object>();
@@ -474,6 +607,128 @@ public class MappingJobController {
         out.put("warningJobs", Integer.valueOf(warningJobs));
         out.put("results", results);
         return Result.ok(out);
+    }
+
+    private static void collectTablesForMetadataPrewarm(
+            MappingJobDsl dsl,
+            String defaultSrcSchema,
+            String defaultTgtSchema,
+            Map<String, Set<String>> srcTablesBySchema,
+            Map<String, Set<String>> tgtTablesBySchema) {
+        if (dsl.getSource() != null) {
+            String srcMode = (dsl.getSource().getMode() != null && !dsl.getSource().getMode().trim().isEmpty())
+                    ? dsl.getSource().getMode().trim().toUpperCase(Locale.ROOT) : "SINGLE";
+            if ("SINGLE".equals(srcMode) || "JOIN".equals(srcMode)) {
+                MappingJobDsl.TableRef base = dsl.getSource().getBaseTable();
+                if (base != null && base.getTable() != null && !base.getTable().trim().isEmpty()) {
+                    String sc = (base.getSchema() != null && !base.getSchema().trim().isEmpty())
+                            ? base.getSchema().trim() : defaultSrcSchema;
+                    srcTablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(base.getTable().trim());
+                }
+                if ("JOIN".equals(srcMode) && dsl.getSource().getJoins() != null) {
+                    for (MappingJobDsl.JoinSpec j : dsl.getSource().getJoins()) {
+                        if (j == null || j.getTable() == null || j.getTable().trim().isEmpty()) continue;
+                        String sc = (j.getSchema() != null && !j.getSchema().trim().isEmpty())
+                                ? j.getSchema().trim() : defaultSrcSchema;
+                        srcTablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(j.getTable().trim());
+                    }
+                }
+            } else if ("UNION".equals(srcMode)
+                    && (dsl.getSource().getUnionColumns() == null || dsl.getSource().getUnionColumns().isEmpty())
+                    && dsl.getSource().getUnionSources() != null && !dsl.getSource().getUnionSources().isEmpty()) {
+                MappingJobDsl.UnionSourceSpec first = dsl.getSource().getUnionSources().get(0);
+                if (first != null && first.getTable() != null && !first.getTable().trim().isEmpty()) {
+                    String sc = (first.getSchema() != null && !first.getSchema().trim().isEmpty())
+                            ? first.getSchema().trim() : defaultSrcSchema;
+                    srcTablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(first.getTable().trim());
+                }
+            }
+        }
+        if (dsl.getTargets() != null) {
+            for (MappingJobDsl.TargetTableSpec tgt : dsl.getTargets()) {
+                if (tgt == null || tgt.getTable() == null || tgt.getTable().trim().isEmpty()) continue;
+                String sc = (tgt.getSchema() != null && !tgt.getSchema().trim().isEmpty())
+                        ? tgt.getSchema().trim() : defaultTgtSchema;
+                tgtTablesBySchema.computeIfAbsent(sc, k -> new LinkedHashSet<String>()).add(tgt.getTable().trim());
+            }
+        }
+    }
+
+    private BatchLintJobOutcome executeSingleBatchLint(
+            MigProject project,
+            BatchLintJobInput input,
+            McpSemanticAnalyzer.PreloadedLintContext preloaded,
+            Map<String, String> idDomainProducerCode) {
+        MigMappingJob job = input.job;
+        List<Map<String, Object>> issues = new ArrayList<Map<String, Object>>();
+        int errCount = 0;
+        int warnCount = 0;
+        try {
+            if (input.parseError != null) {
+                throw input.parseError;
+            }
+            MappingJobDsl dsl = input.dsl;
+            try {
+                MappingJobService.validateDslStrict(dsl, exprValidator);
+            } catch (BizException be) {
+                errCount++;
+                Map<String, Object> strictIssue = new LinkedHashMap<String, Object>();
+                strictIssue.put("severity", "ERROR");
+                strictIssue.put("code", "DSL_STRICT");
+                strictIssue.put("message", be.getMessage());
+                issues.add(strictIssue);
+            }
+            Map<String, Object> raw = semanticAnalyzer.lintDsl(project, dsl, preloaded);
+            @SuppressWarnings("unchecked")
+            List<String> rawWarnings = (List<String>) raw.get("warnings");
+            if (rawWarnings != null) {
+                for (String msg : rawWarnings) {
+                    if (msg == null || msg.trim().isEmpty()) continue;
+                    Map<String, Object> item = toStructuredLintIssue(msg, dsl, idDomainProducerCode);
+                    if ("ERROR".equals(item.get("severity"))) {
+                        errCount++;
+                    } else {
+                        warnCount++;
+                    }
+                    issues.add(item);
+                }
+            }
+        } catch (Exception ex) {
+            errCount++;
+            Map<String, Object> parseErr = new LinkedHashMap<String, Object>();
+            parseErr.put("severity", "ERROR");
+            parseErr.put("code", "DSL_PARSE");
+            parseErr.put("message", "DSL 解析失败: " + ex.getMessage());
+            issues.add(parseErr);
+        }
+        boolean passed = (errCount == 0 && warnCount == 0);
+        Map<String, Object> jobRes = new LinkedHashMap<String, Object>();
+        jobRes.put("jobId", job.getId());
+        jobRes.put("jobCode", job.getJobCode());
+        jobRes.put("jobName", job.getJobName());
+        jobRes.put("passed", Boolean.valueOf(passed));
+        jobRes.put("errorCount", Integer.valueOf(errCount));
+        jobRes.put("warningCount", Integer.valueOf(warnCount));
+        jobRes.put("issues", issues);
+        return new BatchLintJobOutcome(jobRes, passed, errCount);
+    }
+
+    private static BatchLintJobOutcome buildUnexpectedLintErrorOutcome(MigMappingJob job, Throwable ex) {
+        List<Map<String, Object>> issues = new ArrayList<Map<String, Object>>();
+        Map<String, Object> parseErr = new LinkedHashMap<String, Object>();
+        parseErr.put("severity", "ERROR");
+        parseErr.put("code", "DSL_PARSE");
+        parseErr.put("message", "DSL 解析失败: " + (ex != null ? ex.getMessage() : "unknown"));
+        issues.add(parseErr);
+        Map<String, Object> jobRes = new LinkedHashMap<String, Object>();
+        jobRes.put("jobId", job.getId());
+        jobRes.put("jobCode", job.getJobCode());
+        jobRes.put("jobName", job.getJobName());
+        jobRes.put("passed", Boolean.FALSE);
+        jobRes.put("errorCount", Integer.valueOf(1));
+        jobRes.put("warningCount", Integer.valueOf(0));
+        jobRes.put("issues", issues);
+        return new BatchLintJobOutcome(jobRes, false, 1);
     }
 
     @PostMapping("/api/jobs/{id}/clone")

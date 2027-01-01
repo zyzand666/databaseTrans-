@@ -225,6 +225,8 @@ export default function DdlMigrationModal({
   const [srcTables, setSrcTables] = useState<TableSummary[]>([]);
   const [tgtTables, setTgtTables] = useState<TableSummary[]>([]);
   const [srcSequences, setSrcSequences] = useState<DdlSequenceSummary[]>([]);
+  const [sequencesLoaded, setSequencesLoaded] = useState(false);
+  const [sequencesLoading, setSequencesLoading] = useState(false);
   const [sourceTablesError, setSourceTablesError] = useState<string | null>(null);
   const [targetTablesLoadFailed, setTargetTablesLoadFailed] = useState(false);
   const [targetTablesError, setTargetTablesError] = useState<string | null>(null);
@@ -268,7 +270,9 @@ export default function DdlMigrationModal({
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const historyLoadedRef = useRef(false);
+  const sequencesLoadedRef = useRef(false);
   const metaReqSeqRef = useRef(0);
+  const seqReqSeqRef = useRef(0);
   const previewReqSeqRef = useRef(0);
   const historyReqSeqRef = useRef(0);
   const missingSeqReqSeqRef = useRef(0);
@@ -306,16 +310,8 @@ export default function DdlMigrationModal({
           data: [] as TableSummary[],
           error: e instanceof Error ? e.message : '加载目标库表清单失败',
         }));
-      const seqPromise = api
-        .listDdlSequences(project.id, forceRefresh)
-        .then((res) => ({ ok: true as const, data: res, error: null as string | null }))
-        .catch((e: unknown) => ({
-          ok: false as const,
-          data: [] as DdlSequenceSummary[],
-          error: e instanceof Error ? e.message : '加载源库序列清单失败',
-        }));
 
-      const [srcRes, tgtRes, seqRes] = await Promise.all([srcPromise, tgtPromise, seqPromise]);
+      const [srcRes, tgtRes] = await Promise.all([srcPromise, tgtPromise]);
       if (reqSeq !== metaReqSeqRef.current) return;
 
       if (srcRes.ok) {
@@ -333,16 +329,31 @@ export default function DdlMigrationModal({
         setTargetTablesLoadFailed(true);
         setTargetTablesError(tgtRes.error || '加载目标库表清单失败');
       }
-
-      if (seqRes.ok) {
-        setSrcSequences(seqRes.data);
-        setSequencesError(null);
-      } else {
-        setSequencesError(seqRes.error || '加载源库序列清单失败');
-      }
     } finally {
       if (reqSeq === metaReqSeqRef.current) {
         setTablesLoading(false);
+      }
+    }
+  };
+
+  const loadSequences = async (forceRefresh = false): Promise<DdlSequenceSummary[] | null> => {
+    const reqSeq = ++seqReqSeqRef.current;
+    setSequencesLoading(true);
+    try {
+      const res = await api.listDdlSequences(project.id, forceRefresh);
+      if (reqSeq !== seqReqSeqRef.current) return null;
+      setSrcSequences(res);
+      setSequencesError(null);
+      sequencesLoadedRef.current = true;
+      setSequencesLoaded(true);
+      return res;
+    } catch (e: unknown) {
+      if (reqSeq !== seqReqSeqRef.current) return null;
+      setSequencesError(e instanceof Error ? e.message : '加载源库序列清单失败');
+      return null;
+    } finally {
+      if (reqSeq === seqReqSeqRef.current) {
+        setSequencesLoading(false);
       }
     }
   };
@@ -373,16 +384,20 @@ export default function DdlMigrationModal({
 
     if (projectChanged) {
       metaReqSeqRef.current += 1;
+      seqReqSeqRef.current += 1;
       previewReqSeqRef.current += 1;
       historyReqSeqRef.current += 1;
       missingSeqReqSeqRef.current += 1;
       loadedProjectIdRef.current = null;
       historyLoadedRef.current = false;
+      sequencesLoadedRef.current = false;
 
       setActiveTab('preview');
       setSrcTables([]);
       setTgtTables([]);
       setSrcSequences([]);
+      setSequencesLoaded(false);
+      setSequencesLoading(false);
       setSourceTablesError(null);
       setTargetTablesLoadFailed(false);
       setTargetTablesError(null);
@@ -417,7 +432,7 @@ export default function DdlMigrationModal({
       if (loadedProjectIdRef.current !== project.id) {
         loadedProjectIdRef.current = project.id;
         void loadMetadata(false);
-      } else if (sourceTablesError || targetTablesLoadFailed || sequencesError) {
+      } else if (sourceTablesError || targetTablesLoadFailed) {
         void loadMetadata(false);
       }
     }
@@ -469,13 +484,24 @@ export default function DdlMigrationModal({
   };
 
   const handleSelectMissingSequences = async () => {
-    if (sequencesError) {
-      message.warning('序列清单加载失败，无法可靠判断缺失序列，请点击重试后再操作');
+    let availableSeqs = srcSequences;
+    if (!sequencesLoadedRef.current || sequencesError) {
+      setCheckingMissingSeqs(true);
+      const loaded = await loadSequences(false);
+      setCheckingMissingSeqs(false);
+      if (!loaded) {
+        message.warning('序列清单加载失败，无法可靠判断缺失序列，请点击重试后再操作');
+        return;
+      }
+      availableSeqs = loaded;
+    }
+    if (availableSeqs.length === 0) {
+      message.info('当前源库 Schema 暂无可迁移的序列');
       return;
     }
     const trimmedPrefix = targetTablePrefix.trim();
     if (!trimmedPrefix) {
-      const missing = srcSequences.filter((s) => !s.targetExists).map((s) => s.sequenceName);
+      const missing = availableSeqs.filter((s) => !s.targetExists).map((s) => s.sequenceName);
       setSelectedSequences(missing);
       markDirtyIfPreviewExists();
       message.info(`已自动勾选目标库尚不存在的 ${missing.length} 个序列`);
@@ -488,7 +514,7 @@ export default function DdlMigrationModal({
       let missing: string[] | null = null;
       try {
         const previewList = await api.previewDdlSequences(project.id, {
-          sourceSequences: srcSequences.map((s) => s.sequenceName),
+          sourceSequences: availableSeqs.map((s) => s.sequenceName),
           targetTablePrefix: trimmedPrefix,
           casePolicy,
           startOffset: 0,
@@ -504,9 +530,9 @@ export default function DdlMigrationModal({
       if (reqSeq !== missingSeqReqSeqRef.current) return;
       if (missing === null) {
         const knownExistingLower = new Set(
-          srcSequences.filter((s) => s.targetExists).map((s) => s.sequenceName.toLowerCase())
+          availableSeqs.filter((s) => s.targetExists).map((s) => s.sequenceName.toLowerCase())
         );
-        missing = srcSequences
+        missing = availableSeqs
           .filter((s) => !knownExistingLower.has((trimmedPrefix + s.sequenceName).toLowerCase()))
           .map((s) => s.sequenceName);
       }
@@ -518,6 +544,17 @@ export default function DdlMigrationModal({
         setCheckingMissingSeqs(false);
       }
     }
+  };
+
+  const handleSelectAllSequences = async () => {
+    let availableSeqs = srcSequences;
+    if (!sequencesLoadedRef.current || sequencesError) {
+      const loaded = await loadSequences(false);
+      if (!loaded) return;
+      availableSeqs = loaded;
+    }
+    setSelectedSequences(availableSeqs.map((s) => s.sequenceName));
+    markDirtyIfPreviewExists();
   };
 
   const handlePreview = async (forceRefresh = false) => {
@@ -602,7 +639,7 @@ export default function DdlMigrationModal({
   const handleForceRefreshMetadata = async () => {
     setRefreshingMeta(true);
     try {
-      await loadMetadata(true);
+      await Promise.all([loadMetadata(true), loadSequences(true)]);
       if (previews.length > 0 || seqPreviews.length > 0) {
         await handlePreview(true);
       } else {
@@ -694,9 +731,12 @@ export default function DdlMigrationModal({
       historyLoadedRef.current = false;
       setHistoryLoaded(false);
       try {
+        const shouldRefreshSeqs = sequencesLoadedRef.current || seqPreviews.length > 0;
         const [latestTgt, latestSeqs] = await Promise.all([
           api.listTables(project.targetDsId, project.targetSchema, true),
-          api.listDdlSequences(project.id, true).catch(() => null),
+          shouldRefreshSeqs
+            ? api.listDdlSequences(project.id, true).catch(() => null)
+            : Promise.resolve(null),
         ]);
         setTgtTables(latestTgt);
         setTargetTablesLoadFailed(false);
@@ -704,6 +744,8 @@ export default function DdlMigrationModal({
         if (latestSeqs !== null) {
           setSrcSequences(latestSeqs);
           setSequencesError(null);
+          sequencesLoadedRef.current = true;
+          setSequencesLoaded(true);
         }
       } catch {
         // non-blocking target metadata refresh
@@ -1280,7 +1322,7 @@ export default function DdlMigrationModal({
               showIcon
               message={`源库序列清单加载失败：${sequencesError}`}
               action={
-                <Button size="small" onClick={() => loadMetadata(true)} loading={tablesLoading}>
+                <Button size="small" onClick={() => void loadSequences(true)} loading={sequencesLoading}>
                   重试
                 </Button>
               }
@@ -1383,7 +1425,7 @@ export default function DdlMigrationModal({
             </Col>
           </Row>
 
-          {srcSequences.length > 0 && (
+          {(!sequencesLoaded || srcSequences.length > 0 || Boolean(sequencesError)) && (
             <Row gutter={16}>
               <Col span={16}>
                 <div
@@ -1399,7 +1441,9 @@ export default function DdlMigrationModal({
                   }}
                 >
                   <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                    选择源库序列 SEQUENCE（可选，共 {srcSequences.length} 个）
+                    {sequencesLoaded
+                      ? `选择源库序列 SEQUENCE（可选，共 ${srcSequences.length} 个）`
+                      : '选择源库序列 SEQUENCE（可选，展开下拉框时按需加载）'}
                   </span>
                   <Space size={8}>
                     <Button
@@ -1409,16 +1453,14 @@ export default function DdlMigrationModal({
                       style={{ padding: 0, height: 22, lineHeight: '22px' }}
                       onClick={() => void handleSelectMissingSequences()}
                     >
-                      勾选目标缺失序列
+                      选缺失序列
                     </Button>
                     <Button
                       size="small"
                       type="link"
+                      loading={sequencesLoading && !checkingMissingSeqs}
                       style={{ padding: 0, height: 22, lineHeight: '22px' }}
-                      onClick={() => {
-                        setSelectedSequences(srcSequences.map((s) => s.sequenceName));
-                        markDirtyIfPreviewExists();
-                      }}
+                      onClick={() => void handleSelectAllSequences()}
                     >
                       全选
                     </Button>
@@ -1439,10 +1481,22 @@ export default function DdlMigrationModal({
                   mode="multiple"
                   maxTagCount={6}
                   showSearch
-                  loading={tablesLoading}
+                  loading={sequencesLoading}
                   style={{ width: '100%' }}
-                  placeholder="可选：勾选需要一并迁移的源库序列（自动衔接 LAST_NUMBER）"
+                  placeholder="可选：展开下拉框按需加载源库序列（自动衔接 LAST_NUMBER）"
+                  notFoundContent={
+                    sequencesLoading
+                      ? '正在加载源库序列...'
+                      : sequencesLoaded
+                        ? '当前源 Schema 暂无可用序列'
+                        : '点击展开按需加载源库序列'
+                  }
                   value={selectedSequences}
+                  onOpenChange={(isOpen) => {
+                    if (isOpen && (!sequencesLoadedRef.current || sequencesError) && !sequencesLoading) {
+                      void loadSequences(false);
+                    }
+                  }}
                   onChange={(vals) => {
                     setSelectedSequences(vals);
                     markDirtyIfPreviewExists();
@@ -2614,7 +2668,7 @@ export default function DdlMigrationModal({
                 loading={refreshingMeta}
                 onClick={handleForceRefreshMetadata}
               >
-                刷新库结构
+                刷新表与序列
               </Button>
             </Tooltip>
             <Button size="small" onClick={onClose}>
