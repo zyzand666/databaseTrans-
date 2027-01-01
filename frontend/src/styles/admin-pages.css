@@ -64,35 +64,6 @@
   }
 }
 
-/* 2. Compact KPI Grid Variant (1080p 940px Viewport Optimization) */
-.geist-kpi-grid.is-compact {
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-card {
-  padding: 11px 14px;
-  border-radius: var(--radius-md);
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-head {
-  margin-bottom: 5px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-label {
-  font-size: var(--fs-xs);
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-value {
-  font-size: calc(var(--fs-kpi) - 4px);
-  line-height: 1.15;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-sub {
-  margin-top: 5px;
-  font-size: var(--fs-xs);
-}
-
 /* Overview Clickable KPI Card + Embedded 6px Progress Bar */
 .overview-kpi-clickable {
   cursor: pointer;
@@ -195,23 +166,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: nowrap;
-  overflow: hidden;
+  gap: 8px 12px;
+  flex-wrap: wrap;
 }
 
 .ds-driver-bar-pills {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
   flex: 1;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.ds-driver-bar-pills::-webkit-scrollbar {
-  display: none;
 }
 
 .ds-driver-bar-meta {

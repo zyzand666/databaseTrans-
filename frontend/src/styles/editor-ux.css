@@ -211,24 +211,6 @@
   overflow: auto;
 }
 
-.geist-kpi-grid.is-compact {
-  gap: 8px;
-  margin-bottom: 0;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-card {
-  padding: 8px 12px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-value {
-  font-size: var(--fs-lg);
-  margin-top: 2px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-sub {
-  margin-top: 2px;
-}
-
 /* Opaque muted row background instead of tr opacity so sticky columns never show bleed-through ghosting */
 .union-row-excluded,
 .union-row-excluded td {

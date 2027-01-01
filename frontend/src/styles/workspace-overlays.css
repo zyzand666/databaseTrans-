@@ -3,36 +3,6 @@
    Linear / Catalyst · Cool Slate + Indigo Design System
    ========================================================= */
 
-/* Compact KPI Grid fallback for Drawers (harmonized with design-system styles.css) */
-.geist-kpi-grid.is-compact {
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-card {
-  padding: 9px 12px;
-  border-radius: var(--radius-md);
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-head {
-  margin-bottom: 4px;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-label {
-  font-size: var(--fs-xs);
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-value {
-  font-size: var(--fs-kpi-compact, 22px);
-  line-height: 1.2;
-}
-
-.geist-kpi-grid.is-compact .geist-kpi-sub {
-  font-size: var(--fs-2xs);
-  margin-top: 3px;
-  line-height: 1.35;
-}
-
 /* Soft Indigo Drawer Header Icon Badge (replaces heavy solid squares) */
 .wo-drawer-icon {
   width: 28px;

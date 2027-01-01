@@ -10176,7 +10176,7 @@ export default function MappingEditorPage() {
                             [currentTarget.targetId || String(activeTargetIdx)]: false,
                           }))
                         }
-                        width="min(780px, 60vw)"
+                        width="min(760px, 90vw)"
                         destroyOnHidden={false}
                         title={
                           <Space size={8} wrap>
