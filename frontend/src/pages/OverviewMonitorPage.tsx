@@ -2,14 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom';
 import {
   Button,
-  Card,
-  Col,
   Empty,
   Input,
-  Progress,
-  Row,
   Segmented,
-  Select,
   Space,
   Spin,
   Switch,
@@ -17,65 +12,103 @@ import {
   Tooltip,
   message,
 } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
   Activity,
-  AlertTriangle,
   ArrowRight,
+  CheckCircle2,
+  ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Clock,
-  ExternalLink,
   FolderKanban,
   Layers,
   LayoutGrid,
   List,
+  Monitor,
   RefreshCw,
   Search,
   Settings2,
   Wrench,
-  Zap,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { BatchProgressItem, OverviewModuleMeta, OverviewProgressPayload } from '../types/migrator';
-import { KpiCard, PageHeader, StatusPill, type PillTone } from '../components/ui/GeistUI';
+import { StatusPill, type PillTone } from '../components/ui/GeistUI';
 import { getModuleColorMeta } from '../components/modules/moduleColors';
 import '../styles/modules.css';
-
-const GEIST_PROGRESS_TOKENS = {
-  amber: 'var(--status-amber)',
-  blue: 'var(--status-blue)',
-  green: 'var(--status-green)',
-  red: 'var(--status-red)',
-  primary: 'var(--brand-primary)',
-  muted: 'var(--text-subtle)',
-  trail: 'var(--bg-subtle)',
-  blueBorder: 'var(--status-blue-border)',
-  redBorder: 'var(--status-red-border)',
-} as const;
+import '../styles/overview-v5.css';
 
 const UNGROUPED_KEY = 'UNGROUPED';
 const VIEW_MODE_STORAGE_KEY = 'dbm.overview.viewMode';
 
-type OverviewViewMode = 'grouped' | 'table' | 'cards';
+type OverviewViewMode = 'grouped' | 'cards' | 'table';
+type StatusBucket = 'CLEAN_DONE' | 'DONE_WITH_DIRTY' | 'RUNNING' | 'BLOCKED' | 'NOT_STARTED';
+type StageKey = 'coverage' | 'review' | 'exec' | 'dirty' | 'verify';
+type TileLens = 'status' | 'complexity' | 'risk';
 
 const STATUS_META: Record<string, { label: string; tone: PillTone; pulse?: boolean }> = {
   RUNNING: { label: '执行中', tone: 'blue', pulse: true },
   PENDING: { label: '排队中', tone: 'blue', pulse: true },
   SUCCESS: { label: '已完成', tone: 'green' },
-  PAUSED: { label: '已暂停', tone: 'amber' },
-  PARTIAL_FAIL: { label: '部分失败', tone: 'amber' },
+  PAUSED: { label: '已暂停', tone: 'red' },
+  PARTIAL_FAIL: { label: '部分失败', tone: 'red' },
   FAILED: { label: '执行失败', tone: 'red' },
   FUSED: { label: '异常熔断', tone: 'red' },
   CANCELLED: { label: '已取消', tone: 'neutral' },
   NOT_STARTED: { label: '未开始', tone: 'neutral' },
 };
 
-function renderBatchStatus(status?: string) {
-  const cfg = STATUS_META[(status || '').toUpperCase()] || { tone: 'neutral' as PillTone, label: status || '未开始' };
+const BUCKET_LABELS: Record<StatusBucket, string> = {
+  CLEAN_DONE: '洁净完成',
+  DONE_WITH_DIRTY: '完成待修',
+  RUNNING: '执行中',
+  BLOCKED: '失败/阻塞',
+  NOT_STARTED: '未开始',
+};
+
+function classifyBucket(item: BatchProgressItem): StatusBucket {
+  const s = (item.status || '').toUpperCase();
+  if (s === 'RUNNING' || s === 'PENDING') return 'RUNNING';
+  if (s === 'FAILED' || s === 'FUSED' || s === 'PARTIAL_FAIL' || s === 'PAUSED') return 'BLOCKED';
+  if (s === 'SUCCESS') return (item.pendingDirtyRows ?? 0) > 0 ? 'DONE_WITH_DIRTY' : 'CLEAN_DONE';
+  return 'NOT_STARTED';
+}
+
+function getEffectiveTaskCounts(item: BatchProgressItem): { total: number; done: number } {
+  const total = Math.max(0, item.enabledJobs > 0 ? item.enabledJobs : item.runTotalJobs || item.totalJobs || 0);
+  if ((item.status || '').toUpperCase() === 'SUCCESS') {
+    return { total, done: total };
+  }
+  const done = Math.min(total, Math.max(0, item.runFinishedJobs || 0));
+  return { total, done };
+}
+
+function matchesStageFilter(item: BatchProgressItem, stage: StageKey | null): boolean {
+  if (!stage) return true;
+  if (stage === 'coverage') return (item.enabledJobs ?? 0) === 0 || (item.mappedSourceTables ?? 0) === 0;
+  if (stage === 'review') return (item.pendingReviewFields ?? 0) > 0;
+  if (stage === 'exec') return (item.status || '').toUpperCase() !== 'SUCCESS';
+  if (stage === 'dirty') return (item.pendingDirtyRows ?? 0) > 0;
+  if (stage === 'verify') return (item.verifyStatus || 'UNVERIFIED').toUpperCase() !== 'PASSED';
+  return true;
+}
+
+function renderBatchStatus(item: BatchProgressItem) {
+  const s = (item.status || '').toUpperCase();
+  const dirty = item.pendingDirtyRows ?? 0;
+  if (s === 'SUCCESS' && dirty > 0) {
+    return (
+      <StatusPill tone="amber" dot>
+        已完成 · {dirty}脏行
+      </StatusPill>
+    );
+  }
+  const cfg = STATUS_META[s] || { tone: 'neutral' as PillTone, label: item.status || '未开始' };
   return (
     <StatusPill tone={cfg.tone} dot pulse={cfg.pulse}>
       {cfg.label}
+      {(s === 'RUNNING' || s === 'PENDING') && dirty > 0 ? ` · ${dirty}脏` : ''}
     </StatusPill>
   );
 }
@@ -97,31 +130,18 @@ function formatDuration(startTime?: string, endTime?: string, nowMs?: number): s
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const r = sec % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(r).padStart(2, '0')}s`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   return `${m}m ${String(r).padStart(2, '0')}s`;
 }
 
-function formatShortTime(ts?: string): string {
-  if (!ts) return '-';
-  return ts.replace('T', ' ').slice(0, 19);
-}
-
 function formatRows(n?: number): string {
-  return (n ?? 0).toLocaleString();
+  return (n ?? 0).toLocaleString('zh-CN');
 }
 
-function isWarningStatus(status?: string): boolean {
-  const s = (status || '').toUpperCase();
-  return s === 'FAILED' || s === 'FUSED' || s === 'PARTIAL_FAIL' || s === 'PAUSED';
-}
-
-function isRunningStatus(status?: string): boolean {
-  const s = (status || '').toUpperCase();
-  return s === 'RUNNING' || s === 'PENDING';
-}
-
-function isWarningItem(item: BatchProgressItem): boolean {
-  return isWarningStatus(item.status) || (item.pendingDirtyRows ?? 0) > 0;
+function formatCompactShortCode(code?: string): string {
+  if (!code) return 'BATCH';
+  const cleaned = code.replace(/^DEMO_HK_/i, 'B').replace(/^HK_/i, '');
+  return cleaned.length > 10 ? `${cleaned.slice(0, 9)}…` : cleaned;
 }
 
 function readInitialViewMode(): OverviewViewMode {
@@ -179,20 +199,81 @@ const LiveElapsed = React.memo(function LiveElapsed({
   return <span className="mono">{formatDuration(startTime, endTime, running ? nowMs : undefined)}</span>;
 });
 
-interface ModuleGroupBucket {
+function RatioPill({ read, write, compact = false }: { read?: number; write?: number; compact?: boolean }) {
+  const rVal = read ?? 0;
+  const wVal = write ?? 0;
+  if (rVal <= 0 || wVal <= 0) return null;
+  const ratio = wVal / rVal;
+  if (ratio >= 1.05) {
+    return (
+      <Tooltip title="包含 1:N 纵拆 / M:N 列转多行，单条源记录按业务规则合法拆分为多条目标记录，并非重复写入。">
+        <span className="ov5-ratio-pill is-expand mono">
+          ×{ratio.toFixed(2)}
+          {compact ? '' : ' 拆表扩展'}
+        </span>
+      </Tooltip>
+    );
+  }
+  if (ratio <= 0.92) {
+    return (
+      <Tooltip title="包含 N:1 合表、聚合汇总或过滤清洗归并，目标落盘行数少于源端读取行数。">
+        <span className="ov5-ratio-pill is-merge mono">
+          ×{ratio.toFixed(2)}
+          {compact ? '' : ' 合表归并'}
+        </span>
+      </Tooltip>
+    );
+  }
+  return null;
+}
+
+interface DomainBucket {
   key: string;
   mod: OverviewModuleMeta | null;
-  sortOrder: number;
+  name: string;
+  owner: string;
+  accentColor: string;
+  isUngrouped: boolean;
   items: BatchProgressItem[];
-  completedBatches: number;
-  runningBatches: number;
-  warningBatches: number;
   totalJobs: number;
-  finishedJobs: number;
-  writeRows: number;
+  doneJobs: number;
+  pct: number;
   readRows: number;
-  pendingDirtyRows: number;
-  progressPct: number;
+  writeRows: number;
+  pendingDirty: number;
+  pendingReviews: number;
+  blockedCount: number;
+  srcTables: number;
+  tgtTables: number;
+  patterns: string[];
+  segClean: number;
+  segDirtyDone: number;
+  segRunDone: number;
+  segRunRem: number;
+  segBlocked: number;
+}
+
+function getTileToneClass(item: BatchProgressItem, lens: TileLens): string {
+  const bk = classifyBucket(item);
+  if (lens === 'status') {
+    if (bk === 'CLEAN_DONE') return 'tone-clean';
+    if (bk === 'DONE_WITH_DIRTY') return 'tone-dirty';
+    if (bk === 'RUNNING') return 'tone-running';
+    if (bk === 'BLOCKED') return 'tone-blocked';
+    return 'tone-idle';
+  }
+  if (lens === 'complexity') {
+    const lv = (item.complexityLevel || 'LOW').toUpperCase();
+    if (lv === 'HIGH') return 'tone-violet';
+    if (lv === 'MEDIUM') return 'tone-medium';
+    return 'tone-idle';
+  }
+  // risk lens
+  if (bk === 'BLOCKED') return 'tone-blocked';
+  if ((item.pendingDirtyRows ?? 0) > 0 || (item.pendingReviewFields ?? 0) > 0 || item.verifyStatus === 'DIFF') {
+    return 'tone-dirty';
+  }
+  return 'tone-safe';
 }
 
 export default function OverviewMonitorPage() {
@@ -202,8 +283,14 @@ export default function OverviewMonitorPage() {
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string>('');
+  const [presentationMode, setPresentationMode] = useState<boolean>(false);
+
+  // Interactive Cross-Filtering State
+  const [stageFilter, setStageFilter] = useState<StageKey | null>(null);
   const [moduleFilter, setModuleFilter] = useState<string>('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'RUNNING' | 'SUCCESS' | 'WARNING' | 'NOT_STARTED'>('ALL');
+  const [batchFocusId, setBatchFocusId] = useState<string | null>(null);
+  const [bucketFilter, setBucketFilter] = useState<'ALL' | StatusBucket>('ALL');
+  const [tileLens, setTileLens] = useState<TileLens>('status');
   const [keyword, setKeyword] = useState<string>('');
   const [viewMode, setViewMode] = useState<OverviewViewMode>(readInitialViewMode);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
@@ -260,6 +347,22 @@ export default function OverviewMonitorPage() {
     };
   }, [autoRefresh, hasRunning, fetchOverview]);
 
+  // Keyboard shortcuts: 1-3 switch tile lenses, Esc exits Presentation Mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      if (e.key === '1') setTileLens('status');
+      else if (e.key === '2') setTileLens('complexity');
+      else if (e.key === '3') setTileLens('risk');
+      else if (e.key === 'Escape' && presentationMode) setPresentationMode(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [presentationMode]);
+
   const handleViewChange = (mode: OverviewViewMode) => {
     setViewMode(mode);
     try {
@@ -272,13 +375,11 @@ export default function OverviewMonitorPage() {
   const summary = data?.summary;
   const allItems = data?.items ?? [];
 
-  // Build sorted module catalog from payload.modules + fallback from item fields
+  // Sorted module catalog
   const sortedModules = useMemo<OverviewModuleMeta[]>(() => {
     const map = new Map<string, OverviewModuleMeta>();
     for (const mod of data?.modules ?? []) {
-      if (mod?.id) {
-        map.set(mod.id, mod);
-      }
+      if (mod?.id) map.set(mod.id, mod);
     }
     for (const item of allItems) {
       if (item.moduleId && !map.has(item.moduleId)) {
@@ -302,91 +403,312 @@ export default function OverviewMonitorPage() {
 
   const moduleMetaById = useMemo(() => {
     const map = new Map<string, OverviewModuleMeta>();
-    for (const m of sortedModules) {
-      map.set(m.id, m);
-    }
+    for (const m of sortedModules) map.set(m.id, m);
     return map;
   }, [sortedModules]);
 
-  const moduleBatchCountMap = useMemo(() => {
-    const counts = new Map<string, number>();
-    let ungrouped = 0;
-    for (const item of allItems) {
-      if (item.moduleId) {
-        counts.set(item.moduleId, (counts.get(item.moduleId) ?? 0) + 1);
-      } else {
-        ungrouped += 1;
-      }
-    }
-    counts.set(UNGROUPED_KEY, ungrouped);
-    return counts;
-  }, [allItems]);
-
-  const moduleProgressStats = useMemo(() => {
-    const totalModules = summary?.totalModules ?? sortedModules.length;
-    if (typeof summary?.completedModules === 'number') {
-      return { totalModules, completedModules: summary.completedModules };
-    }
-    let completed = 0;
-    for (const m of sortedModules) {
-      const list = allItems.filter((i) => i.moduleId === m.id);
-      if (list.length > 0 && list.every((i) => i.status === 'SUCCESS')) {
-        completed += 1;
-      }
-    }
-    return { totalModules, completedModules: completed };
-  }, [summary?.totalModules, summary?.completedModules, sortedModules, allItems]);
-
-  // Reset module filter if selected module was deleted
+  // Reset stale module filter if deleted
   useEffect(() => {
     if (moduleFilter !== 'ALL' && moduleFilter !== UNGROUPED_KEY && !moduleMetaById.has(moduleFilter)) {
       setModuleFilter('ALL');
     }
   }, [moduleFilter, moduleMetaById]);
 
-  const globalStatusCounts = useMemo(() => {
-    let running = 0;
-    let success = 0;
-    let warning = 0;
-    let notStarted = 0;
+  // Strictly mutually exclusive 5-bucket task-weighted & batch-count aggregates
+  const metrics = useMemo(() => {
+    let bClean = 0;
+    let bDirtyDone = 0;
+    let bRunning = 0;
+    let bBlocked = 0;
+    let bNotStarted = 0;
+
+    let tClean = 0;
+    let tDirtyDone = 0;
+    let tRunDone = 0;
+    let tRunRem = 0;
+    let tBlocked = 0;
+    let tNotStarted = 0;
+
+    let configuredBatches = 0;
+    let verifiedBatches = 0;
+    let diffVerifyBatches = 0;
+
     for (const item of allItems) {
-      if (isRunningStatus(item.status)) running += 1;
-      if (item.status === 'SUCCESS') success += 1;
-      if (isWarningItem(item)) warning += 1;
-      if (item.status === 'NOT_STARTED' || item.status === 'CANCELLED') notStarted += 1;
+      const bk = classifyBucket(item);
+      const { total, done } = getEffectiveTaskCounts(item);
+      const weight = total > 0 ? total : 1; // keep 0-job batches visible in bar without division by 0
+      if ((item.enabledJobs ?? 0) > 0) configuredBatches++;
+      if ((item.verifyStatus || '').toUpperCase() === 'PASSED') verifiedBatches++;
+      else if ((item.verifyStatus || '').toUpperCase() === 'DIFF') diffVerifyBatches++;
+
+      if (bk === 'CLEAN_DONE') {
+        bClean++;
+        tClean += weight;
+      } else if (bk === 'DONE_WITH_DIRTY') {
+        bDirtyDone++;
+        tDirtyDone += weight;
+      } else if (bk === 'RUNNING') {
+        bRunning++;
+        const doneW = total > 0 ? done : 0;
+        const remW = Math.max(0, weight - doneW);
+        tRunDone += doneW;
+        tRunRem += remW;
+      } else if (bk === 'BLOCKED') {
+        bBlocked++;
+        tBlocked += weight;
+      } else {
+        bNotStarted++;
+        tNotStarted += weight;
+      }
     }
-    return { running, success, warning, notStarted };
-  }, [allItems]);
 
-  const warningBatchCount = Math.max(globalStatusCounts.warning, summary?.warningBatches ?? 0);
+    const sumWeight = Math.max(1, tClean + tDirtyDone + tRunDone + tRunRem + tBlocked + tNotStarted);
+    return {
+      bClean,
+      bDirtyDone,
+      bRunning,
+      bBlocked,
+      bNotStarted,
+      pClean: (tClean / sumWeight) * 100,
+      pDirtyDone: (tDirtyDone / sumWeight) * 100,
+      pRunDone: (tRunDone / sumWeight) * 100,
+      pRunRem: (tRunRem / sumWeight) * 100,
+      pBlocked: (tBlocked / sumWeight) * 100,
+      configuredBatches,
+      verifiedBatches: Math.max(verifiedBatches, summary?.verifiedBatches ?? 0),
+      diffVerifyBatches: Math.max(diffVerifyBatches, summary?.diffVerifyBatches ?? 0),
+    };
+  }, [allItems, summary?.verifiedBatches, summary?.diffVerifyBatches]);
 
-  const moduleScopedItems = useMemo(() => {
-    if (moduleFilter === 'ALL') return allItems;
-    if (moduleFilter === UNGROUPED_KEY) return allItems.filter((item) => !item.moduleId);
-    return allItems.filter((item) => item.moduleId === moduleFilter);
-  }, [allItems, moduleFilter]);
+  // Build Business Domain Observatory buckets (all modules + ungrouped if any)
+  const domainBuckets = useMemo<DomainBucket[]>(() => {
+    const buildBucket = (
+      key: string,
+      mod: OverviewModuleMeta | null,
+      name: string,
+      owner: string,
+      isUngrouped: boolean,
+      items: BatchProgressItem[]
+    ): DomainBucket => {
+      const colorMeta = getModuleColorMeta(mod?.colorTone);
+      const ordered = [...items].sort((a, b) => {
+        const ao = a.sortOrder ?? 0;
+        const bo = b.sortOrder ?? 0;
+        if (ao !== bo) return ao - bo;
+        return (a.projectCode || '').localeCompare(b.projectCode || '');
+      });
+      let totalJobs = 0;
+      let doneJobs = 0;
+      let readRows = 0;
+      let writeRows = 0;
+      let pendingDirty = 0;
+      let pendingReviews = 0;
+      let blockedCount = 0;
+      let srcTables = 0;
+      let tgtTables = 0;
+      let tClean = 0;
+      let tDirtyDone = 0;
+      let tRunDone = 0;
+      let tRunRem = 0;
+      let tBlocked = 0;
+      let tNotStarted = 0;
+      const patternSet = new Set<string>();
 
-  const statusCounts = useMemo(() => {
-    let running = 0;
-    let success = 0;
-    let warning = 0;
-    let notStarted = 0;
-    for (const item of moduleScopedItems) {
-      if (isRunningStatus(item.status)) running += 1;
-      if (item.status === 'SUCCESS') success += 1;
-      if (isWarningItem(item)) warning += 1;
-      if (item.status === 'NOT_STARTED' || item.status === 'CANCELLED') notStarted += 1;
+      for (const it of ordered) {
+        const { total, done } = getEffectiveTaskCounts(it);
+        totalJobs += total;
+        doneJobs += done;
+        readRows += it.readRows ?? 0;
+        writeRows += it.writeRows ?? 0;
+        pendingDirty += it.pendingDirtyRows ?? 0;
+        pendingReviews += it.pendingReviewFields ?? 0;
+        srcTables += it.mappedSourceTables ?? 0;
+        tgtTables += it.mappedTargetTables ?? 0;
+        for (const p of it.patterns ?? []) patternSet.add(p);
+
+        const bk = classifyBucket(it);
+        const w = total > 0 ? total : 1;
+        if (bk === 'CLEAN_DONE') tClean += w;
+        else if (bk === 'DONE_WITH_DIRTY') tDirtyDone += w;
+        else if (bk === 'RUNNING') {
+          const dw = total > 0 ? done : 0;
+          tRunDone += dw;
+          tRunRem += Math.max(0, w - dw);
+        } else if (bk === 'BLOCKED') {
+          blockedCount++;
+          tBlocked += w;
+        } else {
+          tNotStarted += w;
+        }
+      }
+
+      const denom = Math.max(1, tClean + tDirtyDone + tRunDone + tRunRem + tBlocked + tNotStarted);
+      const pct =
+        totalJobs > 0
+          ? Math.min(100, Math.round((doneJobs * 100) / totalJobs))
+          : ordered.length > 0 && ordered.every((i) => (i.status || '').toUpperCase() === 'SUCCESS')
+            ? 100
+            : 0;
+
+      return {
+        key,
+        mod,
+        name,
+        owner,
+        accentColor: isUngrouped ? 'var(--text-subtle)' : colorMeta.hex,
+        isUngrouped,
+        items: ordered,
+        totalJobs,
+        doneJobs,
+        pct,
+        readRows,
+        writeRows,
+        pendingDirty,
+        pendingReviews,
+        blockedCount,
+        srcTables,
+        tgtTables,
+        patterns: Array.from(patternSet).slice(0, 4),
+        segClean: (tClean / denom) * 100,
+        segDirtyDone: (tDirtyDone / denom) * 100,
+        segRunDone: (tRunDone / denom) * 100,
+        segRunRem: (tRunRem / denom) * 100,
+        segBlocked: (tBlocked / denom) * 100,
+      };
+    };
+
+    const list: DomainBucket[] = sortedModules.map((mod) =>
+      buildBucket(
+        mod.id,
+        mod,
+        mod.name,
+        mod.owner || '未指定负责人',
+        false,
+        allItems.filter((i) => i.moduleId === mod.id)
+      )
+    );
+    const ungrouped = allItems.filter((i) => !i.moduleId);
+    if (ungrouped.length > 0) {
+      list.push(buildBucket(UNGROUPED_KEY, null, '未分组批次', '独立批次', true, ungrouped));
     }
-    return { running, success, warning, notStarted };
-  }, [moduleScopedItems]);
+    return list;
+  }, [sortedModules, allItems]);
 
+  // 5 Lifecycle Governance Stages
+  const governanceStages = useMemo(() => {
+    const totalBatches = allItems.length;
+    const totalSrcTables = summary?.totalMappedSourceTables ?? 0;
+    const totalTgtTables = summary?.totalMappedTargetTables ?? 0;
+    const covPct = totalBatches > 0 ? Math.round((metrics.configuredBatches * 100) / totalBatches) : 0;
+
+    const totalFields = summary?.totalFieldMappings ?? 0;
+    const pendingRev = summary?.pendingReviewFields ?? 0;
+    const confirmedFields = Math.max(0, totalFields - pendingRev);
+    const revPct = totalFields > 0 ? Math.round((confirmedFields * 100) / totalFields) : totalBatches > 0 ? 100 : 0;
+
+    const execPct = summary?.overallProgressPct ?? 0;
+    const totalRead = summary?.totalReadRows ?? 0;
+    const pendingDirty = summary?.totalPendingDirtyRows ?? 0;
+    const cleanRate = totalRead > 0 ? Math.max(0, ((totalRead - pendingDirty) / totalRead) * 100) : 100;
+    const verifyPct = totalBatches > 0 ? Math.round((metrics.verifiedBatches * 100) / totalBatches) : 0;
+
+    return [
+      {
+        key: 'coverage' as StageKey,
+        step: '01',
+        title: '源表覆盖与建批',
+        pct: covPct,
+        metric: `${totalSrcTables}→${totalTgtTables} 表`,
+        sub: `${metrics.configuredBatches}/${totalBatches} 批次已配任务`,
+        color: covPct === 100 && totalBatches > 0 ? 'var(--status-green)' : 'var(--brand-primary)',
+        textColor: covPct === 100 && totalBatches > 0 ? 'var(--status-green-text)' : 'var(--brand-text)',
+      },
+      {
+        key: 'review' as StageKey,
+        step: '02',
+        title: '映射配置与审阅',
+        pct: revPct,
+        metric: totalFields > 0 ? `${confirmedFields}/${totalFields} 列` : '0 字段',
+        sub: pendingRev > 0 ? `${pendingRev} 列待人工确认` : '全部字段已确认',
+        color: pendingRev === 0 && totalFields > 0 ? 'var(--status-green)' : 'var(--status-amber)',
+        textColor: pendingRev === 0 && totalFields > 0 ? 'var(--status-green-text)' : 'var(--status-amber-text)',
+      },
+      {
+        key: 'exec' as StageKey,
+        step: '03',
+        title: '批次迁移执行',
+        pct: execPct,
+        metric: `${summary?.completedJobs ?? 0}/${summary?.totalEnabledJobs ?? 0} 任务`,
+        sub:
+          metrics.bBlocked > 0
+            ? `${metrics.bBlocked} 批阻塞 · ${metrics.bRunning} 运行`
+            : metrics.bRunning > 0
+              ? `${metrics.bRunning} 批次实时运行`
+              : `${metrics.bClean + metrics.bDirtyDone}/${totalBatches} 批次已完结`,
+        color:
+          metrics.bBlocked > 0
+            ? 'var(--status-red)'
+            : metrics.bRunning > 0
+              ? 'var(--status-blue)'
+              : execPct === 100 && totalBatches > 0
+                ? 'var(--status-green)'
+                : 'var(--brand-primary)',
+        textColor:
+          metrics.bBlocked > 0
+            ? 'var(--status-red-text)'
+            : metrics.bRunning > 0
+              ? 'var(--status-blue-text)'
+              : execPct === 100 && totalBatches > 0
+                ? 'var(--status-green-text)'
+                : 'var(--brand-text)',
+      },
+      {
+        key: 'dirty' as StageKey,
+        step: '04',
+        title: '脏数据二分清零',
+        pct: Math.round(cleanRate),
+        metric: pendingDirty === 0 ? '0 条脏行' : `${formatRows(pendingDirty)} 条待修`,
+        sub: `净入库率 ${cleanRate.toFixed(2)}%`,
+        color: pendingDirty === 0 ? 'var(--status-green)' : 'var(--status-amber)',
+        textColor: pendingDirty === 0 ? 'var(--status-green-text)' : 'var(--status-amber-text)',
+      },
+      {
+        key: 'verify' as StageKey,
+        step: '05',
+        title: '一致性核验验收',
+        pct: verifyPct,
+        metric: `${metrics.verifiedBatches}/${totalBatches} 批次`,
+        sub:
+          metrics.diffVerifyBatches > 0
+            ? `${metrics.diffVerifyBatches} 批次存在差异`
+            : verifyPct === 100 && totalBatches > 0
+              ? '全部批次核验通过'
+              : `${Math.max(0, totalBatches - metrics.verifiedBatches)} 批次待核验`,
+        color:
+          metrics.diffVerifyBatches > 0
+            ? 'var(--status-amber)'
+            : verifyPct === 100 && totalBatches > 0
+              ? 'var(--status-green)'
+              : 'var(--brand-primary)',
+        textColor:
+          metrics.diffVerifyBatches > 0
+            ? 'var(--status-amber-text)'
+            : verifyPct === 100 && totalBatches > 0
+              ? 'var(--status-green-text)'
+              : 'var(--brand-text)',
+      },
+    ];
+  }, [allItems.length, summary, metrics]);
+
+  // Filtered items for Row 4 workspace
   const filteredItems = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
-    return moduleScopedItems.filter((item) => {
-      if (statusFilter === 'RUNNING' && !isRunningStatus(item.status)) return false;
-      if (statusFilter === 'SUCCESS' && item.status !== 'SUCCESS') return false;
-      if (statusFilter === 'WARNING' && !isWarningItem(item)) return false;
-      if (statusFilter === 'NOT_STARTED' && item.status !== 'NOT_STARTED' && item.status !== 'CANCELLED') return false;
+    return allItems.filter((item) => {
+      if (batchFocusId && item.projectId !== batchFocusId) return false;
+      if (moduleFilter === UNGROUPED_KEY && item.moduleId) return false;
+      if (moduleFilter !== 'ALL' && moduleFilter !== UNGROUPED_KEY && item.moduleId !== moduleFilter) return false;
+      if (bucketFilter !== 'ALL' && classifyBucket(item) !== bucketFilter) return false;
+      if (stageFilter && !matchesStageFilter(item, stageFilter)) return false;
       if (!kw) return true;
       const mod = item.moduleId ? moduleMetaById.get(item.moduleId) : null;
       return (
@@ -394,118 +716,90 @@ export default function OverviewMonitorPage() {
         (item.projectCode || '').toLowerCase().includes(kw) ||
         (item.sourceSchema || '').toLowerCase().includes(kw) ||
         (item.targetSchema || '').toLowerCase().includes(kw) ||
-        (item.sourceDsName || '').toLowerCase().includes(kw) ||
-        (item.targetDsName || '').toLowerCase().includes(kw) ||
-        (item.remark || '').toLowerCase().includes(kw) ||
         (item.moduleName || mod?.name || '').toLowerCase().includes(kw) ||
-        (item.moduleCode || mod?.moduleCode || '').toLowerCase().includes(kw) ||
-        (item.moduleOwner || mod?.owner || '').toLowerCase().includes(kw)
+        (item.moduleOwner || mod?.owner || '').toLowerCase().includes(kw) ||
+        (item.patterns || []).join(' ').toLowerCase().includes(kw)
       );
     });
-  }, [moduleScopedItems, statusFilter, keyword, moduleMetaById]);
+  }, [allItems, batchFocusId, moduleFilter, bucketFilter, stageFilter, keyword, moduleMetaById]);
 
-  const moduleGroups = useMemo<ModuleGroupBucket[]>(() => {
-    const buckets = new Map<string, BatchProgressItem[]>();
-    for (const item of filteredItems) {
-      const key = item.moduleId || UNGROUPED_KEY;
-      const arr = buckets.get(key);
-      if (arr) {
-        arr.push(item);
-      } else {
-        buckets.set(key, [item]);
+  // Grouped buckets for Row 4 grouped accordion view
+  const filteredGroups = useMemo(() => {
+    const list: Array<{
+      key: string;
+      title: string;
+      owner: string;
+      accentColor: string;
+      isUngrouped: boolean;
+      items: BatchProgressItem[];
+      pct: number;
+      writeRows: number;
+      pendingDirty: number;
+    }> = [];
+    for (const dom of domainBuckets) {
+      const subset = filteredItems.filter((i) => (dom.isUngrouped ? !i.moduleId : i.moduleId === dom.key));
+      if (subset.length === 0) continue;
+      let totJ = 0;
+      let doneJ = 0;
+      let wSum = 0;
+      let dSum = 0;
+      for (const it of subset) {
+        const { total, done } = getEffectiveTaskCounts(it);
+        totJ += total;
+        doneJ += done;
+        wSum += it.writeRows ?? 0;
+        dSum += it.pendingDirtyRows ?? 0;
       }
+      const pct = totJ > 0 ? Math.min(100, Math.round((doneJ * 100) / totJ)) : 0;
+      list.push({
+        key: dom.key,
+        title: dom.name,
+        owner: dom.owner,
+        accentColor: dom.accentColor,
+        isUngrouped: dom.isUngrouped,
+        items: subset,
+        pct,
+        writeRows: wSum,
+        pendingDirty: dSum,
+      });
     }
-
-    const result: ModuleGroupBucket[] = [];
-    buckets.forEach((items, key) => {
-      const mod = key === UNGROUPED_KEY ? null : moduleMetaById.get(key) || null;
-      const sorted = [...items].sort((a, b) => {
-        const ao = a.sortOrder ?? 0;
-        const bo = b.sortOrder ?? 0;
-        if (ao !== bo) return ao - bo;
-        return (a.projectName || '').localeCompare(b.projectName || '');
-      });
-      const completedBatches = sorted.filter((b) => b.status === 'SUCCESS').length;
-      const runningBatches = sorted.filter((b) => isRunningStatus(b.status)).length;
-      const warningBatches = sorted.filter((b) => isWarningItem(b)).length;
-      let totalJobs = 0;
-      let finishedJobsSum = 0;
-      for (const b of sorted) {
-        const batchTotal = b.enabledJobs > 0 ? b.enabledJobs : (b.runTotalJobs || 0);
-        totalJobs += batchTotal;
-        if (b.latestRunId || b.status !== 'NOT_STARTED') {
-          const batchDone =
-            b.status === 'SUCCESS'
-              ? Math.min(batchTotal, b.runTotalJobs || batchTotal)
-              : Math.min(b.runFinishedJobs || 0, batchTotal);
-          finishedJobsSum += batchDone;
-        }
-      }
-      const finishedJobs = totalJobs > 0 ? Math.min(finishedJobsSum, totalJobs) : finishedJobsSum;
-      const writeRows = sorted.reduce((acc, b) => acc + (b.writeRows || 0), 0);
-      const readRows = sorted.reduce((acc, b) => acc + (b.readRows || 0), 0);
-      const pendingDirtyRows = sorted.reduce((acc, b) => acc + (b.pendingDirtyRows || 0), 0);
-      const progressPct =
-        totalJobs > 0
-          ? Math.min(100, Math.round((finishedJobs / totalJobs) * 100))
-          : sorted.length > 0
-            ? Math.min(100, Math.round((completedBatches / sorted.length) * 100))
-            : 0;
-      const groupSortOrder =
-        key === UNGROUPED_KEY
-          ? Number.MAX_SAFE_INTEGER
-          : (mod?.sortOrder ?? sorted[0]?.moduleSortOrder ?? 9999);
-      result.push({
-        key,
-        mod,
-        sortOrder: groupSortOrder,
-        items: sorted,
-        completedBatches,
-        runningBatches,
-        warningBatches,
-        totalJobs,
-        finishedJobs,
-        writeRows,
-        readRows,
-        pendingDirtyRows,
-        progressPct,
-      });
-    });
-
-    result.sort((a, b) => {
-      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-      return a.key.localeCompare(b.key);
-    });
-    return result;
-  }, [filteredItems, moduleMetaById]);
+    return list;
+  }, [domainBuckets, filteredItems]);
 
   const allGroupsExpanded = useMemo(
-    () => moduleGroups.length > 0 && moduleGroups.every((g) => !collapsedGroups.has(g.key)),
-    [moduleGroups, collapsedGroups]
+    () => filteredGroups.length > 0 && filteredGroups.every((g) => !collapsedGroups.has(g.key)),
+    [filteredGroups, collapsedGroups]
   );
 
-  const toggleGroupExpand = useCallback((groupKey: string) => {
+  const toggleGroupCollapse = useCallback((groupKey: string) => {
     setCollapsedGroups((prev) => {
       const next = new Set(prev);
-      if (next.has(groupKey)) {
-        next.delete(groupKey);
-      } else {
-        next.add(groupKey);
-      }
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
       return next;
     });
   }, []);
 
   const toggleExpandAllGroups = useCallback(() => {
     if (allGroupsExpanded) {
-      setCollapsedGroups(new Set(moduleGroups.map((g) => g.key)));
+      setCollapsedGroups(new Set(filteredGroups.map((g) => g.key)));
     } else {
       setCollapsedGroups(new Set());
     }
-  }, [allGroupsExpanded, moduleGroups]);
+  }, [allGroupsExpanded, filteredGroups]);
 
+  const resetAllFilters = useCallback(() => {
+    setStageFilter(null);
+    setModuleFilter('ALL');
+    setBatchFocusId(null);
+    setBucketFilter('ALL');
+    setKeyword('');
+  }, []);
+
+  // Direct Navigation Helpers (100% preserved from previous OverviewMonitorPage)
   const goMonitor = useCallback(
     (item: BatchProgressItem) => {
+      setPresentationMode(false);
       const query = item.latestRunId ? `?tab=monitor&batchId=${item.latestRunId}` : '?tab=monitor';
       navigate(`/projects/${item.projectId}/workspace${query}`);
     },
@@ -514,6 +808,7 @@ export default function OverviewMonitorPage() {
 
   const goVerify = useCallback(
     (item: BatchProgressItem) => {
+      setPresentationMode(false);
       const query = item.latestRunId ? `?tab=verify&batchId=${item.latestRunId}` : '?tab=verify';
       navigate(`/projects/${item.projectId}/workspace${query}`);
     },
@@ -522,1059 +817,1446 @@ export default function OverviewMonitorPage() {
 
   const goConfig = useCallback(
     (item: BatchProgressItem) => {
+      setPresentationMode(false);
       navigate(`/projects/${item.projectId}/workspace?tab=dag`);
     },
     [navigate]
   );
 
-  const getBatchHref = useCallback((item: BatchProgressItem) => {
-    if (item.latestRunId) {
-      return `/projects/${item.projectId}/workspace?tab=monitor&batchId=${encodeURIComponent(item.latestRunId)}`;
-    }
-    return `/projects/${item.projectId}/workspace?tab=dag`;
-  }, []);
-
-  const toggleKpiStatusFilter = useCallback((target: 'ALL' | 'RUNNING' | 'SUCCESS' | 'WARNING') => {
-    setStatusFilter((prev) => {
-      if (target === 'ALL') return 'ALL';
-      return prev === target ? 'ALL' : target;
-    });
-  }, []);
-
-  const renderModuleBadge = useCallback(
-    (r: BatchProgressItem) => {
-      const mod = r.moduleId ? moduleMetaById.get(r.moduleId) : null;
-      const modName = mod?.name || r.moduleName;
-      if (!r.moduleId || !modName) {
-        return (
-          <Tooltip title="点击筛选全部未分组批次">
-            <button
-              type="button"
-              className="module-badge-pill is-clickable"
-              onClick={() => setModuleFilter(UNGROUPED_KEY)}
-            >
-              <span>未分组</span>
-            </button>
-          </Tooltip>
-        );
+  // Active Filter Chips
+  const activeChips = useMemo(() => {
+    const chips: Array<{ key: string; label: string; onClear: () => void }> = [];
+    if (stageFilter) {
+      const st = governanceStages.find((s) => s.key === stageFilter);
+      if (st) {
+        chips.push({ key: 'stage', label: `关卡：${st.step} ${st.title}`, onClear: () => setStageFilter(null) });
       }
-      const color = getModuleColorMeta(mod?.colorTone || r.moduleColorTone);
-      const orderNum = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : null;
-      return (
-        <Tooltip title={`点击按「${modName}」筛选`}>
-          <button
-            type="button"
-            className="module-badge-pill is-clickable"
-            style={{
-              background: color.soft,
-              color: color.text,
-              borderColor: color.border,
-            }}
-            onClick={() => setModuleFilter(r.moduleId!)}
-          >
-            <span className="mod-color-dot" style={{ background: color.hex }} />
-            <span className="module-badge-pill-name">{modName}</span>
-            {orderNum !== null && <span className="module-badge-pill-order mono">#{orderNum}</span>}
-          </button>
-        </Tooltip>
-      );
-    },
-    [moduleMetaById]
-  );
-
-  const overallStrokeColor =
-    warningBatchCount > 0
-      ? GEIST_PROGRESS_TOKENS.amber
-      : summary?.hasRunning
-        ? GEIST_PROGRESS_TOKENS.blue
-        : (summary?.overallProgressPct ?? 0) >= 100 && (summary?.totalBatches ?? 0) > 0
-          ? GEIST_PROGRESS_TOKENS.green
-          : GEIST_PROGRESS_TOKENS.primary;
-
-  const kpiSubEllipsisStyle: React.CSSProperties = {
-    display: 'block',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  };
-
-  const sharedBatchColumns = useMemo(
-    () => [
-      {
-        title: '迁移批次',
-        key: 'batch',
-        width: 240,
-        render: (_: unknown, r: BatchProgressItem) => (
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <a
-                href={getBatchHref(r)}
-                onClick={(e) => {
-                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-                    e.preventDefault();
-                    if (r.latestRunId) goMonitor(r);
-                    else goConfig(r);
-                  }
-                }}
-                style={{
-                  fontWeight: 600,
-                  color: 'var(--text-primary)',
-                  fontSize: 'var(--fs-sm)',
-                }}
-              >
-                {r.projectName}
-              </a>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3, flexWrap: 'wrap' }}>
-              <span className="code-inline">{r.projectCode}</span>
-              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                {r.sourceDbType || 'SRC'}({r.sourceSchema || '-'})
-              </span>
-              <ArrowRight size={11} color="var(--text-subtle)" />
-              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                {r.targetDbType || 'TGT'}({r.targetSchema || '-'})
-              </span>
-            </div>
-          </div>
-        ),
-      },
-      {
-        title: '最新状态',
-        dataIndex: 'status',
-        width: 102,
-        render: (status: string, r: BatchProgressItem) => (
-          <Space direction="vertical" size={2}>
-            {renderBatchStatus(status)}
-            {r.runCount > 0 && (
-              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                共执行 {r.runCount} 次
-              </span>
-            )}
-          </Space>
-        ),
-      },
-      {
-        title: '任务完成进度',
-        key: 'progress',
-        width: 176,
-        render: (_: unknown, r: BatchProgressItem) => {
-          const running = isRunningStatus(r.status);
-          const warn = isWarningStatus(r.status);
-          const stroke = warn
-            ? GEIST_PROGRESS_TOKENS.red
-            : running
-              ? GEIST_PROGRESS_TOKENS.blue
-              : r.status === 'SUCCESS'
-                ? GEIST_PROGRESS_TOKENS.green
-                : GEIST_PROGRESS_TOKENS.muted;
-          return (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 }}>
-                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)', fontWeight: 500 }}>
-                  {r.runFinishedJobs} / {r.runTotalJobs} 任务
-                </span>
-                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)', fontWeight: 600 }}>
-                  {r.progressPct}%
-                </span>
-              </div>
-              <Progress
-                percent={r.progressPct}
-                size="small"
-                showInfo={false}
-                strokeColor={stroke}
-                trailColor={GEIST_PROGRESS_TOKENS.trail}
-                status={running ? 'active' : 'normal'}
-              />
-              {r.totalJobs !== r.enabledJobs && (
-                <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginTop: 2 }}>
-                  已启用 {r.enabledJobs} / 共配 {r.totalJobs} 个任务
-                </div>
-              )}
-            </div>
-          );
-        },
-      },
-      {
-        title: '最新一轮数据量 / 异常',
-        key: 'rows',
-        width: 188,
-        render: (_: unknown, r: BatchProgressItem) => {
-          const running = isRunningStatus(r.status);
-          return (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <div className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                写入 <strong>{formatRows(r.writeRows)}</strong>
-                <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
-                  / 读 {formatRows(r.readRows)}
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                {running && r.currentTps > 0 && (
-                  <StatusPill tone="blue" mono>
-                    {Math.round(r.currentTps).toLocaleString()} rows/s
-                  </StatusPill>
-                )}
-                {r.pendingDirtyRows > 0 ? (
-                  <Tooltip title="点击前往异常修复">
-                    <span style={{ cursor: 'pointer' }} onClick={() => goVerify(r)}>
-                      <StatusPill tone="red" dot mono>
-                        待修异常 {r.pendingDirtyRows}
-                      </StatusPill>
-                    </span>
-                  </Tooltip>
-                ) : r.dirtyRows > 0 ? (
-                  <StatusPill tone="amber" mono>
-                    累计异常 {r.dirtyRows} (已处理)
-                  </StatusPill>
-                ) : r.latestRunId ? (
-                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>0 异常</span>
-                ) : (
-                  <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>尚未发起执行</span>
-                )}
-              </div>
-            </div>
-          );
-        },
-      },
-      {
-        title: '最近执行记录',
-        key: 'latestRun',
-        width: 172,
-        render: (_: unknown, r: BatchProgressItem) =>
-          r.latestRunNo ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-primary)' }}>
-                {r.latestRunNo}
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                <span className="mono">{formatShortTime(r.latestStartTime)}</span>
-              </div>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--fs-2xs)', color: 'var(--text-secondary)' }}>
-                <Clock size={11} />
-                耗时 <LiveElapsed startTime={r.latestStartTime} endTime={r.latestEndTime} running={isRunningStatus(r.status)} />
-              </div>
-            </div>
-          ) : (
-            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>-</span>
-          ),
-      },
-      {
-        title: '下钻查看',
-        key: 'actions',
-        width: 204,
-        fixed: 'right' as const,
-        align: 'right' as const,
-        render: (_: unknown, r: BatchProgressItem) => (
-          <Space size={4}>
-            {r.latestRunId ? (
-              <>
-                <Button size="small" type={isRunningStatus(r.status) ? 'primary' : 'default'} onClick={() => goMonitor(r)}>
-                  实时监控
-                </Button>
-                {r.pendingDirtyRows > 0 && (
-                  <Button size="small" danger onClick={() => goVerify(r)}>
-                    修异常
-                  </Button>
-                )}
-                <Tooltip title="进入该批次表映射配置">
-                  <Button
-                    size="small"
-                    icon={<Settings2 size={13} strokeWidth={1.75} />}
-                    onClick={() => goConfig(r)}
-                  />
-                </Tooltip>
-              </>
-            ) : (
-              <Button
-                size="small"
-                type="primary"
-                icon={<Settings2 size={13} strokeWidth={1.75} />}
-                onClick={() => goConfig(r)}
-              >
-                去配置
-              </Button>
-            )}
-          </Space>
-        ),
-      },
-    ],
-    [getBatchHref, goConfig, goMonitor, goVerify]
-  );
-
-  const flatTableColumns = useMemo(
-    () => [
-      {
-        title: '所属业务模块',
-        key: 'module',
-        width: 164,
-        render: (_: unknown, r: BatchProgressItem) => renderModuleBadge(r),
-      },
-      ...sharedBatchColumns,
-    ],
-    [renderModuleBadge, sharedBatchColumns]
-  );
-
-  const groupedBatchColumns = useMemo(
-    () => [
-      {
-        title: '批次序',
-        key: 'sortOrder',
-        width: 74,
-        render: (_: unknown, r: BatchProgressItem, idx: number) => {
-          const order = r.sortOrder && r.sortOrder > 0 ? r.sortOrder : idx + 1;
-          return <span className="workspace-batch-order-pill mono">#{order}</span>;
-        },
-      },
-      ...sharedBatchColumns,
-    ],
-    [sharedBatchColumns]
-  );
-
-  const moduleSelectOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: React.ReactNode }> = [
-      {
-        value: 'ALL',
-        label: (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span>全部业务模块</span>
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
-              ({allItems.length})
-            </span>
-          </span>
-        ),
-      },
-    ];
-    for (const m of sortedModules) {
-      const color = getModuleColorMeta(m.colorTone);
-      const cnt = moduleBatchCountMap.get(m.id) ?? 0;
-      opts.push({
-        value: m.id,
-        label: (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span className="mod-color-dot" style={{ background: color.hex }} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 140 }}>
-              {m.name}
-            </span>
-            <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
-              ({cnt})
-            </span>
-          </span>
-        ),
+    }
+    if (moduleFilter !== 'ALL') {
+      const dom = domainBuckets.find((d) => d.key === moduleFilter);
+      chips.push({
+        key: 'mod',
+        label: `业务域：${dom ? dom.name : moduleFilter}`,
+        onClear: () => setModuleFilter('ALL'),
       });
     }
-    const ungroupedCnt = moduleBatchCountMap.get(UNGROUPED_KEY) ?? 0;
-    opts.push({
-      value: UNGROUPED_KEY,
-      label: (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <span className="mod-color-dot" style={{ background: 'var(--text-subtle)' }} />
-          <span>未分组</span>
-          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
-            ({ungroupedCnt})
-          </span>
-        </span>
-      ),
-    });
-    return opts;
-  }, [allItems.length, moduleBatchCountMap, sortedModules]);
+    if (batchFocusId) {
+      const b = allItems.find((i) => i.projectId === batchFocusId);
+      chips.push({
+        key: 'batch',
+        label: `聚焦批次：${b?.projectCode || batchFocusId}`,
+        onClear: () => setBatchFocusId(null),
+      });
+    }
+    if (bucketFilter !== 'ALL') {
+      chips.push({
+        key: 'bucket',
+        label: `状态：${BUCKET_LABELS[bucketFilter]}`,
+        onClear: () => setBucketFilter('ALL'),
+      });
+    }
+    if (keyword.trim()) {
+      chips.push({
+        key: 'kw',
+        label: `搜索：“${keyword.trim()}”`,
+        onClear: () => setKeyword(''),
+      });
+    }
+    return chips;
+  }, [stageFilter, governanceStages, moduleFilter, domainBuckets, batchFocusId, allItems, bucketFilter, keyword]);
 
-  return (
-    <div>
-      <PageHeader
-        title="迁移总览监控"
-        subtitle="支持按业务模块聚合汇报各波次迁移推进，也可随时切换平铺视图快速定位异常批次；点击任意批次可下钻实时详情"
-        extra={
-          <Space size={10} wrap>
-            <span
+  // Sortable High-Density Table Columns
+  const tableColumns = useMemo<ColumnsType<BatchProgressItem>>(
+    () => [
+      {
+        title: '业务域 / 批次名称',
+        key: 'name',
+        width: 300,
+        render: (_, r) => (
+          <div style={{ minWidth: 0 }}>
+            <div
               style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '4px 10px',
-                borderRadius: 999,
-                background: 'var(--bg-surface)',
-                border: '1px solid var(--border-default)',
-                fontSize: 'var(--fs-xs)',
-                color: 'var(--text-secondary)',
+                fontWeight: 600,
+                color: 'var(--text-primary)',
+                fontSize: 'var(--fs-sm)',
+                cursor: 'pointer',
               }}
+              onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
             >
-              <span
-                className={`geist-pill-dot${autoRefresh && hasRunning ? ' is-pulse' : ''}`}
-                style={{ color: autoRefresh ? (hasRunning ? 'var(--status-blue)' : 'var(--status-green)') : 'var(--text-subtle)' }}
-              />
-              <span>{hasRunning ? '自动刷新 4s' : '自动巡检 15s'}</span>
-              <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
-              {lastRefreshedAt && (
-                <span className="mono" style={{ color: 'var(--text-muted)', marginLeft: 2 }}>
-                  {lastRefreshedAt}
-                </span>
-              )}
-            </span>
-            <Button
-              icon={<RefreshCw size={14} strokeWidth={1.8} className={refreshing ? 'spin' : undefined} />}
-              onClick={() => void fetchOverview(false)}
-              loading={refreshing}
-            >
-              刷新
-            </Button>
-            <Button
-              type="primary"
-              icon={<FolderKanban size={14} strokeWidth={1.8} />}
-              onClick={() => navigate('/projects')}
-            >
-              迁移批次管理
-            </Button>
-          </Space>
-        }
-      />
-
-      {loading && !data ? (
-        <div
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 12,
-            padding: 96,
-          }}
-        >
-          <Spin size="large" />
-          <span style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)' }}>
-            正在汇总各业务模块与迁移批次进度...
-          </span>
-        </div>
-      ) : (
-        <>
-          {/* 4-Card KPI Summary (compact + clickable quick status filter + embedded 6px progress bar) */}
-          <div className="geist-kpi-grid is-compact">
-            <div
-              role="button"
-              tabIndex={0}
-              className={`overview-kpi-clickable${statusFilter === 'ALL' ? '' : ''}`}
-              aria-label="点击查看全部迁移批次"
-              onClick={() => toggleKpiStatusFilter('ALL')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  toggleKpiStatusFilter('ALL');
-                }
-              }}
-            >
-              <KpiCard
-                label="迁移批次推进"
-                value={`${summary?.completedBatches ?? 0} / ${summary?.totalBatches ?? 0}`}
-                sub={
-                  moduleProgressStats.totalModules > 0 ? (
-                    <Tooltip
-                      title={`共 ${moduleProgressStats.totalModules} 个业务模块（${moduleProgressStats.completedModules} 个已全完成）· 批次：执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}（点击重置状态筛选查看全部）`}
-                    >
-                      <span style={kpiSubEllipsisStyle}>
-                        共 {moduleProgressStats.totalModules} 模块 · {moduleProgressStats.completedModules} 已全完成
-                      </span>
-                    </Tooltip>
-                  ) : (
-                    <Tooltip
-                      title={`执行中 ${globalStatusCounts.running} · 有异常 ${globalStatusCounts.warning} · 未开始 ${globalStatusCounts.notStarted}（点击重置状态筛选查看全部）`}
-                    >
-                      <span style={kpiSubEllipsisStyle}>
-                        执行中 {globalStatusCounts.running} · 异常 {globalStatusCounts.warning} · 未开始 {globalStatusCounts.notStarted}
-                      </span>
-                    </Tooltip>
-                  )
-                }
-                valueTone={
-                  globalStatusCounts.running > 0
-                    ? 'blue'
-                    : warningBatchCount > 0
-                      ? 'amber'
-                      : (summary?.completedBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches
-                        ? 'green'
-                        : 'default'
-                }
-                icon={<FolderKanban size={14} strokeWidth={1.8} />}
-              />
+              {r.projectName}
             </div>
-
             <div
-              role="button"
-              tabIndex={0}
-              className={`overview-kpi-clickable${statusFilter === 'SUCCESS' ? ' is-filter-active' : ''}`}
-              aria-label="点击快捷筛选已完成批次"
-              onClick={() => toggleKpiStatusFilter('SUCCESS')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  toggleKpiStatusFilter('SUCCESS');
-                }
-              }}
+              className="mono"
+              style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginTop: 2 }}
             >
-              <KpiCard
-                label="映射任务总进度"
-                value={`${summary?.completedJobs ?? 0} / ${summary?.totalEnabledJobs ?? 0}`}
-                sub={
-                  <div>
-                    <Tooltip
-                      title={`总体任务完成率 ${summary?.overallProgressPct ?? 0}%（已启用 ${summary?.totalEnabledJobs ?? 0} / 共配置 ${summary?.totalJobs ?? 0} 个任务）· 点击快捷筛选已完成批次`}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                        <span style={kpiSubEllipsisStyle}>
-                          完成率 {summary?.overallProgressPct ?? 0}% · 共 {summary?.totalJobs ?? 0} 任务
-                        </span>
-                        {summary?.hasRunning ? (
-                          <span className="mono" style={{ color: 'var(--status-blue-text)', fontWeight: 600, flexShrink: 0 }}>
-                            {globalStatusCounts.running} 批运行
-                          </span>
-                        ) : (summary?.totalBatches ?? 0) > 0 && summary?.completedBatches === summary?.totalBatches ? (
-                          <span style={{ color: 'var(--status-green-text)', fontWeight: 600, flexShrink: 0 }}>
-                            全部完成
-                          </span>
-                        ) : null}
-                      </div>
-                    </Tooltip>
-                    <div
-                      className="overview-kpi-progress-track"
-                      aria-label={`项目整体迁移进度 ${summary?.overallProgressPct ?? 0}%`}
-                    >
-                      <div
-                        className="overview-kpi-progress-fill"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, summary?.overallProgressPct ?? 0))}%`,
-                          background: overallStrokeColor,
-                        }}
-                      />
-                    </div>
-                  </div>
-                }
-                valueTone={
-                  (summary?.overallProgressPct ?? 0) >= 100 && (summary?.totalEnabledJobs ?? 0) > 0
-                    ? 'green'
-                    : summary?.hasRunning
-                      ? 'blue'
-                      : 'default'
-                }
-                icon={<Activity size={14} strokeWidth={1.8} />}
-              />
-            </div>
-
-            <div
-              role="button"
-              tabIndex={0}
-              className={`overview-kpi-clickable${statusFilter === 'RUNNING' ? ' is-filter-active' : ''}`}
-              aria-label="点击快捷筛选执行中批次"
-              onClick={() => toggleKpiStatusFilter('RUNNING')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  toggleKpiStatusFilter('RUNNING');
-                }
-              }}
-            >
-              <KpiCard
-                label="最新一轮写入行数"
-                value={formatRows(summary?.totalWriteRows)}
-                sub={
-                  summary?.hasRunning && (summary?.totalCurrentTps ?? 0) > 0 ? (
-                    <Tooltip
-                      title={`实时总速率 ${Math.round(summary.totalCurrentTps).toLocaleString()} rows/s · 读 ${formatRows(summary.totalReadRows)} 行（点击快捷筛选执行中批次）`}
-                    >
-                      <span style={kpiSubEllipsisStyle}>
-                        {Math.round(summary.totalCurrentTps).toLocaleString()}/s · 读 {formatRows(summary.totalReadRows)}
-                      </span>
-                    </Tooltip>
-                  ) : (
-                    <Tooltip
-                      title={`累计读出 ${formatRows(summary?.totalReadRows)} 行 · 活跃批次历史共执行 ${summary?.totalRunCount ?? 0} 轮（点击快捷筛选执行中批次）`}
-                    >
-                      <span style={kpiSubEllipsisStyle}>
-                        读 {formatRows(summary?.totalReadRows)} 行 · 共 {summary?.totalRunCount ?? 0} 轮
-                      </span>
-                    </Tooltip>
-                  )
-                }
-                valueTone={summary?.hasRunning ? 'blue' : 'default'}
-                icon={<Zap size={14} strokeWidth={1.8} />}
-              />
-            </div>
-
-            <div
-              role="button"
-              tabIndex={0}
-              className={`overview-kpi-clickable${statusFilter === 'WARNING' ? ' is-filter-active' : ''}`}
-              aria-label="点击快捷筛选有异常批次"
-              onClick={() => toggleKpiStatusFilter('WARNING')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  toggleKpiStatusFilter('WARNING');
-                }
-              }}
-            >
-              <KpiCard
-                label="待修复异常记录"
-                value={formatRows(summary?.totalPendingDirtyRows)}
-                sub={
-                  warningBatchCount > 0 || (summary?.totalPendingDirtyRows ?? 0) > 0 ? (
-                    <Tooltip
-                      title={`涉及 ${warningBatchCount} 个异常/待修复批次 · 最新一轮累计异常 ${formatRows(summary?.totalDirtyRows)} 条（点击快捷筛选有异常批次）`}
-                    >
-                      <span style={kpiSubEllipsisStyle}>
-                        {warningBatchCount} 个异常批 · 累计异常 {formatRows(summary?.totalDirtyRows)}
-                      </span>
-                    </Tooltip>
-                  ) : (
-                    <Tooltip title="各批次最新一轮均无待修复脏数据（点击快捷筛选异常批次）">
-                      <span style={kpiSubEllipsisStyle}>各批次最新一轮无待修复异常</span>
-                    </Tooltip>
-                  )
-                }
-                valueTone={(summary?.totalPendingDirtyRows ?? 0) > 0 || warningBatchCount > 0 ? 'red' : 'green'}
-                icon={<AlertTriangle size={14} strokeWidth={1.8} />}
-              />
+              {r.moduleName || '未分组'} · {r.projectCode}
             </div>
           </div>
+        ),
+      },
+      {
+        title: '表重构 / 形态',
+        key: 'assets',
+        width: 170,
+        render: (_, r) => (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
+              {r.mappedSourceTables ?? 0}→{r.mappedTargetTables ?? 0} 表
+            </span>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {(r.patterns ?? []).slice(0, 3).map((pt) => (
+                <span key={pt} className="ov5-pattern-chip mono">
+                  {pt}
+                </span>
+              ))}
+            </div>
+          </div>
+        ),
+      },
+      {
+        title: '迁移进度',
+        key: 'progress',
+        width: 175,
+        sorter: (a, b) => (a.progressPct ?? 0) - (b.progressPct ?? 0),
+        render: (_, r) => {
+          const bk = classifyBucket(r);
+          const { total, done } = getEffectiveTaskCounts(r);
+          const barColor =
+            bk === 'BLOCKED'
+              ? 'var(--status-red)'
+              : bk === 'RUNNING'
+                ? 'var(--status-blue)'
+                : bk === 'DONE_WITH_DIRTY'
+                  ? 'var(--status-amber)'
+                  : bk === 'CLEAN_DONE'
+                    ? 'var(--status-green)'
+                    : '#cbd5e1';
+          return (
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div
+                  style={{
+                    flex: 1,
+                    height: 6,
+                    borderRadius: 999,
+                    background: 'var(--bg-subtle)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div style={{ width: `${r.progressPct ?? 0}%`, height: '100%', background: barColor }} />
+                </div>
+                <span className="mono" style={{ fontWeight: 700, fontSize: 'var(--fs-xs)', width: 34, textAlign: 'right' }}>
+                  {r.progressPct ?? 0}%
+                </span>
+              </div>
+              <div className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', marginTop: 3 }}>
+                {done}/{total} 任务 ·{' '}
+                <LiveElapsed startTime={r.latestStartTime} endTime={r.latestEndTime} running={bk === 'RUNNING'} />
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        title: '写入 / 读取行数',
+        key: 'rows',
+        align: 'right',
+        width: 165,
+        sorter: (a, b) => (a.writeRows ?? 0) - (b.writeRows ?? 0),
+        render: (_, r) => (
+          <div className="mono" style={{ textAlign: 'right' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, justifyContent: 'flex-end' }}>
+              <strong style={{ color: 'var(--text-primary)', fontSize: 'var(--fs-xs)' }}>
+                {formatRows(r.writeRows)}
+              </strong>
+              <RatioPill read={r.readRows} write={r.writeRows} compact />
+            </div>
+            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>读 {formatRows(r.readRows)}</div>
+          </div>
+        ),
+      },
+      {
+        title: '脏行 / 待审',
+        key: 'risk',
+        align: 'right',
+        width: 110,
+        sorter: (a, b) => (a.pendingDirtyRows ?? 0) - (b.pendingDirtyRows ?? 0),
+        render: (_, r) => (
+          <div className="mono" style={{ fontSize: 'var(--fs-xs)' }}>
+            <span
+              style={{
+                fontWeight: 700,
+                color: (r.pendingDirtyRows ?? 0) > 0 ? 'var(--status-amber-text)' : 'var(--text-subtle)',
+              }}
+            >
+              {r.pendingDirtyRows ?? 0}脏
+            </span>
+            <span style={{ color: 'var(--border-strong)', margin: '0 4px' }}>/</span>
+            <span
+              style={{
+                fontWeight: (r.pendingReviewFields ?? 0) > 0 ? 600 : 400,
+                color: (r.pendingReviewFields ?? 0) > 0 ? 'var(--brand-text)' : 'var(--text-subtle)',
+              }}
+            >
+              {r.pendingReviewFields ?? 0}审
+            </span>
+          </div>
+        ),
+      },
+      {
+        title: '状态 / 核验',
+        key: 'status',
+        width: 175,
+        render: (_, r) => (
+          <Space size={6} wrap>
+            {renderBatchStatus(r)}
+            {r.verifyStatus === 'PASSED' && (
+              <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-green-text)', fontWeight: 600 }}>
+                已核验
+              </span>
+            )}
+            {r.verifyStatus === 'DIFF' && (
+              <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--status-amber-text)', fontWeight: 600 }}>
+                核验差异
+              </span>
+            )}
+          </Space>
+        ),
+      },
+      {
+        title: '操作',
+        key: 'actions',
+        align: 'right',
+        width: 185,
+        render: (_, r) => (
+          <Space size={4}>
+            {(r.pendingDirtyRows ?? 0) > 0 && (
+              <Button
+                size="small"
+                danger
+                type="text"
+                icon={<Wrench size={13} strokeWidth={1.85} />}
+                onClick={() => goVerify(r)}
+              >
+                修异常
+              </Button>
+            )}
+            <Button
+              size="small"
+              type="text"
+              icon={<Activity size={13} strokeWidth={1.85} />}
+              onClick={() => goMonitor(r)}
+            >
+              监控
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              icon={<Settings2 size={13} strokeWidth={1.85} />}
+              onClick={() => goConfig(r)}
+            >
+              配置
+            </Button>
+          </Space>
+        ),
+      },
+    ],
+    [goConfig, goMonitor, goVerify]
+  );
 
-          {/* Merged Single-Line Filter + View Switcher Card */}
-          <Card size="small" styles={{ body: { padding: '12px 14px' } }}>
-            <div className="overview-merged-toolbar">
-              <div className="overview-merged-toolbar-left">
-                <Select
+  if (loading && !data) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 360 }}>
+        <Spin size="large" tip="正在加载迁移总览..." />
+      </div>
+    );
+  }
+
+  const totalBatches = summary?.totalBatches ?? allItems.length;
+  const completedModules = summary?.completedModules ?? 0;
+  const totalModules = summary?.totalModules ?? sortedModules.length;
+  const overallPct = summary?.overallProgressPct ?? 0;
+  const totalRead = summary?.totalReadRows ?? 0;
+  const totalWrite = summary?.totalWriteRows ?? 0;
+  const totalPendingDirty = summary?.totalPendingDirtyRows ?? 0;
+  const totalPendingReviews = summary?.pendingReviewFields ?? 0;
+  const totalTps = summary?.totalCurrentTps ?? 0;
+
+  const domainGridClass =
+    domainBuckets.length <= 1 ? 'ov5-domain-grid is-cols-1' : domainBuckets.length === 2 ? 'ov5-domain-grid is-cols-2' : 'ov5-domain-grid';
+
+  return (
+    <div className={`ov5-root${presentationMode ? ' is-presentation' : ''}`}>
+      <div className="ov5-inner">
+        {/* ================================================================
+            COMPACT HEADER + INLINE 1-TO-1 ARCHITECTURE CREST
+            ================================================================ */}
+        <div className="ov5-header">
+          <div className="ov5-header-left">
+            <h1 className="ov5-title">迁移总览监控</h1>
+
+            {summary?.primarySourceDbType && summary?.primaryTargetDbType && (
+              <Tooltip
+                title={`主迁移链路：${summary.primarySourceDsName || summary.primarySourceDbType} (${
+                  summary.primarySourceSchema || '-'
+                }) → ${summary.primaryTargetDsName || summary.primaryTargetDbType} (${
+                  summary.primaryTargetSchema || '-'
+                })`}
+              >
+                <div className="ov5-arch-crest">
+                  <span className="ov5-arch-tag is-src mono">{summary.primarySourceDbType}</span>
+                  <span className="ov5-arch-schema mono">{summary.primarySourceSchema || '-'}</span>
+                  {(summary.distinctSourceSchemaCount ?? 0) > 1 && (
+                    <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-2xs)' }}>
+                      +{(summary.distinctSourceSchemaCount ?? 1) - 1}
+                    </span>
+                  )}
+                  <ArrowRight size={13} strokeWidth={2} style={{ color: 'var(--brand-primary)', flexShrink: 0 }} />
+                  <span className="ov5-arch-tag is-tgt mono">{summary.primaryTargetDbType}</span>
+                  <span className="ov5-arch-schema mono">{summary.primaryTargetSchema || '-'}</span>
+                  {(summary.distinctTargetSchemaCount ?? 0) > 1 && (
+                    <span className="mono" style={{ color: 'var(--text-subtle)', fontSize: 'var(--fs-2xs)' }}>
+                      +{(summary.distinctTargetSchemaCount ?? 1) - 1}
+                    </span>
+                  )}
+                </div>
+              </Tooltip>
+            )}
+
+            {metrics.bRunning > 0 ? (
+              <StatusPill tone="blue" dot pulse>
+                {metrics.bRunning} 批运行 · <span className="mono">{Math.round(totalTps).toLocaleString()} 行/s</span>
+              </StatusPill>
+            ) : metrics.bBlocked > 0 ? (
+              <StatusPill tone="red" dot>
+                {metrics.bBlocked} 批次存在阻塞
+              </StatusPill>
+            ) : totalBatches > 0 ? (
+              <StatusPill tone="green" dot>
+                全盘平稳 · {overallPct}%
+              </StatusPill>
+            ) : null}
+          </div>
+
+          <div className="ov5-header-right">
+            {!presentationMode ? (
+              <>
+                <div className="ov5-refresh-pill">
+                  <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
+                  <span>自动刷新 {autoRefresh ? (hasRunning ? '4s' : '15s') : '已停'}</span>
+                  {lastRefreshedAt && (
+                    <span className="mono" style={{ color: 'var(--text-subtle)' }}>
+                      {lastRefreshedAt}
+                    </span>
+                  )}
+                </div>
+                <Button
                   size="small"
-                  value={moduleFilter}
-                  onChange={setModuleFilter}
-                  style={{ minWidth: 168 }}
-                  popupMatchSelectWidth={false}
-                  options={moduleSelectOptions}
-                />
-                <Segmented
+                  icon={<RefreshCw size={13} strokeWidth={1.85} className={refreshing ? 'spin-icon' : undefined} />}
+                  loading={refreshing}
+                  onClick={() => void fetchOverview(false)}
+                >
+                  刷新
+                </Button>
+                <Button
                   size="small"
-                  value={statusFilter}
-                  onChange={(v) => setStatusFilter(v as typeof statusFilter)}
-                  options={[
-                    { label: `全部 (${moduleScopedItems.length})`, value: 'ALL' },
-                    { label: `执行中 (${statusCounts.running})`, value: 'RUNNING' },
-                    { label: `已完成 (${statusCounts.success})`, value: 'SUCCESS' },
-                    { label: `有异常 (${statusCounts.warning})`, value: 'WARNING' },
-                    { label: `未开始 (${statusCounts.notStarted})`, value: 'NOT_STARTED' },
-                  ]}
-                />
-                <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-                  {viewMode === 'grouped'
-                    ? `${moduleGroups.length} 组 · ${filteredItems.length}/${allItems.length} 批`
-                    : `${filteredItems.length}/${allItems.length} 批`}
+                  type="primary"
+                  icon={<Monitor size={13} strokeWidth={1.85} />}
+                  onClick={() => setPresentationMode(true)}
+                >
+                  汇报模式
+                </Button>
+                <Button
+                  size="small"
+                  icon={<FolderKanban size={13} strokeWidth={1.85} />}
+                  onClick={() => navigate('/projects')}
+                >
+                  批次管理
+                </Button>
+              </>
+            ) : (
+              <>
+                <StatusPill tone="blue" mono>
+                  汇报演示态 · 1-3 切透镜 · Esc 退出
+                </StatusPill>
+                <Button
+                  size="small"
+                  icon={<RefreshCw size={13} strokeWidth={1.85} />}
+                  loading={refreshing}
+                  onClick={() => void fetchOverview(false)}
+                >
+                  刷新数据
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<X size={13} strokeWidth={2} />}
+                  onClick={() => setPresentationMode(false)}
+                >
+                  退出汇报
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {totalBatches === 0 ? (
+          <div className="ov5-card" style={{ padding: '48px 24px', textAlign: 'center' }}>
+            <Empty
+              description={
+                <span style={{ color: 'var(--text-muted)', fontSize: 'var(--fs-sm)' }}>
+                  尚未创建迁移批次，前往「迁移批次管理」新建首个迁移项目后即可在此查看全流程治理总览
+                </span>
+              }
+            >
+              <Button type="primary" onClick={() => navigate('/projects')}>
+                前往创建迁移批次
+              </Button>
+            </Empty>
+          </div>
+        ) : (
+          <>
+            {/* ================================================================
+                ROW 1: STRICT 5-BUCKET TASK-WEIGHTED PROGRESS HERO
+                ================================================================ */}
+            <div className="ov5-card">
+              <div className="ov5-hero-grid">
+                <div className="ov5-hero-progress">
+                  <div className="ov5-hero-top">
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+                      <span className="ov5-hero-pct mono">{overallPct}%</span>
+                      <span style={{ fontSize: 'var(--fs-sm)', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        项目整体迁移进度
+                      </span>
+                      <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-subtle)' }}>
+                        ({summary?.completedJobs ?? 0}/{summary?.totalEnabledJobs ?? 0} 任务 · {totalBatches} 批次)
+                      </span>
+                    </div>
+                    <Tooltip title="进度条严格按 5 种互斥状态所占启用任务数加权统计，总和恒为 100%">
+                      <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)', cursor: 'help' }}>
+                        按任务数加权 · 5态互斥
+                      </span>
+                    </Tooltip>
+                  </div>
+
+                  <div className="ov5-seg-bar">
+                    <div className="ov5-seg-part is-clean" style={{ width: `${metrics.pClean}%` }} />
+                    <div className="ov5-seg-part is-dirty-done" style={{ width: `${metrics.pDirtyDone}%` }} />
+                    <div className="ov5-seg-part is-run-done" style={{ width: `${metrics.pRunDone}%` }} />
+                    <div className="ov5-seg-part is-run-rem" style={{ width: `${metrics.pRunRem}%` }} />
+                    <div className="ov5-seg-part is-blocked" style={{ width: `${metrics.pBlocked}%` }} />
+                  </div>
+
+                  <div className="ov5-bucket-pills">
+                    {(
+                      [
+                        { k: 'CLEAN_DONE' as StatusBucket, dot: 'var(--status-green)', cnt: metrics.bClean },
+                        { k: 'DONE_WITH_DIRTY' as StatusBucket, dot: 'var(--status-amber)', cnt: metrics.bDirtyDone },
+                        { k: 'RUNNING' as StatusBucket, dot: 'var(--status-blue)', cnt: metrics.bRunning },
+                        { k: 'BLOCKED' as StatusBucket, dot: 'var(--status-red)', cnt: metrics.bBlocked },
+                        { k: 'NOT_STARTED' as StatusBucket, dot: '#cbd5e1', cnt: metrics.bNotStarted },
+                      ] as const
+                    ).map((item) => {
+                      const active = bucketFilter === item.k;
+                      return (
+                        <button
+                          key={item.k}
+                          type="button"
+                          className={`ov5-bucket-btn${active ? ' is-active' : ''}`}
+                          onClick={() => {
+                            setBatchFocusId(null);
+                            setBucketFilter(active ? 'ALL' : item.k);
+                          }}
+                        >
+                          <span className="ov5-dot-sq" style={{ background: item.dot }} />
+                          <span>{BUCKET_LABELS[item.k]}</span>
+                          <strong className="mono" style={{ color: 'var(--text-primary)' }}>
+                            {item.cnt}
+                          </strong>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="ov5-hero-kpis">
+                  <div className="ov5-mini-kpi">
+                    <div className="ov5-mini-kpi-head">
+                      <span>业务域完结</span>
+                    </div>
+                    <div className="ov5-mini-kpi-val mono">
+                      {completedModules}
+                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-subtle)' }}>
+                        {' '}
+                        / {totalModules}
+                      </span>
+                    </div>
+                    <div className="ov5-mini-kpi-sub mono">
+                      {summary?.totalMappedSourceTables ?? 0}老表 → {summary?.totalMappedTargetTables ?? 0}新表
+                    </div>
+                  </div>
+
+                  <div className="ov5-mini-kpi">
+                    <div className="ov5-mini-kpi-head">
+                      <span>达标批次</span>
+                    </div>
+                    <div className="ov5-mini-kpi-val mono" style={{ color: 'var(--status-green-text)' }}>
+                      {metrics.bClean + metrics.bDirtyDone}
+                      <span style={{ fontSize: 'var(--fs-xs)', fontWeight: 400, color: 'var(--text-subtle)' }}>
+                        {' '}
+                        / {totalBatches}
+                      </span>
+                    </div>
+                    <div className="ov5-mini-kpi-sub">核验通过 {metrics.verifiedBatches} 批</div>
+                  </div>
+
+                  <div className="ov5-mini-kpi">
+                    <div className="ov5-mini-kpi-head">
+                      <span>累计写入规模</span>
+                      <RatioPill read={totalRead} write={totalWrite} compact />
+                    </div>
+                    <div className="ov5-mini-kpi-val mono" style={{ color: 'var(--brand-text)' }}>
+                      {formatRows(totalWrite)}
+                    </div>
+                    <div className="ov5-mini-kpi-sub mono">源读 {formatRows(totalRead)}</div>
+                  </div>
+
+                  <div
+                    className={`ov5-mini-kpi${
+                      metrics.bBlocked > 0 ? ' is-danger' : totalPendingDirty > 0 ? ' is-warn' : ''
+                    }`}
+                  >
+                    <div className="ov5-mini-kpi-head">
+                      <span
+                        style={{
+                          color:
+                            metrics.bBlocked > 0
+                              ? 'var(--status-red-text)'
+                              : totalPendingDirty > 0
+                                ? 'var(--status-amber-text)'
+                                : undefined,
+                        }}
+                      >
+                        待清零卡点
+                      </span>
+                    </div>
+                    <div
+                      className="ov5-mini-kpi-val mono"
+                      style={{
+                        color:
+                          metrics.bBlocked > 0
+                            ? 'var(--status-red-text)'
+                            : totalPendingDirty > 0
+                              ? 'var(--status-amber-text)'
+                              : 'var(--status-green-text)',
+                      }}
+                    >
+                      {metrics.bBlocked > 0 ? `${metrics.bBlocked}阻 · ` : ''}
+                      {formatRows(totalPendingDirty)}脏
+                    </div>
+                    <div className="ov5-mini-kpi-sub">待审阅 {totalPendingReviews} 列</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* ================================================================
+                ROW 2: 5-STAGE LIFECYCLE GOVERNANCE PIPELINE HORIZON
+                ================================================================ */}
+            <div className="ov5-card">
+              <div className="ov5-section-head">
+                <div className="ov5-section-title-group">
+                  <span className="ov5-accent-bar" />
+                  <span className="ov5-section-title">全项目五关交付治理推进带</span>
+                  <span className="ov5-section-hint">点击任意关卡，联动高亮下方灯阵并筛出对应待办批次</span>
+                </div>
+                {stageFilter ? (
+                  <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setStageFilter(null)}>
+                    取消关卡聚焦
+                  </Button>
+                ) : (
+                  <span className="ov5-section-hint">端到端交付闭环</span>
+                )}
+              </div>
+
+              <div className="ov5-stages-grid">
+                {governanceStages.map((st) => {
+                  const active = stageFilter === st.key;
+                  return (
+                    <button
+                      key={st.key}
+                      type="button"
+                      className={`ov5-stage-card${active ? ' is-active' : ''}`}
+                      onClick={() => {
+                        setBatchFocusId(null);
+                        setStageFilter(active ? null : st.key);
+                      }}
+                    >
+                      <div className="ov5-stage-top">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span className="ov5-stage-step mono">{st.step}</span>
+                          <span className="ov5-stage-name">{st.title}</span>
+                        </div>
+                        <span className="ov5-stage-pct mono" style={{ color: st.textColor }}>
+                          {st.pct}%
+                        </span>
+                      </div>
+                      <div className="ov5-stage-track">
+                        <div className="ov5-stage-fill" style={{ width: `${st.pct}%`, background: st.color }} />
+                      </div>
+                      <div className="ov5-stage-foot">
+                        <span className="ov5-stage-metric mono">{st.metric}</span>
+                        <span className="ov5-stage-sub" title={st.sub}>
+                          {st.sub}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* ================================================================
+                ROW 3: BUSINESS DOMAIN OBSERVATORY + INTERACTIVE BATCH MICRO-TILES
+                ================================================================ */}
+            <div className="ov5-card">
+              <div className="ov5-section-head">
+                <div className="ov5-section-title-group">
+                  <span className="ov5-accent-bar" />
+                  <span className="ov5-section-title">业务域全景矩阵 &amp; 批次状态灯阵</span>
+                  <span className="ov5-section-hint">每个色块对应 1 个迁移批次，悬停透视明细、点击精准聚焦</span>
+                </div>
+
+                <div className="ov5-lens-bar">
+                  {(
+                    [
+                      ['status', '1', '按交付状态'],
+                      ['complexity', '2', '按重构复杂度'],
+                      ['risk', '3', '按风险卡点'],
+                    ] as Array<[TileLens, string, string]>
+                  ).map(([k, num, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`ov5-lens-btn${tileLens === k ? ' is-active' : ''}`}
+                      onClick={() => setTileLens(k)}
+                    >
+                      <span className="mono" style={{ opacity: 0.72 }}>
+                        {num}
+                      </span>
+                      <span>{lbl}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Lens Legend */}
+              <div className="ov5-lens-legend">
+                <div className="ov5-legend-items">
+                  {tileLens === 'status' ? (
+                    <>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-green)' }} />
+                        洁净完成
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-amber)' }} />
+                        完成含脏行
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-blue)' }} />
+                        实时执行中
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-red)' }} />
+                        失败 / 阻塞
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span
+                          className="ov5-legend-swatch"
+                          style={{ background: '#e2e8f0', border: '1px solid #cbd5e1' }}
+                        />
+                        未开始
+                      </span>
+                    </>
+                  ) : tileLens === 'complexity' ? (
+                    <>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-violet)' }} />
+                        高难异构（1:N 纵拆 / M:N / 多层 DAG）
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-blue)' }} />
+                        中度重构（N:1 合表 / 自定义 SQL）
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span
+                          className="ov5-legend-swatch"
+                          style={{ background: '#e2e8f0', border: '1px solid #cbd5e1' }}
+                        />
+                        标准 1:1 清洗平迁
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-red)' }} />
+                        执行失败 / 暂停阻塞
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span className="ov5-legend-swatch" style={{ background: 'var(--status-amber)' }} />
+                        含待修脏行 / 待审阅字段 / 核验差异
+                      </span>
+                      <span className="ov5-legend-item">
+                        <span
+                          className="ov5-legend-swatch"
+                          style={{
+                            background: 'var(--status-green-soft)',
+                            border: '1px solid var(--status-green-border)',
+                          }}
+                        />
+                        零风险绿灯
+                      </span>
+                    </>
+                  )}
+                </div>
+                <span className="mono">
+                  共 {domainBuckets.length} 个业务域 · {totalBatches} 枚批次块
                 </span>
               </div>
 
-              <div className="overview-merged-toolbar-right">
-                <Input
-                  size="small"
-                  allowClear
-                  style={{ width: 204 }}
-                  placeholder="搜索模块 / 批次 / Schema..."
-                  prefix={<Search size={13} color="var(--text-subtle)" />}
-                  value={keyword}
-                  onChange={(e) => setKeyword(e.target.value)}
-                />
-                {(moduleFilter !== 'ALL' || statusFilter !== 'ALL' || keyword.trim() !== '') && (
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      setModuleFilter('ALL');
-                      setStatusFilter('ALL');
-                      setKeyword('');
-                    }}
-                  >
-                    重置
-                  </Button>
-                )}
-                <Segmented
-                  size="small"
-                  value={viewMode}
-                  onChange={(v) => handleViewChange(v as OverviewViewMode)}
-                  options={[
-                    {
-                      value: 'grouped',
-                      label: '分组',
-                      icon: <Layers size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                    {
-                      value: 'table',
-                      label: '表格',
-                      icon: <List size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                    {
-                      value: 'cards',
-                      label: '卡片',
-                      icon: <LayoutGrid size={13} style={{ verticalAlign: '-2px' }} />,
-                    },
-                  ]}
-                />
-                {viewMode === 'grouped' && moduleGroups.length > 0 && (
-                  <Tooltip title={allGroupsExpanded ? '全部收起模块分组' : '全部展开模块分组'}>
+              {/* Domain Observatory Cards */}
+              <div className={domainGridClass}>
+                {domainBuckets.map((dom) => {
+                  const isPlanned = dom.items.length === 0;
+                  const isSelected = moduleFilter === dom.key;
+
+                  if (isPlanned) {
+                    return (
+                      <div
+                        key={dom.key}
+                        className={`ov5-domain-card is-dashed${isSelected ? ' is-selected' : ''}`}
+                      >
+                        <div className="ov5-domain-head-top">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="ov5-domain-name-row">
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 999,
+                                  background: dom.accentColor,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span className="ov5-domain-name">{dom.name}</span>
+                            </div>
+                            <div className="ov5-domain-sub">负责人：{dom.owner}</div>
+                          </div>
+                          <StatusPill tone="neutral">暂未排期</StatusPill>
+                        </div>
+                        <div className="ov5-planned-empty">
+                          尚未新建迁移批次
+                          {!presentationMode && dom.mod && (
+                            <>
+                              {' · '}
+                              <a
+                                style={{ color: 'var(--brand-text)', fontWeight: 500 }}
+                                onClick={() => navigate(`/projects?moduleId=${encodeURIComponent(dom.mod!.id)}`)}
+                              >
+                                去建批次
+                              </a>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={dom.key}
+                      className={`ov5-domain-card${dom.isUngrouped ? ' is-dashed' : ''}${
+                        isSelected ? ' is-selected' : ''
+                      }`}
+                    >
+                      <div
+                        className="ov5-domain-head"
+                        onClick={() => {
+                          setBatchFocusId(null);
+                          setModuleFilter(isSelected ? 'ALL' : dom.key);
+                        }}
+                      >
+                        <div className="ov5-domain-head-top">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="ov5-domain-name-row">
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 999,
+                                  background: dom.accentColor,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span className="ov5-domain-name" title={dom.name}>
+                                {dom.name}
+                              </span>
+                            </div>
+                            <div className="ov5-domain-sub">
+                              <span>{dom.owner}</span>
+                              <span>·</span>
+                              <span className="mono">
+                                {dom.items.length} 批次 / {dom.doneJobs}/{dom.totalJobs} 任务
+                              </span>
+                            </div>
+                          </div>
+                          <span
+                            className="ov5-domain-pct mono"
+                            style={{
+                              color:
+                                dom.blockedCount > 0
+                                  ? 'var(--status-red-text)'
+                                  : dom.pct === 100 && dom.pendingDirty === 0
+                                    ? 'var(--status-green-text)'
+                                    : 'var(--brand-text)',
+                            }}
+                          >
+                            {dom.pct}%
+                          </span>
+                        </div>
+
+                        <div className="ov5-domain-track">
+                          <div className="ov5-seg-part is-clean" style={{ width: `${dom.segClean}%` }} />
+                          <div className="ov5-seg-part is-dirty-done" style={{ width: `${dom.segDirtyDone}%` }} />
+                          <div className="ov5-seg-part is-run-done" style={{ width: `${dom.segRunDone}%` }} />
+                          <div className="ov5-seg-part is-run-rem" style={{ width: `${dom.segRunRem}%` }} />
+                          <div className="ov5-seg-part is-blocked" style={{ width: `${dom.segBlocked}%` }} />
+                        </div>
+                      </div>
+
+                      {/* Interactive Batch Micro-Tiles */}
+                      <div className="ov5-tiles-tray">
+                        {dom.items.map((item) => {
+                          const toneCls = getTileToneClass(item, tileLens);
+                          const focused = batchFocusId === item.projectId;
+                          const dimmed =
+                            (stageFilter !== null && !matchesStageFilter(item, stageFilter)) ||
+                            (bucketFilter !== 'ALL' && classifyBucket(item) !== bucketFilter);
+                          const { total, done } = getEffectiveTaskCounts(item);
+                          return (
+                            <Tooltip
+                              key={item.projectId}
+                              mouseEnterDelay={0.08}
+                              color="#ffffff"
+                              overlayInnerStyle={{
+                                color: 'var(--text-primary)',
+                                border: '1px solid var(--border-default)',
+                                borderRadius: 10,
+                                padding: '10px 12px',
+                                boxShadow: '0 10px 24px rgba(15, 23, 42, 0.12)',
+                              }}
+                              title={
+                                <div className="ov5-tile-tip">
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 8,
+                                      marginBottom: 4,
+                                    }}
+                                  >
+                                    <span className="mono" style={{ color: 'var(--text-subtle)' }}>
+                                      {item.projectCode}
+                                    </span>
+                                    {renderBatchStatus(item)}
+                                  </div>
+                                  <div style={{ fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6 }}>
+                                    {item.projectName}
+                                  </div>
+                                  <div
+                                    style={{
+                                      borderTop: '1px solid var(--border-muted)',
+                                      paddingTop: 6,
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 3,
+                                    }}
+                                  >
+                                    <div className="ov5-tile-tip-row">
+                                      <span style={{ color: 'var(--text-muted)' }}>任务进度</span>
+                                      <strong className="mono">
+                                        {item.progressPct ?? 0}% ({done}/{total})
+                                      </strong>
+                                    </div>
+                                    <div className="ov5-tile-tip-row">
+                                      <span style={{ color: 'var(--text-muted)' }}>表重构</span>
+                                      <strong className="mono">
+                                        {item.mappedSourceTables ?? 0}→{item.mappedTargetTables ?? 0} 表
+                                        {(item.patterns ?? []).length > 0 ? ` (${item.patterns!.join('/')})` : ''}
+                                      </strong>
+                                    </div>
+                                    <div className="ov5-tile-tip-row">
+                                      <span style={{ color: 'var(--text-muted)' }}>读写规模</span>
+                                      <strong className="mono">
+                                        {formatRows(item.readRows)} → {formatRows(item.writeRows)}
+                                      </strong>
+                                    </div>
+                                    <div className="ov5-tile-tip-row">
+                                      <span style={{ color: 'var(--text-muted)' }}>治理项</span>
+                                      <strong className="mono">
+                                        {item.pendingDirtyRows ?? 0}脏 · {item.pendingReviewFields ?? 0}待审 ·{' '}
+                                        {item.verifyStatus === 'PASSED'
+                                          ? '已核验'
+                                          : item.verifyStatus === 'DIFF'
+                                            ? '核验差异'
+                                            : '待核验'}
+                                      </strong>
+                                    </div>
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <button
+                                type="button"
+                                className={`ov5-tile mono ${toneCls}${dom.items.length >= 6 ? ' is-dense' : ''}${
+                                  dimmed ? ' is-dimmed' : ''
+                                }${focused ? ' is-focused' : ''}`}
+                                onClick={() =>
+                                  setBatchFocusId((prev) => (prev === item.projectId ? null : item.projectId))
+                                }
+                              >
+                                {formatCompactShortCode(item.projectCode)}
+                              </button>
+                            </Tooltip>
+                          );
+                        })}
+                      </div>
+
+                      <div className="ov5-domain-foot">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <span className="mono" style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            {dom.srcTables}→{dom.tgtTables}表
+                          </span>
+                          {dom.patterns.map((pt) => (
+                            <span key={pt} className="ov5-pattern-chip mono">
+                              {pt}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span>
+                            写 <strong style={{ color: 'var(--text-primary)' }}>{formatRows(dom.writeRows)}</strong>
+                          </span>
+                          <RatioPill read={dom.readRows} write={dom.writeRows} compact />
+                          {dom.pendingDirty > 0 && (
+                            <strong style={{ color: 'var(--status-amber-text)' }}>{dom.pendingDirty}脏</strong>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* ================================================================
+                ROW 4: FULL PROJECT BATCH WORKSPACE (GROUPED / CARDS / TABLE)
+                ================================================================ */}
+            <div className="ov5-card">
+              <div className="ov5-section-head">
+                <div className="ov5-section-title-group">
+                  <span className="ov5-accent-bar" />
+                  <span className="ov5-section-title">迁移批次进度明细</span>
+                  <StatusPill tone="neutral" mono>
+                    {filteredItems.length} / {allItems.length}
+                  </StatusPill>
+                  {viewMode === 'grouped' && !presentationMode && filteredGroups.length > 1 && (
                     <Button
                       size="small"
+                      type="text"
                       icon={
                         allGroupsExpanded ? (
-                          <ChevronsDownUp size={13} strokeWidth={1.8} />
+                          <ChevronsDownUp size={13} strokeWidth={1.85} />
                         ) : (
-                          <ChevronsUpDown size={13} strokeWidth={1.8} />
+                          <ChevronsUpDown size={13} strokeWidth={1.85} />
                         )
                       }
                       onClick={toggleExpandAllGroups}
                     >
-                      {allGroupsExpanded ? '收起' : '展开'}
+                      {allGroupsExpanded ? '全部折叠' : '全部展开'}
                     </Button>
-                  </Tooltip>
+                  )}
+                </div>
+
+                {!presentationMode && (
+                  <Space size={8} wrap>
+                    <Input
+                      size="small"
+                      allowClear
+                      style={{ width: 240 }}
+                      prefix={<Search size={13} strokeWidth={1.85} style={{ color: 'var(--text-subtle)' }} />}
+                      placeholder="搜索批次 / 编码 / Schema / 形态..."
+                      value={keyword}
+                      onChange={(e) => setKeyword(e.target.value)}
+                    />
+                    <Segmented
+                      size="small"
+                      value={viewMode}
+                      onChange={(v) => handleViewChange(v as OverviewViewMode)}
+                      options={[
+                        {
+                          value: 'grouped',
+                          label: (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <Layers size={13} strokeWidth={1.85} />
+                              按域分组
+                            </span>
+                          ),
+                        },
+                        {
+                          value: 'cards',
+                          label: (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <LayoutGrid size={13} strokeWidth={1.85} />
+                              卡片
+                            </span>
+                          ),
+                        },
+                        {
+                          value: 'table',
+                          label: (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <List size={13} strokeWidth={1.85} />
+                              表格
+                            </span>
+                          ),
+                        },
+                      ]}
+                    />
+                  </Space>
                 )}
               </div>
-            </div>
 
-            {filteredItems.length === 0 ? (
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description={
-                  allItems.length === 0
-                    ? '尚未创建任何迁移批次，请先前往「迁移批次管理」新建'
-                    : '当前筛选条件下暂无迁移批次'
-                }
-              >
-                {allItems.length === 0 && (
-                  <Button type="primary" onClick={() => navigate('/projects')}>
-                    前往迁移批次管理
+              {/* Active Filter Chips */}
+              {activeChips.length > 0 && (
+                <div className="ov5-filter-chips">
+                  <span style={{ color: 'var(--text-subtle)' }}>当前筛选：</span>
+                  {activeChips.map((chip) => (
+                    <span key={chip.key} className="ov5-chip">
+                      <span>{chip.label}</span>
+                      <button type="button" className="ov5-chip-x" onClick={chip.onClear} aria-label="移除筛选">
+                        <X size={12} strokeWidth={2} />
+                      </button>
+                    </span>
+                  ))}
+                  <Button size="small" type="link" style={{ padding: '0 4px', height: 'auto' }} onClick={resetAllFilters}>
+                    重置全部
                   </Button>
-                )}
-              </Empty>
-            ) : viewMode === 'grouped' ? (
-              <div className="overview-module-groups">
-                {moduleGroups.map((g) => {
-                  const isExpanded = !collapsedGroups.has(g.key);
-                  const colorMeta = g.mod ? getModuleColorMeta(g.mod.colorTone) : null;
-                  const accentHex = colorMeta ? colorMeta.hex : 'var(--text-subtle)';
-                  const manageUrl = g.mod
-                    ? `/projects?moduleId=${encodeURIComponent(g.mod.id)}`
-                    : '/projects?moduleId=UNGROUPED';
+                </div>
+              )}
 
-                  return (
-                    <div key={g.key} className="overview-module-card">
-                      {/* Group Summary Header */}
-                      <div
-                        className="overview-module-header"
-                        style={{ borderLeftColor: accentHex }}
-                        role="button"
-                        tabIndex={0}
-                        aria-expanded={isExpanded}
-                        onClick={() => toggleGroupExpand(g.key)}
-                        onKeyDown={(e) => {
-                          if (e.target !== e.currentTarget) return;
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            toggleGroupExpand(g.key);
-                          }
-                        }}
-                      >
-                        <div className="overview-module-header-left">
-                          <ChevronRight
-                            size={15}
-                            strokeWidth={2.2}
-                            className={`overview-module-chevron${isExpanded ? ' is-expanded' : ''}`}
-                          />
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div className="overview-module-title-row">
-                              <span className="overview-module-name">
-                                {g.mod ? g.mod.name : '未分组批次'}
-                              </span>
-                              {g.mod?.moduleCode && (
-                                <span className="overview-module-code mono">{g.mod.moduleCode}</span>
-                              )}
-                              {g.mod?.owner && <StatusPill tone="neutral">{g.mod.owner}</StatusPill>}
-                              {g.runningBatches > 0 && (
-                                <StatusPill tone="blue" dot pulse>
-                                  {g.runningBatches} 批执行中
-                                </StatusPill>
-                              )}
-                              {g.pendingDirtyRows > 0 ? (
-                                <StatusPill tone="red" dot mono>
-                                  待修异常 {formatRows(g.pendingDirtyRows)}
-                                </StatusPill>
-                              ) : g.warningBatches > 0 ? (
-                                <StatusPill tone="amber" dot>
-                                  {g.warningBatches} 批需关注
-                                </StatusPill>
-                              ) : null}
-                            </div>
+              {filteredItems.length === 0 ? (
+                <div
+                  style={{
+                    padding: '32px 16px',
+                    textAlign: 'center',
+                    background: 'var(--bg-group)',
+                    borderRadius: 10,
+                    border: '1px solid var(--border-muted)',
+                  }}
+                >
+                  <div style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', marginBottom: 10 }}>
+                    当前筛选条件下没有匹配的迁移批次
+                  </div>
+                  <Button size="small" type="primary" onClick={resetAllFilters}>
+                    一键清除筛选
+                  </Button>
+                </div>
+              ) : viewMode === 'grouped' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {filteredGroups.map((g) => {
+                    const collapsed = collapsedGroups.has(g.key);
+                    return (
+                      <div key={g.key} className="ov5-group-box">
+                        <div
+                          className={`ov5-group-head${collapsed ? ' is-collapsed' : ''}`}
+                          onClick={() => toggleGroupCollapse(g.key)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                            {collapsed ? (
+                              <ChevronRight size={15} strokeWidth={2} style={{ color: 'var(--text-subtle)' }} />
+                            ) : (
+                              <ChevronDown size={15} strokeWidth={2} style={{ color: 'var(--text-subtle)' }} />
+                            )}
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: 999,
+                                background: g.accentColor,
+                                flexShrink: 0,
+                              }}
+                            />
+                            <strong style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>{g.title}</strong>
+                            <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>· {g.owner}</span>
+                            <StatusPill tone="neutral" mono>
+                              {g.items.length} 批次
+                            </StatusPill>
+                            {g.pendingDirty > 0 && (
+                              <StatusPill tone="amber" mono>
+                                {g.pendingDirty} 脏行
+                              </StatusPill>
+                            )}
                           </div>
-                        </div>
 
-                        <div className="overview-module-metrics">
-                          <div className="overview-module-metric">
-                            <div className="overview-module-metric-label">批次完成</div>
-                            <div className="overview-module-metric-val mono">
-                              {g.completedBatches} / {g.items.length}
-                            </div>
-                          </div>
-                          <div className="overview-module-metric">
-                            <div className="overview-module-metric-label">任务进度</div>
-                            <div className="overview-module-metric-val mono">
-                              {g.finishedJobs} / {g.totalJobs}
-                            </div>
-                          </div>
-                          <div className="overview-module-metric">
-                            <div className="overview-module-metric-label">累计写入</div>
-                            <div className="overview-module-metric-val mono">{formatRows(g.writeRows)}</div>
-                          </div>
-                          <div className="overview-module-progress">
-                            <div className="overview-module-progress-head">
-                              <span>模块总进度</span>
-                              <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                                {g.progressPct}%
-                              </span>
-                            </div>
-                            <div className="overview-module-progress-track">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                              写 {formatRows(g.writeRows)} 行
+                            </span>
+                            <div
+                              style={{
+                                width: 92,
+                                height: 6,
+                                borderRadius: 999,
+                                background: 'var(--bg-surface)',
+                                border: '1px solid var(--border-muted)',
+                                overflow: 'hidden',
+                              }}
+                            >
                               <div
-                                className="overview-module-progress-bar"
                                 style={{
-                                  width: `${g.progressPct}%`,
-                                  background: accentHex,
+                                  width: `${g.pct}%`,
+                                  height: '100%',
+                                  background:
+                                    g.pct === 100 && g.pendingDirty === 0
+                                      ? 'var(--status-green)'
+                                      : g.pct === 100
+                                        ? 'var(--status-amber)'
+                                        : 'var(--brand-primary)',
                                 }}
                               />
                             </div>
-                          </div>
-                          <Tooltip title={`前往「${g.mod ? g.mod.name : '未分组'}」批次管理`}>
-                            <Button
-                              size="small"
-                              icon={<ExternalLink size={12} strokeWidth={1.9} />}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                navigate(manageUrl);
-                              }}
-                            >
-                              管理批次
-                            </Button>
-                          </Tooltip>
-                        </div>
-                      </div>
-
-                      {/* Expanded Batch Rows */}
-                      {isExpanded && (
-                        <div className="overview-module-body">
-                          <Table
-                            rowKey="projectId"
-                            size="small"
-                            columns={groupedBatchColumns}
-                            dataSource={g.items}
-                            pagination={false}
-                            scroll={{ x: 1138 }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : viewMode === 'table' ? (
-              <Table
-                rowKey="projectId"
-                size="small"
-                columns={flatTableColumns}
-                dataSource={filteredItems}
-                pagination={{ pageSize: 15, showSizeChanger: true, showTotal: (t) => `共 ${t} 个迁移批次` }}
-                scroll={{ x: 1246 }}
-              />
-            ) : (
-              <Row gutter={[14, 14]}>
-                {filteredItems.map((item) => {
-                  const running = isRunningStatus(item.status);
-                  const warn = isWarningStatus(item.status);
-                  const stroke = warn
-                    ? GEIST_PROGRESS_TOKENS.red
-                    : running
-                      ? GEIST_PROGRESS_TOKENS.blue
-                      : item.status === 'SUCCESS'
-                        ? GEIST_PROGRESS_TOKENS.green
-                        : GEIST_PROGRESS_TOKENS.muted;
-                  return (
-                    <Col xs={24} lg={12} xl={8} key={item.projectId}>
-                      <div
-                        style={{
-                          background: 'var(--bg-surface)',
-                          border: `1px solid ${
-                            running
-                              ? GEIST_PROGRESS_TOKENS.blueBorder
-                              : warn
-                                ? GEIST_PROGRESS_TOKENS.redBorder
-                                : 'var(--border-default)'
-                          }`,
-                          borderRadius: 10,
-                          padding: 16,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 12,
-                          height: '100%',
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
-                              {renderModuleBadge(item)}
-                            </div>
-                            <a
-                              href={getBatchHref(item)}
-                              onClick={(e) => {
-                                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-                                  e.preventDefault();
-                                  if (item.latestRunId) goMonitor(item);
-                                  else goConfig(item);
-                                }
-                              }}
-                              style={{
-                                fontWeight: 600,
-                                fontSize: 'var(--fs-md)',
-                                color: 'var(--text-primary)',
-                                cursor: 'pointer',
-                                display: 'inline-block',
-                              }}
-                            >
-                              {item.projectName}
-                            </a>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
-                              <span className="code-inline">{item.projectCode}</span>
-                              <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                                {item.sourceDbType || 'SRC'}({item.sourceSchema || '-'}) → {item.targetDbType || 'TGT'}(
-                                {item.targetSchema || '-'})
-                              </span>
-                            </div>
-                          </div>
-                          {renderBatchStatus(item.status)}
-                        </div>
-
-                        <div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                            <span className="mono" style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-secondary)' }}>
-                              任务进度：{item.runFinishedJobs} / {item.runTotalJobs}
-                            </span>
-                            <span className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
-                              {item.progressPct}%
-                            </span>
-                          </div>
-                          <Progress
-                            percent={item.progressPct}
-                            size="small"
-                            showInfo={false}
-                            strokeColor={stroke}
-                            trailColor={GEIST_PROGRESS_TOKENS.trail}
-                            status={running ? 'active' : 'normal'}
-                          />
-                        </div>
-
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                            gap: 8,
-                            padding: '8px 10px',
-                            borderRadius: 8,
-                            background: 'var(--bg-canvas)',
-                            border: '1px solid var(--border-default)',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>最新写入行数</div>
-                            <div className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', marginTop: 2 }}>
-                              {formatRows(item.writeRows)}
-                            </div>
-                          </div>
-                          <div>
-                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                              {running ? '实时速率' : '最近耗时'}
-                            </div>
-                            <div className="mono" style={{ fontWeight: 600, fontSize: 'var(--fs-sm)', marginTop: 2 }}>
-                              {running && item.currentTps > 0 ? (
-                                `${Math.round(item.currentTps).toLocaleString()}/s`
-                              ) : (
-                                <LiveElapsed
-                                  startTime={item.latestStartTime}
-                                  endTime={item.latestEndTime}
-                                  running={running}
-                                />
-                              )}
-                            </div>
-                          </div>
-                          <div>
-                            <div style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>待修异常</div>
-                            <div
-                              className="mono"
-                              style={{
-                                fontWeight: 600,
-                                fontSize: 'var(--fs-sm)',
-                                marginTop: 2,
-                                color: item.pendingDirtyRows > 0 ? 'var(--status-red)' : 'var(--text-primary)',
-                              }}
-                            >
-                              {formatRows(item.pendingDirtyRows)}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: 8,
-                            marginTop: 'auto',
-                            paddingTop: 8,
-                            borderTop: '1px solid var(--border-default)',
-                          }}
-                        >
-                          <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-muted)' }}>
-                            {item.latestRunNo ? `最近执行：${item.latestRunNo}` : '尚未发起执行'}
-                          </span>
-                          <Space size={6}>
-                            {item.latestRunId ? (
-                              <>
-                                <Button
-                                  size="small"
-                                  type={running ? 'primary' : 'default'}
-                                  onClick={() => goMonitor(item)}
-                                >
-                                  实时监控
-                                </Button>
-                                {item.pendingDirtyRows > 0 && (
-                                  <Button size="small" danger icon={<Wrench size={12} />} onClick={() => goVerify(item)}>
-                                    修异常
-                                  </Button>
-                                )}
-                                <Tooltip title="进入该批次表映射配置">
-                                  <Button
-                                    size="small"
-                                    icon={<Settings2 size={13} strokeWidth={1.75} />}
-                                    onClick={() => goConfig(item)}
-                                  >
-                                    配置
-                                  </Button>
-                                </Tooltip>
-                              </>
-                            ) : (
+                            <strong className="mono" style={{ fontSize: 'var(--fs-xs)', width: 36, textAlign: 'right' }}>
+                              {g.pct}%
+                            </strong>
+                            {!presentationMode && !g.isUngrouped && (
                               <Button
                                 size="small"
-                                type="primary"
-                                icon={<Settings2 size={13} strokeWidth={1.75} />}
-                                onClick={() => goConfig(item)}
+                                type="link"
+                                style={{ padding: 0, height: 'auto', fontSize: 'var(--fs-xs)' }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigate(`/projects?moduleId=${encodeURIComponent(g.key)}`);
+                                }}
                               >
-                                去配置
+                                管理本域
                               </Button>
                             )}
-                          </Space>
+                          </div>
+                        </div>
+
+                        {!collapsed && (
+                          <div>
+                            {g.items.map((r) => {
+                              const bk = classifyBucket(r);
+                              const { total, done } = getEffectiveTaskCounts(r);
+                              const barColor =
+                                bk === 'BLOCKED'
+                                  ? 'var(--status-red)'
+                                  : bk === 'RUNNING'
+                                    ? 'var(--status-blue)'
+                                    : bk === 'DONE_WITH_DIRTY'
+                                      ? 'var(--status-amber)'
+                                      : bk === 'CLEAN_DONE'
+                                        ? 'var(--status-green)'
+                                        : '#cbd5e1';
+                              return (
+                                <div key={r.projectId} className="ov5-batch-row">
+                                  <div style={{ minWidth: 0 }}>
+                                    <div
+                                      style={{
+                                        fontWeight: 600,
+                                        fontSize: 'var(--fs-sm)',
+                                        color: 'var(--text-primary)',
+                                        cursor: 'pointer',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={r.projectName}
+                                      onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
+                                    >
+                                      {r.projectName}
+                                    </div>
+                                    <div
+                                      className="mono"
+                                      style={{
+                                        marginTop: 4,
+                                        fontSize: 'var(--fs-2xs)',
+                                        color: 'var(--text-subtle)',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 6,
+                                        flexWrap: 'wrap',
+                                      }}
+                                    >
+                                      <span>{r.projectCode}</span>
+                                      <span>·</span>
+                                      <span>
+                                        {r.mappedSourceTables ?? 0}→{r.mappedTargetTables ?? 0}表
+                                      </span>
+                                      {(r.patterns ?? []).slice(0, 3).map((pt) => (
+                                        <span key={pt} className="ov5-pattern-chip">
+                                          {pt}
+                                        </span>
+                                      ))}
+                                      {(r.pendingReviewFields ?? 0) > 0 && (
+                                        <span
+                                          style={{
+                                            padding: '0 5px',
+                                            borderRadius: 4,
+                                            background: 'var(--status-amber-soft)',
+                                            border: '1px solid var(--status-amber-border)',
+                                            color: 'var(--status-amber-text)',
+                                          }}
+                                        >
+                                          待审 {r.pendingReviewFields}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                      <div
+                                        style={{
+                                          flex: 1,
+                                          height: 7,
+                                          borderRadius: 999,
+                                          background: 'var(--bg-subtle)',
+                                          overflow: 'hidden',
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            width: `${r.progressPct ?? 0}%`,
+                                            height: '100%',
+                                            background: barColor,
+                                            borderRadius: 999,
+                                          }}
+                                        />
+                                      </div>
+                                      <strong
+                                        className="mono"
+                                        style={{ fontSize: 'var(--fs-xs)', width: 34, textAlign: 'right' }}
+                                      >
+                                        {r.progressPct ?? 0}%
+                                      </strong>
+                                      <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                                        {done}/{total}
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: 8,
+                                      flexWrap: 'wrap',
+                                      fontSize: 'var(--fs-xs)',
+                                    }}
+                                  >
+                                    <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                                      写 <strong style={{ color: 'var(--text-primary)' }}>{formatRows(r.writeRows)}</strong>
+                                    </span>
+                                    <RatioPill read={r.readRows} write={r.writeRows} compact />
+                                    {renderBatchStatus(r)}
+                                    {r.verifyStatus === 'PASSED' && (
+                                      <Tooltip title="一致性核验已通过">
+                                        <CheckCircle2 size={14} strokeWidth={2} style={{ color: 'var(--status-green)' }} />
+                                      </Tooltip>
+                                    )}
+                                    <span style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                                      <LiveElapsed
+                                        startTime={r.latestStartTime}
+                                        endTime={r.latestEndTime}
+                                        running={bk === 'RUNNING'}
+                                      />
+                                    </span>
+                                  </div>
+
+                                  {!presentationMode && (
+                                    <Space size={4}>
+                                      {(r.pendingDirtyRows ?? 0) > 0 && (
+                                        <Button
+                                          size="small"
+                                          danger
+                                          icon={<Wrench size={12} strokeWidth={1.85} />}
+                                          onClick={() => goVerify(r)}
+                                        >
+                                          修异常
+                                        </Button>
+                                      )}
+                                      <Button
+                                        size="small"
+                                        icon={<Activity size={12} strokeWidth={1.85} />}
+                                        onClick={() => goMonitor(r)}
+                                      >
+                                        监控
+                                      </Button>
+                                      <Button
+                                        size="small"
+                                        icon={<Settings2 size={12} strokeWidth={1.85} />}
+                                        onClick={() => goConfig(r)}
+                                      >
+                                        配置
+                                      </Button>
+                                    </Space>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : viewMode === 'cards' ? (
+                <div className="ov5-batch-cards-grid">
+                  {filteredItems.map((r) => {
+                    const bk = classifyBucket(r);
+                    const { total, done } = getEffectiveTaskCounts(r);
+                    const barColor =
+                      bk === 'BLOCKED'
+                        ? 'var(--status-red)'
+                        : bk === 'RUNNING'
+                          ? 'var(--status-blue)'
+                          : bk === 'DONE_WITH_DIRTY'
+                            ? 'var(--status-amber)'
+                            : bk === 'CLEAN_DONE'
+                              ? 'var(--status-green)'
+                              : '#cbd5e1';
+                    return (
+                      <div key={r.projectId} className="ov5-batch-card">
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span
+                                  style={{
+                                    padding: '1px 6px',
+                                    borderRadius: 4,
+                                    fontSize: 'var(--fs-2xs)',
+                                    fontWeight: 600,
+                                    background: 'var(--brand-soft)',
+                                    color: 'var(--brand-text)',
+                                    border: '1px solid var(--brand-border)',
+                                  }}
+                                >
+                                  {r.moduleName || '未分组'}
+                                </span>
+                                <span className="mono" style={{ fontSize: 'var(--fs-2xs)', color: 'var(--text-subtle)' }}>
+                                  {r.projectCode}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  fontWeight: 700,
+                                  fontSize: 'var(--fs-sm)',
+                                  color: 'var(--text-primary)',
+                                  cursor: 'pointer',
+                                }}
+                                onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}
+                              >
+                                {r.projectName}
+                              </div>
+                            </div>
+                            <div style={{ flexShrink: 0 }}>{renderBatchStatus(r)}</div>
+                          </div>
+
+                          <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <div
+                              style={{
+                                flex: 1,
+                                height: 7,
+                                borderRadius: 999,
+                                background: 'var(--bg-subtle)',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${r.progressPct ?? 0}%`,
+                                  height: '100%',
+                                  background: barColor,
+                                  borderRadius: 999,
+                                }}
+                              />
+                            </div>
+                            <strong className="mono" style={{ fontSize: 'var(--fs-sm)', width: 38, textAlign: 'right' }}>
+                              {r.progressPct ?? 0}%
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            paddingTop: 8,
+                            borderTop: '1px solid var(--border-muted)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            fontSize: 'var(--fs-2xs)',
+                            color: 'var(--text-muted)',
+                          }}
+                        >
+                          <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <span>
+                              {done}/{total}任务
+                            </span>
+                            <span>·</span>
+                            <span>
+                              写 <strong style={{ color: 'var(--text-primary)' }}>{formatRows(r.writeRows)}</strong>
+                            </span>
+                            <RatioPill read={r.readRows} write={r.writeRows} compact />
+                          </span>
+                          {!presentationMode && (
+                            <Space size={4}>
+                              {(r.pendingDirtyRows ?? 0) > 0 && (
+                                <Button size="small" type="link" danger style={{ padding: 0 }} onClick={() => goVerify(r)}>
+                                  修异常
+                                </Button>
+                              )}
+                              <Button size="small" type="link" style={{ padding: 0 }} onClick={() => (r.latestRunId ? goMonitor(r) : goConfig(r))}>
+                                进入
+                              </Button>
+                            </Space>
+                          )}
                         </div>
                       </div>
-                    </Col>
-                  );
-                })}
-              </Row>
-            )}
-          </Card>
-        </>
-      )}
+                    );
+                  })}
+                </div>
+              ) : (
+                <Table<BatchProgressItem>
+                  size="small"
+                  rowKey="projectId"
+                  dataSource={filteredItems}
+                  columns={tableColumns}
+                  pagination={filteredItems.length > 20 ? { pageSize: 20, showSizeChanger: false } : false}
+                  scroll={{ x: 960 }}
+                />
+              )}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }
